@@ -50,8 +50,9 @@ GEMM; BatchNorm is folded into a per-channel affine at load. The TDT loop and tw
 on the CPU over Q8_0 weights (`cpu::Q8`: int8 values and an f32 scale per 32) dequantized in NEON
 registers; `q·d` is exact in f32 and the lanes are `dot`'s, so results equal the F32 path bit for
 bit. A step's LSTM (6.6 MB) and V3 joint (5.2 MB) fit in the performance cores' 16 MB L2. Each
-product goes out in blocks of 64 rows to four scoped threads that take the next block when free
-(`matvecs`); a layer's `Wx·x` and `Wh·h` share one queue.
+product goes out in blocks of 64 rows to the caller and up to three persistent workers (running
+inline on the caller if all pools are busy) that take the next block when free (`matvecs`); a layer's `Wx·x` and `Wh·h`
+share one queue.
 
 **Whisper.** CPU log-mel; per 30 s window one submission: the conv stem (im2col and GEMM with GELU,
 conv2 added onto the positions), pre-LN blocks with one `[q | k | v]` GEMM and flash attention, the

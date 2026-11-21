@@ -6,7 +6,7 @@
 use half::f16;
 
 use super::gemm::{NR, panels, product};
-use super::{dot, par_each};
+use super::{dot, par_each, par_each_n};
 use crate::gpu::pos_rows;
 
 /// Fused multiply-add when hardware FMA is available (`aarch64` or `+fma`), else `a * b + c`
@@ -189,9 +189,9 @@ impl<T: MelFloat> MelFilterbank<T> {
   }
 }
 
-/// Dispatches `[frames][mels]` frame batches across up to 4 threads in multiples of 8 frames when
-/// there are enough frames, otherwise runs inline. Panics if `mels` is zero or `out.len()` is not
-/// divisible by `mels`.
+/// Dispatches `[frames][mels]` frame batches across up to 4 performance-core threads in multiples
+/// of 8 frames when there are enough frames, otherwise runs inline. Panics if `mels` is zero or
+/// `out.len()` is not divisible by `mels`.
 pub fn par_frame_chunks(
   out: &mut [f32],
   mels: usize,
@@ -205,12 +205,12 @@ pub fn par_frame_chunks(
   if frames == 0 {
     return;
   }
-  let n_threads = super::threads().clamp(1, 4);
+  let n_threads = super::p_cores().clamp(1, 4);
   if frames >= par_min_frames.max(8 * n_threads) && n_threads > 1 {
     let per_frames = frames.div_ceil(n_threads).next_multiple_of(8);
     let per = per_frames * mels;
     let chunks = out.chunks_mut(per).enumerate().map(|(i, s)| (frame0 + i * per_frames, s));
-    par_each(chunks, || (), |_, (f0, slice)| f(f0, slice));
+    par_each_n(n_threads, chunks, || (), |_, (f0, slice)| f(f0, slice));
   } else {
     f(frame0, out);
   }
@@ -825,7 +825,7 @@ mod tests {
   #[test]
   fn frame_chunks_keep_small_batches_inline() {
     let mels = 3;
-    let n_threads = super::super::threads().clamp(1, 4);
+    let n_threads = super::super::p_cores().clamp(1, 4);
     let frames = 8 * n_threads - 1;
     let mut out = vec![0.0; frames * mels];
     let calls = AtomicUsize::new(0);

@@ -7,7 +7,8 @@ pub mod gemm;
 pub mod ops;
 pub mod transformer;
 
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
 
 use half::f16;
 
@@ -76,6 +77,96 @@ pub fn device() -> &'static Device {
   })
 }
 
+/// Sums physical core counts of non-Efficiency performance levels (level 0 unless named
+/// `"Efficiency"`, plus any further level whose name is present and not `"Efficiency"`).
+#[cfg(any(target_os = "macos", test))]
+fn perf_core_count(levels: &[(u32, Option<&str>)]) -> Option<usize> {
+  let mut total = 0usize;
+  for (i, &(cpus, name)) in levels.iter().enumerate() {
+    if cpus == 0 {
+      continue;
+    }
+    let include = match name {
+      Some(name) => !name.eq_ignore_ascii_case("Efficiency"),
+      None => i == 0,
+    };
+    if include {
+      total = total.saturating_add(cpus as usize);
+    }
+  }
+  (total > 0).then_some(total)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+  use std::ffi::{CStr, c_char, c_int, c_void};
+
+  unsafe extern "C" {
+    fn sysctlbyname(
+      name: *const c_char,
+      oldp: *mut c_void,
+      oldlenp: *mut usize,
+      newp: *const c_void,
+      newlen: usize,
+    ) -> c_int;
+  }
+
+  fn sysctl_pos_u32(name: &CStr) -> Option<u32> {
+    let mut val: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>();
+    // SAFETY: `name` is NUL-terminated and `oldp`/`oldlenp` point to `val`.
+    let rc = unsafe {
+      sysctlbyname(name.as_ptr(), (&mut val as *mut c_int).cast(), &mut len, std::ptr::null(), 0)
+    };
+    (rc == 0 && len == std::mem::size_of::<c_int>() && val > 0).then_some(val as u32)
+  }
+
+  fn sysctl_str<'a>(name: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let mut len = buf.len();
+    // SAFETY: `name` is NUL-terminated and `oldp`/`oldlenp` describe `buf`.
+    let rc = unsafe {
+      sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0)
+    };
+    if rc != 0 || len == 0 || len > buf.len() {
+      return None;
+    }
+    let bytes = &buf[..len];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).ok()
+  }
+
+  pub fn p_cores() -> Option<usize> {
+    const LEVELS: [(&CStr, &CStr); 4] = [
+      (c"hw.perflevel0.physicalcpu", c"hw.perflevel0.name"),
+      (c"hw.perflevel1.physicalcpu", c"hw.perflevel1.name"),
+      (c"hw.perflevel2.physicalcpu", c"hw.perflevel2.name"),
+      (c"hw.perflevel3.physicalcpu", c"hw.perflevel3.name"),
+    ];
+    let n = sysctl_pos_u32(c"hw.nperflevels").unwrap_or(1).min(LEVELS.len() as u32) as usize;
+    let mut names = [[0u8; 64]; 4];
+    let mut levels = [(0u32, None::<&str>); 4];
+    for (i, (slot, name_buf)) in levels.iter_mut().zip(&mut names).enumerate().take(n) {
+      let (cpu_key, name_key) = LEVELS[i];
+      let Some(cpus) = sysctl_pos_u32(cpu_key) else { continue };
+      *slot = (cpus, sysctl_str(name_key, name_buf));
+    }
+    super::perf_core_count(&levels[..n])
+  }
+}
+
+/// Non-efficiency physical core count on Apple Silicon (`hw.perflevel*.{physicalcpu,name}`), or
+/// `threads()` elsewhere.
+pub fn p_cores() -> usize {
+  static PCORES: OnceLock<usize> = OnceLock::new();
+  *PCORES.get_or_init(|| {
+    #[cfg(target_os = "macos")]
+    if let Some(n) = macos::p_cores() {
+      return n.min(threads());
+    }
+    threads()
+  })
+}
+
 /// Threads for the encoders' kernels: the CPUs this process may run on (`taskset` and cgroup
 /// limits count).
 pub fn threads() -> usize {
@@ -83,14 +174,264 @@ pub fn threads() -> usize {
   *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
-/// `f(scratch, item)` for each item, on `threads` scoped threads (no more than there can be
-/// items) that take the next item as they come free, each with its own `scratch` from `init`.
-pub fn par_each<T: Send, S>(
+#[derive(Clone, Copy)]
+struct PoolJob {
+  func: fn(*const ()),
+  data: *const (),
+  expected: usize,
+}
+
+// SAFETY: `run_threads` waits until every woken worker finishes before `data` can go out of scope.
+unsafe impl Send for PoolJob {}
+
+#[derive(Clone, Copy)]
+enum WorkerState {
+  Idle,
+  Run(PoolJob),
+  Stopped,
+}
+
+struct WorkerSlot {
+  generation: usize,
+  state: WorkerState,
+}
+
+enum Dispatch {
+  Ran,
+  Busy,
+}
+
+struct Worker {
+  slot: Mutex<WorkerSlot>,
+  wake: Condvar,
+  thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct Done {
+  count: AtomicUsize,
+  waiting: AtomicBool,
+  lock: Mutex<()>,
+  ready: Condvar,
+}
+
+struct Pool {
+  workers: Mutex<Vec<Arc<Worker>>>,
+  done: Arc<Done>,
+}
+
+fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
+  let worker = Arc::new(Worker {
+    slot: Mutex::new(WorkerSlot { generation: 0, state: WorkerState::Idle }),
+    wake: Condvar::new(),
+    thread: Mutex::new(None),
+  });
+  let w = Arc::clone(&worker);
+  let thread = std::thread::Builder::new()
+    .name(format!("wavo-cpu-{id}"))
+    .spawn(move || {
+      let mut seen = 0usize;
+      loop {
+        let job = {
+          let mut guard = w.slot.lock().unwrap_or_else(PoisonError::into_inner);
+          loop {
+            match guard.state {
+              WorkerState::Stopped => return,
+              WorkerState::Run(job) if guard.generation != seen => {
+                seen = guard.generation;
+                break job;
+              }
+              WorkerState::Idle | WorkerState::Run(_) => {
+                guard = w.wake.wait(guard).unwrap_or_else(PoisonError::into_inner);
+              }
+            }
+          }
+        };
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          (job.func)(job.data);
+        })) {
+          // The job wrapper normally catches user panics. Keep the worker alive if it itself
+          // panics, and don't let dropping a panicking payload terminate this worker.
+          std::mem::forget(payload);
+        }
+        let finished = done.count.fetch_add(1, Ordering::SeqCst) + 1;
+        if finished == job.expected && done.waiting.load(Ordering::SeqCst) {
+          let _guard = done.lock.lock().unwrap_or_else(PoisonError::into_inner);
+          done.ready.notify_one();
+        }
+      }
+    })
+    .ok()?;
+  *worker.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
+  Some(worker)
+}
+
+impl Pool {
+  fn new() -> Self {
+    Self {
+      workers: Mutex::new(Vec::new()),
+      done: Arc::new(Done {
+        count: AtomicUsize::new(0),
+        waiting: AtomicBool::new(false),
+        lock: Mutex::new(()),
+        ready: Condvar::new(),
+      }),
+    }
+  }
+
+  fn try_run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) -> Dispatch {
+    let n = n.min(threads());
+    if n <= 1 {
+      work();
+      return Dispatch::Ran;
+    }
+    let extra = n - 1;
+    let Some(mut workers) = (match self.workers.try_lock() {
+      Ok(guard) => Some(guard),
+      Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+      Err(TryLockError::WouldBlock) => None,
+    }) else {
+      return Dispatch::Busy;
+    };
+    while workers.len() < extra {
+      let Some(worker) = spawn_worker(workers.len(), Arc::clone(&self.done)) else { break };
+      workers.push(worker);
+    }
+    let active = extra.min(workers.len());
+    if active == 0 {
+      drop(workers);
+      work();
+      return Dispatch::Ran;
+    }
+    struct Runner<'a, F: Fn() + Sync> {
+      work: &'a F,
+      panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    }
+    fn invoke<F: Fn() + Sync>(ptr: *const ()) {
+      // SAFETY: `ptr` points to `Runner<F>` alive until `WaitGuard::drop` completes.
+      let r = unsafe { &*ptr.cast::<Runner<'_, F>>() };
+      if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(r.work)) {
+        let mut slot = r.panic.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+          *slot = Some(e);
+        } else if let Err(payload) =
+          std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(e)))
+        {
+          // A second user panic is not rethrown, but a panic while dropping its payload must not
+          // strand the worker before it increments the completion count.
+          std::mem::forget(payload);
+        }
+      }
+    }
+    struct WaitGuard<'a> {
+      done: &'a Done,
+      expected: usize,
+    }
+    impl Drop for WaitGuard<'_> {
+      fn drop(&mut self) {
+        for _ in 0..256 {
+          if self.done.count.load(Ordering::Acquire) >= self.expected {
+            return;
+          }
+          std::hint::spin_loop();
+        }
+        let mut guard = self.done.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.done.waiting.store(true, Ordering::SeqCst);
+        while self.done.count.load(Ordering::SeqCst) < self.expected {
+          guard = self.done.ready.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+      }
+    }
+
+    let runner = Runner { work, panic: Mutex::new(None) };
+    let data = (&runner as *const Runner<'_, _>).cast();
+    let job = PoolJob { func: invoke::<F>, data, expected: active };
+    self.done.count.store(0, Ordering::Relaxed);
+    self.done.waiting.store(false, Ordering::Relaxed);
+    for worker in &workers[..active] {
+      {
+        let mut guard = worker.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state = WorkerState::Run(job);
+        guard.generation = guard.generation.wrapping_add(1);
+      }
+      worker.wake.notify_one();
+    }
+    let wait = WaitGuard { done: &self.done, expected: active };
+    work();
+    drop(wait);
+    drop(workers);
+    if let Some(e) = runner.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
+      std::panic::resume_unwind(e);
+    }
+    Dispatch::Ran
+  }
+
+  #[cfg(test)]
+  fn run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) {
+    match self.try_run_threads(n, work) {
+      Dispatch::Ran => {}
+      Dispatch::Busy => work(),
+    }
+  }
+}
+
+impl Drop for Pool {
+  fn drop(&mut self) {
+    let workers = self.workers.get_mut().unwrap_or_else(PoisonError::into_inner);
+    for worker in workers.iter() {
+      let mut slot = worker.slot.lock().unwrap_or_else(PoisonError::into_inner);
+      slot.state = WorkerState::Stopped;
+      slot.generation = slot.generation.wrapping_add(1);
+    }
+    for worker in workers.iter() {
+      worker.wake.notify_one();
+    }
+    for worker in workers.iter() {
+      if let Some(thread) = worker.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let _ = thread.join();
+      }
+    }
+  }
+}
+
+const POOL_SLOTS: usize = 2;
+
+fn pools() -> &'static [OnceLock<Pool>; POOL_SLOTS] {
+  static POOLS: [OnceLock<Pool>; POOL_SLOTS] = [const { OnceLock::new() }; POOL_SLOTS];
+  &POOLS
+}
+
+fn run_threads_on<F: Fn() + Sync>(slots: &[OnceLock<Pool>], n: usize, work: &F) {
+  let n = n.min(threads());
+  if n <= 1 {
+    work();
+    return;
+  }
+  for slot in slots {
+    match slot.get_or_init(Pool::new).try_run_threads(n, work) {
+      Dispatch::Ran => return,
+      Dispatch::Busy => {}
+    }
+  }
+  work();
+}
+
+/// Runs `work` on up to `n` threads (including the caller), using an uncontended persistent pool.
+/// If pools are busy or worker creation fails, it runs `work` on the caller instead of spawning
+/// more threads.
+pub fn run_threads<F: Fn() + Sync>(n: usize, work: &F) {
+  run_threads_on(pools(), n, work);
+}
+
+/// `f(scratch, item)` for each item, on at most `max_threads` worker threads (no more than there
+/// can be items) that take the next item as they come free, each with its own `scratch` from
+/// `init`.
+pub fn par_each_n<T: Send, S>(
+  max_threads: usize,
   items: impl Iterator<Item = T> + Send,
   init: impl Fn() -> S + Sync,
   f: impl Fn(&mut S, T) + Sync,
 ) {
-  let spawn = threads().min(items.size_hint().1.unwrap_or(usize::MAX));
+  let spawn = max_threads.max(1).min(items.size_hint().1.unwrap_or(usize::MAX));
   let items = Mutex::new(items);
   let next = || items.lock().unwrap_or_else(PoisonError::into_inner).next();
   let work = || {
@@ -101,13 +442,17 @@ pub fn par_each<T: Send, S>(
       f(&mut scratch, item);
     }
   };
-  std::thread::scope(|s| {
-    for _ in 1..spawn {
-      s.spawn(work);
-    }
+  run_threads(spawn, &work);
+}
 
-    work();
-  });
+/// `f(scratch, item)` for each item, on `threads` worker threads (no more than there can be
+/// items) that take the next item as they come free, each with its own `scratch` from `init`.
+pub fn par_each<T: Send, S>(
+  items: impl Iterator<Item = T> + Send,
+  init: impl Fn() -> S + Sync,
+  f: impl Fn(&mut S, T) + Sync,
+) {
+  par_each_n(threads(), items, init, f);
 }
 
 /// `w` (`k`-long rows) padded with zero rows to a multiple of 4, as `matmul` takes it.
@@ -444,8 +789,8 @@ mod x86 {
   }
 }
 
-/// `w · x` for each job `(w, x)`. Blocks of 64 rows go to four scoped threads (an M1/M2 has four
-/// performance cores) as they come free, so a thread on an efficiency core takes fewer.
+/// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has
+/// four performance cores) as they come free, so a thread on an efficiency core takes fewer.
 pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
   let mut out = jobs.map(|(w, _)| vec![0.0; w.len()]);
   let blocks = out.iter_mut().zip(jobs).flat_map(|(out, (w, x))| {
@@ -458,13 +803,7 @@ pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
       w.rows(r0, x, out);
     }
   };
-  std::thread::scope(|s| {
-    for _ in 1..4 {
-      s.spawn(work);
-    }
-
-    work();
-  });
+  run_threads(p_cores().min(4), &work);
   out
 }
 
@@ -523,5 +862,133 @@ mod tests {
       let [got] = super::matvecs([(&w, &x)]);
       assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want, "{ty:?}");
     }
+  }
+
+  #[test]
+  fn pool_blocks_and_recovers_after_panics() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if super::threads() < 2 {
+      return;
+    }
+    let pool = super::Pool::new();
+    let is_worker = || std::thread::current().name().is_some_and(|n| n.starts_with("wavo-cpu-"));
+
+    // Hold the worker until the caller enters the blocking Condvar wait (`done.waiting == true`).
+    let blocked = AtomicBool::new(false);
+    pool.run_threads(2, &|| {
+      if is_worker() {
+        while !pool.done.waiting.load(Ordering::Acquire) {
+          std::thread::yield_now();
+        }
+        // Caller holds `done.lock` while publishing `waiting`; acquiring it proves it entered
+        // `wait`.
+        drop(pool.done.lock.lock().unwrap());
+        blocked.store(true, Ordering::Relaxed);
+      }
+    });
+    assert!(blocked.load(Ordering::Relaxed));
+    assert_eq!(pool.workers.lock().unwrap().len(), 1, "pool should grow lazily");
+
+    // Caller panic on the pool poisons its lock, and later calls still recover it.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      pool.run_threads(2, &|| {
+        if !is_worker() {
+          panic!("caller boom");
+        }
+      });
+    }));
+    assert!(res.is_err());
+
+    // Worker panic propagates to the caller and leaves the pool reusable.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      pool.run_threads(2, &|| {
+        if is_worker() {
+          panic!("worker boom");
+        }
+      });
+    }));
+    assert!(res.is_err());
+
+    // Subsequent work still runs on the persistent worker thread (not inline fallback).
+    let reused = AtomicBool::new(false);
+    pool.run_threads(2, &|| {
+      if is_worker() {
+        reused.store(true, Ordering::Relaxed);
+      }
+    });
+    assert!(reused.load(Ordering::Relaxed), "expected pool worker reuse after panics");
+  }
+
+  #[test]
+  fn concurrent_run_threads_reuse_pools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, OnceLock};
+    if super::threads() < 2 {
+      return;
+    }
+    let slots: [OnceLock<super::Pool>; super::POOL_SLOTS] =
+      [const { OnceLock::new() }; super::POOL_SLOTS];
+    let is_worker = || std::thread::current().name().is_some_and(|n| n.starts_with("wavo-cpu-"));
+    let callers = super::POOL_SLOTS;
+    let barrier = Barrier::new(callers);
+    let worker_hits = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+      for _ in 0..callers {
+        s.spawn(|| {
+          let caller = std::thread::current().id();
+          super::run_threads_on(&slots, 2, &|| {
+            if std::thread::current().id() != caller {
+              if is_worker() {
+                worker_hits.fetch_add(1, Ordering::Relaxed);
+              }
+              barrier.wait();
+            }
+          });
+        });
+      }
+    });
+    assert_eq!(worker_hits.load(Ordering::Relaxed), callers);
+  }
+
+  #[test]
+  fn run_threads_clamps_above_available_parallelism() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let slots: [OnceLock<super::Pool>; 1] = [OnceLock::new()];
+    let ran = AtomicUsize::new(0);
+    super::run_threads_on(&slots, super::threads() + 4, &|| {
+      ran.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(ran.load(Ordering::Relaxed), super::threads());
+  }
+
+  #[test]
+  fn perf_core_count_across_apple_silicon_tiers() {
+    assert_eq!(
+      super::perf_core_count(&[(4, Some("Performance")), (4, Some("Efficiency"))]),
+      Some(4)
+    );
+    assert_eq!(
+      super::perf_core_count(&[(12, Some("Performance")), (4, Some("Efficiency"))]),
+      Some(12)
+    );
+    assert_eq!(super::perf_core_count(&[(6, Some("Super")), (12, Some("Performance"))]), Some(18));
+    assert_eq!(
+      super::perf_core_count(&[
+        (6, Some("Super")),
+        (12, Some("Performance")),
+        (4, Some("Efficiency")),
+      ]),
+      Some(18)
+    );
+    assert_eq!(
+      super::perf_core_count(&[(4, Some("Efficiency")), (8, Some("Performance"))]),
+      Some(8)
+    );
+    assert_eq!(super::perf_core_count(&[(8, None)]), Some(8));
+    assert_eq!(super::perf_core_count(&[(4, None), (4, None)]), Some(4));
+    assert_eq!(super::perf_core_count(&[(4, Some("Efficiency"))]), None);
+    assert_eq!(super::perf_core_count(&[]), None);
   }
 }
