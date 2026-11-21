@@ -519,6 +519,29 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+- 2026-11-21, all models, Apple M1 (4P + 4E, `aarch64-apple-darwin`, `FEAT_DotProd`):
+  - Split-byte exact 16-bit `sdot` Q8_0 GEMM (`q = hi * 256 + lo`, `hi` in `-127..=127`, `lo` in
+    `-128..=127`, scale `max / 32639`, two `sdot` passes per 32-weight block with `sum_hi << 8`,
+    3×16 sub-tiles with zero register spills, `WAVO_KERNELS=portable` falls back to f32 NEON),
+    plus 4× `kk`-unrolled `vfmaq_laneq_f32` f32 NEON tile, 4×4 transposed `Linear::pack` and
+    `panels`, per-worker persistent thread pool (`p_cores()` for bandwidth-bound `gemv`/`matvecs`
+    and frontends, `threads()` for `gemm`), 128-bit NEON `dot`, full-block `Q8::rows`, Estrin
+    `ops::exp`/`gelu`, 16-lane pairwise `moments`/`softmax`/`attend`, and vectorized `rope`/
+    `group_norm`/`im2col`.
+  - Quiet M1 back-to-back A/B against `085e861` (`wavo bench --backend cpu`, warm median ms):
+    `whisper-large-v3-turbo` `jfk` 9240 → 4832 (1.91×), `gigaam-v3` `ru-short` 576 → 259 (2.23×),
+    `parakeet-v2` `jfk` 811 → 392 (2.07×), `parakeet-v3` `jfk` 793 → 454 (1.75×; min 391),
+    `whisper-tiny` `jfk` 268 → 167 (1.60×), `moonshine-tiny` `jfk` 110 → 71 (1.55×); ANE
+    `gigaam-v3` `ru-short` 49.4 → 49.2 (first 66.4 → 55.6); Metal `whisper-turbo` `jfk` 1916 → 1921
+    (min 1907 → 1902). Ryzen 5 8600G (AVX2+FMA, AVX512-VNNI, 12t) CPU warm median: `gigaam-v3`
+    `ru-short` 271 → 173 (1.57×), `ru-long` 748 → 585 (1.28×), `parakeet-v2` 408 → 320 (1.28×),
+    `parakeet-v3` 455 → 338 (1.35×), `whisper-tiny` 180 → 145 (1.24×), `moonshine-tiny` 91 → 62
+    (1.47×), `whisper-turbo` 3531 → 3190 (1.11×). Ryzen 9 5950X (AVX2+FMA, 32t) CPU warm median:
+    `gigaam-v3` `ru-short` 1710 → 355 (4.82×), `ru-long` 3615 → 867 (4.17×), `parakeet-v2` 1747 →
+    817 (2.14×), `parakeet-v3` 2002 → 739 (2.71×), `whisper-tiny` 535 → 317 (1.69×),
+    `moonshine-tiny` 287 → 132 (2.17×), `whisper-turbo` 7304 → 4394 (1.66×). All 63 `make test-all`
+    fixtures exact on `sdot` and portable CPU fixtures exact on `WAVO_KERNELS=portable`. Kept.
+
 N100 (4 Gracemont cores, AVX2 + AVX-VNNI, one 2 MB L2 for all four; 3.0 GHz on one core, 2.4 on
 two, 2.2 on four), `ru-30s.wav` (30 s of Russian), gigaam-v3-e2e-rnnt, `wavo bench --backend cpu`
 warm medians under `taskset`. onnx-asr 0.12 int8 (onnxruntime) on the same cores: warm 6.07 / 5.42 s,
