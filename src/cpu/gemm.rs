@@ -7,15 +7,15 @@
 //! are rounded to f16 first, as the GPU's GEMM rounds them (a near-tie of ivrit he-long falls on
 //! the other side otherwise); products of halves are exact in f32.
 //!
-//! With AVX-VNNI or AVX512-VNNI, Q8_0 weights meet the rows of `a` rounded per 32 values to i16
-//! instead: products summed exactly in i32, then scaled. On an N100 that is 7–10% faster than f32
-//! FMA, on a Zen 4 on two cores 24–28%; the fixtures hold. (i8 rows, twice as fast again, change a
-//! comma or a space now and then.)
+//! With AVX-VNNI or AVX512-VNNI on x86_64, Q8_0 weights meet rows of `a` rounded per 32 values to
+//! i16 instead: products summed exactly in i32, then scaled.
+//! On an N100 VNNI is 7–10% faster than f32 FMA, on a Zen 4 on two cores 24–28%; the fixtures hold.
+//! (i8 rows, twice as fast again, change a comma or a space now and then.)
 
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 
-use super::{Q8, dot, ops, par_each};
+use super::{Q8, dot, ops, par_each, par_each_n};
 use crate::error::{Result, bail};
 use crate::gguf::{Tensor, Type};
 use crate::gpu::Epilogue;
@@ -84,12 +84,45 @@ impl Linear {
     }
   }
 
-  /// Panel `p` into `out` `[k][NR]`: rows 16p.. of W, zeros past the last; `wide` is scratch of
-  /// `k` floats.
-  fn pack(&self, p: usize, out: &mut [f32], wide: &mut [f32]) {
+  /// Panel `p` into `out` `[k][NR]`: rows 16p.. of W, zeros past the last.
+  fn pack(&self, p: usize, out: &mut [f32]) {
     let k = self.k;
+    let base = NR * p;
+    if base + NR <= self.n {
+      match &self.w {
+        Weights::Q8(q8) => {
+          let blocks = k / 32;
+          pack_blocks(out, base, |blk, row, dst_row| {
+            let d = q8.d[row * blocks + blk];
+            let qs = &q8.q[row * k + blk * 32..][..32];
+            for (dst, &q) in dst_row.iter_mut().zip(qs) {
+              *dst = to_half(q as f32 * d);
+            }
+          });
+          return;
+        }
+        Weights::F16(w) => {
+          pack_blocks(out, base, |blk, row, dst_row| {
+            w[row * k + blk * 32..][..32].convert_to_f32_slice(dst_row);
+          });
+          pack_tail(w, base, k, out, f16::to_f32);
+          return;
+        }
+        Weights::F32(w) => {
+          pack_blocks(out, base, |blk, row, dst_row| {
+            let src = &w[row * k + blk * 32..][..32];
+            for (dst, &v) in dst_row.iter_mut().zip(src) {
+              *dst = to_half(v);
+            }
+          });
+          pack_tail(w, base, k, out, to_half);
+          return;
+        }
+      }
+    }
+
     for j in 0..NR {
-      let row = NR * p + j;
+      let row = base + j;
       if row >= self.n {
         out.iter_mut().skip(j).step_by(NR).for_each(|v| *v = 0.0);
         continue;
@@ -107,9 +140,8 @@ impl Linear {
           }
         }
         Weights::F16(w) => {
-          w[row * k..][..k].convert_to_f32_slice(wide);
-          for (w, out) in wide.iter().zip(out.as_chunks_mut::<NR>().0) {
-            out[j] = *w;
+          for (w, out) in w[row * k..][..k].iter().zip(out.as_chunks_mut::<NR>().0) {
+            out[j] = w.to_f32();
           }
         }
         Weights::F32(w) => {
@@ -122,9 +154,57 @@ impl Linear {
   }
 }
 
-/// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`.
+#[inline(always)]
+fn transpose_panel4(tmp: &[[f32; 32]; 4], out_blk: &mut [f32], g: usize) {
+  for b4 in (0..32).step_by(4) {
+    let r0 = [tmp[0][b4], tmp[0][b4 + 1], tmp[0][b4 + 2], tmp[0][b4 + 3]];
+    let r1 = [tmp[1][b4], tmp[1][b4 + 1], tmp[1][b4 + 2], tmp[1][b4 + 3]];
+    let r2 = [tmp[2][b4], tmp[2][b4 + 1], tmp[2][b4 + 2], tmp[2][b4 + 3]];
+    let r3 = [tmp[3][b4], tmp[3][b4 + 1], tmp[3][b4 + 2], tmp[3][b4 + 3]];
+    for t in 0..4 {
+      out_blk[(b4 + t) * NR + 4 * g..][..4].copy_from_slice(&[r0[t], r1[t], r2[t], r3[t]]);
+    }
+  }
+}
+
+#[inline(always)]
+fn pack_blocks(out: &mut [f32], base: usize, mut load: impl FnMut(usize, usize, &mut [f32; 32])) {
+  for (blk, out_blk) in out.as_chunks_mut::<{ 32 * NR }>().0.iter_mut().enumerate() {
+    for g in 0..4 {
+      let r0 = base + 4 * g;
+      let mut tmp = [[0.0f32; 32]; 4];
+      for (r, dst_row) in tmp.iter_mut().enumerate() {
+        load(blk, r0 + r, dst_row);
+      }
+      transpose_panel4(&tmp, out_blk, g);
+    }
+  }
+}
+
+#[inline(always)]
+fn pack_tail<T: Copy>(w: &[T], base: usize, k: usize, out: &mut [f32], to_f32: impl Fn(T) -> f32) {
+  let rem = (k / 32) * 32;
+  if rem < k {
+    for j in 0..NR {
+      let row = base + j;
+      for kk in rem..k {
+        out[kk * NR + j] = to_f32(w[row * k + kk]);
+      }
+    }
+  }
+}
+
+/// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`. Panics if `a` or `c`
+/// is shorter than its required shape, or if the dimensions overflow `usize`.
 pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) {
   let k = l.k;
+  let Some(input_len) = m.checked_mul(k) else { panic!("GEMM input dimensions overflow") };
+  let Some(output_len) = m.checked_mul(l.n) else { panic!("GEMM output dimensions overflow") };
+  assert!(a.len() >= input_len, "GEMM input is too short: need {input_len}, got {}", a.len());
+  assert!(c.len() >= output_len, "GEMM output is too short: need {output_len}, got {}", c.len());
+  if m == 0 || l.n == 0 {
+    return;
+  }
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
@@ -160,7 +240,23 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
       },
     );
   }
-  let a: Vec<f32> = a[..m * k].iter().map(|&x| to_half(x)).collect();
+  let len = m * k;
+  let a: Vec<f32> = if len >= 65_536 {
+    let mut dst = vec![0.0; len];
+    let chunk = len.div_ceil(super::threads()).max(16_384);
+    par_each(
+      dst.chunks_mut(chunk).zip(a[..len].chunks(chunk)),
+      || (),
+      |_, (dst, src)| {
+        for (d, &x) in dst.iter_mut().zip(src) {
+          *d = to_half(x);
+        }
+      },
+    );
+    dst
+  } else {
+    a[..len].iter().map(|&x| to_half(x)).collect()
+  };
   let kb = k * NR;
   jobs(
     l,
@@ -168,21 +264,29 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     m,
     epilogue,
     4 * kb,
-    |panels| (vec![0.0; panels * kb], vec![0.0; k]),
-    |(b, wide), i, p| l.pack(p, &mut b[i * kb..][..kb], wide),
-    |(b, _), i, row, last| {
+    |panels| vec![0.0; panels * kb],
+    |b, i, p| l.pack(p, &mut b[i * kb..][..kb]),
+    |b, i, row, last| {
       tile(std::array::from_fn(|r| &a[(row + r).min(last - 1) * k..][..k]), &b[i * kb..][..kb], k)
     },
   );
 }
 
 /// `c = epilogue(x·Wᵀ + b)` for one row `x` `[k]` into `c` `[n]`, in f32 as the GPU's `gemv`:
-/// blocks of rows on threads when there is enough work for them.
+/// blocks of rows on performance cores when there is enough work for them. Panics if `x` or `c`
+/// is shorter than its required shape.
 pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
   let k = l.k;
-  // At least 2^18 multiply-adds per block, a multiple of `Q8::rows`' 4 rows.
-  let rows = l.n.div_ceil(super::threads()).max((1 << 18) / k).next_multiple_of(4);
-  par_each(
+  assert_eq!(x.len(), k, "GEMV input must have {k} values, got {}", x.len());
+  assert!(c.len() >= l.n, "GEMV output is too short: need {}, got {}", l.n, c.len());
+  if l.n == 0 {
+    return;
+  }
+  let workers = super::p_cores();
+  // Fine-grained 64-row blocks (at least 2^17 multiply-adds) on memory-bandwidth-bound P-cores.
+  let rows = ((1 << 17) / k).min(l.n.div_ceil(workers).max(4)).max(64).next_multiple_of(4);
+  par_each_n(
+    workers,
     c[..l.n].chunks_mut(rows).enumerate(),
     || (vec![0.0; rows], vec![0.0; k]),
     |(acc, wide), (i, c)| {
@@ -212,12 +316,12 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
 #[inline]
 fn to_half(x: f32) -> f32 {
   let b = x.to_bits();
-  let normal = f32::from_bits((b + 0xfff + ((b >> 13) & 1)) & 0xffff_e000);
-  if x.abs() < f32::from_bits(0x3880_0000) {
-    (x * 16_777_216.0).round_ties_even() / 16_777_216.0
-  } else {
-    normal
-  }
+  let normal = f32::from_bits(b.wrapping_add(0xfff + ((b >> 13) & 1)) & 0xffff_e000);
+  // For |x| < 2⁻¹⁴, |x|·2²⁴ < 1024; adding and subtracting 2²³ rounds ties-to-even in plain
+  // IEEE-754 arithmetic with no libm `rintf` call on baseline x86_64.
+  let ax = x.abs();
+  let sub = (((ax * 16_777_216.0 + 8_388_608.0) - 8_388_608.0) * (1.0 / 16_777_216.0)).copysign(x);
+  if ax < f32::from_bits(0x3880_0000) { sub } else { normal }
 }
 
 /// Runs a GEMM's jobs over `l`'s panels of `bytes` each: a job packs a group of panels that fits
@@ -236,8 +340,13 @@ fn jobs<S>(
   tile: impl Fn(&S, usize, usize, usize) -> [[f32; NR]; MR] + Sync,
 ) {
   let n = l.n;
+  let Some(output_len) = m.checked_mul(n) else { panic!("GEMM output dimensions overflow") };
+  assert!(c.len() >= output_len, "GEMM output is too short: need {output_len}, got {}", c.len());
+  if m == 0 || n == 0 {
+    return;
+  }
   let panels = n.div_ceil(NR);
-  let per_group = (GROUP / bytes).clamp(1, panels);
+  let per_group = (GROUP / bytes).min(panels.div_ceil(4 * super::threads())).clamp(1, panels);
   let groups = panels.div_ceil(per_group);
   // Enough jobs to keep the threads busy to the end, each over at least 8 tiles of rows.
   let splits = (4 * super::threads()).div_ceil(groups).min(m.div_ceil(8 * MR)).max(1);
@@ -272,11 +381,45 @@ fn jobs<S>(
 /// `[k][n]`, for `product`: zeros past n, and past the rows of `b` up to `k`.
 pub fn panels(b: &[f32], ld: usize, n: usize, k: usize, rows: usize, transposed: bool) -> Vec<f32> {
   let mut out = vec![0.0; n.div_ceil(NR) * k * NR];
+  if transposed {
+    for (p, out) in out.chunks_exact_mut(k * NR).enumerate() {
+      let col0 = NR * p;
+      let w = NR.min(n - col0);
+      for (kk, dst) in out.as_chunks_mut::<NR>().0.iter_mut().take(rows).enumerate() {
+        dst[..w].copy_from_slice(&b[kk * ld + col0..][..w]);
+      }
+    }
+    return out;
+  }
+
   for (p, out) in out.chunks_exact_mut(k * NR).enumerate() {
-    for j in 0..NR.min(n - NR * p) {
-      for (kk, out) in out.as_chunks_mut::<NR>().0.iter_mut().take(rows).enumerate() {
-        let col = NR * p + j;
-        out[j] = if transposed { b[kk * ld + col] } else { b[col * ld + kk] };
+    let col0 = NR * p;
+    let w = NR.min(n - col0);
+    let g4 = w / 4;
+    let rows4 = rows / 4 * 4;
+    for g in 0..g4 {
+      let r0 = col0 + 4 * g;
+      let s0 = &b[r0 * ld..][..rows];
+      let s1 = &b[(r0 + 1) * ld..][..rows];
+      let s2 = &b[(r0 + 2) * ld..][..rows];
+      let s3 = &b[(r0 + 3) * ld..][..rows];
+      for kk in (0..rows4).step_by(4) {
+        let a0 = [s0[kk], s0[kk + 1], s0[kk + 2], s0[kk + 3]];
+        let a1 = [s1[kk], s1[kk + 1], s1[kk + 2], s1[kk + 3]];
+        let a2 = [s2[kk], s2[kk + 1], s2[kk + 2], s2[kk + 3]];
+        let a3 = [s3[kk], s3[kk + 1], s3[kk + 2], s3[kk + 3]];
+        for t in 0..4 {
+          out[(kk + t) * NR + 4 * g..][..4].copy_from_slice(&[a0[t], a1[t], a2[t], a3[t]]);
+        }
+      }
+      for kk in rows4..rows {
+        out[kk * NR + 4 * g..][..4].copy_from_slice(&[s0[kk], s1[kk], s2[kk], s3[kk]]);
+      }
+    }
+    for j in g4 * 4..w {
+      let src = &b[(col0 + j) * ld..][..rows];
+      for (kk, &v) in src.iter().enumerate() {
+        out[kk * NR + j] = v;
       }
     }
   }
@@ -327,23 +470,34 @@ impl Out {
     bias: &[f32],
     epilogue: Epilogue,
   ) {
+    let w = cols.len();
+    if w == NR {
+      let bias: &[f32; NR] = bias[..NR].try_into().unwrap();
+      for (r, acc) in rows.zip(acc) {
+        // SAFETY: as the caller promises, `cols.len() == NR`.
+        let c: &mut [f32; NR] =
+          unsafe { &mut *self.0.add(r * ld + cols.start).cast::<[f32; NR]>() };
+        finish(c, acc, bias, epilogue);
+      }
+      return;
+    }
     for (r, acc) in rows.zip(acc) {
       // SAFETY: as the caller promises.
-      let c =
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(r * ld + cols.start), cols.len()) };
-      finish(c, &acc[..cols.len()], bias, epilogue);
+      let c = unsafe { std::slice::from_raw_parts_mut(self.0.add(r * ld + cols.start), w) };
+      finish_tail(c, &acc[..w], bias, epilogue);
     }
   }
 }
 
 /// `c = epilogue(acc + bias)`, as long as `c`.
+#[inline(always)]
 fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
   let v = acc.iter().zip(bias).map(|(a, b)| a + b);
   match epilogue {
     Epilogue::Bias => c.iter_mut().zip(v).for_each(|(c, v)| *c = v),
     Epilogue::Silu => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::silu(v)),
     Epilogue::Relu => c.iter_mut().zip(v).for_each(|(c, v)| *c = v.max(0.0)),
-    Epilogue::Residual(alpha) => c.iter_mut().zip(v).for_each(|(c, v)| *c += alpha * v),
+    Epilogue::Residual(alpha) => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::fma(alpha, v, *c)),
     Epilogue::Gelu => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::gelu(v)),
     Epilogue::GeluResidual => c.iter_mut().zip(v).for_each(|(c, v)| *c += ops::gelu(v)),
     // As the GPU's: tanh(±10) is ±1 in f32.
@@ -351,6 +505,11 @@ fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
     Epilogue::SwishR => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::swish_r(v)),
     Epilogue::SwishL => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::swish_l(v)),
   }
+}
+
+#[inline(never)]
+fn finish_tail(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
+  finish(c, acc, bias, epilogue);
 }
 
 /// `MR` rows of `a` times a panel `b` `[k][NR]`.
@@ -538,12 +697,54 @@ mod neon {
   use super::{MR, NR};
 
   pub fn tile(a: [&[f32]; MR], b: &[f32], k: usize) -> [[f32; NR]; MR] {
-    let (a, b) = (a.map(|a| a[..k].as_ptr()), &b[..k * NR]);
-    // SAFETY: NEON is part of aarch64; the loads read 16 floats of row kk of the panel and element
-    // kk of each row of `a`.
+    let a = [
+      a[0][..k].as_ptr(),
+      a[1][..k].as_ptr(),
+      a[2][..k].as_ptr(),
+      a[3][..k].as_ptr(),
+      a[4][..k].as_ptr(),
+      a[5][..k].as_ptr(),
+    ];
+    let b = &b[..k * NR];
+    // SAFETY: NEON is part of aarch64; the loads read 16 floats per k-row of `b` and up to 4
+    // contiguous floats of each row of `a` below `k`.
     unsafe {
       let mut acc = [[vdupq_n_f32(0.0); 4]; MR];
-      for kk in 0..k {
+      let k4 = k / 4 * 4;
+      let mut kk = 0;
+      while kk < k4 {
+        let av = [
+          vld1q_f32(a[0].add(kk)),
+          vld1q_f32(a[1].add(kk)),
+          vld1q_f32(a[2].add(kk)),
+          vld1q_f32(a[3].add(kk)),
+          vld1q_f32(a[4].add(kk)),
+          vld1q_f32(a[5].add(kk)),
+        ];
+        macro_rules! step {
+          ($lane:literal) => {
+            let p = b.as_ptr().add((kk + $lane) * NR);
+            let b0 = vld1q_f32(p);
+            let b1 = vld1q_f32(p.add(4));
+            for r in 0..MR {
+              acc[r][0] = vfmaq_laneq_f32::<$lane>(acc[r][0], b0, av[r]);
+              acc[r][1] = vfmaq_laneq_f32::<$lane>(acc[r][1], b1, av[r]);
+            }
+            let b2 = vld1q_f32(p.add(8));
+            let b3 = vld1q_f32(p.add(12));
+            for r in 0..MR {
+              acc[r][2] = vfmaq_laneq_f32::<$lane>(acc[r][2], b2, av[r]);
+              acc[r][3] = vfmaq_laneq_f32::<$lane>(acc[r][3], b3, av[r]);
+            }
+          };
+        }
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        kk += 4;
+      }
+      while kk < k {
         let p = b.as_ptr().add(kk * NR);
         let bv = [vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12))];
         for (acc, a) in acc.iter_mut().zip(a) {
@@ -552,6 +753,7 @@ mod neon {
             *c = vfmaq_f32(*c, b, v);
           }
         }
+        kk += 1;
       }
 
       let mut out = [[0.0; NR]; MR];
@@ -606,6 +808,24 @@ mod tests {
   }
 
   #[test]
+  fn gemm_empty_batch_and_short_output_are_checked() {
+    let (k, n) = (32, 1);
+    let mut q8 = Vec::new();
+    q8.extend(f16::from_f32(1.0).to_le_bytes());
+    q8.extend([0u8; 32]);
+    let gguf = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
+    let l = super::Linear::new(&[gguf.tensor("w", &[k, n]).unwrap()], vec![0.0]).unwrap();
+    super::gemm(&[], &l, &mut [], 0, Epilogue::Bias);
+
+    let a = vec![0.0; k];
+    let mut short = [];
+    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      super::gemm(&a, &l, &mut short, 1, Epilogue::Bias);
+    }));
+    assert!(error.is_err());
+  }
+
+  #[test]
   fn halves_round_as_f16() {
     // Normal and subnormal halves, both signs, below the f16 maximum.
     for b in (0x3000_0000..0x4770_0000u32).step_by(4093) {
@@ -613,6 +833,7 @@ mod tests {
         assert_eq!(super::to_half(x), f16::from_f32(x).to_f32(), "{x:e}");
       }
     }
+    assert!(super::to_half(f32::from_bits(0xffc0_0001)).is_nan());
   }
 
   #[test]
