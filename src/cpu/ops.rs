@@ -9,6 +9,314 @@ use super::gemm::{NR, panels, product};
 use super::{dot, par_each};
 use crate::gpu::pos_rows;
 
+/// Fused multiply-add when hardware FMA is available (`aarch64` or `+fma`), else `a * b + c`
+/// so baseline `x86_64` autovectorizes to SSE2 instead of calling scalar `fmaf@PLT`.
+#[inline(always)]
+pub(crate) fn fma(a: f32, b: f32, c: f32) -> f32 {
+  #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+  {
+    a.mul_add(b, c)
+  }
+  #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+  {
+    a * b + c
+  }
+}
+
+/// `f64` companion to [`fma`], avoiding scalar `fma@PLT` on baseline `x86_64`.
+#[inline(always)]
+pub(crate) fn fma64(a: f64, b: f64, c: f64) -> f64 {
+  #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+  {
+    a.mul_add(b, c)
+  }
+  #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+  {
+    a * b + c
+  }
+}
+
+/// `ln(x)` for positive normal `x` (`>= 1e-10`) as Cephes' `logf` computes it (error <= 2 ULP),
+/// without branches or calls so loops of it autovectorize to NEON / SSE2 / AVX2. Uses Estrin's
+/// scheme to halve the dependency chain depth.
+#[inline(always)]
+pub fn ln(x: f32) -> f32 {
+  const SQRT_HALF: u32 = 0x3f35_04f3;
+  let bits = x.to_bits().wrapping_sub(SQRT_HALF);
+  let e = (bits as i32 >> 23) as f32;
+  let m = f32::from_bits((bits & 0x007f_ffff) + SQRT_HALF);
+  let f = m - 1.0;
+  let f2 = f * f;
+  let f4 = f2 * f2;
+  let p01 = fma(-2.499_999_4e-1, f, 3.333_333e-1);
+  let p23 = fma(-1.666_805_7e-1, f, 2.000_071_5e-1);
+  let p45 = fma(-1.242_014_1e-1, f, 1.424_932_3e-1);
+  let p67 = fma(-1.151_461e-1, f, 1.167_699_9e-1);
+  let p03 = fma(p23, f2, p01);
+  let p47 = fma(p67, f2, p45);
+  let p48 = fma(7.037_683_6e-2, f4, p47);
+  let p = fma(p48, f4, p03);
+  let poly = fma(p * f, f2, fma(-0.5, f2, f));
+  fma(e, 0.693_359_4, fma(e, -2.121_944_4e-4, poly))
+}
+
+#[inline(always)]
+fn map_chunks16_inplace(xs: &mut [f32], mut f: impl FnMut(f32) -> f32) {
+  let (chunks, tail) = xs.as_chunks_mut::<16>();
+  for c in chunks {
+    for v in c.iter_mut() {
+      *v = f(*v);
+    }
+  }
+  for v in tail {
+    *v = f(*v);
+  }
+}
+
+/// Applies `ln(x.clamp(lo, hi))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
+  if lo.is_finite()
+    && hi.is_finite()
+    && lo >= f32::MIN_POSITIVE
+    && hi >= lo
+    && xs.iter().all(|v| v.is_finite())
+  {
+    map_chunks16_inplace(xs, |v| {
+      let x = if v < lo {
+        lo
+      } else if v > hi {
+        hi
+      } else {
+        v
+      };
+      ln(x)
+    });
+  } else {
+    for v in xs {
+      *v = v.clamp(lo, hi).ln();
+    }
+  }
+}
+
+/// Applies `ln(x + eps)` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn ln_add_inplace(xs: &mut [f32], eps: f32) {
+  if eps.is_finite()
+    && xs.iter().all(|v| {
+      let x = *v + eps;
+      x.is_finite() && x >= f32::MIN_POSITIVE
+    })
+  {
+    map_chunks16_inplace(xs, |v| ln(v + eps));
+  } else {
+    for v in xs {
+      *v = (*v + eps).ln();
+    }
+  }
+}
+
+/// Applies `log10(max(x, floor))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn log10_floor_inplace(xs: &mut [f32], floor: f32) {
+  if floor.is_finite() && floor >= f32::MIN_POSITIVE && xs.iter().all(|v| v.is_finite()) {
+    map_chunks16_inplace(xs, |v| {
+      let x = if v < floor { floor } else { v };
+      ln(x) * std::f32::consts::LOG10_E
+    });
+  } else {
+    for v in xs {
+      let x = if *v < floor { floor } else { *v };
+      *v = x.log10();
+    }
+  }
+}
+
+/// Compact sparse mel filterbank storing concatenated nonzero filter weights and `(first_bin, len)`
+/// spans, validated at construction.
+pub(crate) struct MelFilterbank<T> {
+  weights: Vec<T>,
+  spans: Vec<(u16, u16)>,
+}
+
+impl<T: From<f32>> MelFilterbank<T> {
+  /// Compacts dense `[mels][bins]` mel filterbank weights into nonzero spans, converting weights
+  /// to `T` (`f32` or `f64`). Panics if `bins == 0`, `bins > u16::MAX`, or `filters.len()` is not
+  /// a multiple of `bins`.
+  pub fn new(filters: &[f32], bins: usize) -> Self {
+    assert!(bins > 0 && bins <= u16::MAX as usize, "mel filterbank bins out of range: {bins}");
+    assert!(
+      filters.len().is_multiple_of(bins),
+      "mel filterbank length {} is not divisible by {bins} bins",
+      filters.len()
+    );
+    let mut weights = Vec::new();
+    let mut spans = Vec::with_capacity(filters.len() / bins);
+    for f in filters.chunks_exact(bins) {
+      if let (Some(lo), Some(hi)) =
+        (f.iter().position(|&w| w != 0.0), f.iter().rposition(|&w| w != 0.0))
+      {
+        let len = hi + 1 - lo;
+        weights.extend(f[lo..lo + len].iter().map(|&w| T::from(w)));
+        spans.push((lo as u16, len as u16));
+      } else {
+        spans.push((0, 0));
+      }
+    }
+    Self { weights, spans }
+  }
+}
+
+impl<T> MelFilterbank<T> {
+  /// Iterates `(first_bin, weights)` for each mel filter in order.
+  pub fn filters(&self) -> impl Iterator<Item = (usize, &[T])> {
+    let mut off = 0usize;
+    self.spans.iter().map(move |&(lo, len)| {
+      let len = len as usize;
+      let ws = &self.weights[off..off + len];
+      off += len;
+      (lo as usize, ws)
+    })
+  }
+}
+
+impl<T: MelFloat> MelFilterbank<T> {
+  /// Applies this filterbank to eight power spectra `power[bin][frame]` into `chunk` (`count` rows
+  /// of `mels` floats, `1..=8`), keeping exact bin-order FMA per filter and 4×8 block transposes
+  /// for contiguous stores.
+  pub fn apply8(&self, power: &[[T; 8]], chunk: &mut [f32], count: usize) {
+    mel_filter8(&self.weights, &self.spans, power, chunk, count);
+  }
+}
+
+/// Dispatches `[frames][mels]` frame batches across up to 4 threads in multiples of 8 frames when
+/// there are enough frames, otherwise runs inline. Panics if `mels` is zero or `out.len()` is not
+/// divisible by `mels`.
+pub fn par_frame_chunks(
+  out: &mut [f32],
+  mels: usize,
+  frame0: usize,
+  par_min_frames: usize,
+  f: impl Fn(usize, &mut [f32]) + Sync,
+) {
+  assert!(mels > 0, "mel count must be nonzero");
+  assert!(out.len().is_multiple_of(mels), "output length must be a multiple of mel count");
+  let frames = out.len() / mels;
+  if frames == 0 {
+    return;
+  }
+  let n_threads = super::threads().clamp(1, 4);
+  if frames >= par_min_frames.max(8 * n_threads) && n_threads > 1 {
+    let per_frames = frames.div_ceil(n_threads).next_multiple_of(8);
+    let per = per_frames * mels;
+    let chunks = out.chunks_mut(per).enumerate().map(|(i, s)| (frame0 + i * per_frames, s));
+    par_each(chunks, || (), |_, (f0, slice)| f(f0, slice));
+  } else {
+    f(frame0, out);
+  }
+}
+
+pub(crate) trait MelFloat: Copy {
+  const ZERO: Self;
+  fn fma(a: Self, b: Self, c: Self) -> Self;
+  fn to_f32(self) -> f32;
+}
+
+impl MelFloat for f32 {
+  const ZERO: Self = 0.0;
+
+  #[inline(always)]
+  fn fma(a: Self, b: Self, c: Self) -> Self {
+    fma(a, b, c)
+  }
+
+  #[inline(always)]
+  fn to_f32(self) -> f32 {
+    self
+  }
+}
+
+impl MelFloat for f64 {
+  const ZERO: Self = 0.0;
+
+  #[inline(always)]
+  fn fma(a: Self, b: Self, c: Self) -> Self {
+    fma64(a, b, c)
+  }
+
+  #[inline(always)]
+  fn to_f32(self) -> f32 {
+    self as f32
+  }
+}
+
+#[inline(always)]
+fn mel_dot8<T: MelFloat>(ws: &[T], power_span: &[[T; 8]]) -> [T; 8] {
+  let mut acc = [T::ZERO; 8];
+  for (&w, p) in ws.iter().zip(power_span) {
+    for (a, &p) in acc.iter_mut().zip(p) {
+      *a = T::fma(w, p, *a);
+    }
+  }
+  acc
+}
+
+/// Applies compact sparse mel filterbank (`weights`, `spans`) to eight power spectra
+/// `power[bin][frame]` into `chunk` (`count` rows of `spans.len()` floats, `1..=8`), keeping
+/// exact bin-order FMA per filter and 4×8 block transposes for contiguous stores.
+fn mel_filter8<T: MelFloat>(
+  weights: &[T],
+  spans: &[(u16, u16)],
+  power: &[[T; 8]],
+  chunk: &mut [f32],
+  count: usize,
+) {
+  let mels = spans.len();
+  debug_assert!(chunk.len() == count * mels && (1..=8).contains(&count));
+
+  let mut off = 0usize;
+  if count == 8 {
+    let mut it = chunk.chunks_exact_mut(mels);
+    let rows: [&mut [f32]; 8] = std::array::from_fn(|_| it.next().unwrap());
+    let (spans4, spans_tail) = spans.as_chunks::<4>();
+    let mut parts = rows.map(|r| r.as_chunks_mut::<4>());
+    for (idx, sp) in spans4.iter().enumerate() {
+      let mut blk = [[0f32; 8]; 4];
+      for (slot, &(lo, len)) in blk.iter_mut().zip(sp) {
+        let (lo, len) = (lo as usize, len as usize);
+        let ws = &weights[off..off + len];
+        off += len;
+        let e = mel_dot8(ws, &power[lo..lo + len]);
+        for (dst, v) in slot.iter_mut().zip(e) {
+          *dst = v.to_f32();
+        }
+      }
+      for (l, (d, _)) in parts.iter_mut().enumerate() {
+        d[idx] = [blk[0][l], blk[1][l], blk[2][l], blk[3][l]];
+      }
+    }
+    for (m, &(lo, len)) in spans_tail.iter().enumerate() {
+      let (lo, len) = (lo as usize, len as usize);
+      let ws = &weights[off..off + len];
+      off += len;
+      let e = mel_dot8(ws, &power[lo..lo + len]);
+      for (l, (_, t)) in parts.iter_mut().enumerate() {
+        t[m] = e[l].to_f32();
+      }
+    }
+  } else {
+    for (m, &(lo, len)) in spans.iter().enumerate() {
+      let (lo, len) = (lo as usize, len as usize);
+      let ws = &weights[off..off + len];
+      off += len;
+      let e = mel_dot8(ws, &power[lo..lo + len]);
+      for (l, row) in chunk.chunks_exact_mut(mels).enumerate() {
+        row[m] = e[l].to_f32();
+      }
+    }
+  }
+}
+
 /// e^x as Cephes' `expf` computes it (relative error ~1e-7) without branches or calls, so loops
 /// of it vectorize: x clamped to the normal range, n = round(x·log₂e) by adding 1.5·2²³, the
 /// remainder by a polynomial, 2ⁿ from the exponent bits.
@@ -385,6 +693,27 @@ pub fn relative_attention(
   gather(&outs, o, hd, hd);
 }
 
+/// Branchless maximum of finite `x` in 16-wide chunks (returns `f32::NEG_INFINITY` if empty).
+#[inline]
+pub fn max_slice(x: &[f32]) -> f32 {
+  let mut acc = [f32::NEG_INFINITY; 16];
+  let (chunks, tail) = x.as_chunks::<16>();
+  for c in chunks {
+    for (m, &v) in acc.iter_mut().zip(c) {
+      if v > *m {
+        *m = v;
+      }
+    }
+  }
+  let mut max = acc.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
+  for &v in tail {
+    if v > max {
+      max = v;
+    }
+  }
+  max
+}
+
 /// Softmax of `scores` × `scale` over the first `t` of each of `m` rows; the rest of a row is
 /// zeroed.
 fn softmax(scores: &mut [f32], m: usize, t: usize, scale: f32) {
@@ -486,5 +815,63 @@ pub fn group_norm(x: &mut [f32], (w, b): (&[f32], &[f32]), eps: f32) {
     for ((x, w), b) in row.iter_mut().zip(w).zip(b) {
       *x = (*x - mean) * rstd * w + b;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[test]
+  fn frame_chunks_keep_small_batches_inline() {
+    let mels = 3;
+    let n_threads = super::super::threads().clamp(1, 4);
+    let frames = 8 * n_threads - 1;
+    let mut out = vec![0.0; frames * mels];
+    let calls = AtomicUsize::new(0);
+    super::par_frame_chunks(&mut out, mels, 0, 1, |_, slice| {
+      calls.fetch_add(1, Ordering::Relaxed);
+      slice.fill(1.0);
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(out.iter().all(|&x| x == 1.0));
+  }
+
+  #[test]
+  fn fast_ln_accuracy() {
+    let mut max_ulp = 0u32;
+    let mut max_abs = 0f32;
+    let mut x = 1e-10f32;
+    let ordered = |v: f32| {
+      let b = v.to_bits();
+      if b & 0x8000_0000 != 0 { !b } else { b ^ 0x8000_0000 }
+    };
+    while x <= 1e10 {
+      let got = super::ln(x);
+      let want = x.ln();
+      assert!(got.is_finite(), "ln({x}) returned non-finite {got}");
+      max_abs = max_abs.max((got - want).abs());
+      max_ulp = max_ulp.max(ordered(got).abs_diff(ordered(want)));
+      x *= 1.0001;
+    }
+    assert!(max_ulp <= 3 && max_abs < 2e-6, "ln max_ulp={max_ulp}, max_abs={max_abs:e}");
+  }
+
+  #[test]
+  fn log_wrappers_preserve_non_finite() {
+    let mut a = [1.0f32, f32::INFINITY, f32::NAN, 1e-20];
+    super::ln_clamp_inplace(&mut a, 1e-10, 1e10);
+    assert!(a[0].abs() < 1e-6 && a[1] == 1e10f32.ln() && a[2].is_nan());
+    let mut b = [1.0f32, f32::INFINITY, f32::NAN, 1e-20];
+    super::ln_clamp_inplace(&mut b, 1e-10, f32::INFINITY);
+    assert!(b[1] == f32::INFINITY && b[2].is_nan());
+    let mut c = [1.0f32, f32::INFINITY, f32::NAN, 0.0];
+    super::log10_floor_inplace(&mut c, 1e-10);
+    assert!(c[0].abs() < 1e-6 && c[1] == f32::INFINITY && c[2].is_nan() && c[3] == -10.0);
+
+    let mut d = [f32::from_bits(1), -f32::from_bits(1)];
+    super::ln_add_inplace(&mut d, 0.0);
+    assert_eq!(d[0], f32::from_bits(1).ln());
+    assert!(d[1].is_nan());
   }
 }
