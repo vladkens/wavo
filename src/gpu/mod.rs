@@ -362,14 +362,18 @@ fn compile_fast(
     .replace("WG: u32 = 128u", &format!("WG: u32 = {wg}u"))
     .replace("PAIR_ROWS: bool = false", &format!("PAIR_ROWS: bool = {pair_rows}"))
     .replace("8x8", &format!("{f}x{f}"));
-  let gemm = module(device, &source);
+  let gemm_u32 = module(device, &source);
+  let gemm_f16 =
+    module(device, &source.replace("stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"));
   let gemm: Vec<_> = (0..6)
     .map(|i| {
-      let mut constants = vec![("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+      let ty = i / 2;
+      let shader = if ty == 1 { &gemm_f16 } else { &gemm_u32 };
+      let mut constants = vec![("WTYPE", ty as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
       if f == 16 && wave == 64 {
         constants.push(("KS", 32.0));
       }
-      pipeline(device, &gemm, "gemm", &constants)
+      pipeline(device, shader, "gemm", &constants)
     })
     .collect();
   let kernels = (f == 8).then(|| {

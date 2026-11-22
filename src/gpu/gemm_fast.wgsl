@@ -44,6 +44,7 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read> wf16: array<vec4<f16>>;
 // Q8_0 block scales as f16 pairs.
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 
@@ -103,12 +104,16 @@ fn stage_a8(m0: u32, k0: u32, i: u32) {
   put_a4(r, kk + 4u, v1);
 }
 
-fn put_w4(r: u32, kk: u32, v: vec4<f32>) {
+fn put_wf16_4(r: u32, kk: u32, v: vec4<f16>) {
   let t = AT + (kk / F * 8u + r / F) * F * TF + kk % F * TF + r % F;
-  tile[t] = f16(v.x);
-  tile[t + TF] = f16(v.y);
-  tile[t + 2u * TF] = f16(v.z);
-  tile[t + 3u * TF] = f16(v.w);
+  tile[t] = v.x;
+  tile[t + TF] = v.y;
+  tile[t + 2u * TF] = v.z;
+  tile[t + 3u * TF] = v.w;
+}
+
+fn put_w4(r: u32, kk: u32, v: vec4<f32>) {
+  put_wf16_4(r, kk, vec4<f16>(v));
 }
 
 fn stage_q8_16(n0: u32, k0: u32, i: u32) {
@@ -134,36 +139,31 @@ fn stage_q8_16(n0: u32, k0: u32, i: u32) {
   put_w4(r, kk + 12u, v3);
 }
 
-fn load_w4(x: u32) -> vec4<f32> {
-  switch WTYPE {
-    case 0u: { return bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
-    case 1u: { return vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
-    default: { return vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
-  }
-}
-
-fn stage_w8(n0: u32, k0: u32, i: u32) {
+fn stage_f32_8(n0: u32, k0: u32, i: u32) {
   let r = i / (KS / 8u);
   let kk = i % (KS / 8u) * 8u;
   let x = (n0 + r) * p.k + k0 + kk;
   var v0 = vec4<f32>(0.0);
   var v1 = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    v0 = load_w4(x);
-    v1 = load_w4(x + 4u);
+    v0 = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]));
+    v1 = bitcast<vec4<f32>>(vec4(w[x + 4u], w[x + 5u], w[x + 6u], w[x + 7u]));
   }
   put_w4(r, kk, v0);
   put_w4(r, kk + 4u, v1);
 }
 
-// Stages W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4], dequantized.
+// Stages F32 / Q8_0 W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4], dequantized.
 fn stage_w(n0: u32, k0: u32, i: u32) {
   let r = i / (KS / 4u);
   let kk = i % (KS / 4u) * 4u;
   let x = (n0 + r) * p.k + k0 + kk;
   var v = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    v = load_w4(x);
+    switch WTYPE {
+      case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
+      default: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+    }
   }
   put_w4(r, kk, v);
 }
@@ -176,6 +176,40 @@ fn swish_r(v: f32) -> f32 {
 fn swish_l(v: f32) -> f32 {
   let u = 0.639521598815918 * v - 2.087040662765503;
   return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
+}
+
+// Stages F16 W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4] directly as f16.
+fn stage_w_f16(n0: u32, k0: u32, i: u32) {
+  let r = i / (KS / 4u);
+  let kk = i % (KS / 4u) * 4u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v = vec4<f16>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    v = wf16[x / 4u];
+  }
+  put_wf16_4(r, kk, v);
+}
+
+fn stage_w16_f16(n0: u32, k0: u32, i: u32) {
+  let ks16 = max(KS / 16u, 1u);
+  let r = i / ks16;
+  let kk = i % ks16 * 16u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v0 = vec4<f16>(0.0);
+  var v1 = vec4<f16>(0.0);
+  var v2 = vec4<f16>(0.0);
+  var v3 = vec4<f16>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    let q = x / 4u;
+    v0 = wf16[q];
+    v1 = wf16[q + 1u];
+    v2 = wf16[q + 2u];
+    v3 = wf16[q + 3u];
+  }
+  put_wf16_4(r, kk, v0);
+  put_wf16_4(r, kk + 4u, v1);
+  put_wf16_4(r, kk + 8u, v2);
+  put_wf16_4(r, kk + 12u, v3);
 }
 
 fn stage_a_tile(m0: u32, k0: u32, lane: u32) {
@@ -199,14 +233,28 @@ fn stage_w_tile(n0: u32, k0: u32, lane: u32) {
       stage_q8_16(n0, k0, lane + j * WG);
     }
   } else if (KS >= 32u) {
-    stage_w8(n0, k0, lane);
+    stage_f32_8(n0, k0, lane);
     for (var j = 1u; j < F * KS / WG; j++) {
-      stage_w8(n0, k0, lane + j * WG);
+      stage_f32_8(n0, k0, lane + j * WG);
     }
   } else {
     stage_w(n0, k0, lane);
     for (var j = 1u; j < 2u * F * KS / WG; j++) {
       stage_w(n0, k0, lane + j * WG);
+    }
+  }
+}
+
+fn stage_wf16_tile(n0: u32, k0: u32, lane: u32) {
+  if (KS >= 32u) {
+    stage_w16_f16(n0, k0, lane);
+    for (var j = 1u; j < F * KS / (2u * WG); j++) {
+      stage_w16_f16(n0, k0, lane + j * WG);
+    }
+  } else {
+    stage_w_f16(n0, k0, lane);
+    for (var j = 1u; j < 2u * F * KS / WG; j++) {
+      stage_w_f16(n0, k0, lane + j * WG);
     }
   }
 }
@@ -276,7 +324,7 @@ fn gemm(
   if (p.m == 0u) {
     if (lane == 0u) {
       c[0] = f32(width);
-      c[1] = f32(count);
+      c[1] = f32(count + (scales[0] & 0u));
     }
     return;
   }
