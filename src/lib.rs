@@ -49,7 +49,9 @@
 //! | `gigaam-v3-e2e-ctc` | `gigaam-v3-e2e-ctc` | 0.27 GB | Russian | cased, punctuated |
 //! | `gigaam-v3-rnnt` | `gigaam-v3-rnnt` | 0.27 GB | Russian | lowercase, no punctuation |
 //! | `gigaam-v3-ctc` | `gigaam-v3-ctc` | 0.27 GB | Russian | lowercase, no punctuation |
+//! | `gigaam-v4` | `gigaam-v4-e2e-rnnt` | 0.26 GB | Russian and English | cased, punctuated |
 //! | `gigaam-multilingual` | `gigaam-multilingual-large-ctc` | 0.71 GB | Russian, English, Kazakh, Kyrgyz and Uzbek | lowercase, no punctuation |
+//! | `gigaam-multilingual-v2` | `gigaam-multilingual-v2-e2e-rnnt` | 0.83 GB | 21 languages | cased, punctuated |
 //! | `whisper-turbo` | `whisper-large-v3-turbo` | 0.89 GB | 100 languages | cased, punctuated |
 //! | `whisper-turbo-he` | `ivrit-whisper-large-v3-turbo` | 0.89 GB | Hebrew | cased, punctuated |
 //! | `whisper-tiny` | `whisper-tiny` | 0.05 GB | 99 languages | cased, punctuated |
@@ -512,8 +514,17 @@ fn hardware_gpu() -> bool {
   gpu::devices(0).is_ok_and(|d| d.first().is_some_and(|d| d.kind != DeviceKind::SoftwareGpu))
 }
 
+/// The Neural Engine program of a model file's family, if it has one: GigaAM's is the Conformer
+/// of v3, not the Zapformer of v4 and Multilingual-v2.
+fn program(g: &gguf::Gguf) -> Option<ane::Build> {
+  if g.optional::<&str>("stt.gigaam.encoder.type").ok()? == Some("zapformer") {
+    return None;
+  }
+  family_program(g.get::<&str>("general.architecture").ok()?)
+}
+
 /// The Neural Engine program of a `general.architecture`, if it has one.
-fn program(arch: &str) -> Option<ane::Build> {
+fn family_program(arch: &str) -> Option<ane::Build> {
   NEURAL_ENGINE.iter().find(|(a, _)| *a == arch).map(|&(_, build)| build)
 }
 
@@ -590,11 +601,11 @@ impl Model {
     let target = match backend {
       Backend::Gpu => Target::Gpu(None),
       Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      Backend::NeuralEngine => Target::Ane(neural_engine(path, arch)?),
+      Backend::NeuralEngine => Target::Ane(neural_engine(path, &g, arch)?),
       Backend::Cpu => Target::Cpu,
       // A file that isn't prepared in this program, or that Core ML fails to load, runs on the
       // GPU: a first load in this program would compile for the Neural Engine for 10–30 s.
-      Backend::Auto => match (program(arch).is_some() && ane::available())
+      Backend::Auto => match (program(&g).is_some() && ane::available())
         .then(|| ane::prepared(path))
         .flatten()
         .and_then(|compiled| ane::load_compiled(&compiled).ok())
@@ -1013,7 +1024,7 @@ impl Model {
   ) -> Result<bool> {
     let path = path.as_ref();
     let g = gguf::Gguf::open(path)?;
-    let Some(build) = program(g.get::<&str>("general.architecture")?) else {
+    let Some(build) = program(&g) else {
       return Ok(false);
     };
     ane::prepare(path, &g, build, progress)
@@ -1030,7 +1041,7 @@ impl Model {
     }
 
     let g = gguf::Gguf::open(path).ok()?;
-    program(g.get::<&str>("general.architecture").ok()?)?;
+    program(&g)?;
     Some(ane::prepared(path).is_some())
   }
 
@@ -1155,8 +1166,8 @@ fn diarization(g: &gguf::Gguf) -> bool {
   g.get::<&str>("parakeet.arch").is_ok_and(|a| a == "diarization")
 }
 
-fn neural_engine(path: &Path, arch: &str) -> Result<ane::Model> {
-  if program(arch).is_none() {
+fn neural_engine(path: &Path, g: &gguf::Gguf, arch: &str) -> Result<ane::Model> {
+  if program(g).is_none() {
     return Err(Error::NeuralEngine(format!("{arch} models have no Neural Engine program")));
   }
 

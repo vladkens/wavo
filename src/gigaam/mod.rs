@@ -9,6 +9,7 @@ mod cpu;
 mod decoder;
 mod encoder;
 mod frontend;
+pub mod zap;
 
 use decoder::Decoder;
 use encoder::Encoder;
@@ -31,12 +32,19 @@ enum Head {
   Ctc { blank: usize },
 }
 
+/// The encoder of a file: Conformer (v3, multilingual v1) or Zapformer (v4, multilingual v2).
+enum Encoders {
+  Conformer(Backend<Encoder, cpu::Encoder>),
+  Zap(Backend<zap::Gpu, zap::Encoder>),
+}
+
 pub struct Gigaam {
-  backend: Backend<Encoder, cpu::Encoder>,
+  backend: Encoders,
   frontend: Frontend,
   head: Head,
   tok: Tokenizer,
-  /// A character vocabulary (`ctc`, `rnnt`): words have no `▁`, a space token goes between them.
+  /// Words have no `▁`, a space token goes between them: a character vocabulary (`ctc`, `rnnt`)
+  /// or Multilingual-v2's pieces.
   chars: bool,
 }
 
@@ -98,6 +106,9 @@ fn rope(frames: usize, hd: usize, theta: f64) -> Vec<f32> {
 
 impl Gigaam {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+    if g.optional::<&str>("stt.gigaam.encoder.type")? == Some("zapformer") {
+      return Self::load_zap(g, target);
+    }
     let cfg = config(g)?;
     let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
     let tok = Tokenizer::new(&g.array("tokenizer.ggml.tokens")?);
@@ -125,7 +136,36 @@ impl Gigaam {
       },
       || cpu::Encoder::new(g, config(g)?),
     )?;
-    Ok(Self { backend, frontend, head, tok, chars })
+    Ok(Self { backend: Encoders::Conformer(backend), frontend, head, tok, chars })
+  }
+
+  /// A Zapformer file: always RNN-T with BPE pieces.
+  fn load_zap(g: &Gguf, target: Target) -> Result<Self> {
+    let cfg = zap::Config::load(g)?;
+    let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
+    g.check("stt.gigaam.head_kind", &["rnnt"])?;
+    g.check("stt.gigaam.joint.activation", &["relu"])?;
+    g.check("stt.gigaam.predictor.n_layers", &[1u32])?;
+    g.check("tokenizer.ggml.model", &["bpe"])?;
+    let pieces = g.array("tokenizer.ggml.tokens")?;
+    let tok = Tokenizer::new(&pieces);
+    let chars = !pieces.iter().any(|p: &&str| *p != "▁" && p.starts_with('▁'));
+    let blank = g.get::<u32>("tokenizer.ggml.blank_token_id")? as usize;
+    let classes = u("joint.num_classes")?;
+    if tok.len() != classes || blank >= classes {
+      bail!("vocabulary of {} tokens, {classes} classes, blank {blank}", tok.len());
+    }
+    let joint = u("joint.hidden")?;
+    let head =
+      Head::Rnnt(Box::new(Decoder::new(g, u("predictor.hidden")?, joint, classes, blank)?));
+    let frontend = Frontend::new(g, cfg.mels)?;
+    let dims = [cfg.d, joint];
+    let backend = Backend::new(
+      target,
+      |gpu| zap::Gpu::new(gpu, g, cfg.clone(), None, ("joint.enc", &dims)),
+      || zap::Encoder::new(g, cfg.clone(), None, ("joint.enc", &dims)),
+    )?;
+    Ok(Self { backend: Encoders::Zap(backend), frontend, head, tok, chars })
   }
 
   pub fn chars(&self) -> bool {
@@ -133,7 +173,10 @@ impl Gigaam {
   }
 
   pub fn device(&self) -> &crate::Device {
-    self.backend.device()
+    match &self.backend {
+      Encoders::Conformer(b) => b.device(),
+      Encoders::Zap(b) => b.device(),
+    }
   }
 
   pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
@@ -142,9 +185,12 @@ impl Gigaam {
       return Ok(Transcript::default());
     }
     let enc = match &self.backend {
-      Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel)?,
-      Backend::Ane(model) => ane::run(model, &mel, self.frontend.mels())?,
-      Backend::Cpu(encoder) => encoder.run(&mel),
+      Encoders::Conformer(Backend::Gpu(gpu)) => gpu.1.run(&gpu.0, &mel)?,
+      Encoders::Conformer(Backend::Ane(model)) => ane::run(model, &mel, self.frontend.mels())?,
+      Encoders::Conformer(Backend::Cpu(encoder)) => encoder.run(&mel),
+      Encoders::Zap(Backend::Gpu(gpu)) => gpu.1.run(&gpu.0, &mel)?,
+      Encoders::Zap(Backend::Ane(_)) => bail!("the Zapformer encoder has no Neural Engine build"),
+      Encoders::Zap(Backend::Cpu(encoder)) => encoder.run(&mel),
     };
     let ids = match &self.head {
       Head::Rnnt(decoder) => decoder.decode(&enc),

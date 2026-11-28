@@ -100,6 +100,16 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
   tile[t + 3u * F] = f16(v.w);
 }
 
+fn swish_r(v: f32) -> f32 {
+  let u = 0.683202862739563 * v - 0.31602001190185547;
+  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
+}
+
+fn swish_l(v: f32) -> f32 {
+  let u = 0.639521598815918 * v - 2.087040662765503;
+  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
+}
+
 // Writes `ct`, rows q·F.. of each quadrant row, through the epilogue.
 fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
   workgroupBarrier();
@@ -116,6 +126,8 @@ fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
         case 4u: { c[o] = gelu(v); }
         case 5u: { c[o] += gelu(v); }
         case 6u: { c[o] = tanh(clamp(v, -10.0, 10.0)); }
+        case 7u: { c[o] = swish_r(v); }
+        case 8u: { c[o] = swish_l(v); }
         default: { c[o] = v; }
       }
       if (n < p.dual) {

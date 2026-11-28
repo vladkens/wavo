@@ -101,6 +101,8 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
       case 4: o = gelu(v); break;
       case 5: o += gelu(v); break;
       case 6: o = tanh(clamp(v, -10.0f, 10.0f)); break;
+      case 7: { const float u = 0.683202862739563f * v - 0.31602001190185547f; o = u / (1.0f + exp(-u)) - 0.012898006476461887f * v + 0.133248575988922f; } break;
+      case 8: { const float u = 0.639521598815918f * v - 2.087040662765503f; o = u / (1.0f + exp(-u)) - 0.021007252857089043f * v + 0.2303316444158554f; } break;
       default: o = v;
     }
     if (n < p.dual) {

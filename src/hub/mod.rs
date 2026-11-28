@@ -130,9 +130,10 @@ impl ModelInfo {
     self.family == "Sortformer"
   }
 
-  /// Whether the model's family runs on the Neural Engine (Parakeet, GigaAM).
+  /// Whether the model runs on the Neural Engine: Parakeet, and GigaAM but its Zapformer models
+  /// (v4, Multilingual-v2).
   pub fn neural_engine(&self) -> bool {
-    crate::program(&self.family.to_lowercase()).is_some()
+    crate::family_program(&self.family.to_lowercase()).is_some() && !ZAPFORMER.contains(&self.name)
   }
 
   /// Word error rate in % on the FLEURS test set of a language, lower is better: wrong words per
@@ -188,13 +189,20 @@ const HC: &str = "handy-computer";
 const VK: &str = "vladkens";
 /// parakeet.cpp's author's account, for the diarization model.
 const MU: &str = "mudler";
+/// GigaAM's models with the Zapformer encoder, which has no Neural Engine program.
+const ZAPFORMER: &[&str] = &["gigaam-v4", "gigaam-multilingual-v2"];
 
 static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
 static RU: &[&str] = &["ru"];
 static UK_EN: &[&str] = &["uk", "en"];
 /// GigaAM Multilingual's, in its model card's order.
+static RU_EN: &[&str] = &["ru", "en"];
 static GIGAAM_ML: &[&str] = &["ru", "en", "kk", "ky", "uz"];
+static GIGAAM_ML2: &[&str] = &[
+  "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de",
+  "it", "nl", "pl", "pt", "tt",
+];
 static ZH_EN: &[&str] = &["zh", "en"];
 /// transcribe.cpp's `V3_LANGUAGES`, in the model card's order.
 static PARAKEET_V3: &[&str] = &[
@@ -234,7 +242,9 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "gigaam-v3-e2e-ctc", owner: HC, full_name: "gigaam-v3-e2e-ctc", size: 272_151_136, languages: "Russian", langs: RU, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3" },
   ModelInfo { name: "gigaam-v3-rnnt", owner: HC, full_name: "gigaam-v3-rnnt", size: 273_022_880, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3" },
   ModelInfo { name: "gigaam-v3-ctc", owner: HC, full_name: "gigaam-v3-ctc", size: 271_803_328, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3" },
+  ModelInfo { name: "gigaam-v4", owner: VK, full_name: "gigaam-v4-e2e-rnnt", size: 255_076_352, languages: "Russian and English", langs: RU_EN, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4" },
   ModelInfo { name: "gigaam-multilingual", owner: VK, full_name: "gigaam-multilingual-large-ctc", size: 711_746_112, languages: "Russian, English, Kazakh, Kyrgyz and Uzbek", langs: GIGAAM_ML, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual" },
+  ModelInfo { name: "gigaam-multilingual-v2", owner: VK, full_name: "gigaam-multilingual-v2-e2e-rnnt", size: 827_536_736, languages: "21 languages", langs: GIGAAM_ML2, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2" },
   ModelInfo { name: "whisper-turbo", owner: HC, full_name: "whisper-large-v3-turbo", size: 886_381_760, languages: "100 languages", langs: WHISPER_V3, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v3-turbo" },
   ModelInfo { name: "whisper-turbo-he", owner: VK, full_name: "ivrit-whisper-large-v3-turbo", size: 886_381_920, languages: "Hebrew", langs: HE, punctuated: true, family: "Whisper", maker: "ivrit.ai", card: "https://huggingface.co/ivrit-ai/whisper-large-v3-turbo" },
   ModelInfo { name: "whisper-tiny", owner: HC, full_name: "whisper-tiny", size: 45_981_088, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-tiny" },
@@ -669,6 +679,7 @@ mod tests {
     }
 
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
+    assert!(!lookup("gigaam-v4").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());
   }
 

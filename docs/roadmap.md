@@ -27,6 +27,10 @@ at a time: port it, match the reference exactly, make it fast, move on. Tick a p
       converted by `scripts/convert.py` with the converter of transcribe.cpp's unmerged
       [PR #251](https://github.com/handy-computer/transcribe.cpp/pull/251) and published under
       `vladkens` (#97).
+- [x] **GigaAM v4 and Multilingual v2:** Sber's Zapformer models on the GPU and the CPU. v4 is the
+      GGUF of 70sh1's prototype in transcribe.cpp's open
+      [issue #279](https://github.com/handy-computer/transcribe.cpp/issues/279), and Multilingual v2
+      uses the same format plus its language conditioning.
 - [x] **Ukrainian:** Yurii Ihnatov's Parakeet v3 fine-tune, converted by `scripts/convert.py` and
       published under `vladkens` (#98).
 - [x] **Server:** `wavo serve`, OpenAI's transcription API on `std::net`.

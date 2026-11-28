@@ -348,6 +348,8 @@ fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
     Epilogue::GeluResidual => c.iter_mut().zip(v).for_each(|(c, v)| *c += ops::gelu(v)),
     // As the GPU's: tanh(±10) is ±1 in f32.
     Epilogue::Tanh => c.iter_mut().zip(v).for_each(|(c, v)| *c = v.clamp(-10.0, 10.0).tanh()),
+    Epilogue::SwishR => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::swish_r(v)),
+    Epilogue::SwishL => c.iter_mut().zip(v).for_each(|(c, v)| *c = ops::swish_l(v)),
   }
 }
 

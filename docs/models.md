@@ -59,7 +59,9 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `gigaam-v3-e2e-ctc` | 0.27GB | Russian | cased, punctuated | 16.3× |
 | `gigaam-v3-rnnt` | 0.27GB | Russian | lowercase, no punctuation | 13.5× |
 | `gigaam-v3-ctc` | 0.27GB | Russian | lowercase, no punctuation | 16.2× |
+| `gigaam-v4` | 0.26GB | Russian and English | cased, punctuated | – |
 | `gigaam-multilingual` | 0.71GB | Russian, English, Kazakh, Kyrgyz and Uzbek | lowercase, no punctuation | 8.1× |
+| `gigaam-multilingual-v2` | 0.83GB | 21 languages | cased, punctuated | – |
 | `whisper-turbo` | 0.89GB | 100 languages | cased, punctuated | 1× |
 | `whisper-turbo-he` | 0.89GB | Hebrew | cased, punctuated | 1× |
 | `whisper-tiny` | 0.05GB | 99 languages | cased, punctuated | 9.6× |
@@ -80,7 +82,7 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 
 Speed is how many times faster than `whisper-turbo`, on the same clips of the same machine. Trust the order, not the digits.
 
-Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
+Speed and FLEURS scores for `gigaam-v4` and `gigaam-multilingual-v2` aren't measured yet. Both run on the GPU and the CPU but not on the Neural Engine, and `gigaam-multilingual-v2` takes no language option because it runs in its auto-language mode. Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
 ## Credits
 
@@ -91,12 +93,13 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [parakeet.cpp](https://github.com/mudler/parakeet.cpp) (MIT): the diarization model's GGUF and the reference wavo's diarization matches; its streaming speaker cache follows parakeet.cpp's code.
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT), [Hugging Face transformers](https://github.com/huggingface/transformers) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) (Apache-2.0): algorithms that reached wavo through transcribe.cpp's ports.
 
-**Models.** wavo ships no weights: `wavo pull` downloads the GGUF conversions that [handy-computer](https://huggingface.co/handy-computer) publishes on Hugging Face, and [vladkens](https://huggingface.co/vladkens) for the Hebrew models, the Ukrainian Parakeet and GigaAM Multilingual, under the original licenses:
+**Models.** wavo ships no weights: `wavo pull` downloads the GGUF conversions that [handy-computer](https://huggingface.co/handy-computer) publishes on Hugging Face, and [vladkens](https://huggingface.co/vladkens) for the Hebrew models, the Ukrainian Parakeet and GigaAM Multilingual, v4 and Multilingual v2, under the original licenses:
 
 - Parakeet TDT ([v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), [v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)) © NVIDIA, CC-BY-4.0
 - [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) © Moondream, CC-BY-4.0
 - [GigaAM v3](https://huggingface.co/ai-sage/GigaAM-v3) © Sber, MIT
 - [GigaAM Multilingual](https://huggingface.co/ai-sage/GigaAM-Multilingual) © Sber, MIT
+- [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) and [GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) © Sber, MIT
 - Whisper © OpenAI, MIT for [large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) and Apache-2.0 for the other sizes (such as [large-v3](https://huggingface.co/openai/whisper-large-v3)), as their model cards state
 - Moonshine ([tiny](https://huggingface.co/UsefulSensors/moonshine-tiny), [base](https://huggingface.co/UsefulSensors/moonshine-base)) © Useful Sensors, MIT
 - [Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25) © MediaTek Research, Apache-2.0
