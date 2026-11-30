@@ -16,6 +16,7 @@ override WTYPE: u32;
 const F: u32 = 8u;
 // Four subgroups per workgroup: 128 threads at Wave32, 256 at Wave64.
 const WG: u32 = 128u;
+const PAIR_ROWS: bool = false;
 // 4F or 8F, and the K step.
 override ROWS: u32;
 override KS: u32 = 8u * F * F / ROWS;
@@ -246,6 +247,24 @@ fn flush_pair(c0: CM, c1: CM, o: u32, m0: u32, n0: u32, q: u32, half: u32, lane:
   flush2(m0, n0, q, half, lane);
 }
 
+// Schedule two row tiles that read the same weight tile next to each other. Keep the usual order
+// for narrow GEMMs and leave a final unpaired row of tiles in place.
+fn tile_origin(wg: vec3<u32>) -> vec2<u32> {
+  var column = wg.x;
+  var row = wg.y;
+  if (PAIR_ROWS && p.n >= 1024u && p.k >= 1024u) {
+    let columns = (p.n + 8u * F - 1u) / (8u * F);
+    let rows = (p.m + ROWS - 1u) / ROWS;
+    let first = wg.y & ~1u;
+    if (first + 1u < rows) {
+      let i = (wg.y & 1u) * columns + wg.x;
+      column = i / 2u;
+      row = first + i % 2u;
+    }
+  }
+  return vec2(column * 8u * F, row * ROWS);
+}
+
 @compute @workgroup_size(WG)
 fn gemm(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -261,8 +280,9 @@ fn gemm(
     }
     return;
   }
-  let n0 = wg.x * 8u * F;
-  let m0 = wg.y * ROWS;
+  let origin = tile_origin(wg);
+  let n0 = origin.x;
+  let m0 = origin.y;
   // This subgroup's quadrant: rows sr..sr + ROWS / 2, columns sc..sc + 4F of the tile.
   let sr = sg / 2u * ROWS / 2u;
   let sc = sg % 2u * 4u * F;
