@@ -240,6 +240,19 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-30, all models, AMD Radeon 760M (RADV PHOENIX, Wave64): padded `gemm_fast.wgsl` shared
+  fragment stride on wide tiles (`TF = F + 4 = 20` halfs when `WIDE`) to eliminate LDS bank
+  conflicts, halved `ct` to `8 * F * F` floats flushed in two quadrant halves (`flush2`, keeping
+  total LDS at 28 KiB, 2 workgroups/WGP), and widened `KS >= 32` staging to 8 activations (`stage_a8`),
+  16 `Q8_0` weights (`stage_q8_16`), or 8 `F32`/`F16` weights (`stage_w8`) per thread. `wavo bench -n 10`
+  A/B/A against `feat/radv-wave64-wmma` (`--device 1`): Parakeet Ultra `dots` `466.9 / 402.2 / 465.0`
+  (−13.7%), `jfk` `185.7 / 159.7 / 184.7` (−13.8%); GigaAM v3 `ru-long` `232.4 / 199.8 / 236.4`
+  (−14.8%); Whisper Turbo `jfk` `1251.9 / 1094.2 / 1287.7` (−13.8%) ms. Rejected on 760M: `TF = F + 2`
+  (36-byte unaligned stride, Q8 `244 -> 369` ms), `pa[4]+pw[4]` software prefetch (232 VGPRs, Q8
+  `244 -> 390` ms), `ct = 4 * F * F` (81 KiB L1I overflow, Q8 `244 -> 266` ms), `ROWS = 64, KS = 64`
+  (doubled W reads, Q8 `244 -> 317` ms), and `subgroupShuffle` on `Q8_0` scales (`190 -> 203` ms in
+  `--profile`). Transcripts match byte-for-byte. Kept.
+
 - 2026-11-30, all models, AMD Radeon 760M Graphics (RADV PHOENIX, Mesa 26.3.1, GFX1103): enabled
   16×16 F16→F32 cooperative matrices (`gemm_fast.wgsl`, `flash_f16.wgsl`) in Wave64 (`WG = 256`,
   probe `[64.0, 4.0]`), made `subgroup.wgsl` (`group_sums` via 5-step `subgroupShuffleXor`,

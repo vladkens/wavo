@@ -23,8 +23,9 @@ override KS: u32 = 8u * F * F / ROWS;
 // skipped. Checking at F = 8 too cost GigaAM on 34 s 8% on an M2. Stores past n (c's row width,
 // which may be a multiple of 32 only) are skipped at any F.
 const WIDE: bool = F > 8u;
+const TF: u32 = select(F, F + 4u, WIDE);
 // Halves of the a tile, where the Wᵀ tile starts.
-override AT: u32 = ROWS * KS;
+override AT: u32 = (KS / F) * ROWS * TF;
 
 struct Params {
   m: u32,
@@ -51,9 +52,9 @@ alias CM = coop_mat8x8<f32, C>;
 
 // a as F×F row-major fragments [k / F][row / F] at 0, Wᵀ as fragments [k / F][col / F] (k as rows)
 // at AT.
-var<workgroup> tile: array<f16, AT + 8u * F * KS>;
-// 2F rows of the c tile: F of the upper quadrants, then F of the lower ones.
-var<workgroup> ct: array<f32, 16u * F * F>;
+var<workgroup> tile: array<f16, AT + (KS / F) * 8u * F * TF>;
+// F rows of two horizontal quadrants at a time, flushed in pairs to keep LDS <= 32 KiB when F = 16.
+var<workgroup> ct: array<f32, 8u * F * F>;
 
 // GELU as gemm.wgsl's.
 fn gelu(x: f32) -> f32 {
@@ -68,6 +69,14 @@ fn scale(block: u32) -> f32 {
   return select(s.x, s.y, (block & 1u) == 1u);
 }
 
+fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
+  let o = (kk / F * ROWS + r) * TF + kk % F;
+  tile[o] = f16(v.x);
+  tile[o + 1u] = f16(v.y);
+  tile[o + 2u] = f16(v.z);
+  tile[o + 3u] = f16(v.w);
+}
+
 // Stages a[m0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4].
 fn stage_a(m0: u32, k0: u32, i: u32) {
   let r = i / (KS / 4u);
@@ -76,11 +85,74 @@ fn stage_a(m0: u32, k0: u32, i: u32) {
   if (m0 + r < p.m) {
     v = a[((m0 + r) * p.k + k0 + kk) / 4u];
   }
-  let o = (kk / F * ROWS + r) * F + kk % F;
-  tile[o] = f16(v.x);
-  tile[o + 1u] = f16(v.y);
-  tile[o + 2u] = f16(v.z);
-  tile[o + 3u] = f16(v.w);
+  put_a4(r, kk, v);
+}
+
+fn stage_a8(m0: u32, k0: u32, i: u32) {
+  let r = i / (KS / 8u);
+  let kk = i % (KS / 8u) * 8u;
+  var v0 = vec4<f32>(0.0);
+  var v1 = vec4<f32>(0.0);
+  if (m0 + r < p.m) {
+    let q = ((m0 + r) * p.k + k0 + kk) / 4u;
+    v0 = a[q];
+    v1 = a[q + 1u];
+  }
+  put_a4(r, kk, v0);
+  put_a4(r, kk + 4u, v1);
+}
+
+fn put_w4(r: u32, kk: u32, v: vec4<f32>) {
+  let t = AT + (kk / F * 8u + r / F) * F * TF + kk % F * TF + r % F;
+  tile[t] = f16(v.x);
+  tile[t + TF] = f16(v.y);
+  tile[t + 2u * TF] = f16(v.z);
+  tile[t + 3u * TF] = f16(v.w);
+}
+
+fn stage_q8_16(n0: u32, k0: u32, i: u32) {
+  let ks16 = max(KS / 16u, 1u);
+  let r = i / ks16;
+  let kk = i % ks16 * 16u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v0 = vec4<f32>(0.0);
+  var v1 = vec4<f32>(0.0);
+  var v2 = vec4<f32>(0.0);
+  var v3 = vec4<f32>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    let s = scale(x / 32u);
+    let q = x / 4u;
+    v0 = vec4<f32>(unpack4xI8(w[q])) * s;
+    v1 = vec4<f32>(unpack4xI8(w[q + 1u])) * s;
+    v2 = vec4<f32>(unpack4xI8(w[q + 2u])) * s;
+    v3 = vec4<f32>(unpack4xI8(w[q + 3u])) * s;
+  }
+  put_w4(r, kk, v0);
+  put_w4(r, kk + 4u, v1);
+  put_w4(r, kk + 8u, v2);
+  put_w4(r, kk + 12u, v3);
+}
+
+fn load_w4(x: u32) -> vec4<f32> {
+  switch WTYPE {
+    case 0u: { return bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
+    case 1u: { return vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
+    default: { return vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+  }
+}
+
+fn stage_w8(n0: u32, k0: u32, i: u32) {
+  let r = i / (KS / 8u);
+  let kk = i % (KS / 8u) * 8u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v0 = vec4<f32>(0.0);
+  var v1 = vec4<f32>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    v0 = load_w4(x);
+    v1 = load_w4(x + 4u);
+  }
+  put_w4(r, kk, v0);
+  put_w4(r, kk + 4u, v1);
 }
 
 // Stages W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4], dequantized.
@@ -90,17 +162,9 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
   let x = (n0 + r) * p.k + k0 + kk;
   var v = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    switch WTYPE {
-      case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
-      case 1u: { v = vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
-      default: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
-    }
+    v = load_w4(x);
   }
-  let t = AT + (kk / F * 8u + r / F) * F * F + kk % F * F + r % F;
-  tile[t] = f16(v.x);
-  tile[t + F] = f16(v.y);
-  tile[t + 2u * F] = f16(v.z);
-  tile[t + 3u * F] = f16(v.w);
+  put_w4(r, kk, v);
 }
 
 fn swish_r(v: f32) -> f32 {
@@ -113,12 +177,46 @@ fn swish_l(v: f32) -> f32 {
   return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
 }
 
-// Writes `ct`, rows q·F.. of each quadrant row, through the epilogue.
-fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
+fn stage_a_tile(m0: u32, k0: u32, lane: u32) {
+  if (KS >= 32u) {
+    stage_a8(m0, k0, lane);
+    for (var j = 1u; j < ROWS * KS / (8u * WG); j++) {
+      stage_a8(m0, k0, lane + j * WG);
+    }
+  } else {
+    stage_a(m0, k0, lane);
+    for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
+      stage_a(m0, k0, lane + j * WG);
+    }
+  }
+}
+
+fn stage_w_tile(n0: u32, k0: u32, lane: u32) {
+  if (WTYPE == 2u && KS >= 32u) {
+    stage_q8_16(n0, k0, lane);
+    for (var j = 1u; j < F * KS / (2u * WG); j++) {
+      stage_q8_16(n0, k0, lane + j * WG);
+    }
+  } else if (KS >= 32u) {
+    stage_w8(n0, k0, lane);
+    for (var j = 1u; j < F * KS / WG; j++) {
+      stage_w8(n0, k0, lane + j * WG);
+    }
+  } else {
+    stage_w(n0, k0, lane);
+    for (var j = 1u; j < 2u * F * KS / WG; j++) {
+      stage_w(n0, k0, lane + j * WG);
+    }
+  }
+}
+
+// Writes `ct`, rows q·F.. of two quadrants (columns half·F..), through the epilogue.
+fn flush2(m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
   workgroupBarrier();
-  for (var i = lane; i < 16u * F * F; i += WG) {
-    let m = m0 + i / (8u * F * F) * ROWS / 2u + q * F + i / (8u * F) % F;
-    let n = n0 + i % (8u * F);
+  for (var i = lane; i < 8u * F * F; i += WG) {
+    let m = m0 + i / (4u * F * F) * (ROWS / 2u) + q * F + i / (4u * F) % F;
+    let lc = i % (4u * F);
+    let n = n0 + (lc / (2u * F)) * 4u * F + half * F + lc % (2u * F);
     if (m < p.m && n < p.n) {
       let v = ct[i] + bias[n];
       let o = m * (p.n + p.dual) + n;
@@ -139,6 +237,13 @@ fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
     }
   }
   workgroupBarrier();
+}
+
+// Stores two F×F output blocks into `ct` and flushes that row pair through the epilogue.
+fn flush_pair(c0: CM, c1: CM, o: u32, m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
+  coopStoreT(c0, &ct[o], 4u * F);
+  coopStoreT(c1, &ct[o + F], 4u * F);
+  flush2(m0, n0, q, half, lane);
 }
 
 @compute @workgroup_size(WG)
@@ -181,24 +286,19 @@ fn gemm(
   for (var k0 = 0u; k0 < p.k; k0 += KS) {
     // Each thread stages a vec4 per WG of a and of W. The first ones stay out of the loops: with
     // them inside, GigaAM on 4.5 s took 3% longer on an M2.
-    stage_a(m0, k0, lane);
-    stage_w(n0, k0, lane);
-    for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
-      stage_a(m0, k0, lane + j * WG);
-    }
-    for (var j = 1u; j < 2u * F * KS / WG; j++) {
-      stage_w(n0, k0, lane + j * WG);
-    }
+    stage_a_tile(m0, k0, lane);
+    stage_w_tile(n0, k0, lane);
     workgroupBarrier();
+    let ftf = F * TF;
     for (var f = 0u; f < KS / F; f++) {
-      let ta = (f * ROWS + sr) * F;
-      let tb = AT + (f * 8u + sc / F) * ff;
-      let a0 = coopLoadT<AM>(&tile[ta], F);
-      let a1 = coopLoadT<AM>(&tile[ta + ff], F);
-      let b0 = coopLoadT<BM>(&tile[tb], F);
-      let b1 = coopLoadT<BM>(&tile[tb + ff], F);
-      let b2 = coopLoadT<BM>(&tile[tb + 2u * ff], F);
-      let b3 = coopLoadT<BM>(&tile[tb + 3u * ff], F);
+      let ta = (f * ROWS + sr) * TF;
+      let tb = AT + (f * 8u + sc / F) * ftf;
+      let a0 = coopLoadT<AM>(&tile[ta], TF);
+      let a1 = coopLoadT<AM>(&tile[ta + ftf], TF);
+      let b0 = coopLoadT<BM>(&tile[tb], TF);
+      let b1 = coopLoadT<BM>(&tile[tb + ftf], TF);
+      let b2 = coopLoadT<BM>(&tile[tb + 2u * ftf], TF);
+      let b3 = coopLoadT<BM>(&tile[tb + 3u * ftf], TF);
       c00 = coopMultiplyAdd(a0, b0, c00);
       c01 = coopMultiplyAdd(a0, b1, c01);
       c02 = coopMultiplyAdd(a0, b2, c02);
@@ -208,8 +308,8 @@ fn gemm(
       c12 = coopMultiplyAdd(a1, b2, c12);
       c13 = coopMultiplyAdd(a1, b3, c13);
       if (ROWS > 4u * F) {
-        let a2 = coopLoadT<AM>(&tile[ta + 2u * ff], F);
-        let a3 = coopLoadT<AM>(&tile[ta + 3u * ff], F);
+        let a2 = coopLoadT<AM>(&tile[ta + 2u * ftf], TF);
+        let a3 = coopLoadT<AM>(&tile[ta + 3u * ftf], TF);
         c20 = coopMultiplyAdd(a2, b0, c20);
         c21 = coopMultiplyAdd(a2, b1, c21);
         c22 = coopMultiplyAdd(a2, b2, c22);
@@ -220,30 +320,20 @@ fn gemm(
         c33 = coopMultiplyAdd(a3, b3, c33);
       }
     }
-    workgroupBarrier();
+    if (k0 + KS < p.k) {
+      workgroupBarrier();
+    }
   }
-  let o = sg / 2u * 8u * ff + sc;
-  coopStoreT(c00, &ct[o], 8u * F);
-  coopStoreT(c01, &ct[o + F], 8u * F);
-  coopStoreT(c02, &ct[o + 2u * F], 8u * F);
-  coopStoreT(c03, &ct[o + 3u * F], 8u * F);
-  flush(m0, n0, 0u, lane);
-  coopStoreT(c10, &ct[o], 8u * F);
-  coopStoreT(c11, &ct[o + F], 8u * F);
-  coopStoreT(c12, &ct[o + 2u * F], 8u * F);
-  coopStoreT(c13, &ct[o + 3u * F], 8u * F);
-  flush(m0, n0, 1u, lane);
+  let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
+  flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
+  flush_pair(c02, c03, o, m0, n0, 0u, 2u, lane);
+  flush_pair(c10, c11, o, m0, n0, 1u, 0u, lane);
+  flush_pair(c12, c13, o, m0, n0, 1u, 2u, lane);
   if (ROWS == 4u * F) {
     return;
   }
-  coopStoreT(c20, &ct[o], 8u * F);
-  coopStoreT(c21, &ct[o + F], 8u * F);
-  coopStoreT(c22, &ct[o + 2u * F], 8u * F);
-  coopStoreT(c23, &ct[o + 3u * F], 8u * F);
-  flush(m0, n0, 2u, lane);
-  coopStoreT(c30, &ct[o], 8u * F);
-  coopStoreT(c31, &ct[o + F], 8u * F);
-  coopStoreT(c32, &ct[o + 2u * F], 8u * F);
-  coopStoreT(c33, &ct[o + 3u * F], 8u * F);
-  flush(m0, n0, 3u, lane);
+  flush_pair(c20, c21, o, m0, n0, 2u, 0u, lane);
+  flush_pair(c22, c23, o, m0, n0, 2u, 2u, lane);
+  flush_pair(c30, c31, o, m0, n0, 3u, 0u, lane);
+  flush_pair(c32, c33, o, m0, n0, 3u, 2u, lane);
 }
