@@ -29,9 +29,10 @@ alias BM = coop_mat16x16<f16, B>;
 alias CM = coop_mat16x16<f32, C>;
 
 // Row strides of k/q (`KS`), transposed v/p (`KV`), and f32 scores (`SS`), padded against bank
-// conflicts.
-const KS: u32 = 72u;
-const KV: u32 = 40u;
+// conflicts. 68 and 36 halfs (34 and 18 dwords) avoid 16-row LDS bank conflicts while keeping
+// 8-byte alignment.
+const KS: u32 = 68u;
+const KV: u32 = 36u;
 const SS: u32 = 36u;
 // Four subgroups per workgroup: 128 threads at Wave32 (2 lanes/row, 16 keys), 256 at Wave64 (4
 // lanes/row, 8 keys).
@@ -43,12 +44,12 @@ const KEYS: u32 = 512u / WIDTH;
 @group(0) @binding(1) var<storage, read> v: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> o: array<f32>;
 
-// k (first the workgroup's q in 0..4608) as f16 [32][KS] at 0 (reused per iteration for p [4][16][KV]),
+// k (first the workgroup's q in 0..4352) as f16 [32][KS] at 0 (reused per iteration for p [4][16][KV]),
 // and transposed v [64][KV] at VT so P·V loads columns contiguously with coopLoad<BM>.
-const VT: u32 = 2560u;
-var<workgroup> kv: array<f16, 5120>;
+const VT: u32 = 64u * KV;
+var<workgroup> kv: array<f16, max(64u * KS, 2u * VT)>;
 // Per subgroup the scores [16][SS], then an output fragment while it is rescaled or written.
-var<workgroup> sc: array<f32, 2304>;
+var<workgroup> sc: array<f32, 64u * SS>;
 // Per subgroup and row the output's factor, then the probabilities' sum.
 var<workgroup> rows: array<f32, 128>;
 
@@ -186,10 +187,14 @@ fn flash(
     let row = sb + r * SS + h;
     let lim = i32(p.t) - i32(j0 + h);
     var top = -3.0e38;
-    for (var i = 0u; i < KEYS; i++) {
-      if (i32(i) < lim) {
-        top = max(top, sc[row + i]);
-      }
+    var sv: array<vec4<f32>, KEYS / 4u>;
+    for (var k = 0u; k < KEYS / 4u; k++) {
+      let at = row + 4u * k;
+      let v = vec4(sc[at], sc[at + 1u], sc[at + 2u], sc[at + 3u]);
+      let ok = vec4(0, 1, 2, 3) + i32(4u * k) < vec4(lim);
+      let s = select(vec4(-3.0e38), v, ok);
+      sv[k] = s;
+      top = max(top, max(max(s.x, s.y), max(s.z, s.w)));
     }
     top = max(top, subgroupShuffleXor(top, 16u));
     if (WIDTH > 32u) {
@@ -199,13 +204,15 @@ fn flash(
     let alpha = exp2(m - max(m, top));
     m = max(m, top);
     var sum = 0.0;
-    for (var i = 0u; i < KEYS; i++) {
-      var e = f16(0.0);
-      if (i32(i) < lim) {
-        e = f16(exp2(sc[row + i] * scale2 - m));
-      }
-      kv[pb + r * KV + h + i] = e;
-      sum += f32(e);
+    for (var k = 0u; k < KEYS / 4u; k++) {
+      let ok = vec4(0, 1, 2, 3) + i32(4u * k) < vec4(lim);
+      let e = vec4<f16>(select(vec4(0.0), exp2(sv[k] * scale2 - m), ok));
+      let p_at = pb + r * KV + h + 4u * k;
+      kv[p_at] = e.x;
+      kv[p_at + 1u] = e.y;
+      kv[p_at + 2u] = e.z;
+      kv[p_at + 3u] = e.w;
+      sum += f32(e.x) + f32(e.y) + f32(e.z) + f32(e.w);
     }
     sum += subgroupShuffleXor(sum, 16u);
     if (WIDTH > 32u) {
@@ -241,7 +248,9 @@ fn flash(
     if (hd > 48u) {
       o3 = pv(o3, p0, p1, 48u);
     }
-    workgroupBarrier();
+    if (j0 + 32u < p.t) {
+      workgroupBarrier();
+    }
   }
   if (sl < 16u) {
     rows[x + 16u + sl] = l;

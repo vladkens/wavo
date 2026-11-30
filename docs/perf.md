@@ -431,8 +431,18 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
   vs 197, `dots` 669 vs 689 ms.
 
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): replaced
+  `flash_f16.wgsl`'s per-key conditional `sc` loads and second `sc` read in the softmax loop with
+  branchless `vec4<f32>` LDS loads into `sv: array<vec4<f32>, KEYS / 4>`, `select` masking by
+  `lim`, and contiguous 4-half `kv` writes (removing the per-key `s_cbranch_execz` / `lgkmcnt(0)`
+  stalls in RADV's ISA), and narrowed `KS`/`KV` from `72`/`40` to `68`/`36` (`VT = 2304`,
+  `kv: array<f16, 4608>`, 1 KiB less LDS) for 16-row conflict-free 8-byte strides. `wavo bench`
+  A/B/A (`--device 760M`): GigaAM v3 Q8_0 `ru-long` (`-n 10`) `174.9 / 168.9 / 175.5` (min
+  `173.1 / 166.9 / 173.7`), Moonshine Base `dots` (`-n 10`) `243.8 / 229.5 / 252.8` (min
+  `233.0 / 227.6 / 234.1`) ms. Transcripts match byte-for-byte. Kept.
+
 - 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
-  `flash_f16.wgsl` from 64-key to 32-key blocks (`KEYS = 32`, `KV = 40`, `SS = 36`), aliased `kt`/
+  `flash_f16.wgsl` from 64-key to 32-key blocks (`KV = 40`, `SS = 36`), aliased `kt`/
   `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
   to 3 workgroups/WGP; 104 VGPRs), changed `put_v` to write transposed `[64][KV]` so `pv()` reads
   columns contiguously with `coopLoad<BM>`, and switched softmax to `exp2` with pre-scaled logits
