@@ -240,6 +240,17 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-30, all models, AMD Radeon 760M Graphics (RADV PHOENIX, Mesa 26.3.1, GFX1103): enabled
+  16×16 F16→F32 cooperative matrices (`gemm_fast.wgsl`, `flash_f16.wgsl`) in Wave64 (`WG = 256`,
+  probe `[64.0, 4.0]`), made `subgroup.wgsl` (`group_sums` via 5-step `subgroupShuffleXor`,
+  `reduce` via `subgroupAdd(1u)` and subgroup-reduced partials when `count <= width`) safe on
+  64-lane waves, set `KS = 32` at `F = 16, wave = 64`, and tuned `tile_rows` for 8-CU
+  `IntegratedGpu` (`cols * m4 < 8` fallback, `ROWS = 128` when `m8 * cols >= 16 && m8 * 4 <= m4 * 3`). `wavo bench -n 10` A/B/A against `main` (`--device 1`):
+  Parakeet Ultra `jfk` `210.0 / 158.7 / 213.8`, `dots` `626.8 / 473.1 / 626.0`; GigaAM v3 `ru-short`
+  `120.8 / 84.9 / 117.6`, `ru-long` `346.0 / 233.3 / 345.9`; Whisper Turbo `jfk` `1886.8 / 1160.7 /
+  1859.0`; Moonshine Base `dots` `299.3 / 266.6 / 298.7` ms. Transcripts on 760M match `main`
+  byte-for-byte across all four families. Kept.
+
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
   the rejection of rounding `a` in the 2026-10-09 entry on rounding W below, now that a fixture

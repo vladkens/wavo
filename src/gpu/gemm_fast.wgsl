@@ -1,9 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // gemm.wgsl on F×F cooperative matrices with f16 operands and F32 accumulators, as ggml-metal's
 // `kernel_mul_mm` (`ggml/src/ggml-metal/kernels/mul_mm.metal`) multiplies (a and W both rounded to
-// f16): 128 threads (four 32-lane subgroups) compute a ROWS×8F tile of c, each subgroup a
-// (ROWS / 2)×4F quadrant. F is 8 (Apple) or 16: the module is built with F and the matrix types
-// replaced. ROWS is 4F or 8F, and K advances 8F² / ROWS per step, so staging takes 2–3 KB of shared
+// f16): WG threads (four subgroups, WG = 4 * wave: 128 at Wave32, 256 at Wave64) compute a
+// ROWS×8F tile of c, each subgroup a (ROWS / 2)×4F quadrant. F is 8 (Apple) or 16: the module is
+// built with F, WG and the matrix types replaced. ROWS is 4F or 8F, and K advances KS per step
+// (default 8F² / ROWS, overridden to 32 on F = 16 Wave64), so staging takes 2–3 KB of shared
 // memory at F = 8, and the c tile goes out in rounds of 2F rows: shared memory sets occupancy.
 // 4F-row tiles serve short inputs, where 8F-row ones leave too few workgroups or too much padding.
 // A dispatch with m == 0 is a probe: it writes the subgroup size and count to c[0..2].
@@ -13,6 +14,8 @@ enable wgpu_cooperative_matrix;
 
 override WTYPE: u32;
 const F: u32 = 8u;
+// Four subgroups per workgroup: 128 threads at Wave32, 256 at Wave64.
+const WG: u32 = 128u;
 // 4F or 8F, and the K step.
 override ROWS: u32;
 override KS: u32 = 8u * F * F / ROWS;
@@ -21,7 +24,7 @@ override KS: u32 = 8u * F * F / ROWS;
 // which may be a multiple of 32 only) are skipped at any F.
 const WIDE: bool = F > 8u;
 // Halves of the a tile, where the Wᵀ tile starts.
-const AT: u32 = 8u * F * F;
+override AT: u32 = ROWS * KS;
 
 struct Params {
   m: u32,
@@ -113,7 +116,7 @@ fn swish_l(v: f32) -> f32 {
 // Writes `ct`, rows q·F.. of each quadrant row, through the epilogue.
 fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
   workgroupBarrier();
-  for (var i = lane; i < 16u * F * F; i += 128u) {
+  for (var i = lane; i < 16u * F * F; i += WG) {
     let m = m0 + i / (8u * F * F) * ROWS / 2u + q * F + i / (8u * F) % F;
     let n = n0 + i % (8u * F);
     if (m < p.m && n < p.n) {
@@ -138,7 +141,7 @@ fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
   workgroupBarrier();
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(WG)
 fn gemm(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lane: u32,
@@ -176,15 +179,15 @@ fn gemm(
   var c32: CM;
   var c33: CM;
   for (var k0 = 0u; k0 < p.k; k0 += KS) {
-    // Each thread stages a vec4 per 128 of a and of W. The first ones stay out of the loops: with
+    // Each thread stages a vec4 per WG of a and of W. The first ones stay out of the loops: with
     // them inside, GigaAM on 4.5 s took 3% longer on an M2.
     stage_a(m0, k0, lane);
     stage_w(n0, k0, lane);
-    for (var j = 1u; j < AT / 512u; j++) {
-      stage_a(m0, k0, lane + j * 128u);
+    for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
+      stage_a(m0, k0, lane + j * WG);
     }
-    for (var j = 1u; j < F * KS / 64u; j++) {
-      stage_w(n0, k0, lane + j * 128u);
+    for (var j = 1u; j < 2u * F * KS / WG; j++) {
+      stage_w(n0, k0, lane + j * WG);
     }
     workgroupBarrier();
     for (var f = 0u; f < KS / F; f++) {

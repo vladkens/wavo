@@ -31,6 +31,11 @@ alias CM = coop_mat16x16<f32, C>;
 // Row strides of the f16 tiles and of the f32 scores, padded against bank conflicts.
 const KS: u32 = 72u;
 const SS: u32 = 68u;
+// Four subgroups per workgroup: 128 threads at Wave32 (2 lanes/row, 32 keys), 256 at Wave64 (4
+// lanes/row, 16 keys).
+const WG: u32 = 128u;
+const WIDTH: u32 = WG / 4u;
+const KEYS: u32 = 1024u / WIDTH;
 
 @group(0) @binding(0) var<storage, read> qk: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> v: array<vec4<f32>>;
@@ -72,7 +77,7 @@ fn pv(f: CM, p0: AM, p1: AM, p2: AM, p3: AM, c: u32) -> CM {
 fn rescale(f: CM, at: u32, x: u32, sl: u32) -> CM {
   coopStoreT(f, &sc[at], 16u);
   subgroupBarrier();
-  for (var e = sl; e < 256u; e += 32u) {
+  for (var e = sl; e < 256u; e += WIDTH) {
     sc[at + e] *= rows[x + e / 16u];
   }
   subgroupBarrier();
@@ -83,7 +88,7 @@ fn rescale(f: CM, at: u32, x: u32, sl: u32) -> CM {
 fn finish(f: CM, at: u32, x: u32, sl: u32, q0: u32, head: u32, c: u32) {
   coopStoreT(f, &sc[at], 16u);
   subgroupBarrier();
-  for (var e = sl; e < 256u; e += 32u) {
+  for (var e = sl; e < 256u; e += WIDTH) {
     let r = e / 16u;
     if (q0 + r < p.t && c + e % 16u < p.head_dim) {
       o[(q0 + r) * p.ch + head + c + e % 16u] = sc[at + e] / rows[x + 16u + r];
@@ -92,7 +97,7 @@ fn finish(f: CM, at: u32, x: u32, sl: u32, q0: u32, head: u32, c: u32) {
   subgroupBarrier();
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(WG)
 fn flash(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
@@ -112,7 +117,7 @@ fn flash(
   let h4 = hd / 4u;
   let head = wg.y * hd;
   // Element e of a 64-row tile: row e / 16, column quad e % 16.
-  for (var e = lid; e < 1024u; e += 128u) {
+  for (var e = lid; e < 1024u; e += WG) {
     let r = wg.x * 64u + e / 16u;
     var x = vec4(0.0);
     if (r < p.t && e % 16u < h4) {
@@ -131,18 +136,18 @@ fn flash(
   let sb = sg * 16u * SS;
   let pb = sg * 16u * KS;
   let x = sg * 32u;
-  // A lane takes half h of row r's keys.
+  // A lane takes slice h of row r's keys.
   let r = sl % 16u;
-  let h = sl / 16u * 32u;
+  let h = sl / 16u * KEYS;
   var o0: CM;
   var o1: CM;
   var o2: CM;
   var o3: CM;
-  // The row's maximum and sum, the same in both lanes of the row.
+  // The row's maximum and sum, the same in all lanes of the row.
   var m = -3.0e38;
   var l = 0.0;
   for (var j0 = 0u; j0 < p.t; j0 += 64u) {
-    for (var e = lid; e < 1024u; e += 128u) {
+    for (var e = lid; e < 1024u; e += WG) {
       let j = j0 + e / 16u;
       var kx = vec4(0.0);
       var vx = vec4(0.0);
@@ -189,16 +194,20 @@ fn flash(
     let row = sb + r * SS + h;
     let lim = i32(p.t) - i32(j0 + h);
     var top = -3.0e38;
-    for (var i = 0u; i < 32u; i++) {
+    for (var i = 0u; i < KEYS; i++) {
       if (i32(i) < lim) {
         top = max(top, sc[row + i]);
       }
     }
-    top = max(top, subgroupShuffleXor(top, 16u)) * p.scale;
+    top = max(top, subgroupShuffleXor(top, 16u));
+    if (WIDTH > 32u) {
+      top = max(top, subgroupShuffleXor(top, 32u));
+    }
+    top *= p.scale;
     let alpha = exp(m - max(m, top));
     m = max(m, top);
     var sum = 0.0;
-    for (var i = 0u; i < 32u; i++) {
+    for (var i = 0u; i < KEYS; i++) {
       var e = f16(0.0);
       if (i32(i) < lim) {
         e = f16(exp(sc[row + i] * p.scale - m));
@@ -206,7 +215,11 @@ fn flash(
       pt[pb + r * KS + h + i] = e;
       sum += f32(e);
     }
-    l = l * alpha + sum + subgroupShuffleXor(sum, 16u);
+    sum += subgroupShuffleXor(sum, 16u);
+    if (WIDTH > 32u) {
+      sum += subgroupShuffleXor(sum, 32u);
+    }
+    l = l * alpha + sum;
     if (sl < 16u) {
       rows[x + sl] = alpha;
     }
