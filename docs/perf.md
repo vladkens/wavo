@@ -430,6 +430,18 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
   pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
   vs 197, `dots` 669 vs 689 ms.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
+  `flash_f16.wgsl` from 64-key to 32-key blocks (`KEYS = 32`, `KV = 40`, `SS = 36`), aliased `kt`/
+  `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
+  to 3 workgroups/WGP; 104 VGPRs), changed `put_v` to write transposed `[64][KV]` so `pv()` reads
+  columns contiguously with `coopLoad<BM>`, and switched softmax to `exp2` with pre-scaled logits
+  and a `j0 > 0` rescale guard. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  `whisper-turbo` `jfk` `1332.2 / 1211.1 / 1303.6` (min `1321.2 / 1205.4 / 1297.8`, −8.1%),
+  `gigaam-v3` `ru-long` `231.3 / 221.7 / 231.6` (min `227.9 / 218.0 / 226.2`, −4.2%),
+  `moonshine-base` `dots` `258.4 / 253.6 / 261.5` (min `257.3 / 251.3 / 258.4`, −2.4%) ms. A 24 KiB
+  2-WGP layout regressed Whisper `flash` (`277 -> 402` ms in `--profile`). Byte-identical transcripts
+  across Whisper Turbo, GigaAM v3, GigaAM v3 e2e-ctc, and Moonshine Base. Kept.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
