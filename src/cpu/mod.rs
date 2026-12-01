@@ -586,6 +586,7 @@ impl Matrix {
     })
   }
 
+  #[cfg(test)]
   pub fn row(&self, r: usize) -> Vec<f32> {
     match self {
       Self::Q8(q8) => q8.row(r),
@@ -593,7 +594,15 @@ impl Matrix {
     }
   }
 
-  fn len(&self) -> usize {
+  /// Writes row `r` into `out` without allocating.
+  pub fn row_into(&self, r: usize, out: &mut [f32]) {
+    match self {
+      Self::Q8(q8) => q8.row_into(r, out),
+      Self::F32 { k, w } => out.copy_from_slice(&w[r * k..][..*k]),
+    }
+  }
+
+  pub(crate) fn len(&self) -> usize {
     match self {
       Self::Q8(q8) => q8.q.len() / q8.k,
       Self::F32 { k, w } => w.len() / k,
@@ -640,8 +649,16 @@ impl Q8 {
   }
 
   fn row(&self, r: usize) -> Vec<f32> {
+    let mut out = vec![0.0; self.k];
+    self.row_into(r, &mut out);
+    out
+  }
+
+  fn row_into(&self, r: usize, out: &mut [f32]) {
     let (q, d) = (&self.q[r * self.k..][..self.k], &self.d[r * self.k / 32..]);
-    q.iter().enumerate().map(|(i, &q)| q as f32 * d[i / 32]).collect()
+    for (i, (o, &q)) in out.iter_mut().zip(q).enumerate() {
+      *o = q as f32 * d[i / 32];
+    }
   }
 
   /// Rows from `r0` times `x` into `out`, four rows per pass over x, stepping by full 32-weight
@@ -851,12 +868,13 @@ mod x86 {
   }
 }
 
-/// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has
-/// four performance cores) as they come free, so a thread on an efficiency core takes fewer.
-pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
-  let mut out = jobs.map(|(w, _)| vec![0.0; w.len()]);
-  let blocks = out.iter_mut().zip(jobs).flat_map(|(out, (w, x))| {
-    out.chunks_mut(64).enumerate().map(move |(i, out)| (w, x, 64 * i, out))
+/// `w · x` into each caller-owned `out` buffer. Blocks of 64 rows go to up to four pool threads
+/// (an M1/M2 has four performance cores) as they come free, so a thread on an efficiency core takes
+/// fewer.
+pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]) {
+  let blocks = jobs.iter_mut().flat_map(|(w, x, out)| {
+    assert_eq!(out.len(), w.len());
+    out.chunks_mut(64).enumerate().map(move |(i, out)| (*w, *x, 64 * i, out))
   });
   let blocks = Mutex::new(blocks);
   let next = || blocks.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -866,6 +884,19 @@ pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
     }
   };
   run_threads(p_cores().min(4), &work);
+}
+
+/// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has
+/// four performance cores) as they come free, so a thread on an efficiency core takes fewer.
+#[cfg(test)]
+pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
+  let mut out = jobs.map(|(w, _)| vec![0.0; w.len()]);
+  let mut it = out.iter_mut().zip(jobs);
+  let refs: [_; N] = std::array::from_fn(|_| {
+    let (o, (w, x)) = it.next().unwrap();
+    (w, x, o.as_mut_slice())
+  });
+  matvecs_into(refs);
   out
 }
 
