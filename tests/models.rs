@@ -310,8 +310,11 @@ fn long(name: &str, sample: &str, chars: bool) {
 /// - of the word tokens that align with the expected ones, at least 95% start within two encoder
 ///   frames of them.
 ///
+/// And on silence and faint noise of 0.3–15 s, padded to the window, no more words than the GPU
+/// says (GigaAM v4 hears "Okay." in 0.3 s of noise on both).
+///
 /// Prepares the model first (15–40 s the first time), and fails on a Mac without a Neural
-/// Engine. The corpus check that goes with it is `make compare BACKEND=ane` (agents.md).
+/// Engine. The corpus check that goes with it is `scripts/wer.py run --backend ane` (agents.md).
 #[cfg(target_os = "macos")]
 fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   use wavo::{Backend, DeviceKind, Model};
@@ -324,7 +327,7 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   let ane = Model::load_with(&path, Backend::NeuralEngine).unwrap();
   assert_eq!(ane.device().kind, DeviceKind::NeuralEngine);
   let window = ane.max_audio_ms().unwrap();
-  let mut gpu = None;
+  let gpu = Model::load_with(&path, Backend::Gpu).unwrap();
   let tokens = |t: &wavo::Transcript| -> Tokens {
     t.tokens.iter().map(|t| (t.piece.replace('▁', " "), t.start_ms)).collect()
   };
@@ -337,6 +340,21 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   let word_tokens = |v: &Tokens| -> Tokens {
     v.iter().filter(|t| !bare(&t.0).is_empty()).map(|t| (t.0.to_lowercase(), t.1)).collect()
   };
+  let mut seed = 1u32;
+  for ms in [300, 1_000, 5_000, 15_000] {
+    for amplitude in [0.0, 0.003] {
+      let pcm: Vec<f32> = (0..ms * 16)
+        .map(|_| {
+          seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+          amplitude * (seed as f32 / u32::MAX as f32 * 2.0 - 1.0)
+        })
+        .collect();
+      let (got, want) = (ane.transcribe(&pcm).unwrap().text, gpu.transcribe(&pcm).unwrap().text);
+      let at = format!("{name}: {ms} ms of noise at {amplitude}");
+      assert!(words(&got).len() <= words(&want).len(), "{at}: {got:?}, on the GPU {want:?}");
+    }
+  }
+
   for sample in samples {
     let at = format!("{name} {sample}");
     let pcm = read_sample(sample);
@@ -345,7 +363,6 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
       vec![(text, want.unwrap(), ane.transcribe(&pcm).unwrap())]
     } else {
       // `transcribe_long`'s pieces stay within the window even when asked for longer ones.
-      let gpu = gpu.get_or_insert_with(|| Model::load_with(&path, Backend::Gpu).unwrap());
       let mut options = wavo::Options::default();
       options.window_ms = Some(u32::MAX);
       let mut got = Vec::new();

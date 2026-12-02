@@ -7,7 +7,7 @@
 
     scripts/wer.py download [--languages en,ru|all]
     scripts/wer.py run [--models gigaam-v3,parakeet-v3|all] [--languages en,ru|all]
-                       [--backend gpu|ane] [--clean]
+                       [--backend gpu|ane] [--fleurs] [--clean]
     scripts/wer.py scores
 
 By default the main models on the main languages (`MODELS`, `LANGUAGES`); `all` takes every model
@@ -16,18 +16,25 @@ and the FLEURS test split of each language into `.cache/data/`, shared with scri
 sends each clip to `wavo serve --backend gpu` (or `ane`, Parakeet and GigaAM only), one model at a
 time, keeps the texts and times in `.cache/wer/texts/<backend>/` and continues where it stopped,
 then writes `results/wer-<machine>.json` and prints the table: the error rate and the speed, seconds
-of
-audio per second of a request, with the model loaded and warm. Every model runs on every language it
-takes that the sets have; both sides pass one normalizer, the rate is all edits over all reference
-words (characters for languages without spaces). Russian also gets a row without the clips whose
-reference has digits, as FLEURS writes numbers as digits where models may spell them out. Saved
-texts aren't tied to a build: after changing wavo or a model, start over with `--clean`. `scores`
-writes `src/hub/scores.rs`, the numbers `wavo::hub` gives apps, from `results/wer-*.json`.
+of audio per second of a request, with the model loaded and warm. Every model runs on every language
+it takes that the sets have; both sides pass one normalizer, the rate is all edits over all
+reference words (characters for languages without spaces). Russian also gets a row without the
+clips whose reference has digits, as FLEURS writes numbers as digits where models may spell them
+out. Saved texts aren't tied to a build: after changing wavo or a model, start over with `--clean`.
+`scores` writes `src/hub/scores.rs`, the numbers `wavo::hub` gives apps, from `results/wer-*.json`.
+
+With `--backend ane` the Neural Engine is held to the GPU's texts of the same model (a run without
+`--backend` first), both against the reference, as agents.md asks. On the clips that fit the Neural
+Engine's window, each set gets how many clips differ in words or only in punctuation and case, and
+both rates twice: in words, and as written (case and punctuation kept, FLEURS only), each with the
+bound of the difference and on how many clips the Neural Engine is worse and better; then both rates
+on the longer clips, which the Neural Engine cuts at pauses. Each model gets the same over its sets.
 """
 
 import argparse
 import csv
 import json
+import math
 import os
 import platform
 import re
@@ -60,6 +67,15 @@ PORT = 8123
 # `ModelInfo::speed` compares models on one machine, relative to one model; its doc names both.
 SPEED_BASE = "whisper-turbo"
 ON_ANE = ("Parakeet", "GigaAM")
+# The Neural Engine's window, in seconds: longer audio is cut at pauses into pieces that fit.
+ANE_WINDOW_S = 15
+# Its F16 tips a model's near-ties either way, so the GPU isn't the truth: both are held to the
+# reference. Within the window the Neural Engine's rate may lie this many points above the GPU's,
+# or 3 times the noise of those near-ties when that is more: on a set, and over a model's sets.
+ANE_MARGIN, ANE_POOLED = 0.1, 0.05
+# A sign test of the clips where the Neural Engine is worse against those where it is better: over
+# a model's sets it fails below the first p, and on a set it is printed below the second.
+ANE_FAILS, ANE_LEANS = 0.01, 0.1
 BAR = {
     "unit": "B",
     "unit_scale": True,
@@ -382,6 +398,120 @@ def score(model: str, dataset: str, lang: str, backend: str) -> list[dict]:
     return rows
 
 
+def written(text: str) -> list[str]:
+    """Words as written, case and punctuation kept, with one way to write quotes and dashes."""
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub("[«»„“”]", '"', text)
+    text = re.sub("[‘’`]", "'", text)
+    text = re.sub("[–—]", "-", text)
+    return re.sub(r"\s*-\s+", " - ", text).split()
+
+
+def as_written(dataset: str) -> dict[str, str]:
+    """A FLEURS set's transcripts with their case and punctuation; LibriSpeech has neither."""
+    if dataset in SPLITS:
+        return {}
+
+    folder = DATA / "fleurs" / dataset.removeprefix("fleurs-")
+    with open(folder / "test.tsv", newline="", encoding="utf-8") as f:
+        return {x[1]: x[2] for x in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)}
+
+
+def against_gpu(model: str, dataset: str, lang: str) -> dict | str:
+    """The Neural Engine's texts of a set and the GPU's, both against the reference, or why they
+    can't be: the GPU's lack clips. On the clips within the window: how many are the same and how
+    many differ only in punctuation or case, and per measure (`words` as the rate counts them,
+    `written` with case and punctuation, FLEURS only) each clip's edits on the Neural Engine minus
+    on the GPU (`d`), the reference's words (`n`), both sides' edits, and on how many clips the
+    Neural Engine is worse and better (`lean`). Past the window, both rates."""
+
+    def read(file: Path) -> dict[str, dict]:
+        return {x["id"]: x for x in map(json.loads, file.read_text().splitlines())}
+
+    file, refs = texts_of("gpu", model, dataset), clips(dataset)
+    gpu = read(file) if file.exists() else {}
+    if lacking := sum(id not in gpu for id, _, _ in refs):
+        return f"the GPU's texts lack {lacking} of {len(refs)} clips: run without --backend first"
+
+    ane, raw = read(texts_of("ane", model, dataset)), as_written(dataset)
+    both = [
+        (gpu[id]["audio_s"], id, ref, ane[id]["text"], gpu[id]["text"])
+        for id, _, ref in refs
+        if id in ane
+    ]
+    measures = {"words": lambda t: tokens(t, lang)} | ({"written": written} if raw else {})
+    x = {"clips": 0, "same": 0, "punctuation": 0, "long": 0}
+    x["measures"] = {k: {"d": [], "n": 0, "ane": 0, "gpu": 0, "lean": [0, 0]} for k in measures}
+    for seconds, id, ref, a, g in both:
+        if seconds > ANE_WINDOW_S:
+            continue
+
+        x["clips"] += 1
+        x["same"] += a == g
+        x["punctuation"] += a != g and tokens(a, lang) == tokens(g, lang)
+        for k, split in measures.items():
+            r = split(raw[id] if k == "written" else ref)
+            ea, eg, m = edits(r, split(a)), edits(r, split(g)), x["measures"][k]
+            m["d"].append(ea - eg)
+            m["n"], m["ane"], m["gpu"] = m["n"] + len(r), m["ane"] + ea, m["gpu"] + eg
+            if ea != eg:
+                m["lean"][ea < eg] += 1
+
+    long = [(ref, a, g) for seconds, _, ref, a, g in both if seconds > ANE_WINDOW_S]
+    if long:
+        x["long"] = len(long)
+        x["long_ane"] = rate([(ref, a) for ref, a, _ in long], lang)
+        x["long_gpu"] = rate([(ref, g) for ref, _, g in long], lang)
+
+    return x
+
+
+def pooled(sets: list[dict]) -> dict:
+    """`against_gpu`'s numbers over a model's sets, without the rates past the window."""
+    out = {k: sum(x[k] for x in sets) for k in ("clips", "same", "punctuation")} | {"long": 0}
+    out["measures"] = {}
+    for k in dict.fromkeys(k for x in sets for k in x["measures"]):
+        ms = [x["measures"][k] for x in sets if k in x["measures"]]
+        m = {f: sum(y[f] for y in ms) for f in ("n", "ane", "gpu")}
+        m |= {
+            "d": [d for y in ms for d in y["d"]],
+            "lean": [sum(y["lean"][i] for y in ms) for i in (0, 1)],
+        }
+        out["measures"][k] = m
+
+    return out
+
+
+def held(x: dict, floor: float, leans: bool) -> tuple[list[str], list[str]]:
+    """Lines on `against_gpu`'s or `pooled`'s numbers, and what fails: a rate more than `floor`
+    or 3 times its noise above the GPU's, and with `leans`, a sign test below `ANE_FAILS`."""
+    differ = x["clips"] - x["same"] - x["punctuation"]
+    lines = [
+        f"within {ANE_WINDOW_S} s, {x['clips']} clips: {differ} differ in words, "
+        f"{x['punctuation']} in punctuation or case only"
+    ]
+    off = []
+    for k, m in x["measures"].items():
+        n = m["n"] or 1
+        delta, noise = 100 * sum(m["d"]) / n, 100 * math.sqrt(sum(d * d for d in m["d"])) / n
+        bound = max(floor, 3 * noise)
+        worse, better = m["lean"]
+        p = sum(math.comb(worse + better, i) for i in range(worse, worse + better + 1))
+        p /= 2 ** (worse + better)
+        line = f"{k}: ane {100 * m['ane'] / n:.2f}, gpu {100 * m['gpu'] / n:.2f}"
+        line += f", {delta:+.2f} of {bound:.2f}; worse/better on {worse}/{better} clips"
+        lines.append(line + (f", p {p:.3f}" if p < ANE_LEANS else ""))
+        if delta > bound:
+            off.append(f"{k} {delta:+.2f} of {bound:.2f}")
+        if leans and p < ANE_FAILS:
+            off.append(f"worse in {k} on {worse}/{better} clips, p {p:.3f}")
+
+    if x["long"]:
+        lines.append(f"{x['long']} longer, cut: ane {x['long_ane']:.2f}, gpu {x['long_gpu']:.2f}")
+
+    return lines, off
+
+
 def machine() -> str:
     """What a results file is named after: `mac-air-m5`, `mac-pro-m5-pro`, `linux-x86-64`."""
     if sys.platform != "darwin":
@@ -434,7 +564,7 @@ def run(args):
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "--bin", "wavo"], cwd=REPO, check=True
     )
-    rows, failed, plan = [], 0, {}
+    rows, failed, plan, past = [], 0, {}, []
     backend = args.backend
     if backend == "ane":
         models_chosen = {k: v for k, v in models_chosen.items() if v["family"] in ON_ANE}
@@ -455,6 +585,7 @@ def run(args):
             subprocess.run([str(WAVO), "pull", model], check=True, capture_output=True)
 
         server = serve(model, backend)
+        sets = []
         try:
             for dataset, lang in plan[model]:
                 if args.clean:
@@ -467,9 +598,27 @@ def run(args):
                 x = next(r for r in reversed(rows) if r["dataset"] == dataset)
                 rate, speed = x["rate"] or 0, x["speed"] or 0
                 print(f"{name}  {x['metric']} {rate:>5.2f}  {speed:>6.1f}x  {x['clips']:>4} clips")
+                if backend == "ane":
+                    pad = " " * (len(name) + 2)
+                    x = against_gpu(model, dataset, lang)
+                    if isinstance(x, str):
+                        print(f"{pad}{x}")
+                        past.append(f"{model} {dataset}: {x}")
+                        continue
+
+                    lines, off = held(x, ANE_MARGIN, leans=False)
+                    print("".join(f"{pad}{line}\n" for line in lines), end="")
+                    past += [f"{model} {dataset}: {x}" for x in off]
+                    sets.append(x)
         finally:
             server.terminate()
             server.wait()
+
+        if sets:
+            lines, off = held(pooled(sets), ANE_POOLED, leans=True)
+            print(f"{model} over {len(sets)} sets:")
+            print("".join(f"  {line}\n" for line in lines), end="")
+            past += [f"{model}: {x}" for x in off]
 
     if not rows:
         sys.exit("these models take none of these languages")
@@ -490,6 +639,9 @@ def run(args):
     print(out)
     if failed:
         sys.exit(f"{failed} clips failed: run it again to retry them")
+
+    if past:
+        sys.exit("the Neural Engine is off the GPU (agents.md):\n" + "\n".join(past))
 
 
 def write_scores(args):

@@ -246,10 +246,15 @@
 //! ```
 //!
 //! The Neural Engine runs a fixed 15 s window in F16 with 8-bit weights: shorter audio is padded,
-//! longer audio split at pauses. Its text is close to the GPU's, not equal: on an hour of English
-//! read speech in pieces of up to 15 s, 0.05–0.07% of the words differ (case and punctuation
-//! aside), 3–4% of the pieces differ at all, mostly in a comma or a capital letter, and a few
-//! tokens start one or two encoder frames apart. The GPU stays the exact path.
+//! longer audio split at pauses. Its text is close to the GPU's, not equal, and the same on every
+//! run: where a model is torn between two words (a name, an ending, how a number is written), F16
+//! tips it either way, to the right word as often as to the wrong one. On FLEURS clips of up to
+//! 15 s it makes as many errors as the GPU, also with case and punctuation counted (Parakeet v3
+//! 5.09 wrong words per 100 on both over 9 languages, GigaAM v3 4.14 against 4.11 in Russian),
+//! though 5–6% of the clips differ in a word. Past 15 s its pieces cost up to one wrong word per
+//! 100 more than the GPU's longer windows (Parakeet v3 6.68 against 5.62 in English, GigaAM v3
+//! 6.06 against 5.81 in Russian). A few tokens start one or two encoder frames apart. The GPU stays
+//! the exact path.
 //!
 //! # Left to the caller
 //!
