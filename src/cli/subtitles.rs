@@ -539,8 +539,10 @@ pub mod tests {
   #[test]
   fn cues_keep_the_fixture_text() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for file in std::fs::read_dir(fixtures).unwrap() {
-      let fixture = std::fs::read_to_string(file.unwrap().path()).unwrap();
+    // The files, not `hotwords/` with its term lists.
+    let files = std::fs::read_dir(fixtures).unwrap().map(|f| f.unwrap().path());
+    for file in files.filter(|f| f.is_file()) {
+      let fixture = std::fs::read_to_string(file).unwrap();
       // A block per clip: a `## <clip>` header, then body lines, none of which starts with `## `.
       for block in fixture.strip_prefix("## ").unwrap().split("\n## ") {
         let mut lines = block.lines().skip(1).filter(|l| !l.is_empty());

@@ -7,7 +7,8 @@
 //! subtitles. `response_format=diarized_json` tells who speaks with the diarization model, given
 //! on the command line or loaded from the cache on first use. With `--unload-after`, a model idle
 //! that long is freed, and its next request loads it again from the cache. Every model runs on the
-//! device `--backend` and `--device` chose at start.
+//! device `--backend` and `--device` chose at start. `--hotwords` go to every request that sends
+//! no `hotwords` field of its own.
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -26,7 +27,12 @@ use crate::http::{self, Head, Part, Res, fail};
 use crate::output::{self, quote};
 use crate::{Download, audio, lid, models, split, subtitles};
 
-const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] [-y]";
+const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
+                     [--hotwords TERMS|@FILE] [-y]";
+/// The form field of a request's hotwords.
+pub const HOTWORDS_FIELD: &str = "hotwords";
+/// The longest hotwords field, in bytes: thousands of terms.
+const MAX_HOTWORDS: usize = 64 << 10;
 /// Connections served at once; as many more get 503, and past that they are dropped.
 const MAX_CONNECTIONS: usize = 16;
 /// The largest request body: some 4.5 hours of 16 kHz 16-bit WAV.
@@ -111,6 +117,8 @@ struct Server {
   backend: Backend,
   /// The first model's device, for `/health` also while it is freed.
   device: wavo::Device,
+  /// `--hotwords`: those of a request without its own.
+  hotwords: Vec<String>,
   key: Option<String>,
   /// Open connections.
   open: AtomicUsize,
@@ -126,10 +134,11 @@ struct Reply {
 pub fn serve(args: &[&str]) -> Result<()> {
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
-  let mut names = Vec::new();
+  let (mut names, mut hotwords) = (Vec::new(), Vec::new());
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
     match arg {
+      crate::HOTWORDS => crate::hotwords(args.next().as_ref(), &mut hotwords)?,
       "--host" => host = args.next().context("--host takes an address, such as 0.0.0.0")?,
       "--port" => port = args.next().and_then(|p| p.parse().ok()).context("--port takes a port")?,
       "--api-key" => key = Some(args.next().context("--api-key takes a key")?.to_string()),
@@ -181,7 +190,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let (extra, speakers) =
     (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
   let open = AtomicUsize::new(0);
-  let server = Server { models, extra, speakers, backend: on, device, key, open };
+  let server = Server { models, extra, speakers, backend: on, device, hotwords, key, open };
   std::thread::scope(|s| {
     if let Some(after) = unload {
       let server = &server;
@@ -376,7 +385,9 @@ impl Server {
   }
 
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language` and
-  /// `response_format`; `prompt`, `temperature`, `known_speaker_names` and the rest are ignored.
+  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`; `prompt`,
+  /// `temperature`, `known_speaker_names` and the rest are ignored. `prompt` is free text, context
+  /// for Whisper: split into terms, it would boost arbitrary runs of words.
   fn transcribe(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
@@ -393,6 +404,14 @@ impl Server {
 
     let mut options = wavo::Options::default();
     options.language = field("language")?.filter(|l| !l.is_empty());
+    options.hotwords = match text(&body, &parts, HOTWORDS_FIELD, MAX_HOTWORDS)? {
+      Some(terms) => {
+        let mut list = Vec::new();
+        crate::add_terms(&mut list, &terms.replace(',', "\n"));
+        list
+      }
+      None => self.hotwords.clone(),
+    };
     let name = field("model")?.unwrap_or_default();
     // Before a model loads: Moonshine's tokens have no times to give words their speakers.
     let info = wanted(&name).unwrap_or(self.models[0].0);
@@ -438,6 +457,7 @@ impl Server {
 
     let mut options = wavo::Options::default();
     options.language = query("language").map(str::to_string);
+    options.hotwords.clone_from(&self.hotwords);
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
     let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"))?;
@@ -658,9 +678,14 @@ fn status() -> Reply {
 
 /// The text of the form field `name`, trimmed; 400 when it is over `MAX_FIELD` bytes.
 fn field(body: &[u8], parts: &[Part], name: &str) -> Res<Option<String>> {
+  text(body, parts, name, MAX_FIELD)
+}
+
+/// The text of the form field `name`, trimmed; 400 when it is over `max` bytes.
+fn text(body: &[u8], parts: &[Part], name: &str, max: usize) -> Res<Option<String>> {
   let Some(part) = parts.iter().find(|p| p.name == name) else { return Ok(None) };
-  if part.data.len() > MAX_FIELD {
-    return Err(fail(400, format!("the form field {name} is over {MAX_FIELD} bytes")));
+  if part.data.len() > max {
+    return Err(fail(400, format!("the form field {name} is over {max} bytes")));
   }
 
   Ok(Some(String::from_utf8_lossy(&body[part.data.clone()]).trim().to_string()))
@@ -713,6 +738,8 @@ mod tests {
     assert!(field(body.as_bytes(), &parts(256), "model").is_ok());
     let e = fail(400, "the form field model is over 256 bytes");
     assert_eq!(field(body.as_bytes(), &parts(257), "model"), Err(e));
+    // Hotwords may run to thousands of terms.
+    assert!(text(body.as_bytes(), &parts(266), "model", MAX_HOTWORDS).is_ok());
   }
 
   /// Bazarr's `encode=false` audio: 16 kHz mono 16-bit little-endian PCM, without a header.

@@ -1,8 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! SentencePiece pieces with byte fallback, decoding only, as transcribe.cpp's
-//! `decode_sentencepiece` (`src/transcribe-tokenizer.cpp`): a piece `<0xHH>` is that raw byte, `▁`
-//! is a space, and other pieces (`<s>`, `</s>`, `<<ST_N>>`) print as they are spelled. Parakeet,
-//! GigaAM and Moonshine vocabularies; a character vocabulary has no byte pieces.
+//! SentencePiece pieces with byte fallback, as transcribe.cpp's `decode_sentencepiece`
+//! (`src/transcribe-tokenizer.cpp`): a piece `<0xHH>` is that raw byte, `▁` is a space, and other
+//! pieces (`<s>`, `</s>`, `<<ST_N>>`) print as they are spelled. Parakeet, GigaAM and Moonshine
+//! vocabularies; a character vocabulary has no byte pieces. `encode` spells text the way the model
+//! writes it, for hotwords.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::whisper::tokenizer::pieces;
 
@@ -11,6 +16,32 @@ pub struct Tokenizer {
   /// `bytes[ends[i - 1]..ends[i]]`.
   bytes: Vec<u8>,
   ends: Vec<usize>,
+  /// Per token, whether text is spelled with it: SentencePiece's normal and user-defined pieces,
+  /// not unknown, control or byte ones. Empty when the model never encodes.
+  spells: Vec<bool>,
+  /// `tokenizer.ggml.scores`: minus the merge rank in a BPE vocabulary, a log-probability in a
+  /// unigram one.
+  scores: Vec<f32>,
+  /// Built on the first `encode`, so loading never pays for it.
+  speller: OnceLock<Speller>,
+}
+
+/// What `Tokenizer::encode` looks pieces up in.
+struct Speller {
+  /// The pieces that spell text, and their ids.
+  ids: HashMap<Box<str>, u32>,
+  /// The piece of a space: `▁`, or ` ` in a character vocabulary.
+  space: Option<(Box<str>, u32)>,
+  /// The longest piece, in characters.
+  longest: usize,
+  /// Unigram scores (log-probabilities): the best segmentation wins, not merges by rank. The GGUF
+  /// names both models `bpe`; GigaAM v3's e2e vocabulary is a unigram one.
+  unigram: bool,
+  /// Whether any piece has a capital letter.
+  cased: bool,
+  /// Whether word pieces carry the `▁` (Parakeet), rather than a `▁` or space token going
+  /// between words (GigaAM's characters and Multilingual-v2).
+  joined: bool,
 }
 
 impl Tokenizer {
@@ -25,19 +56,162 @@ impl Tokenizer {
       }
       ends.push(bytes.len());
     }
-    Self { bytes, ends }
+    Self { bytes, ends, spells: Vec::new(), scores: Vec::new(), speller: OnceLock::new() }
+  }
+
+  /// With what [`encode`](Self::encode) needs: `tokenizer.ggml.token_type` and
+  /// `tokenizer.ggml.scores`, one per token.
+  pub fn spelling(mut self, types: &[i32], scores: Vec<f32>) -> Self {
+    // SentencePiece token types 1 and 4: normal and user-defined.
+    self.spells = types.iter().map(|t| matches!(t, 1 | 4)).collect();
+    self.scores = scores;
+    self
   }
 
   pub fn len(&self) -> usize {
     self.ends.len()
   }
 
+  fn bytes(&self, id: usize) -> &[u8] {
+    &self.bytes[if id == 0 { 0 } else { self.ends[id - 1] }..self.ends[id]]
+  }
+
   /// One piece per id: the vocabulary piece (`▁` kept), and for byte tokens the characters they
   /// complete (see `whisper::tokenizer::pieces`).
   pub fn pieces(&self, ids: &[usize]) -> Vec<String> {
-    let bytes = |id| &self.bytes[if id == 0 { 0 } else { self.ends[id - 1] }..self.ends[id]];
-    pieces(bytes, ids)
+    pieces(|id| self.bytes(id), ids)
   }
+
+  fn speller(&self) -> &Speller {
+    self.speller.get_or_init(|| {
+      let mut ids: HashMap<Box<str>, u32> = HashMap::new();
+      for id in (0..self.len()).filter(|&id| self.spells.get(id) == Some(&true)) {
+        if let Ok(piece) = std::str::from_utf8(self.bytes(id))
+          && !piece.is_empty()
+        {
+          ids.entry(piece.into()).or_insert(id as u32);
+        }
+      }
+
+      let pieces = || ids.keys().map(|p| &**p);
+      let space = ["▁", " "].into_iter().find_map(|s| Some((s.into(), *ids.get(s)?)));
+      Speller {
+        space,
+        longest: pieces().map(|p| p.chars().count()).max().unwrap_or(0),
+        unigram: self.scores.iter().any(|s| s.fract() != 0.0),
+        cased: pieces().any(|p| p.chars().any(char::is_uppercase)),
+        joined: pieces().any(|p| p != "▁" && p.starts_with('▁')),
+        ids,
+      }
+    })
+  }
+
+  /// Whether the model writes capital letters.
+  pub fn cased(&self) -> bool {
+    self.speller().cased
+  }
+
+  /// The token between words when word pieces don't carry the `▁`: a `▁` or a space token. `None`
+  /// when they do (Parakeet), or without a space piece.
+  pub fn separator(&self) -> Option<u32> {
+    let s = self.speller();
+    s.space.as_ref().filter(|_| !s.joined).map(|s| s.1)
+  }
+
+  /// The ids that spell `text` as a word start, as SentencePiece encodes it with a dummy prefix:
+  /// spaces are the space piece, and a BPE vocabulary merges the adjacent pair of the lowest id
+  /// first (the leftmost on ties), as transcribe.cpp's `encode_sentencepiece_bpe`
+  /// (`src/transcribe-tokenizer.cpp`) does, while a unigram one takes the segmentation of the
+  /// highest score. Whitespace runs are one space, and the ends are trimmed. `None` when a
+  /// character has no piece, or the text is empty.
+  pub fn encode(&self, text: &str) -> Option<Vec<u32>> {
+    let s = self.speller();
+    let space: &str = &s.space.as_ref()?.0;
+    let text = normalize(text);
+    if text.is_empty() {
+      return None;
+    }
+
+    let spelled = format!(" {text}").replace(' ', space);
+    let piece = |r: Range<usize>| s.ids.get(&spelled[r]).copied();
+    let bounds: Vec<usize> =
+      spelled.char_indices().map(|(i, _)| i).chain([spelled.len()]).collect();
+    if s.unigram {
+      return viterbi(&bounds, s.longest, |r| piece(r).map(|id| (id, self.scores[id as usize])));
+    }
+
+    let mut symbols: Vec<Range<usize>> = bounds.windows(2).map(|w| w[0]..w[1]).collect();
+    let pair = |a: &Range<usize>, b: &Range<usize>| piece(a.start..b.end);
+    let mut pairs: Vec<Option<u32>> = symbols.windows(2).map(|w| pair(&w[0], &w[1])).collect();
+    while let Some((_, i)) = pairs.iter().enumerate().filter_map(|(i, p)| Some(((*p)?, i))).min() {
+      let end = symbols.remove(i + 1).end;
+      symbols[i].end = end;
+      pairs.remove(i);
+      if i > 0 {
+        pairs[i - 1] = pair(&symbols[i - 1], &symbols[i]);
+      }
+
+      if i < pairs.len() {
+        pairs[i] = pair(&symbols[i], &symbols[i + 1]);
+      }
+    }
+
+    symbols.into_iter().map(piece).collect()
+  }
+}
+
+/// SentencePiece's `nmt_nfkc`, approximated as transcribe.cpp does: whitespace (tabs, line
+/// breaks, no-break and ideographic spaces) is a space, `…` three dots, full-width ASCII and the
+/// f ligatures plain letters; then whitespace runs collapse and the ends are trimmed.
+fn normalize(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for c in text.chars() {
+    match c as u32 {
+      0x2026 => out += "...",
+      0xFF01..=0xFF5E => out.push(char::from_u32(c as u32 - 0xFF01 + 0x21).unwrap()),
+      0xFB00..=0xFB04 => out += ["ff", "fi", "fl", "ffi", "ffl"][c as usize - 0xFB00],
+      _ if c.is_whitespace() => out.push(' '),
+      _ => out.push(c),
+    }
+  }
+
+  out.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The segmentation of the text between `bounds` (character boundaries) into pieces of up to
+/// `longest` characters with the highest summed score; `piece` gives a span's id and score.
+fn viterbi(
+  bounds: &[usize],
+  longest: usize,
+  piece: impl Fn(Range<usize>) -> Option<(u32, f32)>,
+) -> Option<Vec<u32>> {
+  let n = bounds.len() - 1;
+  // Per boundary: the best score up to it, and the last piece's id and start.
+  let mut best: Vec<Option<(f32, u32, usize)>> = vec![None; n + 1];
+  for i in 0..n {
+    let from = match (i, best[i]) {
+      (0, _) => 0.0,
+      (_, Some(b)) => b.0,
+      (_, None) => continue,
+    };
+    for j in i + 1..=n.min(i + longest) {
+      let Some((id, score)) = piece(bounds[i]..bounds[j]) else { continue };
+      if best[j].is_none_or(|b| from + score > b.0) {
+        best[j] = Some((from + score, id, i));
+      }
+    }
+  }
+
+  let mut out = Vec::new();
+  let mut j = n;
+  while j > 0 {
+    let (_, id, i) = best[j]?;
+    out.push(id);
+    j = i;
+  }
+
+  out.reverse();
+  Some(out)
 }
 
 /// The text of `pieces` without its one leading space, as the reference trims it. A byte token
@@ -63,5 +237,65 @@ mod tests {
     assert_eq!(t.pieces(&[5, 6, 7, 8]), ["▁שלום", "", "ש", "<0xZZ>"]);
     // Only one leading space goes.
     assert_eq!(text(&t.pieces(&[1, 1])), "so so");
+  }
+
+  /// A tokenizer of `vocab`, every piece normal, with `scores`, or BPE ranks without.
+  fn tokenizer(vocab: &[&str], scores: &[f32]) -> Tokenizer {
+    let scores = match scores {
+      [] => (0..vocab.len()).map(|i| -(i as f32)).collect(),
+      s => s.to_vec(),
+    };
+    Tokenizer::new(vocab).spelling(&vec![1; vocab.len()], scores)
+  }
+
+  #[test]
+  fn bpe_merges_the_lowest_id_first() {
+    // "▁Quirk▁Q" : ▁Q (0) merges before Qu (1), then ▁Qu can't form; uirk merges up from u+i.
+    let vocab = ["▁Q", "Qu", "ir", "uir", "uirk", "▁", "Q", "u", "i", "r", "k", "<unk>"];
+    let mut t = tokenizer(&vocab, &[]);
+    t.spells[11] = false;
+    let spell = |ids: Vec<u32>| ids.iter().map(|&i| vocab[i as usize]).collect::<Vec<_>>();
+    assert_eq!(spell(t.encode("Quirk").unwrap()), ["▁Q", "uirk"]);
+    // Spaces are the space piece, runs of them one, the ends trimmed.
+    assert_eq!(spell(t.encode("  Q \t Q ").unwrap()), ["▁Q", "▁Q"]);
+    // A character without a piece, the unknown piece's spelling included, fails; so does nothing.
+    assert_eq!(t.encode("Quirx"), None);
+    assert_eq!(t.encode("<unk>"), None);
+    assert_eq!(t.encode(" \n "), None);
+    assert!(t.cased());
+    assert_eq!(t.separator(), None, "word pieces carry the ▁");
+  }
+
+  #[test]
+  fn unigram_takes_the_best_segmentation() {
+    // Merges by id would stop at ▁ + до (no ▁д); the scores pick ▁до + лжны over ▁должны's
+    // lower one.
+    let vocab = ["▁", "до", "л", "ж", "н", "ы", "д", "о", "▁до", "лжны", "▁должны"];
+    let scores = [-1.0, -2.5, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -2.0, -2.5, -5.0];
+    let t = tokenizer(&vocab, &scores);
+    assert_eq!(t.encode("должны"), Some(vec![8, 9]));
+    assert!(!t.cased());
+    assert_eq!(t.separator(), None, "▁до carries the ▁");
+  }
+
+  #[test]
+  fn characters_and_a_space_token() {
+    // GigaAM's characters: a space token, no ▁ and no capitals.
+    let vocab = [" ", "а", "б", "в", "<blank>"];
+    let t = Tokenizer::new(&vocab).spelling(&[1, 1, 1, 1, 3], vec![0.0; 5]);
+    assert_eq!(t.encode("ба ба"), Some(vec![0, 2, 1, 0, 2, 1]));
+    assert_eq!(t.encode("б<blank>"), None);
+    assert_eq!(t.separator(), Some(0));
+    assert!(!t.cased());
+    // Multilingual-v2: pieces without ▁, which goes between words.
+    let vocab = ["▁", "Ам", "А", "м"];
+    let t = tokenizer(&vocab, &[]);
+    assert_eq!(t.encode("Ам Ам"), Some(vec![0, 1, 0, 1]));
+    assert_eq!(t.separator(), Some(0));
+  }
+
+  #[test]
+  fn normalizes_as_nmt_nfkc() {
+    assert_eq!(normalize("ﬁle…\u{a0}ＡＢ\tx\n"), "file... AB x");
   }
 }

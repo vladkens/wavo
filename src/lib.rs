@@ -97,8 +97,9 @@
 //! ```
 //!
 //! [`Model::transcribe_with`] takes [`Options`] as well: the language of the speech, for Whisper
-//! to transcribe instead of detecting one. Both run the audio through the model as it is, in one
-//! pass: for recordings longer than the model's window, see [Long audio](#long-audio).
+//! to transcribe instead of detecting one, and hotwords, names and jargon for Parakeet and
+//! GigaAM's RNN-T models to write as they are spelled. Both run the audio through the model as it
+//! is, in one pass: for recordings longer than the model's window, see [Long audio](#long-audio).
 //!
 //! Load a model once and call `transcribe` as often as needed; loading takes about 0.1–0.2 s on
 //! an Apple M2. [`Model::device`] names the GPU and API it runs on, for a log line or a settings
@@ -272,6 +273,7 @@ mod fft;
 mod gguf;
 mod gigaam;
 mod gpu;
+mod hotwords;
 #[cfg(feature = "hub")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
 pub mod hub;
@@ -433,6 +435,26 @@ pub struct Options {
   /// 15 s window. GigaAM and Moonshine fail on pieces past 1.5 times their window: see
   /// [`Error::AudioTooLong`]. `transcribe_with` ignores it.
   pub window_ms: Option<u32>,
+  /// Hotwords: names, product names and jargon as they should be written, such as `QuirkQuid` or
+  /// `Kubernetes`, which the decoder leans toward. Empty, the default, leaves the decoder as it
+  /// is: the same text as without the field.
+  ///
+  /// The transducers take them: Parakeet and GigaAM's RNN-T models (`gigaam-v3`, `gigaam-v3-rnnt`,
+  /// `gigaam-v4`, `gigaam-multilingual-v2`). The others ignore the list, with no error, so one
+  /// list can go to any model: the CTC models, Whisper and Moonshine. A term is spelled in the
+  /// model's own pieces from the start of a word, as written and with its first letter's case
+  /// flipped (all in lowercase for a model without capitals); a term with a character the model
+  /// can't write is skipped. Once the model has begun a term by its own choice, each further piece
+  /// of it gets a bonus over the other pieces the model could write next; a term left unfinished
+  /// gives the bonus back. The model alone decides whether a word is written at all, so the list
+  /// never adds words to silence or noise: it only changes which word is written where the model
+  /// is torn between it and the term. It can't help with a term the model never begins, such as an
+  /// English name it writes in Cyrillic in Russian speech.
+  ///
+  /// The list is spelled once per call: about 0.3ms for a hundred terms and 2.5ms for a thousand
+  /// on an Apple M5, a little more on the first call, which indexes the model's pieces. Decoding
+  /// takes as long as without it.
+  pub hotwords: Vec<String>,
 }
 
 /// One token of a [`Transcript`].
@@ -668,14 +690,50 @@ impl Model {
   /// let transcript = model.transcribe_with(&pcm, &options)?;
   /// # Ok::<(), wavo::Error>(())
   /// ```
+  ///
+  /// Hotwords for the names a recording may hold:
+  ///
+  /// ```no_run
+  /// let model = wavo::Model::load("parakeet-tdt-0.6b-v3-Q8_0.gguf")?;
+  /// # let pcm = vec![0.0f32; 16_000];
+  /// let mut options = wavo::Options::default();
+  /// options.hotwords = vec!["QuirkQuid".into(), "P3-Quattro".into()];
+  /// let transcript = model.transcribe_with(&pcm, &options)?;
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
   pub fn transcribe_with(&self, pcm: &[f32], options: &Options) -> Result<Transcript> {
+    self.transcribe_one(pcm, options, self.boost(&options.hotwords).as_ref())
+  }
+
+  /// The decoder's bias toward `hotwords`: `None` without them, for a model that takes none, or
+  /// when it can spell none.
+  fn boost(&self, hotwords: &[String]) -> Option<hotwords::Boost> {
+    if hotwords.is_empty() {
+      return None;
+    }
+
+    match &self.family {
+      Family::Gigaam(m) => m.boost(hotwords),
+      Family::Parakeet(m) => m.boost(hotwords),
+      Family::Whisper(_) | Family::Moonshine(_) => None,
+    }
+  }
+
+  /// `transcribe_with` with the bias of its hotwords.
+  fn transcribe_one(
+    &self,
+    pcm: &[f32],
+    options: &Options,
+    boost: Option<&hotwords::Boost>,
+  ) -> Result<Transcript> {
     let language = match &options.language {
       Some(code) => language(code, &self.languages, self.language_tokens())?,
       None => None,
     };
 
     if self.on_ane() && pcm.len() > ane::WINDOW {
-      return self.pieces(pcm, (ane::WINDOW / 16) as u32, options, |_| ControlFlow::Continue(()));
+      let window = (ane::WINDOW / 16) as u32;
+      return self.pieces(pcm, window, options, boost, |_| ControlFlow::Continue(()));
     }
 
     // One pass over the whole audio: a little past the window still matches the reference (the
@@ -690,8 +748,8 @@ impl Model {
     }
 
     let mut transcript = match &self.family {
-      Family::Gigaam(m) => m.transcribe(pcm)?,
-      Family::Parakeet(m) => m.transcribe(pcm)?,
+      Family::Gigaam(m) => m.transcribe(pcm, boost)?,
+      Family::Parakeet(m) => m.transcribe(pcm, boost)?,
       Family::Whisper(m) => {
         let (mut t, i) = m.transcribe(pcm, language)?;
         t.language = i.map(|i| self.languages[i].clone());
@@ -842,16 +900,18 @@ impl Model {
       window = window.min((ane::WINDOW / 16) as u32);
     }
 
-    self.pieces(pcm, window, options, on_piece)
+    self.pieces(pcm, window, options, self.boost(&options.hotwords).as_ref(), on_piece)
   }
 
-  /// `pcm` cut by [`split`] into pieces of up to `window_ms`, each through `transcribe_with` and
-  /// `on_piece`, and the transcripts joined.
+  /// `pcm` cut by [`split`] into pieces of up to `window_ms`, each through `transcribe_with` with
+  /// `boost`, its state starting over (the pieces end at pauses), and `on_piece`, and the
+  /// transcripts joined.
   fn pieces(
     &self,
     pcm: &[f32],
     window_ms: u32,
     options: &Options,
+    boost: Option<&hotwords::Boost>,
     mut on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
     let ranges = split(pcm, window_ms);
@@ -862,7 +922,7 @@ impl Model {
     for (index, r) in ranges.into_iter().enumerate() {
       let start_ms = (r.start / 16) as u32; // a multiple of 160 samples: whole ms
       let len = r.len();
-      let mut transcript = self.transcribe_with(&pcm[r], options)?;
+      let mut transcript = self.transcribe_one(&pcm[r], options, boost)?;
       transcript.tokens.iter_mut().for_each(|t| t.start_ms += start_ms);
       if on_piece(Piece { index, count, start_ms, transcript: &transcript }).is_break() {
         return Err(Error::Cancelled);

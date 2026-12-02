@@ -26,6 +26,7 @@
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
 - 📝 Plain text, JSON with a start time for every token, or SRT subtitles
 - 🗣️ Who speaks when: `--diarize` puts a speaker on every line, up to 8 speakers
+- 🔤 Hotwords: names and jargon written as you spell them, with Parakeet and GigaAM
 - 🔌 `wavo serve`: a local server for apps built on OpenAI's transcription API
 - 🎬 Subtitles for your films and series as [Bazarr](https://www.bazarr.media)'s Whisper provider
 
@@ -108,6 +109,7 @@ wavo run gigaam-v3 talk.mp3           # or with another model
 wavo run talk.wav --srt > talk.srt    # subtitles
 wavo run talk.wav --json              # text, its language and every token with its start time
 wavo run talk.wav --diarize           # Speaker 1: ... lines, also with --json and --srt
+wavo talk.wav --hotwords @names.txt   # names and jargon as you spell them, one per line
 wavo pull gigaam-v3 whisper-turbo     # download models
 wavo list                             # downloaded models
 wavo rm gigaam-v3                     # delete one
@@ -119,6 +121,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `wavo run` asks before downloading a model; `-y` skips the question.
 - Long recordings are split at pauses by themselves; `--segment SECS` sets the piece length.
 - Whisper detects the language; `--language CODE` sets it.
+- `--hotwords QuirkQuid,Kubernetes` leans Parakeet and GigaAM toward these spellings.
 - Subtitles follow Netflix's style: two lines of up to 42 characters, 5/6s to 7s a cue.
 - `--diarize` tells up to 8 speakers apart with NVIDIA's Nemotron 3 Diarization (0.11GB).
 - `--device NAME` picks another GPU by part of its name or its number in `wavo devices`.
@@ -145,7 +148,8 @@ curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcr
 
 - `model` picks any downloaded model by name, loaded on first use, without a restart.
 - A name wavo doesn't know, such as `whisper-1`, goes to the first model given.
-- `wavo --help` lists the endpoints and options.
+- `-F hotwords=QuirkQuid,Kubernetes` replaces `wavo serve --hotwords` for one request.
+- `wavo help serve` lists the endpoints and options.
 
 </details>
 

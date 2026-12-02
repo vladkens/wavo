@@ -3,7 +3,7 @@
 //! positions) on the GPU, the Neural Engine or the CPU, TDT greedy decoding on the CPU, where the
 //! joint also predicts how many frames to advance. Parakeet Ultra adds kestrel's length masking and
 //! symbol budget; its voice activity head, which transcribe.cpp runs to split audio past 30 s, is
-//! not used.
+//! not used. Hotwords bias the decoder as transcribe.cpp's do.
 
 pub mod ane;
 mod cpu;
@@ -20,11 +20,16 @@ use crate::conformer::{self, Attention};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::half;
+use crate::hotwords::{self, Boost};
 use crate::sentencepiece::Tokenizer;
 use crate::{Token, Transcript};
 
 /// Encoder frame length: 10 ms hop × subsampling 8.
 const FRAME_MS: u32 = 80;
+
+/// A hotword's bonus per matched token after its first, in logits: transcribe.cpp's, the lowest
+/// that kept its term-recall gains while leaving unrelated speech alone.
+const BOOST: f32 = 3.0;
 
 pub struct Parakeet {
   backend: Backend<Encoder, cpu::Encoder>,
@@ -117,15 +122,21 @@ impl Parakeet {
       let backend = Backend::new(target, gpu, cpu)?;
       Ok::<_, Error>((backend, decoder.join().unwrap()?))
     })?;
-    let tok = Tokenizer::new(&vocab);
+    let scores = g.optional_array::<f32>("tokenizer.ggml.scores")?;
+    let tok = Tokenizer::new(&vocab).spelling(&types, scores);
     Ok(Self { backend, frontend: Frontend::new(), decoder, tok, special, kestrel })
+  }
+
+  /// The decoder's bias toward `terms`; `None` when it can spell none of them.
+  pub fn boost(&self, terms: &[String]) -> Option<Boost> {
+    hotwords::build(&self.tok, terms, BOOST, 0)
   }
 
   pub fn device(&self) -> &crate::Device {
     self.backend.device()
   }
 
-  pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+  pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
     let mel = self.frontend.compute(pcm);
     if mel.is_empty() {
       return Ok(Transcript::default());
@@ -137,10 +148,11 @@ impl Parakeet {
       Backend::Ane(model) => ane::run(model, &mel, valid)?,
       Backend::Cpu(encoder) => encoder.run(&mel, valid),
     };
-    let (ids, frames): (Vec<usize>, Vec<u32>) = (self.decoder.decode(&enc, width).into_iter())
-      .filter(|&(id, _)| !self.special[id as usize])
-      .map(|(id, frame)| (id as usize, frame))
-      .unzip();
+    let (ids, frames): (Vec<usize>, Vec<u32>) =
+      (self.decoder.decode(&enc, width, boost).into_iter())
+        .filter(|&(id, _)| !self.special[id as usize])
+        .map(|(id, frame)| (id as usize, frame))
+        .unzip();
     let tokens: Vec<Token> = (ids.iter().zip(frames).zip(self.tok.pieces(&ids)))
       .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })
       .collect();

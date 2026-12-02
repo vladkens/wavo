@@ -1,11 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Greedy decoding on the CPU. RNN-T: embedding + one LSTM layer as the predictor, joint network
 //! `out(relu(enc + pred(h)))`; the encoder side of the joint is projected on the GPU. CTC: argmax
-//! per frame over logits computed on the GPU, then collapse.
+//! per frame over logits computed on the GPU, then collapse. Hotwords rank the RNN-T's token
+//! logits again when the model picks a token (`hotwords`); CTC takes none.
 
 use crate::cpu::{matmul, rows4};
 use crate::error::Result;
 use crate::gguf::Gguf;
+use crate::hotwords::Boost;
 
 /// At most this many tokens per encoder frame.
 const MAX_SYMBOLS: usize = 10;
@@ -54,20 +56,22 @@ impl Decoder {
     })
   }
 
-  /// Greedy search over `enc` `[frames][joint]` (encoder projection with bias). Returns
-  /// `(token, frame)` pairs. The first predictor input is zero; the predictor state advances
-  /// only when a token is emitted, so frames are scored `SPAN` at a time against one predictor
-  /// output, and the frames after a token are scored again.
-  pub fn decode(&self, enc: &[f32]) -> Vec<(u32, u32)> {
+  /// Greedy search over `enc` `[frames][joint]` (encoder projection with bias), biased by
+  /// `boost`. Returns `(token, frame)` pairs. The first predictor input is zero; the predictor
+  /// state advances only when a token is emitted, so frames are scored `SPAN` at a time against
+  /// one predictor output, and the frames after a token are scored again. So does the boost's
+  /// state.
+  pub fn decode(&self, enc: &[f32], boost: Option<&Boost>) -> Vec<(u32, u32)> {
     let (n, j) = (self.hidden, self.joint);
     let zero = State { h: vec![0.0; n], c: vec![0.0; n] };
     let mut next = self.lstm(&vec![0.0; n], &zero);
     let mut pred = self.predict(&next.h);
+    let mut at = boost.map_or(0, Boost::start);
     let mut out = Vec::new();
     let frames = enc.len() / j;
     let mut t = 0;
     while t < frames {
-      let span = self.joint(&enc[t * j..(t + SPAN).min(frames) * j], &pred);
+      let span = self.joint(&enc[t * j..(t + SPAN).min(frames) * j], &pred, boost.map(|b| (b, at)));
       let Some(skip) = span.iter().position(|&token| token != self.blank) else {
         t += span.len();
         continue;
@@ -78,7 +82,8 @@ impl Decoder {
         out.push((token as u32, t as u32));
         next = self.lstm(&self.embed[token * n..][..n], &next);
         pred = self.predict(&next.h);
-        token = self.joint(&enc[t * j..][..j], &pred)[0];
+        at = boost.map_or(0, |b| b.next(at, token));
+        token = self.joint(&enc[t * j..][..j], &pred, boost.map(|b| (b, at)))[0];
         if token == self.blank {
           break;
         }
@@ -107,24 +112,35 @@ impl Decoder {
     d.iter().zip(&self.pred_b).map(|(d, b)| b + d).collect()
   }
 
-  /// Argmax of the joint logits for each frame in `enc`; ties go to the lowest id.
-  fn joint(&self, enc: &[f32], pred: &[f32]) -> Vec<usize> {
+  /// The token of each frame in `enc`, with `boost` in its state: see `choose`.
+  fn joint(&self, enc: &[f32], pred: &[f32], boost: Option<(&Boost, usize)>) -> Vec<usize> {
     let z: Vec<f32> = (enc.chunks_exact(self.joint))
       .flat_map(|e| e.iter().zip(pred).map(|(e, p)| (e + p).max(0.0)))
       .collect();
     let logits = matmul(&self.out_w, &z, self.joint);
     (logits.chunks_exact(self.out_w.len() / self.joint))
-      .map(|l| {
-        let mut best = (0, f32::NEG_INFINITY);
-        for (v, (d, b)) in l.iter().zip(&self.out_b).enumerate() {
-          let logit = d + b;
-          if logit > best.1 {
-            best = (v, logit);
-          }
-        }
-        best.0
-      })
+      .map(|l| choose(l, &self.out_b, self.blank, boost))
       .collect()
+  }
+}
+
+/// The token of the joint's outputs `d` plus `bias`: the argmax, ties to the lowest id, and when
+/// that isn't blank, `boost` picks it again.
+fn choose(d: &[f32], bias: &[f32], blank: usize, boost: Option<(&Boost, usize)>) -> usize {
+  let mut best = (0, f32::NEG_INFINITY);
+  for (v, (d, b)) in d.iter().zip(bias).enumerate() {
+    let logit = d + b;
+    if logit > best.1 {
+      best = (v, logit);
+    }
+  }
+
+  match boost {
+    Some((b, state)) if best.0 != blank => {
+      let mut logits: Vec<f32> = d.iter().zip(bias).map(|(d, b)| d + b).collect();
+      b.pick(state, &mut logits, blank)
+    }
+    _ => best.0,
   }
 }
 
@@ -148,4 +164,23 @@ pub fn ctc(logits: &[f32], classes: usize, blank: usize) -> Vec<(u32, u32)> {
     prev = Some(best.0);
   }
   out
+}
+
+#[cfg(test)]
+mod tests {
+  use crate::hotwords::Boost;
+
+  #[test]
+  fn hotwords_rank_tokens_not_blank() {
+    // The term 4 5: from 4, token 5 earns 3. Blank is 0.
+    let boost = Boost::new(&[(vec![4, 5], 1)], 3.0, None);
+    let after = boost.next(boost.start(), 4);
+    let bias = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let d = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    assert_eq!(super::choose(&d, &bias, 0, None), 6);
+    assert_eq!(super::choose(&d, &bias, 0, Some((&boost, after))), 5);
+    assert_eq!(super::choose(&d, &bias, 0, Some((&boost, boost.start()))), 6, "nothing begun");
+    let d = [2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    assert_eq!(super::choose(&d, &bias, 0, Some((&boost, after))), 0, "blank stays");
+  }
 }

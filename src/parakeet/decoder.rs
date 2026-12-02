@@ -3,11 +3,13 @@
 //! and a joint `out(relu(enc + pred(h)))` whose outputs are the token logits, then one logit per
 //! duration (how many frames to advance). The encoder side of the joint is projected on the GPU.
 //! Q8_0 weights stay Q8_0, so an LSTM step and a joint (V3's: 13.5 MB) stay in the performance
-//! cores' L2; F32 and F16 ones (some converted models) are kept as f32.
+//! cores' L2; F32 and F16 ones (some converted models) are kept as f32. Hotwords rank the token
+//! logits again when the model picks a token (`hotwords`).
 
 use crate::cpu::{Matrix, matvecs};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
+use crate::hotwords::Boost;
 
 pub struct Decoder {
   hidden: usize,
@@ -87,18 +89,21 @@ impl Decoder {
   }
 
   /// Greedy search over `enc`, rows of `width` that start with the joint's encoder projection
-  /// (with bias). Returns `(token, frame)` pairs. The first predictor input and state are zeros.
-  pub fn decode(&self, enc: &[f32], width: usize) -> Vec<(u32, u32)> {
+  /// (with bias), biased by `boost`. Returns `(token, frame)` pairs. The first predictor input and
+  /// state are zeros.
+  pub fn decode(&self, enc: &[f32], width: usize, boost: Option<&Boost>) -> Vec<(u32, u32)> {
     let j = self.joint;
     let mut state = vec![0.0; 2 * self.lstm.len() * self.hidden];
     let (mut next, mut pred) = self.predict(None, &state);
+    let mut at = boost.map_or(0, Boost::start);
     let budget = (self.max_symbols, self.global);
     greedy(enc.len() / width, self.blank, &self.durations, budget, |t, emitted| {
       if let Some(token) = emitted {
         state = std::mem::take(&mut next);
         (next, pred) = self.predict(Some(token), &state);
+        at = boost.map_or(0, |b| b.next(at, token));
       }
-      self.joint(&enc[t * width..][..j], &pred)
+      self.joint(&enc[t * width..][..j], &pred, boost.map(|b| (b, at)))
     })
   }
 
@@ -128,14 +133,30 @@ impl Decoder {
     (next, pred)
   }
 
-  /// The joint's token and duration index for one frame (each argmax takes the first maximum).
-  fn joint(&self, enc: &[f32], pred: &[f32]) -> (usize, usize) {
+  /// The joint's token and duration index for one frame, with `boost` in its state.
+  fn joint(&self, enc: &[f32], pred: &[f32], boost: Option<(&Boost, usize)>) -> (usize, usize) {
     let z: Vec<f32> = enc.iter().zip(pred).map(|(e, p)| (e + p).max(0.0)).collect();
     let [d] = matvecs([(&self.out_w, &z)]);
-    let logits: Vec<f32> = d.iter().zip(&self.out_b).map(|(d, b)| d + b).collect();
-    let (tokens, durations) = logits.split_at(self.classes);
-    (argmax(tokens), argmax(durations))
+    let mut logits: Vec<f32> = d.iter().zip(&self.out_b).map(|(d, b)| d + b).collect();
+    choose(&mut logits, self.classes, self.blank, boost)
   }
+}
+
+/// The token and duration index of the joint's `logits`, `classes` token logits then one per
+/// duration: each argmax takes the first maximum, and when the token isn't blank, `boost` picks it
+/// again. The duration stays the model's.
+fn choose(
+  logits: &mut [f32],
+  classes: usize,
+  blank: usize,
+  boost: Option<(&Boost, usize)>,
+) -> (usize, usize) {
+  let (tokens, durations) = logits.split_at_mut(classes);
+  let token = match (argmax(tokens), boost) {
+    (token, Some((b, state))) if token != blank => b.pick(state, tokens, blank),
+    (token, _) => token,
+  };
+  (token, argmax(durations))
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -192,6 +213,8 @@ fn greedy(
 
 #[cfg(test)]
 mod tests {
+  use crate::hotwords::Boost;
+
   const BLANK: usize = 9;
 
   /// Per decision: the frame, and the token passed to the predictor.
@@ -254,5 +277,21 @@ mod tests {
     let frames: Vec<u32> = out.iter().map(|&(_, t)| t).collect();
     assert_eq!(frames, [vec![0; 12], vec![1; 7]].concat());
     assert_eq!(calls.len(), 20);
+  }
+
+  #[test]
+  fn hotwords_rank_tokens_not_blank() {
+    // The term 4 5: from 4, token 5 earns 3.
+    let boost = Boost::new(&[(vec![4, 5], 1)], 3.0, None);
+    let after = boost.next(boost.start(), 4);
+    // Logits of tokens 0..10 (blank 9), then of two durations.
+    let mut logits = vec![0.0; 12];
+    (logits[6], logits[5], logits[BLANK], logits[11]) = (2.0, 0.0, 1.0, 1.0);
+    let plain = super::choose(&mut logits.clone(), 10, BLANK, None);
+    assert_eq!(plain, (6, 1));
+    assert_eq!(super::choose(&mut logits.clone(), 10, BLANK, Some((&boost, after))), (5, 1));
+    // Where the model picks blank, blank it stays, however near the term's token.
+    logits[BLANK] = 2.5;
+    assert_eq!(super::choose(&mut logits, 10, BLANK, Some((&boost, after))), (BLANK, 1));
   }
 }

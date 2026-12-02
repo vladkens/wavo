@@ -3,7 +3,8 @@
 //! the CPU) or CTC (logits as the encoder's last layer, greedy collapse on the CPU). v3 and
 //! Multilingual have a Conformer encoder with rotary attention, v4 and Multilingual-v2 the
 //! Zapformer (`zap`), always with RNN-T; both run on the GPU, the CPU or the Neural Engine.
-//! The e2e variants use SentencePiece pieces, the others characters.
+//! The e2e variants use SentencePiece pieces, the others characters. Hotwords bias the RNN-T
+//! decoder; the CTC heads ignore them.
 
 pub mod ane;
 mod cpu;
@@ -20,11 +21,24 @@ use crate::ane::{Backend, Target};
 use crate::conformer::{self, Attention};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
+use crate::hotwords::{self, Boost};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::{Token, Transcript};
 
 /// Encoder frame length: 10 ms hop × subsampling 4.
 const FRAME_MS: u32 = 40;
+
+/// A hotword's bonus per matched token after its first, in logits, for v3's and Multilingual-v2's
+/// pieces. Lower than Parakeet's 3.0, and [`BOOST_SHORT`] lower still: as breaking off a match
+/// gives back all it earned, the pull toward a term's ending grows with each token, so the shorter
+/// a vocabulary's tokens, the likelier it turns a spoken word into a listed one that starts like
+/// it. Each is the largest tried that added no errors on FLEURS' dev half with lists of unrelated
+/// terms (`scripts/wer.py hotwords`): 2.5 added them on v3.
+const BOOST: f32 = 2.0;
+
+/// The bonus for v4's pieces, 1024 for both English and Russian, and for characters: 1.5 added
+/// errors on v4, 2.0 on characters.
+const BOOST_SHORT: f32 = 1.0;
 
 enum Head {
   /// The encoder outputs the joint's encoder projection.
@@ -47,6 +61,10 @@ pub struct Gigaam {
   /// Words have no `▁`, a space token goes between them: a character vocabulary (`ctc`, `rnnt`)
   /// or Multilingual-v2's pieces.
   chars: bool,
+  /// A character vocabulary (`ctc`, `rnnt`): a hotword's first letter is no piece of its own.
+  letters: bool,
+  /// A hotword's bonus: [`BOOST`] or [`BOOST_SHORT`].
+  bonus: f32,
 }
 
 /// The encoder's checked metadata.
@@ -106,11 +124,17 @@ fn config(g: &Gguf) -> Result<Config> {
 fn vocabulary(g: &Gguf, classes: usize) -> Result<(Tokenizer, usize)> {
   let tok = Tokenizer::new(&g.array("tokenizer.ggml.tokens")?);
   let blank = g.get::<u32>("tokenizer.ggml.blank_token_id")? as usize;
-  if tok.len() != classes || blank >= classes {
-    bail!("vocabulary of {} tokens, {classes} classes, blank {blank}", tok.len());
+  let types = g.array::<i32>("tokenizer.ggml.token_type")?;
+  if tok.len() != classes || blank >= classes || types.len() != classes {
+    bail!(
+      "vocabulary of {} tokens, {} types, {classes} classes, blank {blank}",
+      tok.len(),
+      types.len()
+    );
   }
 
-  Ok((tok, blank))
+  let scores = g.optional_array::<f32>("tokenizer.ggml.scores")?;
+  Ok((tok.spelling(&types, scores), blank))
 }
 
 /// The RNN-T head of `classes` outputs: its predictor and joint.
@@ -147,6 +171,7 @@ impl Gigaam {
     let classes = if cfg.rnnt { u("joint.num_classes")? } else { u("head.num_classes")? };
     let (tok, blank) = vocabulary(g, classes)?;
     let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
+    let (letters, bonus) = (chars, if chars { BOOST_SHORT } else { BOOST });
     let head = if cfg.rnnt { rnnt(g, classes, blank)? } else { Head::Ctc { blank } };
     let frontend = Frontend::new(g, cfg.mels)?;
     let backend = Backend::new(
@@ -157,7 +182,8 @@ impl Gigaam {
       },
       || cpu::Encoder::new(g, config(g)?),
     )?;
-    Ok(Self { backend: Encoders::Conformer(backend), frontend, head, tok, chars })
+    let backend = Encoders::Conformer(backend);
+    Ok(Self { backend, frontend, head, tok, chars, letters, bonus })
   }
 
   /// A Zapformer file: RNN-T over SentencePiece pieces.
@@ -172,6 +198,8 @@ impl Gigaam {
     // goes in a character vocabulary.
     let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
     let chars = !pieces.iter().any(|p| *p != "▁" && p.starts_with('▁'));
+    // Multilingual-v2's 4k pieces are longer than v4's 1k.
+    let bonus = if chars { BOOST } else { BOOST_SHORT };
     let head = rnnt(g, classes, blank)?;
     let frontend = Frontend::new(g, cfg.mels)?;
     let joint = g.get::<u32>("stt.gigaam.joint.hidden")? as usize;
@@ -180,11 +208,21 @@ impl Gigaam {
       |gpu| zap::Gpu::new(gpu, g, &cfg, joint),
       || zap::Encoder::new(g, &cfg, joint),
     )?;
-    Ok(Self { backend: Encoders::Zap(backend, cfg), frontend, head, tok, chars })
+    let backend = Encoders::Zap(backend, cfg);
+    Ok(Self { backend, frontend, head, tok, chars, letters: false, bonus })
   }
 
   pub fn chars(&self) -> bool {
     self.chars
+  }
+
+  /// The RNN-T decoder's bias toward `terms`; `None` for a CTC head, or when it can spell none of
+  /// them.
+  pub fn boost(&self, terms: &[String]) -> Option<Boost> {
+    match self.head {
+      Head::Rnnt(_) => hotwords::build(&self.tok, terms, self.bonus, self.letters as usize),
+      Head::Ctc { .. } => None,
+    }
   }
 
   pub fn device(&self) -> &crate::Device {
@@ -194,7 +232,7 @@ impl Gigaam {
     }
   }
 
-  pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+  pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
     let mel = self.frontend.compute(pcm);
     if mel.is_empty() {
       return Ok(Transcript::default());
@@ -208,7 +246,7 @@ impl Gigaam {
       Encoders::Zap(Backend::Cpu(encoder), _) => encoder.run(&mel),
     };
     let ids = match &self.head {
-      Head::Rnnt(decoder) => decoder.decode(&enc),
+      Head::Rnnt(decoder) => decoder.decode(&enc, boost),
       Head::Ctc { blank } => decoder::ctc(&enc, self.tok.len(), *blank),
     };
     let (ids, frames): (Vec<usize>, Vec<u32>) =

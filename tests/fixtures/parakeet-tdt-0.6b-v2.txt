@@ -235,3 +235,6 @@ tokens: 33
 
 ## jobs-silence
 text: (empty)
+
+## jobs-silence+hotwords=product-names
+text: (empty)

@@ -3,7 +3,8 @@
 //! answer curl's uploads with the text `wavo run` prints, for the model it was started with and
 //! for one it loads on demand, and Bazarr's `POST /asr` with its subtitles, `POST /detect-language`
 //! and `GET /status`; with `--unload-after 0` it frees its model and an on-demand one after their
-//! requests, and loads its model again for `/asr`, `/detect-language` and transcriptions.
+//! requests, and loads its model again for `/asr`, `/detect-language` and transcriptions. Its
+//! `--hotwords` go to each request without a `hotwords` field, as `wavo run --hotwords` takes them.
 #![cfg(feature = "cli")]
 
 use std::io::{BufRead, BufReader};
@@ -30,10 +31,11 @@ fn output(command: &mut Command) -> String {
   String::from_utf8(out.stdout).unwrap()
 }
 
-fn jfk() -> PathBuf {
-  let jfk = Path::new(env!("CARGO_MANIFEST_DIR")).join("3rd/transcribe.cpp/samples/jfk.wav");
-  assert!(jfk.exists(), "{jfk:?} is missing: run make samples");
-  jfk
+fn sample(name: &str) -> PathBuf {
+  let path =
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("3rd/transcribe.cpp/samples/{name}.wav"));
+  assert!(path.exists(), "{path:?} is missing: run make samples");
+  path
 }
 
 /// `wavo serve` with `args` on a free port, and its URL once the models have loaded.
@@ -57,7 +59,7 @@ fn serve(args: &[&str]) -> (Server, String) {
 
 #[test]
 fn transcribes_like_run() {
-  let jfk = jfk();
+  let jfk = sample("jfk");
   let (_server, url) = serve(&["whisper-tiny", "--api-key", "k"]);
 
   let send = |path: &str, fields: &[&str]| {
@@ -114,8 +116,10 @@ fn frees_idle_models() {
       health().contains("\"models\": []")
     })
   };
-  let (file, audio_file) =
-    (format!("file=@{}", jfk().display()), format!("audio_file=@{}", jfk().display()));
+  let (file, audio_file) = (
+    format!("file=@{}", sample("jfk").display()),
+    format!("audio_file=@{}", sample("jfk").display()),
+  );
 
   let first = post("/v1/audio/transcriptions", &[&file]);
   assert!(freed(), "still loaded 5 s after the request: {}", health());
@@ -129,4 +133,28 @@ fn frees_idle_models() {
   assert!(moonshine.contains("country"), "{moonshine}");
   assert!(freed(), "moonshine-tiny still loaded 5 s after its request: {}", health());
   assert_eq!(post("/v1/audio/transcriptions", &[&file]), first, "loaded again");
+}
+
+/// A request without a `hotwords` field gets the server's, one with the field its own, and an
+/// empty one none: each as `wavo run` writes it.
+#[test]
+fn hotwords() {
+  let (clip, terms) = (sample("uk-short"), "Маріанських Островів");
+  let run = |hotwords: &[&str]| {
+    output(Command::new(WAVO).args(["run", "parakeet-v3"]).arg(&clip).args(hotwords))
+  };
+  let (plain, boosted) = (run(&[]), run(&["--hotwords", terms]));
+  assert_ne!(plain, boosted, "the hotwords change nothing");
+
+  let (_server, url) = serve(&["parakeet-v3", "--hotwords", terms]);
+  let post = |fields: &[&str]| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "--fail-with-body", "-F", &format!("file=@{}", clip.display())]);
+    curl.args(["-F", "response_format=text"]).args(fields.iter().flat_map(|f| ["-F", f]));
+    output(curl.arg(format!("{url}/v1/audio/transcriptions")))
+  };
+  assert_eq!(post(&[]), boosted, "the server's hotwords");
+  assert_eq!(post(&["hotwords="]), plain, "an empty field");
+  assert_eq!(post(&["hotwords=QuirkQuid,\nP3-Quattro"]), plain, "the request's own");
+  assert_eq!(post(&[&format!("hotwords=QuirkQuid,{terms}")]), boosted, "the request's own");
 }
