@@ -31,7 +31,7 @@ pub fn build(g: &Gguf, p: &mut Program) -> Result<Vec<Var>> {
   let m1 = p.input("m1", &[1, 1, T1]);
   let m = p.input("m", &[T, 1]);
   let keys = p.input("keys", &[1, 1, T]);
-  let mut gr = Graph { p, g, int8: true };
+  let mut gr = Graph { p, g, int8: true, tanh_silu: true };
   // Conv1d weights `[kernel, in, out]` in ggml order, `[out][in][kernel]` in memory.
   let conv = |gr: &mut Graph, x: &Var, i: usize, ch: usize| -> Result<Var> {
     let name = format!("enc.pre_encode.conv.{i}");
@@ -115,7 +115,7 @@ fn build_zap(g: &Gguf, p: &mut Program) -> Result<Vec<Var>> {
   let mask = |r: usize| &masks.iter().find(|m| m.0 == r).unwrap().1;
   // F16 weights where they fit the ~1 GiB the M2's Neural Engine takes (v4's): on v4 int8 per
   // row changed the text of 7% of an hour's pieces against the GPU, F16 of 1.5%.
-  let mut gr = Graph { p, g, int8: 2 * params(&cfg) > 1 << 30 };
+  let mut gr = Graph { p, g, int8: 2 * params(&cfg) > 1 << 30, tanh_silu: true };
 
   // The frontend over `[1][channels][time][bands]`: 3×3 convs (pads before and after in time,
   // then in bands), a causal ConvNeXt block, then each frame's channels and bands to the width.
