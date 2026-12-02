@@ -1,7 +1,9 @@
 # Zapformer on the Neural Engine
 
+Done: 2026-12-02, PR #124
+
 GigaAM-v4 and Multilingual-v2 on the Apple Neural Engine, as the Conformer of v3 runs there
-([Neural Engine backend](completed/20261011-ane.md)): the same 15 s window, weights, prepare,
+([Neural Engine backend](20261011-ane.md)): the same 15 s window, weights, prepare,
 cache and correctness rules; only the program is new.
 
 ## Decisions
@@ -41,5 +43,25 @@ cache and correctness rules; only the program is new.
 - [x] Multilingual-v2: Swish activations, FiLM, late fusion; `gigaam_multilingual_v2_e2e_rnnt_ane`.
 - [x] `program()`, `ModelInfo::neural_engine`, the rustdoc: Zapformer models prepare on `wavo pull`.
 - [x] Corpus check on the M5 and M2 (`make compare`).
-- [ ] ANE against GPU on the M5 and M2: warm and first call, prepare time, compiled size, energy.
-- [ ] Readme, roadmap, `docs/perf.md`; results here.
+- [x] ANE against GPU on the M5 and M2: warm and first call, prepare time, compiled size, energy.
+- [x] Readme, roadmap, `docs/perf.md`; results here.
+
+## Result
+
+Warm `wavo bench` medians, ms, ANE / GPU, on `ru` 4.5 s, `jfk` 11 s, `ru-long` 33.8 s and `dots`
+35.3 s (three 15 s pieces on the ANE):
+
+- gigaam-v4: M2 31 / 35, 36 / 71, 113 / 195, 120 / 202; M5 27 / 21, 28 / 42, 103 / 149, 137 / 159
+- gigaam-multilingual-v2: M2 86 / 95, 103 / 221, 310 / 585, 338 / 625; M5 97 / 63, 109 / 132,
+  291 / 340, 331 / 387
+- first call on `jfk`: v4 42 / 80 (M2), 35 / 63 (M5); Multilingual-v2 114 / 249, 123 / 178
+- an hour of Russian on the M2: v4 15 / 25 s, Multilingual-v2 40 / 73 s
+- energy per `jfk` call, the accelerator net of idle: v4 0.21 / 0.69 J (M2), 0.11 / 0.33 J (M5);
+  Multilingual-v2 0.61 / 2.22 J, 0.19 / 0.82 J
+- cold prepare: v4 12.7 s (M2), 32.7 s (M5), peak 0.7 GB, 460 MB compiled; Multilingual-v2 27.3 s,
+  24.5 s, peak 1.0 GB, 750 MB compiled
+
+On `ru` the ANE computes its whole 15 s window, so on the M5 the GPU is faster there. FLEURS on
+the M5, clips up to 15 s, wrong words per 100 against the transcripts: v4 4.17 / 4.19 over Russian
+and English, Multilingual-v2 3.64 / 3.64 over 8 languages, within #125's bounds. Past 15 s the
+cuts cost about a point: v4 4.81 / 3.61 on Russian.

@@ -32,7 +32,7 @@ at a time: port it, match the reference exactly, make it fast, move on. Tick a p
       [issue #279](https://github.com/handy-computer/transcribe.cpp/issues/279), and Multilingual v2
       uses the same format plus its language conditioning (#120). On the Neural Engine too, as
       accurate as the GPU on FLEURS clips up to 15 s at a third of its energy (#124).
-      [Plan](plans/20261202-zapformer-ane.md)
+      [Plan](plans/completed/20261202-zapformer-ane.md)
 - [x] **Ukrainian:** Yurii Ihnatov's Parakeet v3 fine-tune, converted by `scripts/convert.py` and
       published under `vladkens` (#98).
 - [x] **Server:** `wavo serve`, OpenAI's transcription API on `std::net`.

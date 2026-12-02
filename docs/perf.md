@@ -837,7 +837,7 @@ Numbers are in the plans' "## Result" sections.
 ### Neural Engine
 
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
-for the Zapformer in [its plan's](plans/20261202-zapformer-ane.md#result).
+for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
 - 2026-12-02, GigaAM v4 and Multilingual-v2 against the GPU on the M2, on an hour of Russian cut at
   pauses (392 pieces), same text / WER: Core ML's `silu` is off by up to ~0.01 on the ANE (the first
