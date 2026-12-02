@@ -238,6 +238,14 @@ impl Gguf {
     self.array(key)
   }
 
+  /// The ggml-order dims of the tensor `name`.
+  pub fn dims(&self, name: &str) -> Result<&[usize]> {
+    match self.tensors.get(name) {
+      Some(t) => Ok(&t.dims),
+      None => bail!("missing tensor {name}"),
+    }
+  }
+
   /// The tensor `name`, which must have exactly the ggml-order `dims`.
   pub fn tensor(&self, name: &str, dims: &[usize]) -> Result<Tensor<'_>> {
     let Some(t) = self.tensors.get(name) else { bail!("missing tensor {name}") };

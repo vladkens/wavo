@@ -43,6 +43,17 @@ static float gelu(float x) {
   return 0.5f * x * (1.0f + sign(x) * e);
 }
 
+// GigaAM Zapformer's SwishR and SwishL as gemm.wgsl's.
+static float swish_r(float v) {
+  const float u = 0.683202862739563f * v - 0.31602001190185547f;
+  return u / (1.0f + exp(-u)) - 0.012898006476461887f * v + 0.133248575988922f;
+}
+
+static float swish_l(float v) {
+  const float u = 0.639521598815918f * v - 2.087040662765503f;
+  return u / (1.0f + exp(-u)) - 0.021007252857089043f * v + 0.2303316444158554f;
+}
+
 // WTYPE 0: F32, 1: F16, 2: Q8_0 (int8 values and an f16 scale per 32).
 template <int WTYPE>
 kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
@@ -101,6 +112,8 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
       case 4: o = gelu(v); break;
       case 5: o += gelu(v); break;
       case 6: o = tanh(clamp(v, -10.0f, 10.0f)); break;
+      case 7: o = swish_r(v); break;
+      case 8: o = swish_l(v); break;
       default: o = v;
     }
     if (n < p.dual) {

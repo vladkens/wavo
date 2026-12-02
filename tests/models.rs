@@ -497,6 +497,24 @@ fn gigaam_multilingual_large_ctc() {
   long("gigaam-multilingual-large-ctc", "ru", true);
 }
 
+// GigaAM's Zapformer models: v4 knows English too, Multilingual-v2 20 more languages.
+const GIGAAM_V4: &[&str] = &["jfk", "ru", "ru-short", "ru-long"];
+const GIGAAM_ML2: &[&str] = &["german", "jfk", "ru", "ru-short", "ru-long"];
+
+#[test]
+fn gigaam_v4_e2e_rnnt() {
+  check("gigaam-v4-e2e-rnnt", GIGAAM_V4);
+  too_long("gigaam-v4-e2e-rnnt", "ru-long");
+  long("gigaam-v4-e2e-rnnt", "ru", false);
+}
+
+#[test]
+fn gigaam_multilingual_v2_e2e_rnnt() {
+  check("gigaam-multilingual-v2-e2e-rnnt", GIGAAM_ML2);
+  too_long("gigaam-multilingual-v2-e2e-rnnt", "ru-long");
+  long("gigaam-multilingual-v2-e2e-rnnt", "ru", true);
+}
+
 // The CPU computes in f32 as the GPU does, in another order: the fixtures hold all the same.
 #[test]
 fn gigaam_v3_e2e_rnnt_cpu() {
@@ -516,6 +534,16 @@ fn gigaam_v3_rnnt_cpu() {
 #[test]
 fn gigaam_v3_ctc_cpu() {
   check_on("gigaam-v3-ctc", wavo::Backend::Cpu, GIGAAM);
+}
+
+#[test]
+fn gigaam_v4_e2e_rnnt_cpu() {
+  check_on("gigaam-v4-e2e-rnnt", wavo::Backend::Cpu, GIGAAM_V4);
+}
+
+#[test]
+fn gigaam_multilingual_v2_e2e_rnnt_cpu() {
+  check_on("gigaam-multilingual-v2-e2e-rnnt", wavo::Backend::Cpu, GIGAAM_ML2);
 }
 
 #[test]

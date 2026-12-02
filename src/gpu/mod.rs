@@ -265,6 +265,22 @@ struct Portable {
   gemm_module: wgpu::ShaderModule,
   /// Compiled on first use: only encoder–decoder models need them.
   decoder: OnceLock<Decoder>,
+  /// Compiled on first use: only GigaAM's Zapformer needs them.
+  zap: OnceLock<Zap>,
+}
+
+/// `zap.wgsl`.
+struct Zap {
+  im2col2d: Pipeline,
+  dw2d: Pipeline,
+  rms_norm: Pipeline,
+  mix_norm: Pipeline,
+  gate: Pipeline,
+  col_mean: Pipeline,
+  conv: Pipeline,
+  scale2: Pipeline,
+  zero: Pipeline,
+  rope: Pipeline,
 }
 
 impl Portable {
@@ -307,6 +323,7 @@ impl Portable {
       mark: pipeline(device, &ops, "mark", &[]),
       gemm_module: gemm,
       decoder: OnceLock::new(),
+      zap: OnceLock::new(),
     }
   }
 }
@@ -438,6 +455,11 @@ pub enum Epilogue {
   /// `c += GELU(a·Wᵀ + b)`
   GeluResidual,
   Tanh,
+  /// GigaAM Zapformer's SwishR: `silu(0.6832·v − 0.3160) − 0.01290·v + 0.1332`.
+  SwishR,
+  /// GigaAM Zapformer's SwishL (its ConvNeXt block): `silu(0.6395·v − 2.0870) − 0.02101·v +
+  /// 0.2303`.
+  SwishL,
 }
 
 impl Epilogue {
@@ -451,6 +473,8 @@ impl Epilogue {
       Epilogue::Gelu => [4, 0],
       Epilogue::GeluResidual => [5, 0],
       Epilogue::Tanh => [6, 0],
+      Epilogue::SwishR => [7, 0],
+      Epilogue::SwishL => [8, 0],
     }
   }
 }
@@ -856,6 +880,26 @@ impl Gpu {
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
         pack: pipeline(device, &decode, "pack", &[]),
+      }
+    })
+  }
+
+  fn zap(&self) -> &Zap {
+    self.kernels.zap.get_or_init(|| {
+      let device = &self.device;
+      let m = module(device, include_str!("zap.wgsl"));
+      let k = |entry: &str| pipeline(device, &m, entry, &[]);
+      Zap {
+        im2col2d: k("im2col2d"),
+        dw2d: k("dw2d"),
+        rms_norm: k("rms_norm"),
+        mix_norm: k("mix_norm"),
+        gate: k("gate"),
+        col_mean: k("col_mean"),
+        conv: k("zap_conv"),
+        scale2: k("scale2"),
+        zero: k("zero"),
+        rope: k("rope_pairs"),
       }
     })
   }
@@ -1671,6 +1715,147 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32], [1, 1, 1]);
   }
 
+  /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
+  /// output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
+  /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b), padded with zeros to a multiple of 32 as
+  /// `Gpu::conv` pads W. Returns `[t', f']`.
+  pub fn im2col2d(
+    &mut self,
+    x: &Buffer,
+    col: &Buffer,
+    [t, f, ch, cs]: [usize; 4],
+    stride: usize,
+    [pt, pb, pf]: [usize; 3],
+  ) -> [usize; 2] {
+    let to = (t + pt + pb - 3) / stride + 1;
+    let fo = (f + 2 * pf - 3) / stride + 1;
+    let width = (ch * 9).next_multiple_of(32);
+    let params = [t, f, ch, stride, pt | pf << 16, cs, fo, width].map(|v| v as u32);
+    self.run(&self.gpu.zap().im2col2d, &[x, col], &params, [(fo * width).div_ceil(256), to, 1]);
+    [to, fo]
+  }
+
+  /// The causal depthwise 3×3 conv of GigaAM's ConvNeXt block (2 frames before, 1 band each
+  /// side) + bias over `x` `[t][f][ch]` into `y`; `dw` holds the taps `[ch][3][3]`.
+  pub fn dw2d(&mut self, x: &Buffer, dw: &Channels, y: &Buffer, [t, f, ch]: [usize; 3]) {
+    let params = [t, f, ch].map(|v| v as u32);
+    self.run(&self.gpu.zap().dw2d, &[x, &dw.w, &dw.b, y], &params, [(f * ch).div_ceil(256), t, 1]);
+  }
+
+  /// RMS norm over `rows` rows of `cols`: `x · n.w / √(mean(x²) + eps)` into `y`, and the rows
+  /// copied to `copy`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn rms_norm(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    y: &Buffer,
+    copy: Option<&Buffer>,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+  ) {
+    let params = [cols as u32, eps.to_bits(), copy.is_some() as u32];
+    let c = copy.unwrap_or(&self.gpu.spare);
+    self.run(&self.gpu.zap().rms_norm, &[x, &n.w, y, c], &params, [rows, 1, 1]);
+  }
+
+  /// A Zapformer layer's end in place over its input `x`: `x = RMS(x + ¼(y − x))·n.w + n.b`,
+  /// then `bypass += alpha · x`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn mix_norm(
+    &mut self,
+    x: &Buffer,
+    y: &Buffer,
+    n: &Channels,
+    bypass: &Buffer,
+    alpha: f32,
+    rows: usize,
+    cols: usize,
+  ) {
+    let params = [cols as u32, alpha.to_bits()];
+    self.run(&self.gpu.zap().mix_norm, &[x, y, &n.w, &n.b, bypass], &params, [rows, 1, 1]);
+  }
+
+  /// `o[r][c] = x[r][ox + c] · sigmoid(g[r][og + c])` for `rows` rows and `cols` columns, rows of
+  /// `x`, `g` and `o` `[sx, sg, so]` floats apart.
+  #[allow(clippy::too_many_arguments)]
+  pub fn gate(
+    &mut self,
+    (x, ox): (&Buffer, usize),
+    (g, og): (&Buffer, usize),
+    o: &Buffer,
+    [sx, sg, so]: [usize; 3],
+    rows: usize,
+    cols: usize,
+  ) {
+    let params = [cols, sx, ox, sg, og, so].map(|v| v as u32);
+    self.run(&self.gpu.zap().gate, &[x, g, o], &params, [cols.div_ceil(256), rows, 1]);
+  }
+
+  /// `m[c] = w.w[c] · mean(a[..rows][c])`, rows of `a` `stride` floats apart.
+  pub fn col_mean(
+    &mut self,
+    a: &Buffer,
+    w: &Channels,
+    m: &Buffer,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+  ) {
+    let params = [rows, cols, stride].map(|v| v as u32);
+    self.run(&self.gpu.zap().col_mean, &[a, &w.w, m], &params, [cols.div_ceil(64), 1, 1]);
+  }
+
+  /// GigaAM's Zapformer conv module between its linear layers over `a` `[t][x | gate]` of 2·`ch`:
+  /// `act((dw(x) + dw.b + m) · sigmoid(gate))` into `z` `[t][ch]`, the taps `[kernel][ch]`
+  /// centred; `act` 0: SiLU, 1: SwishR, 2: SwishL.
+  #[allow(clippy::too_many_arguments)]
+  pub fn zap_conv(
+    &mut self,
+    a: &Buffer,
+    dw: &Channels,
+    m: &Buffer,
+    z: &Buffer,
+    t: usize,
+    ch: usize,
+    kernel: usize,
+    act: u32,
+  ) {
+    let params = [t as u32, ch as u32, kernel as u32, act];
+    self.run(&self.gpu.zap().conv, &[a, &dw.w, &dw.b, m, z], &params, [ch.div_ceil(256), t, 1]);
+  }
+
+  /// `x = s1 · h`, then `h = s0 · h`, over `n` floats.
+  pub fn scale2(&mut self, h: &Buffer, x: &Buffer, n: usize, s0: f32, s1: f32) {
+    let params = [n as u32, s0.to_bits(), s1.to_bits()];
+    let groups = n.div_ceil(256);
+    let size = [groups.min(65535), groups.div_ceil(65535), 1];
+    self.run(&self.gpu.zap().scale2, &[h, x], &params, size);
+  }
+
+  /// Zeros `x[start..start + n]`.
+  pub fn zero(&mut self, x: &Buffer, start: usize, n: usize) {
+    let params = [start as u32, n as u32];
+    self.run(&self.gpu.zap().zero, &[x], &params, [n.div_ceil(256).max(1), 1, 1]);
+  }
+
+  /// Interleaved rotary embedding in place over the first `heads` heads of `hd` of `rows` rows of
+  /// `x`, `stride` floats apart: pairs (2i, 2i + 1) rotate by the table's per-position `hd` / 2
+  /// cosines, then as many sines.
+  pub fn rope_pairs(
+    &mut self,
+    table: &Buffer,
+    x: &Buffer,
+    rows: usize,
+    stride: usize,
+    heads: usize,
+    hd: usize,
+  ) {
+    let params = [stride, hd, heads].map(|v| v as u32);
+    self.run(&self.gpu.zap().rope, &[table, x], &params, [(heads * hd / 2).div_ceil(256), rows, 1]);
+  }
+
   /// `x` `[t][f][ch]` to `y` `[t][ch · f]`, channel-major.
   pub fn flatten(&mut self, x: &Buffer, y: &Buffer, t: usize, f: usize, ch: usize) {
     let k = &self.gpu.kernels.flatten;
@@ -1783,10 +1968,12 @@ mod tests {
       Epilogue::Gelu => gelu(v),
       Epilogue::GeluResidual => c + gelu(v),
       Epilogue::Tanh => v.tanh(),
+      Epilogue::SwishR => crate::cpu::ops::swish_r(v),
+      Epilogue::SwishL => crate::cpu::ops::swish_l(v),
     }
   }
 
-  const EPILOGUES: [Epilogue; 7] = [
+  const EPILOGUES: [Epilogue; 9] = [
     Epilogue::Bias,
     Epilogue::Silu,
     Epilogue::Relu,
@@ -1794,6 +1981,8 @@ mod tests {
     Epilogue::Gelu,
     Epilogue::GeluResidual,
     Epilogue::Tanh,
+    Epilogue::SwishR,
+    Epilogue::SwishL,
   ];
 
   /// A random [n][k] weight as F32, F16 and Q8_0 GGUF tensor data.

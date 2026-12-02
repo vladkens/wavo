@@ -19,7 +19,7 @@ struct Params {
   n: u32,
   k: u32,
   // With v = a·Wᵀ + bias, c = v, 1: SiLU(v), 2: ReLU(v), 3: c + alpha·v, 4: GELU(v), 5: c + GELU(v),
-  // 6: tanh(v).
+  // 6: tanh(v), 7: SwishR(v), 8: SwishL(v) (GigaAM Zapformer).
   mode: u32,
   alpha: f32,
   // Rows of c are n + dual wide: outputs j < dual are written again at n + j with bias[n + j].
@@ -69,6 +69,16 @@ fn gelu(x: f32) -> f32 {
   return 0.5 * x * (1.0 + sign(x) * e);
 }
 
+fn swish_r(v: f32) -> f32 {
+  let u = 0.683202862739563 * v - 0.31602001190185547;
+  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
+}
+
+fn swish_l(v: f32) -> f32 {
+  let u = 0.639521598815918 * v - 2.087040662765503;
+  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
+}
+
 fn store_one(i: u32, v: f32) {
   switch p.mode {
     case 1u: { c[i] = v / (1.0 + exp(-v)); }
@@ -78,6 +88,8 @@ fn store_one(i: u32, v: f32) {
     case 5u: { c[i] += gelu(v); }
     // tanh(±10) is ±1 in f32; some drivers' tanh overflows to NaN on large inputs.
     case 6u: { c[i] = tanh(clamp(v, -10.0, 10.0)); }
+    case 7u: { c[i] = swish_r(v); }
+    case 8u: { c[i] = swish_l(v); }
     default: { c[i] = v; }
   }
 }
