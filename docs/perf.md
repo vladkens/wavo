@@ -837,25 +837,29 @@ Numbers are in the plans' "## Result" sections.
 ### Neural Engine
 
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
-for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
+for the Zapformer in [its plan's](plans/20261202-zapformer-ane.md#result).
 
 - 2026-12-02, GigaAM v4 and Multilingual-v2 against the GPU on the M2, on an hour of Russian cut at
   pauses (392 pieces), same text / WER: Core ML's `silu` is off by up to ~0.01 on the ANE (the first
   conv's output 1.2% off Core ML's CPU, 0.22% as `x·(½ + ½·tanh(x/2))` or `x / (1 + exp(−x))`). The
   tanh form took Multilingual-v2 from 65.3% / 0.97% to 92.1% / 0.10% and v4 from 91.6% / 0.27% to
-  93.4% / 0.13%, at 7% more time on Multilingual-v2; kept. The gates' `sigmoid` in that form changed
-  nothing. v4 with F16 weights 98.5% / 0.065% at 6% more time, kept: F16 where the program fits the
-  M2's ~1 GiB. Multilingual-v2 in F16 (1.4 GB) runs on Core ML's CPU there, F16 for its attention
-  alone (0.94 GB) gave 91.6%, and its int8 program on Core ML's CPU 93.4%: its int8 weights now set
-  the limit, not the ANE's arithmetic. Scaling the weights' columns before per-row int8 (as
-  SmoothQuant) lowers their error by 5–15% only, not tried end to end. The Conformer programs keep
-  Core ML's `silu` for now: with the tanh form GigaAM v3 gives 95.2% / 0.18% against 88.5% / 0.41%
-  (96.9% / 0.09% with F16 weights, 0.42 GB), Parakeet V3 on an hour of English 98.0% / 0.10% against
-  96.7% / 0.09% at 10% more time.
+  93.4% / 0.13%; Multilingual-v2 then takes 40 s per hour of speech on the ANE instead of 38; kept.
+  The gates' `sigmoid` in that form changed nothing. v4 with F16 weights 98.5% / 0.065% at 14.7 s
+  per hour instead of 13.9, kept: F16 where the program fits the M2's ~1 GiB. Multilingual-v2 in F16
+  (1.4 GB) runs on Core ML's CPU there, F16 for its attention alone (0.94 GB) gave 91.6%, and its
+  int8 program on Core ML's CPU 93.4%: its int8 weights now set the limit, not the ANE's
+  arithmetic. Scaling the weights' columns before per-row int8 (as SmoothQuant) lowers their error
+  by 5–15% only, not tried end to end. The Conformer programs keep Core ML's `silu` for now: with
+  the tanh form GigaAM v3 gives 95.2% / 0.18% against 88.5% / 0.41% (96.9% / 0.09% with F16
+  weights, 0.42 GB), Parakeet V3 on an hour of English 98.0% / 0.10% against 96.7% / 0.09%, at
+  24.7 s per hour instead of 22.4.
 - 2026-12-02, FLEURS on the M2, the ANE against the GPU: on clips up to 15 s the same rate (v4 3.49
   / 3.51 Russian, 4.83 / 4.83 English; Multilingual-v2 2.90 / 2.89, 4.43 / 4.42); on the longer
   ones, which the ANE splits at 15 s and the GPU runs whole, v4 4.70 / 3.54 and 6.83 / 5.58,
   Multilingual-v2 4.56 / 3.54 and 6.26 / 5.27 (v3 5.93 / 5.72).
+- 2026-12-02, FLEURS on the M5 by `scripts/wer.py run --backend ane` (#125), clips up to 15 s,
+  wrong words per 100 on the ANE / GPU: v4 4.17 / 4.19 over Russian and English, 10.98 / 10.97 as
+  written; Multilingual-v2 3.64 / 3.64 over 8 languages, 8.38 / 8.40 as written. Within the bounds.
 - A program's compiled model is cached under the GGUF's hash and `GRAPH`, not the program's: when
   trying a change to a program, delete `~/Library/Caches/wavo/<stem>.*` before each build, or the
   previous build loads.

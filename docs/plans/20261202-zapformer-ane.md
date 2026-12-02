@@ -30,15 +30,16 @@ cache and correctness rules; only the program is new.
   F16, which the M2 runs on the CPU).
 - **Correctness.** The ANE rules of AGENTS.md: `*_ane` tests within `check_ane`'s tolerances, and
   `make compare` of ANE against GPU on an hour of Russian speech for both models: WER ≤ 0.2%, the
-  same text on ≥ 95% of the 2–15 s pieces.
+  same text on ≥ 95% of the 2–15 s pieces. Since #125, the ANE is held to FLEURS's transcripts
+  instead (`scripts/wer.py run --backend ane`): no more errors than the GPU within the noise.
 - **Backend choice.** `Backend::Auto` takes the ANE for GigaAM, now v4 and Multilingual-v2 too;
   measured against the GPU on the M2 and M5 before it stays so.
 
 ## Tasks
 
-- [ ] GigaAM-v4's program; `gigaam_v4_e2e_rnnt_ane` within `check_ane`.
-- [ ] Multilingual-v2: Swish activations, FiLM, late fusion; `gigaam_multilingual_v2_e2e_rnnt_ane`.
-- [ ] `program()`, `ModelInfo::neural_engine`, the rustdoc: Zapformer models prepare on `wavo pull`.
-- [ ] Corpus check on the M5 and M2 (`make compare`).
+- [x] GigaAM-v4's program; `gigaam_v4_e2e_rnnt_ane` within `check_ane`.
+- [x] Multilingual-v2: Swish activations, FiLM, late fusion; `gigaam_multilingual_v2_e2e_rnnt_ane`.
+- [x] `program()`, `ModelInfo::neural_engine`, the rustdoc: Zapformer models prepare on `wavo pull`.
+- [x] Corpus check on the M5 and M2 (`make compare`).
 - [ ] ANE against GPU on the M5 and M2: warm and first call, prepare time, compiled size, energy.
 - [ ] Readme, roadmap, `docs/perf.md`; results here.
