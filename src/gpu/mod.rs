@@ -1716,9 +1716,9 @@ impl<'a> Pass<'a> {
   }
 
   /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
-  /// output width), `pt` zero frames before and
-  /// `pb` after, `pf` bands on both sides: rows `[t'][f']` of `ch · 9` (column c·9 + 3a + b),
-  /// padded with zeros to a multiple of 32 as `Gpu::conv` pads W. Returns `[t', f']`.
+  /// output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
+  /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b), padded with zeros to a multiple of 32 as
+  /// `Gpu::conv` pads W. Returns `[t', f']`.
   pub fn im2col2d(
     &mut self,
     x: &Buffer,
@@ -1973,7 +1973,7 @@ mod tests {
     }
   }
 
-  const EPILOGUES: [Epilogue; 7] = [
+  const EPILOGUES: [Epilogue; 9] = [
     Epilogue::Bias,
     Epilogue::Silu,
     Epilogue::Relu,
@@ -1981,6 +1981,8 @@ mod tests {
     Epilogue::Gelu,
     Epilogue::GeluResidual,
     Epilogue::Tanh,
+    Epilogue::SwishR,
+    Epilogue::SwishL,
   ];
 
   /// A random [n][k] weight as F32, F16 and Q8_0 GGUF tensor data.

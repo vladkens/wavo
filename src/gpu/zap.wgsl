@@ -37,27 +37,37 @@ fn sigmoid(x: f32) -> f32 {
   return 1.0 / (1.0 + exp(-x));
 }
 
+// SiLU, SwishR and SwishL as gemm.wgsl's epilogues.
+fn silu(v: f32) -> f32 {
+  return v / (1.0 + exp(-v));
+}
+
+fn swish_r(v: f32) -> f32 {
+  return silu(0.683202862739563 * v - 0.31602001190185547) - 0.012898006476461887 * v
+    + 0.133248575988922;
+}
+
+fn swish_l(v: f32) -> f32 {
+  return silu(0.639521598815918 * v - 2.087040662765503) - 0.021007252857089043 * v
+    + 0.2303316444158554;
+}
+
 // 0: SiLU, 1: SwishR, 2: SwishL.
 fn act(mode: u32, v: f32) -> f32 {
-  switch mode {
-    case 1u: {
-      let u = 0.683202862739563 * v - 0.31602001190185547;
-      return u * sigmoid(u) - 0.012898006476461887 * v + 0.133248575988922;
-    }
-    case 2u: {
-      let u = 0.639521598815918 * v - 2.087040662765503;
-      return u * sigmoid(u) - 0.021007252857089043 * v + 0.2303316444158554;
-    }
-    default: {
-      return v * sigmoid(v);
-    }
+  if (mode == 1u) {
+    return swish_r(v);
   }
+  if (mode == 2u) {
+    return swish_l(v);
+  }
+  return silu(v);
 }
 
 // Columns of a 3×3 conv over x [t][f][ch] (pixels cs floats apart), stride s in both axes, pt
-// zero frames before (the end is padded by t), pf bands on both sides: output row (i, j) is
-// column c·9 + 3a + b, the row padded with zeros to `width` (a multiple of 32). a: t, b: f, c: ch,
-// d: stride, e: pt | pf << 16, f: cs, g: output bands, h: width. Grid: (bands · width / 256, output frames).
+// zero frames before and zeros past frame t, pf bands on both sides: output row (i, j) is column
+// c·9 + 3a + b, the row padded with zeros to `width` (a multiple of 32). a: t, b: f, c: ch,
+// d: stride, e: pt | pf << 16, f: cs, g: output bands, h: width. Grid: (bands · width / 256,
+// output frames).
 
 @group(0) @binding(0) var<storage, read> ic_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> ic_col: array<f32>;

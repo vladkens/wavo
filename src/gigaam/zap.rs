@@ -1,14 +1,16 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! GigaAM's Zapformer encoder (GigaAM-v4, GigaAM-Multilingual-v2), offline full context on the
-//! CPU, as `ai-sage/GigaAM-v4`'s `modeling_gigaam.py` runs it: a Conv2d frontend (three 3×3
-//! convs, the last two with stride 2, and a causal ConvNeXt block), then stacks of layers at
-//! their own frame rate (consecutive frames concatenated), each stack between an orthogonal
-//! projection and its transpose with a weighted bypass, a final RMS norm, and for the
-//! multilingual model the language's FiLM after every n-th layer and a late-fusion MLP.
+//! GigaAM's Zapformer encoder (GigaAM-v4, GigaAM-Multilingual-v2) on the GPU and the CPU, offline
+//! with full context as `ai-sage/GigaAM-v4`'s `modeling_gigaam.py` runs it: a Conv2d frontend
+//! (three 3×3 convs, the last two with stride 2, and a causal ConvNeXt block), then stacks of
+//! layers at their own frame rate (consecutive frames concatenated), each stack between an
+//! orthogonal projection and its transpose with a weighted bypass, a final RMS norm, and for
+//! Multilingual-v2 the language conditioning: a FiLM after every n-th layer and a late-fusion MLP.
 //!
 //! Activations are `[frames][channels]`; the frontend's are `[time][freq][channels]`.
 
 use std::sync::{Mutex, PoisonError};
+
+use half::f16;
 
 use crate::cpu::gemm::{Linear, gemm};
 use crate::cpu::{ops, par_each};
@@ -125,13 +127,21 @@ impl Config {
       bail!("zapformer: stage arrays of different lengths");
     }
     let d = g.get::<u32>(&key("d_model"))? as usize;
+    let mels = g.get::<u32>("stt.frontend.num_mels")? as usize;
+    g.check(&key("feat_in"), &[mels as u32])?;
+    let ds_max = ds.iter().copied().max().unwrap_or(1);
     let mut stages = Vec::new();
     for s in 0..n {
       let residual = g.array::<f32>(&key(&format!("stage_{s}.residual_scales")))?;
+      // One rotary table serves every stack, and frames padded to a multiple of `ds_max` split
+      // evenly at each stack's rate.
       if residual.len() != layers[s] + 1
         || kernel[s] % 2 == 0 && kernel[s] != 0
         || qd[s] % 2 != 0
         || qd[s] != vd[s]
+        || qd[s] != qd[0]
+        || ds[s] == 0
+        || ds_max % ds[s] != 0
       {
         bail!("zapformer: stage {s} has an unsupported shape");
       }
@@ -148,9 +158,10 @@ impl Config {
         residual,
       });
     }
+
     Ok(Self {
       d,
-      mels: g.get::<u32>("stt.frontend.num_mels")? as usize,
+      mels,
       channels: [ch[0], ch[1], ch[2]],
       stages,
       act,
@@ -161,58 +172,75 @@ impl Config {
   }
 
   /// Mel bands after the two stride-2 convs: (f − 3) / 2 + 1 twice.
-  pub fn freq_out(&self) -> usize {
+  fn freq_out(&self) -> usize {
     ((self.mels - 3) / 2 + 1 - 3) / 2 + 1
+  }
+
+  /// The width of each layer, by its index over all stacks.
+  fn layer_dims(&self) -> Vec<usize> {
+    self.stages.iter().flat_map(|s| std::iter::repeat_n(s.dim, s.layers)).collect()
+  }
+
+  /// The largest number of frames a stack concatenates: the frames are padded to a multiple of it.
+  fn ds_max(&self) -> usize {
+    self.stages.iter().map(|s| s.ds).max().unwrap_or(1)
   }
 }
 
-/// The interleaved rotary table of a stack: per position `qdim / 2` cosines, then as many sines,
-/// `θ_i = pos / base^(2i / qdim)` in f32 as `RoPETable` builds it.
-pub fn rope(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
-  let inv: Vec<f32> =
-    (0..qdim / 2).map(|i| (1.0 / base.powf(2.0 * i as f64 / qdim as f64)) as f32).collect();
+/// The rotary table of the stacks: per position `qdim / 2` cosines, then as many sines of
+/// `θ_i = pos / base^(2i / qdim)`. The reference rotates by the checkpoint's table, which
+/// `RoPETable` builds from f32 angles and the checkpoint stores in F16: so the angles here are f32
+/// and their cosines and sines are rounded through F16. That is the checkpoint's table exactly up
+/// to position 824 (25 s is 625 frames at the full rate), past it a few entries are one F16 step
+/// off.
+fn rope(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
+  let f16 = |x: f64| f16::from_f32(x as f32).to_f32();
+  let inv: Vec<f32> = (0..qdim / 2)
+    .map(|i| 1.0 / base.powf(f64::from((2 * i) as f32 / qdim as f32)) as f32)
+    .collect();
   (0..frames)
     .flat_map(|t| {
-      let a: Vec<f32> = inv.iter().map(|f| t as f32 * f).collect();
-      let cos = a.iter().map(|a| a.cos());
-      cos.chain(a.iter().map(|a| a.sin())).collect::<Vec<_>>()
+      let a: Vec<f64> = inv.iter().map(|f| f64::from(t as f32 * f)).collect();
+      let cos = a.iter().map(|a| f16(a.cos()));
+      cos.chain(a.iter().map(|a| f16(a.sin()))).collect::<Vec<_>>()
     })
     .collect()
 }
 
-/// FiLM per layer: its global index, `1 + γ` and `β`.
-type Film = Vec<(usize, Vec<f32>, Vec<f32>)>;
+/// A FiLM of the language conditioning after the layer of global index `layer`:
+/// `x · scale + shift`, `scale` being `1 + γ`.
+struct Film {
+  layer: usize,
+  scale: Vec<f32>,
+  shift: Vec<f32>,
+}
 
-/// The language conditioning of one language: per FiLM layer (global index) `(1 + γ, β)`, and the
-/// bias of the late fusion's first layer with the embedding's part folded in. The fusion's layers
-/// are `lang.fusion.0` (the frames' part of its input) and `lang.fusion.1`.
-pub struct Language {
-  pub film: Film,
-  pub hidden: usize,
-  pub bias: Vec<f32>,
+/// Multilingual-v2's language conditioning in its `auto` mode, the embedding's slot 0: per FiLM
+/// layer (global index) `(1 + γ, β)`, and the bias of the late fusion's first layer with the
+/// embedding's part folded in. The fusion's layers are `lang.fusion.0` (the frames' part of its
+/// input) and `lang.fusion.1`.
+struct Language {
+  film: Vec<Film>,
+  hidden: usize,
+  bias: Vec<f32>,
 }
 
 impl Language {
-  /// `code` `None` is the model's `auto` slot (0); a code is slot `1 + its index`.
-  pub fn load(g: &Gguf, layer_dims: &[usize], code: Option<&str>) -> Result<Option<Self>> {
-    let Some(codes) =
-      g.optional_array::<&str>("stt.gigaam.language.codes").ok().filter(|c| !c.is_empty())
-    else {
+  /// `None` for a file without language conditioning (GigaAM-v4).
+  fn load(g: &Gguf, layer_dims: &[usize]) -> Result<Option<Self>> {
+    let codes = g.optional_array::<&str>("stt.gigaam.language.codes")?;
+    if codes.is_empty() {
       return Ok(None);
-    };
-    let e = g.get::<u32>("stt.gigaam.language.embedding_dim")? as usize;
-    let slot = match code {
-      None => 0,
-      Some(c) => {
-        1 + codes.iter().position(|x| *x == c).ok_or_else(|| crate::Error::Language(c.into()))?
-      }
-    };
-    let slots = g.dims("lang.embed.weight")?[1];
-    if slot >= slots {
-      bail!("language slot {slot} of {slots}");
     }
+
+    let e = g.get::<u32>("stt.gigaam.language.embedding_dim")? as usize;
+    let slots = g.dims("lang.embed.weight")?[1];
+    if slots <= codes.len() {
+      bail!("lang.embed.weight has {slots} slots for auto and {} languages", codes.len());
+    }
+
     let table = g.tensor("lang.embed.weight", &[e, slots])?.to_f32()?;
-    let emb = &table[slot * e..][..e];
+    let emb = &table[..e];
     let mut film = Vec::new();
     for l in g.array::<u32>("stt.gigaam.language.film_layers")? {
       let l = l as usize;
@@ -221,8 +249,10 @@ impl Language {
       let b = g.tensor(&format!("lang.film.{l}.bias"), &[2 * w])?.to_f32()?;
       let gb: Vec<f32> =
         (0..2 * w).map(|o| b[o] + crate::cpu::dot(&wt[o * e..][..e], emb)).collect();
-      film.push((l, gb[..w].iter().map(|g| 1.0 + g).collect(), gb[w..].to_vec()));
+      let scale = gb[..w].iter().map(|v| 1.0 + v).collect();
+      film.push(Film { layer: l, scale, shift: gb[w..].to_vec() });
     }
+
     let hidden = g.dims("lang.fusion.0.bias")?[0];
     let we = g.tensor("lang.fusion.0.emb.weight", &[e, hidden])?.to_f32()?;
     let b0 = g.tensor("lang.fusion.0.bias", &[hidden])?.to_f32()?;
@@ -270,11 +300,13 @@ fn im2col2d(
           if ti < pt || ti - pt >= t {
             continue;
           }
+
           for b in 0..3 {
             let fi = s * j + b;
             if fi < pf || fi - pf >= f {
               continue;
             }
+
             let src = &x[((ti - pt) * f + fi - pf) * ch..][..ch];
             for (c, v) in src.iter().enumerate() {
               row[c * 9 + 3 * a + b] = *v;
@@ -305,10 +337,17 @@ fn vector(g: &Gguf, name: &str, n: usize) -> Result<Vec<f32>> {
   g.tensor(name, &[n])?.to_f32()
 }
 
+/// A depthwise conv weight `[e][1][k]` (ggml dims `[k, 1, e]`) as taps `[k][e]`.
+fn taps(g: &Gguf, name: &str, k: usize, e: usize) -> Result<Vec<f32>> {
+  let w = g.tensor(name, &[k, 1, e])?.to_f32()?;
+  Ok((0..k * e).map(|j| w[j % e * k + j / e]).collect())
+}
+
 struct Front {
   conv: [Linear; 3],
   /// ConvNeXt depthwise taps `[ch][3][3]` and bias.
-  dw: (Vec<f32>, Vec<f32>),
+  dw: Vec<f32>,
+  dw_bias: Vec<f32>,
   pw1: Linear,
   pw2: Linear,
   out: Linear,
@@ -341,11 +380,12 @@ struct Stack {
 }
 
 pub struct Encoder {
-  pub cfg: Config,
+  cfg: Config,
   front: Front,
   stacks: Vec<Stack>,
-  /// FiLM per layer, and the late fusion.
-  lang: Option<(Film, [Linear; 2])>,
+  /// Multilingual-v2's language conditioning: the FiLMs and the late fusion.
+  film: Vec<Film>,
+  fusion: Option<[Linear; 2]>,
   /// The RNN-T joint's encoder projection.
   head: Linear,
 }
@@ -361,13 +401,9 @@ impl Layer {
       ])
     };
     let conv = if st.kernel > 0 {
-      let w = g.tensor(&format!("{p}.conv.dw.weight"), &[st.kernel, 1, e])?.to_f32()?;
-      let k = st.kernel;
-      let taps =
-        (0..k).flat_map(|i| w.iter().skip(i).step_by(k).copied().collect::<Vec<_>>()).collect();
       Some(Conv {
         inp: linear(g, &format!("{p}.conv_in"), e, 2 * e, true)?,
-        taps,
+        taps: taps(g, &format!("{p}.conv.dw.weight"), st.kernel, e)?,
         bias: vector(g, &format!("{p}.conv.dw.bias"), e)?,
         mean: vector(g, &format!("{p}.conv.weighted_mean.weight"), e)?,
         out: linear(g, &format!("{p}.conv_out"), e, e, true)?,
@@ -413,6 +449,7 @@ impl Layer {
         }
       }
     }
+
     let mut vg = vec![0.0; t * 3 * hv];
     gemm(x, &self.vg, &mut vg, t, Epilogue::Bias);
     for row in vg.chunks_exact_mut(3 * hv) {
@@ -421,11 +458,13 @@ impl Layer {
         *v *= sigmoid(*g);
       }
     }
+
     let mut o = vec![0.0; t * hv];
     ops::attention(&qk, 2 * hq, &vg, 3 * hv, &mut o, t, st.heads);
     for (row, g) in o.chunks_exact_mut(hv).zip(vg.chunks_exact(3 * hv)) {
       row.iter_mut().zip(&g[2 * hv..]).for_each(|(o, g)| *o *= sigmoid(*g));
     }
+
     gemm(&o, &self.out, x, t, Epilogue::Residual(1.0));
 
     if let Some(c) = &self.conv {
@@ -436,6 +475,7 @@ impl Layer {
       for row in ag.chunks_exact(2 * e) {
         mean.iter_mut().zip(&row[..e]).for_each(|(m, v)| *m += v);
       }
+
       mean.iter_mut().zip(&c.mean).for_each(|(m, w)| *m = *m / t as f32 * w);
       let k = st.kernel;
       let ctx = (k - 1) / 2;
@@ -447,25 +487,31 @@ impl Layer {
           if j < ctx || j - ctx >= t {
             continue;
           }
+
           let src = &ag[(j - ctx) * 2 * e..][..e];
           for ((z, w), v) in z.iter_mut().zip(&c.taps[tap * e..][..e]).zip(src) {
             *z += w * v;
           }
         }
+
         let gate = &ag[i * 2 * e + e..][..e];
         for ((z, m), g) in z.iter_mut().zip(&mean).zip(gate) {
           *z = act.apply((*z + m) * sigmoid(*g));
         }
       }
+
       gemm(&z, &c.out, x, t, Epilogue::Residual(1.0));
     }
+
     if let Some(ff2) = &self.ff2 {
       gemm(x, &ff2[0], &mut h, t, act.epilogue());
       gemm(&h, &ff2[1], x, t, Epilogue::Residual(1.0));
     }
+
     for (x, r) in x.iter_mut().zip(&res) {
       *x = r + 0.25 * (*x - r);
     }
+
     let mut y = vec![0.0; t * e];
     rms_norm(x, &self.norm, &mut y);
     *x = y;
@@ -473,18 +519,11 @@ impl Layer {
 }
 
 impl Encoder {
-  pub fn new(
-    g: &Gguf,
-    cfg: Config,
-    language: Option<&str>,
-    head: (&str, &[usize]),
-  ) -> Result<Self> {
+  /// The encoder of `cfg`, ending in the RNN-T joint's `joint`-wide encoder projection.
+  pub fn new(g: &Gguf, cfg: &Config, joint: usize) -> Result<Self> {
+    let cfg = cfg.clone();
     let [c1, c2, c3] = cfg.channels;
     let fo = cfg.freq_out();
-    let dw = (
-      g.tensor("enc.frontend.convnext.conv.dw.weight", &[3, 3, 1, c3])?.to_f32()?,
-      vector(g, "enc.frontend.convnext.conv.dw.bias", c3)?,
-    );
     let pw = |n: &str, k: usize, o: usize| {
       let w = g.tensor(&format!("enc.frontend.convnext.conv.{n}.weight"), &[1, 1, k, o])?;
       Linear::new(&[w], vector(g, &format!("enc.frontend.convnext.conv.{n}.bias"), o)?)
@@ -495,35 +534,35 @@ impl Encoder {
         conv2d(g, "enc.frontend.conv.1", c1, c2)?,
         conv2d(g, "enc.frontend.conv.2", c2, c3)?,
       ],
-      dw,
+      dw: g.tensor("enc.frontend.convnext.conv.dw.weight", &[3, 3, 1, c3])?.to_f32()?,
+      dw_bias: vector(g, "enc.frontend.convnext.conv.dw.bias", c3)?,
       pw1: pw("pw1", c3, 3 * c3)?,
       pw2: pw("pw2", 3 * c3, c3)?,
       out: linear(g, "enc.frontend.out", c3 * fo, cfg.d, true)?,
     };
     let mut stacks = Vec::new();
-    let mut layer_dims = Vec::new();
     for (s, st) in cfg.stages.iter().enumerate() {
       let p = format!("enc.stages.{s}");
       let wide = st.ds * cfg.d;
       let layers = (0..st.layers)
         .map(|l| Layer::load(g, &format!("{p}.layers.{l}"), st))
         .collect::<Result<Vec<_>>>()?;
-      layer_dims.extend(std::iter::repeat_n(st.dim, st.layers));
       stacks.push(Stack {
         proj: linear(g, &format!("{p}.proj"), wide, st.dim, false)?,
         proj_out: linear(g, &format!("{p}.proj_out"), st.dim, wide, false)?,
         layers,
       });
     }
-    let lang = match Language::load(g, &layer_dims, language)? {
+
+    let (film, fusion) = match Language::load(g, &cfg.layer_dims())? {
       Some(l) => {
         let first = Linear::new(&[g.tensor("lang.fusion.0.weight", &[cfg.d, l.hidden])?], l.bias)?;
-        Some((l.film, [first, linear(g, "lang.fusion.1", l.hidden, cfg.d, true)?]))
+        (l.film, Some([first, linear(g, "lang.fusion.1", l.hidden, cfg.d, true)?]))
       }
-      None => None,
+      None => (Vec::new(), None),
     };
-    let head = linear(g, head.0, head.1[0], head.1[1], true)?;
-    Ok(Self { cfg, front, stacks, lang, head })
+    let head = linear(g, "joint.enc", cfg.d, joint, true)?;
+    Ok(Self { cfg, front, stacks, film, fusion, head })
   }
 
   /// Encodes `mel` `[mel frames][mels]` and returns the joint's encoder projection
@@ -549,25 +588,28 @@ impl Encoder {
     for i in 0..t {
       for j in 0..f {
         let out = &mut y[(i * f + j) * c3..][..c3];
-        out.copy_from_slice(&fr.dw.1);
+        out.copy_from_slice(&fr.dw_bias);
         for a in 0..3 {
           let ti = i + a;
           if ti < 2 {
             continue;
           }
+
           for b in 0..3 {
             let fi = j + b;
             if fi < 1 || fi > f {
               continue;
             }
+
             let src = &x[((ti - 2) * f + fi - 1) * c3..][..c3];
             for (ch, (o, v)) in out.iter_mut().zip(src).enumerate() {
-              *o += fr.dw.0[ch * 9 + 3 * a + b] * v;
+              *o += fr.dw[ch * 9 + 3 * a + b] * v;
             }
           }
         }
       }
     }
+
     let mut h = vec![0.0; t * f * 3 * c3];
     gemm(&y, &fr.pw1, &mut h, t * f, act.convnext().epilogue());
     gemm(&h, &fr.pw2, &mut x, t * f, Epilogue::Residual(1.0));
@@ -580,60 +622,64 @@ impl Encoder {
         }
       }
     }
-    let ds_max = c.stages.iter().map(|s| s.ds).max().unwrap_or(1);
-    let tp = t.next_multiple_of(ds_max);
+
+    let tp = t.next_multiple_of(c.ds_max());
     let d = c.d;
     let mut x = vec![0.0; tp * d];
     gemm(&flat, &fr.out, &mut x[..t * d], t, Epilogue::Bias);
 
+    let table = rope(t, c.stages[0].qdim, c.rope_base);
     let mut global = 0;
     for (st, stack) in c.stages.iter().zip(&self.stacks) {
       if st.ds > 1 {
-        x[t * d..].iter_mut().for_each(|v| *v = 0.0);
+        x[t * d..].fill(0.0);
       }
+
       // At a stack's rate a frame is ds frames, the last ones zero past the audio.
       let ts = t.div_ceil(st.ds);
-      let table = rope(ts, st.qdim, c.rope_base);
       let mut hcur = vec![0.0; ts * st.dim];
       gemm(&x, &stack.proj, &mut hcur, ts, Epilogue::Bias);
       let mut bypass: Vec<f32> = hcur.iter().map(|v| v * st.residual[0]).collect();
       hcur.iter_mut().for_each(|v| *v *= st.input_scale);
       for (i, layer) in stack.layers.iter().enumerate() {
         layer.run(st, act, &mut hcur, ts, &table);
-        if let Some(lang) = &self.lang
-          && let Some((_, gamma, beta)) = lang.0.iter().find(|f| f.0 == global)
-        {
+        if let Some(film) = self.film.iter().find(|f| f.layer == global) {
           for row in hcur.chunks_exact_mut(st.dim) {
-            for ((v, g), b) in row.iter_mut().zip(gamma).zip(beta) {
-              *v = *v * g + b;
+            for ((v, s), b) in row.iter_mut().zip(&film.scale).zip(&film.shift) {
+              *v = *v * s + b;
             }
           }
         }
+
         let w = st.residual[i + 1];
         bypass.iter_mut().zip(&hcur).for_each(|(b, v)| *b += w * v);
         global += 1;
       }
+
       gemm(&bypass, &stack.proj_out, &mut x, ts, Epilogue::Residual(1.0));
     }
+
     x.truncate(t * d);
     for row in x.chunks_exact_mut(d) {
       let ms = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
       let r = c.out_scale / (ms + c.out_eps * c.out_eps).sqrt();
       row.iter_mut().for_each(|v| *v *= r);
     }
-    if let Some(lang) = &self.lang {
-      let [f0l, f1l] = &lang.1;
-      let mut h = vec![0.0; t * f0l.n];
-      gemm(&x, f0l, &mut h, t, Epilogue::Relu);
-      gemm(&h, f1l, &mut x, t, Epilogue::Residual(1.0));
+
+    if let Some([f0, f1]) = &self.fusion {
+      let mut h = vec![0.0; t * f0.n];
+      gemm(&x, f0, &mut h, t, Epilogue::Relu);
+      gemm(&h, f1, &mut x, t, Epilogue::Residual(1.0));
     }
+
     let mut out = vec![0.0; t * self.head.n];
     gemm(&x, &self.head, &mut out, t, Epilogue::Bias);
     out
   }
 }
 
-/// The ConvNeXt depthwise taps `[ch][3][3]` of the frontend and per-channel weights on the GPU.
+/// The frontend on the GPU: the three 3×3 convs, the ConvNeXt block (its depthwise taps
+/// `[ch][3][3]` and pointwise layers) and the projection to the model's width.
 struct GpuFront {
   conv: [gpu::Linear; 3],
   dw: gpu::Channels,
@@ -648,11 +694,20 @@ struct GpuLayer {
   qk: gpu::Linear,
   vg: gpu::Linear,
   out: gpu::Linear,
-  /// conv_in, the depthwise taps `[kernel][dim]` and bias, the weighted mean's weights, conv_out.
-  conv: Option<(gpu::Linear, gpu::Channels, gpu::Channels, gpu::Linear)>,
+  conv: Option<GpuConv>,
   ff2: Option<[gpu::Linear; 2]>,
   /// The output norm's weight with the language's FiLM folded in: `(w·(1 + γ), β)`.
   norm: gpu::Channels,
+}
+
+/// A layer's conv module on the GPU.
+struct GpuConv {
+  inp: gpu::Linear,
+  /// Depthwise taps `[kernel][dim]` and bias.
+  dw: gpu::Channels,
+  /// The weighted mean's weights.
+  mean: gpu::Channels,
+  out: gpu::Linear,
 }
 
 struct GpuStack {
@@ -698,21 +753,17 @@ struct Arena {
   mean: gpu::Buffer,
   z: gpu::Buffer,
   s: gpu::Buffer,
-  /// Per stack the rotary table.
-  pos: Vec<gpu::Buffer>,
+  /// The rotary table.
+  pos: gpu::Buffer,
   out: gpu::Buffer,
   read: gpu::Buffer,
   groups: gpu::Groups,
 }
 
 impl Gpu {
-  pub fn new(
-    gpu: &gpu::Gpu,
-    g: &Gguf,
-    cfg: Config,
-    language: Option<&str>,
-    head: (&str, &[usize]),
-  ) -> Result<Self> {
+  /// The encoder of `cfg`, ending in the RNN-T joint's `joint`-wide encoder projection.
+  pub fn new(gpu: &gpu::Gpu, g: &Gguf, cfg: &Config, joint: usize) -> Result<Self> {
+    let cfg = cfg.clone();
     let [c1, c2, c3] = cfg.channels;
     let fo = cfg.freq_out();
     let lin = |name: &str, dims: &[usize], bias: bool| {
@@ -736,9 +787,7 @@ impl Gpu {
       pw2: lin("enc.frontend.convnext.conv.pw2", &[1, 1, 3 * c3, c3], true)?,
       out: lin("enc.frontend.out", &[c3 * fo, cfg.d], true)?,
     };
-    let layer_dims: Vec<usize> =
-      cfg.stages.iter().flat_map(|s| std::iter::repeat_n(s.dim, s.layers)).collect();
-    let lang = Language::load(g, &layer_dims, language)?;
+    let lang = Language::load(g, &cfg.layer_dims())?;
     let mut stacks = Vec::new();
     let mut global = 0;
     for (s, st) in cfg.stages.iter().enumerate() {
@@ -752,25 +801,21 @@ impl Gpu {
           Ok([pl(&format!("{n}.in"), e, f)?, pl(&format!("{n}.out"), f, e)?])
         };
         let conv = if st.kernel > 0 {
-          let k = st.kernel;
-          let w = g.tensor(&format!("{p}.conv.dw.weight"), &[k, 1, e])?.to_f32()?;
-          let taps: Vec<f32> =
-            (0..k).flat_map(|i| (0..e).map(move |c| (i, c))).map(|(i, c)| w[c * k + i]).collect();
+          let taps = taps(g, &format!("{p}.conv.dw.weight"), st.kernel, e)?;
           let dw = gpu.channels(&taps, &vector(g, &format!("{p}.conv.dw.bias"), e)?)?;
           let mean = gpu
             .channels(&vector(g, &format!("{p}.conv.weighted_mean.weight"), e)?, &vec![0.0; e])?;
-          Some((pl("conv_in", e, 2 * e)?, dw, mean, pl("conv_out", e, e)?))
+          Some(GpuConv { inp: pl("conv_in", e, 2 * e)?, dw, mean, out: pl("conv_out", e, e)? })
         } else {
           None
         };
         let mut w = vector(g, &format!("{p}.out_norm.weight"), e)?;
         let mut b = vec![0.0; e];
-        if let Some((_, gamma, beta)) =
-          lang.as_ref().and_then(|l| l.film.iter().find(|f| f.0 == global))
-        {
-          w.iter_mut().zip(gamma).for_each(|(w, g)| *w *= g);
-          b.copy_from_slice(beta);
+        if let Some(film) = lang.as_ref().and_then(|l| l.film.iter().find(|f| f.layer == global)) {
+          w.iter_mut().zip(&film.scale).for_each(|(w, s)| *w *= s);
+          b.copy_from_slice(&film.shift);
         }
+
         layers.push(GpuLayer {
           ff1: ff("ff1")?,
           in_norm: gpu
@@ -784,6 +829,7 @@ impl Gpu {
         });
         global += 1;
       }
+
       let wide = st.ds * cfg.d;
       stacks.push(GpuStack {
         proj: lin(&format!("enc.stages.{s}.proj"), &[wide, e], false)?,
@@ -791,21 +837,23 @@ impl Gpu {
         layers,
       });
     }
-    let fusion = match lang {
-      Some(l) => Some([
-        gpu.linear(&[g.tensor("lang.fusion.0.weight", &[cfg.d, l.hidden])?], &l.bias)?,
-        lin("lang.fusion.1", &[l.hidden, cfg.d], true)?,
-      ]),
-      None => None,
-    };
+
+    let fusion = lang
+      .map(|l| -> Result<_> {
+        Ok([
+          gpu.linear(&[g.tensor("lang.fusion.0.weight", &[cfg.d, l.hidden])?], &l.bias)?,
+          lin("lang.fusion.1", &[l.hidden, cfg.d], true)?,
+        ])
+      })
+      .transpose()?;
     let out_norm = gpu.channels(&vec![cfg.out_scale; cfg.d], &vec![0.0; cfg.d])?;
     Ok(Self {
       front,
       stacks,
       out_norm,
       fusion,
-      head: lin(head.0, head.1, true)?,
-      outputs: head.1[head.1.len() - 1],
+      head: lin("joint.enc", &[cfg.d, joint], true)?,
+      outputs: joint,
       arena: Mutex::new(None),
       cfg,
     })
@@ -834,6 +882,7 @@ impl Gpu {
     if width == self.outputs {
       return Ok(out);
     }
+
     Ok(out.chunks_exact(width).flat_map(|row| &row[..self.outputs]).copied().collect())
   }
 
@@ -855,7 +904,7 @@ impl Gpu {
     p.flatten(&a.fa, &a.fb, t, f, c3);
     let d = c.d;
     p.gemm(&a.fb, &fr.out, &a.x, t, Epilogue::Bias);
-    let tp = t.next_multiple_of(c.stages.iter().map(|s| s.ds).max().unwrap_or(1));
+    let tp = t.next_multiple_of(c.ds_max());
 
     let items: Vec<(usize, usize)> =
       c.stages.iter().enumerate().flat_map(|(s, st)| (0..st.layers).map(move |l| (s, l))).collect();
@@ -867,14 +916,17 @@ impl Gpu {
         if st.ds > 1 {
           p.zero(&a.x, t * d, (tp - t) * d);
         }
+
         p.gemm(&a.x, &stack.proj, &a.byp, ts, Epilogue::Bias);
         p.scale2(&a.byp, &a.l, ts * e, st.residual[0], st.input_scale);
       }
-      self.layer(p, a, st, &stack.layers[l], &a.pos[s], ts, st.residual[l + 1]);
+
+      self.layer(p, a, st, &stack.layers[l], ts, st.residual[l + 1]);
       if l + 1 == st.layers {
         p.gemm(&a.byp, &stack.proj_out, &a.x, ts, Epilogue::Residual(1.0));
         return &a.x;
       }
+
       &a.l
     });
     p.rms_norm(&a.x, &self.out_norm, &a.n, None, t, d, c.out_eps * c.out_eps);
@@ -882,21 +934,12 @@ impl Gpu {
       p.gemm(&a.n, f0, &a.big, t, Epilogue::Relu);
       p.gemm(&a.big, f1, &a.n, t, Epilogue::Residual(1.0));
     }
+
     p.gemm(&a.n, &self.head, &a.out, t, Epilogue::Bias);
   }
 
   /// One layer over `ts` frames of `a.l`, in place, adding `alpha` times its output to the bypass.
-  #[allow(clippy::too_many_arguments)]
-  fn layer(
-    &self,
-    p: &mut gpu::Pass,
-    a: &Arena,
-    st: &Stage,
-    k: &GpuLayer,
-    pos: &gpu::Buffer,
-    ts: usize,
-    alpha: f32,
-  ) {
+  fn layer(&self, p: &mut gpu::Pass, a: &Arena, st: &Stage, k: &GpuLayer, ts: usize, alpha: f32) {
     let e = st.dim;
     let act = self.cfg.act.epilogue();
     let (hq, hv) = (st.heads * st.qdim, st.heads * st.vdim);
@@ -905,23 +948,25 @@ impl Gpu {
     p.gemm(&a.big, &k.ff1[1], &a.y, ts, Epilogue::Residual(1.0));
 
     p.gemm(&a.n, &k.qk, &a.qk, ts, Epilogue::Bias);
-    p.rope_pairs(pos, &a.qk, ts, 2 * hq, 2 * st.heads, st.qdim);
+    p.rope_pairs(&a.pos, &a.qk, ts, 2 * hq, 2 * st.heads, st.qdim);
     p.gemm(&a.y, &k.vg, &a.vg, ts, Epilogue::Bias);
     p.gate((&a.vg, 0), (&a.vg, hv), &a.v, [3 * hv, 3 * hv, hv], ts, hv);
     p.attention(&a.qk, Some(&a.v), None, &a.s, &a.o, ts, st.heads, st.qdim);
     p.gate((&a.o, 0), (&a.vg, 2 * hv), &a.og, [hv, 3 * hv, hv], ts, hv);
     p.gemm(&a.og, &k.out, &a.y, ts, Epilogue::Residual(1.0));
 
-    if let Some((inp, dw, mean, out)) = &k.conv {
-      p.gemm(&a.y, inp, &a.ag, ts, Epilogue::Bias);
-      p.col_mean(&a.ag, mean, &a.mean, ts, e, 2 * e);
-      p.zap_conv(&a.ag, dw, &a.mean, &a.z, ts, e, st.kernel, self.cfg.act.code());
-      p.gemm(&a.z, out, &a.y, ts, Epilogue::Residual(1.0));
+    if let Some(cv) = &k.conv {
+      p.gemm(&a.y, &cv.inp, &a.ag, ts, Epilogue::Bias);
+      p.col_mean(&a.ag, &cv.mean, &a.mean, ts, e, 2 * e);
+      p.zap_conv(&a.ag, &cv.dw, &a.mean, &a.z, ts, e, st.kernel, self.cfg.act.code());
+      p.gemm(&a.z, &cv.out, &a.y, ts, Epilogue::Residual(1.0));
     }
+
     if let Some(ff2) = &k.ff2 {
       p.gemm(&a.y, &ff2[0], &a.big, ts, act);
       p.gemm(&a.big, &ff2[1], &a.y, ts, Epilogue::Residual(1.0));
     }
+
     p.mix_norm(&a.l, &a.y, &k.norm, &a.byp, alpha, ts, e);
   }
 
@@ -957,7 +1002,6 @@ impl Gpu {
     .into_iter()
     .max()
     .unwrap();
-    let _ = (c1, c2, c3);
     let scores =
       st.iter().map(|s| gpu.scores_len(frames, s.heads, s.qdim, false)).max().unwrap_or(1);
     let width = self.head.width();
@@ -981,13 +1025,24 @@ impl Gpu {
       mean: gpu.buffer(emax),
       z: gpu.buffer(frames * emax),
       s: gpu.buffer(scores),
-      pos: st
-        .iter()
-        .map(|s| gpu.upload(&rope(frames, s.qdim, c.rope_base)))
-        .collect::<Result<_>>()?,
+      pos: gpu.upload(&rope(frames, st[0].qdim, c.rope_base))?,
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
       groups: Vec::new(),
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  /// Entries of `ai-sage/GigaAM-v4`'s F16 `rope_bank` table: f32 cosines give 0.5403023 at (1, 0).
+  #[test]
+  fn rope_as_the_checkpoint() {
+    let table = super::rope(625, 32, 10000.0);
+    let row = |t: usize, from: usize| &table[t * 32 + from..][..4];
+    assert_eq!(table[32], 0.540_527_34);
+    assert_eq!(row(100, 0), [0.862_304_7, 0.951_171_9, 0.978_515_6, 0.482_910_16]);
+    assert_eq!(row(100, 16), [-0.506_347_66, -0.309_326_17, 0.205_322_27, -0.875_488_3]);
+    assert_eq!((table[624 * 32 + 15], table[624 * 32 + 31]), (0.993_652_34, 0.110_717_77));
   }
 }

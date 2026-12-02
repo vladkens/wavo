@@ -130,7 +130,7 @@ impl ModelInfo {
     self.family == "Sortformer"
   }
 
-  /// Whether the model runs on the Neural Engine: Parakeet, and GigaAM but its Zapformer models
+  /// Whether the model runs on the Neural Engine: Parakeet, and GigaAM except its Zapformer models
   /// (v4, Multilingual-v2).
   pub fn neural_engine(&self) -> bool {
     crate::family_program(&self.family.to_lowercase()).is_some() && !ZAPFORMER.contains(&self.name)
@@ -196,9 +196,10 @@ static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
 static RU: &[&str] = &["ru"];
 static UK_EN: &[&str] = &["uk", "en"];
-/// GigaAM Multilingual's, in its model card's order.
 static RU_EN: &[&str] = &["ru", "en"];
+/// GigaAM Multilingual's, in its model card's order.
 static GIGAAM_ML: &[&str] = &["ru", "en", "kk", "ky", "uz"];
+/// GigaAM Multilingual-v2's, in its config's order.
 static GIGAAM_ML2: &[&str] = &[
   "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de",
   "it", "nl", "pl", "pt", "tt",
