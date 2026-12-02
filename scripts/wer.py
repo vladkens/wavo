@@ -417,25 +417,27 @@ def as_written(dataset: str) -> dict[str, str]:
         return {x[1]: x[2] for x in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)}
 
 
-def against_gpu(model: str, dataset: str, lang: str) -> dict | None:
-    """The Neural Engine's texts of a set and the GPU's, both against the reference, or None
-    without the GPU's. On the clips within the window: how many are the same and how many differ
-    only in punctuation or case, and per measure (`words` as the rate counts them, `written` with
-    case and punctuation, FLEURS only) each clip's edits on the Neural Engine minus on the GPU
-    (`d`), the reference's words (`n`), both sides' edits, and on how many clips the Neural Engine
-    is worse and better (`lean`). Past the window, both rates."""
-    file = texts_of("gpu", model, dataset)
-    if not file.exists():
-        return None
+def against_gpu(model: str, dataset: str, lang: str) -> dict | str:
+    """The Neural Engine's texts of a set and the GPU's, both against the reference, or why they
+    can't be: the GPU's lack clips. On the clips within the window: how many are the same and how
+    many differ only in punctuation or case, and per measure (`words` as the rate counts them,
+    `written` with case and punctuation, FLEURS only) each clip's edits on the Neural Engine minus
+    on the GPU (`d`), the reference's words (`n`), both sides' edits, and on how many clips the
+    Neural Engine is worse and better (`lean`). Past the window, both rates."""
 
     def read(file: Path) -> dict[str, dict]:
         return {x["id"]: x for x in map(json.loads, file.read_text().splitlines())}
 
-    ane, gpu, raw = read(texts_of("ane", model, dataset)), read(file), as_written(dataset)
+    file, refs = texts_of("gpu", model, dataset), clips(dataset)
+    gpu = read(file) if file.exists() else {}
+    if lacking := sum(id not in gpu for id, _, _ in refs):
+        return f"the GPU's texts lack {lacking} of {len(refs)} clips: run without --backend first"
+
+    ane, raw = read(texts_of("ane", model, dataset)), as_written(dataset)
     both = [
         (gpu[id]["audio_s"], id, ref, ane[id]["text"], gpu[id]["text"])
-        for id, _, ref in clips(dataset)
-        if id in ane and id in gpu
+        for id, _, ref in refs
+        if id in ane
     ]
     measures = {"words": lambda t: tokens(t, lang)} | ({"written": written} if raw else {})
     x = {"clips": 0, "same": 0, "punctuation": 0, "long": 0}
@@ -599,9 +601,9 @@ def run(args):
                 if backend == "ane":
                     pad = " " * (len(name) + 2)
                     x = against_gpu(model, dataset, lang)
-                    if x is None:
-                        print(f"{pad}no GPU texts: run it without --backend first")
-                        past.append(f"{model} {dataset}: no GPU texts")
+                    if isinstance(x, str):
+                        print(f"{pad}{x}")
+                        past.append(f"{model} {dataset}: {x}")
                         continue
 
                     lines, off = held(x, ANE_MARGIN, leans=False)
