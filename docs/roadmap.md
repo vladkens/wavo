@@ -57,7 +57,7 @@ at a time: port it, match the reference exactly, make it fast, move on. Tick a p
       it (#116).
 - [x] **Hotwords:** `Options::hotwords`, `--hotwords` in `wavo run` and `wavo serve`, and serve's
       `hotwords` field: names and jargon for Parakeet and GigaAM's RNN-T models, transcribe.cpp's
-      phrase boosting in the greedy decoders. [Plan](plans/20261202-phrase-boost.md)
+      phrase boosting in the greedy decoders (#129). [Plan](plans/20261202-phrase-boost.md)
 
 Open:
 
