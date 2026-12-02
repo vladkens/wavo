@@ -11,6 +11,11 @@ pub(super) static WER: &[(&str, &[(&str, f32)])] = &[
   ("gigaam-multilingual", &[
     ("en", 10.08), ("kk", 9.3), ("ky", 10.33), ("ru", 6.72), ("uz", 11.89),
   ]),
+  ("gigaam-multilingual-v2", &[
+    ("az", 6.62), ("be", 4.5), ("de", 3.89), ("en", 4.52), ("es", 2.97), ("fr", 4.3),
+    ("hy", 4.54), ("it", 2.06), ("ka", 6.45), ("kk", 4.73), ("ky", 5.79), ("nl", 4.56),
+    ("pl", 4.64), ("pt", 4.54), ("ro", 4.23), ("ru", 3.05), ("tg", 8.29), ("uz", 6.6),
+  ]),
   ("gigaam-v3", &[
     ("ru", 4.52),
   ]),
@@ -22,6 +27,9 @@ pub(super) static WER: &[(&str, &[(&str, f32)])] = &[
   ]),
   ("gigaam-v3-rnnt", &[
     ("ru", 7.08),
+  ]),
+  ("gigaam-v4", &[
+    ("en", 4.94), ("ru", 3.52),
   ]),
   ("moonshine-base", &[
     ("en", 11.54),
@@ -36,7 +44,7 @@ pub(super) static WER: &[(&str, &[(&str, f32)])] = &[
     ("en", 4.25), ("uk", 5.66),
   ]),
   ("parakeet-ultra", &[
-    ("bg", 11.12), ("cs", 11.09), ("da", 15.95), ("de", 4.53), ("el", 32.24), ("en", 4.16),
+    ("bg", 11.12), ("cs", 11.09), ("da", 15.95), ("de", 4.53), ("el", 32.24), ("en", 4.1),
     ("es", 3.03), ("et", 14.46), ("fi", 11.21), ("fr", 4.63), ("hr", 11.35), ("hu", 13.15),
     ("it", 2.31), ("lt", 17.12), ("lv", 17.91), ("mt", 17.0), ("nl", 6.68), ("pl", 6.19),
     ("pt", 4.13), ("ro", 10.08), ("ru", 4.66), ("sk", 7.85), ("sl", 18.92), ("sv", 12.77),
@@ -143,10 +151,12 @@ pub(super) static WER: &[(&str, &[(&str, f32)])] = &[
 pub(super) static SPEED: &[(&str, f32)] = &[
   ("breeze-asr-25", 0.5),
   ("gigaam-multilingual", 8.1),
+  ("gigaam-multilingual-v2", 7.7),
   ("gigaam-v3", 13.1),
   ("gigaam-v3-ctc", 16.2),
   ("gigaam-v3-e2e-ctc", 16.3),
   ("gigaam-v3-rnnt", 13.5),
+  ("gigaam-v4", 13.9),
   ("moonshine-base", 10.2),
   ("moonshine-tiny", 15.2),
   ("parakeet-he", 8.0),

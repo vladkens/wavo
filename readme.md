@@ -188,6 +188,8 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
 |---|---|---:|---:|---:|---:|
 | `parakeet-ultra` (default) | 25 European | 0.74GB | 1.8 | 4.7 | 32s |
 | `gigaam-v3` | Russian | 0.27GB | – | 4.5 | 12s |
+| `gigaam-v4` | Russian, English | 0.26GB | 2.0 | 3.5 | 12s |
+| `gigaam-multilingual-v2` | 21 | 0.83GB | 1.9 | 3.0 | 28s |
 | `parakeet-v2` | English | 0.73GB | 1.7 | – | 36s |
 | `whisper-turbo` | 100 | 0.89GB | 2.0 | 4.5 | 4.5m |
 | `moonshine-base` | English | 0.08GB | 3.3 | – | 22s |

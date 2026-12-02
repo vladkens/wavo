@@ -632,9 +632,12 @@ def run(args):
     out = REPO / "results" / f"wer-{name}.json"
     out.parent.mkdir(exist_ok=True)
     measured = {(x["model"], x["backend"], x["dataset"]) for x in rows}
-    old = json.loads(out.read_text())["rows"] if out.exists() else []
-    kept = [x for x in old if (x["model"], x.get("backend"), x["dataset"]) not in measured]
-    kept = [x for x in kept if "backend" in x]
+    old = json.loads(out.read_text()) if out.exists() else {"rows": []}
+    kept = [x for x in old["rows"] if (x["model"], x.get("backend"), x["dataset"]) not in measured]
+    # Each row keeps the build and date it was measured with, so that `scores` ranks rows: a run
+    # of a few models doesn't make the others' old rows newer than another machine's.
+    kept = [{"wavo": old.get("wavo"), "date": old.get("date")} | x for x in kept if "backend" in x]
+    rows = [x | {"wavo": version, "date": date} for x in rows]
     out.write_text(json.dumps(report | {"rows": kept + rows}, ensure_ascii=False, indent=2) + "\n")
     print(out)
     if failed:
@@ -645,28 +648,57 @@ def run(args):
 
 
 def write_scores(args):
-    """`src/hub/scores.rs`: FLEURS rates from every machine, the newest report winning a clash, and
-    each model's speed as a multiple of `SPEED_BASE`'s, from the sets both ran on the same machine.
-    So a new machine fits in once it has run `SPEED_BASE` on a set of the models it adds."""
+    """`src/hub/scores.rs`: FLEURS rates from every machine, the newest row winning a clash, and
+    each model's speed as a multiple of `SPEED_BASE`'s. A run (a machine's rows of one build on one
+    day) rates its models against `SPEED_BASE` when it has it, else against a model already rated:
+    the one closest in speed, as a fanless laptop slows the heavy `SPEED_BASE` far more than a light
+    model. Fewest steps from `SPEED_BASE` first, then the newest run. So any machine adds models
+    once it runs them next to one in the table, on a set they share."""
     reports = [json.loads(x.read_text()) for x in (REPO / "results").glob("wer-*.json")]
-    rates, ratios = {}, {}
-    for report in sorted(reports, key=lambda x: x["date"]):
-        rows = [x for x in report["rows"] if x["backend"] == "gpu" and not x["missing"]]
-        for row in rows:
-            if row["dataset"] == f"fleurs-{row['language']}" and row["rate"] is not None:
-                rates[row["model"], row["language"]] = row["rate"]
+    reports.sort(key=lambda x: x["date"])
+    for report in reports:
+        for row in report["rows"]:  # rows from before rows had their own
+            row.setdefault("date", report["date"])
+            row.setdefault("wavo", report["wavo"])
 
-        timed = [x for x in rows if x.get("time_s")]
-        base = {x["dataset"]: x for x in timed if x["model"] == SPEED_BASE}
-        for model in {x["model"] for x in timed}:
-            same = [x for x in timed if x["model"] == model and x["dataset"] in base]
-            own = sum(x["audio_s"] for x in same) / (sum(x["time_s"] for x in same) or 1)
-            theirs = [base[x["dataset"]] for x in same]
-            other = sum(x["audio_s"] for x in theirs) / (sum(x["time_s"] for x in theirs) or 1)
-            if same:
-                ratios[model] = own / other
+    rates = {}
+    for row in sorted((x for r in reports for x in r["rows"]), key=lambda x: x["date"]):
+        fleurs = row["dataset"] == f"fleurs-{row['language']}"
+        if row["backend"] == "gpu" and not row["missing"] and fleurs and row["rate"] is not None:
+            rates[row["model"], row["language"]] = row["rate"]
 
-    if SPEED_BASE not in ratios:
+    runs = {}
+    for report in reports:
+        for x in report["rows"]:
+            if x["backend"] == "gpu" and not x["missing"] and x.get("time_s"):
+                run = runs.setdefault((report["machine"], x["wavo"], x["date"]), {})
+                run.setdefault(x["model"], {})[x["dataset"]] = x
+
+    def speed(rows: list[dict]) -> float:
+        return sum(x["audio_s"] for x in rows) / sum(x["time_s"] for x in rows)
+
+    ratios = {SPEED_BASE: 1.0}
+    while True:
+        found = {}
+        for (_, _, day), run in runs.items():
+            rated = [x for x in run if x in ratios]
+            for model in (x for x in run if x not in ratios):
+                for other in rated:
+                    ours, theirs = run[model], run[other]
+                    shared = ours.keys() & theirs.keys()
+                    if not shared:
+                        continue
+
+                    x = speed([ours[d] for d in shared]) / speed([theirs[d] for d in shared])
+                    option = (day, -abs(math.log(x)), ratios[other] * x)
+                    found[model] = max(found.get(model, option), option)
+
+        if not found:
+            break
+
+        ratios |= {model: x[-1] for model, x in found.items()}
+
+    if len(ratios) == 1:
         sys.exit(f"no {SPEED_BASE} rows: speed has nothing to compare with")
 
     rate_rows = []
