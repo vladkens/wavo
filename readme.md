@@ -31,13 +31,21 @@
 
 ## 📥 Installation
 
-Install it with [Homebrew](https://brew.sh/) on macOS (Apple Silicon) and Linux:
+Install the latest release on macOS (Apple Silicon) or Linux (x86_64, arm64) with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vladkens/wavo/main/scripts/install.sh | sh
+```
+
+It checks the download's SHA-256 and puts `wavo` into `/usr/local/bin` if you may write there, else into `~/.local/bin`, without sudo. For another release or folder, set `WAVO_VERSION=v0.5.0` or `WAVO_INSTALL_DIR=DIR` before `sh`.
+
+Or install it with [Homebrew](https://brew.sh/) on macOS (Apple Silicon) and Linux:
 
 ```sh
 brew install vladkens/tap/wavo
 ```
 
-Or download the binary for macOS (Apple Silicon), Linux or Windows from the [latest release](https://github.com/vladkens/wavo/releases/latest) and put it into a folder on your `PATH`. Or build it with Rust, which takes a few minutes:
+On Windows, download the zip from the [latest release](https://github.com/vladkens/wavo/releases/latest) and put `wavo.exe` into a folder on your `PATH`; the same works for the macOS and Linux binaries. Or build it with Rust, which takes a few minutes:
 
 ```sh
 cargo install wavo
@@ -94,7 +102,7 @@ Without a Vulkan driver, in a VM for example, wavo falls back to DirectX 12 with
 
 ### Newest version
 
-This readme follows main, which may be ahead of the latest release. Binaries of main are in the [dev release](https://github.com/vladkens/wavo/releases/tag/dev), or build it with Rust:
+This readme follows main, which may be ahead of the latest release. Binaries of main are in the [dev release](https://github.com/vladkens/wavo/releases/tag/dev), which the install script takes with `WAVO_VERSION=dev`, or build it with Rust:
 
 ```sh
 cargo install --git https://github.com/vladkens/wavo
