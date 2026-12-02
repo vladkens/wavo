@@ -216,7 +216,7 @@ const COMMANDS: &[&str] =
 fn cli(args: &[&str]) -> Result<()> {
   // `wavo help run` and `wavo run --help`; `wavo AUDIO --help` is the overview.
   let topic = match args {
-    ["help", topic] => Some(Some(*topic)),
+    ["help", topic] if !topic.starts_with('-') => Some(Some(*topic)),
     [] | ["help"] => Some(None),
     [command, ..] if args.iter().any(|a| matches!(*a, "-h" | "--help")) => {
       Some(COMMANDS.contains(command).then_some(*command).filter(|c| *c != "help"))

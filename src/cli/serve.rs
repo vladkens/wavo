@@ -637,7 +637,11 @@ fn reply(
 ) -> Res<Reply> {
   let run = |o: &wavo::Options| split::transcribe(&m.model, pcm, None, o, |_, _| ());
   let transcript = match run(o) {
-    Err(wavo::Error::Language(_)) if lenient => run(&wavo::Options::default()),
+    Err(wavo::Error::Language(_)) if lenient => {
+      let mut o = o.clone();
+      o.language = None;
+      run(&o)
+    }
     transcript => transcript,
   };
   let (t, starts) = transcript.map_err(|e| match e {

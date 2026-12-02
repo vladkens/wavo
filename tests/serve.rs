@@ -38,6 +38,16 @@ fn sample(name: &str) -> PathBuf {
   path
 }
 
+/// The samples of `wav` without its header, as Bazarr sends them, in a temporary file.
+fn headerless(wav: &Path) -> PathBuf {
+  let name = wav.file_stem().unwrap().to_str().unwrap();
+  let pcm = std::env::temp_dir().join(format!("wavo-serve-{name}-{}.pcm", std::process::id()));
+  let wav = std::fs::read(wav).unwrap();
+  let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+  std::fs::write(&pcm, &wav[data..]).unwrap();
+  pcm
+}
+
 /// `wavo serve` with `args` on a free port, and its URL once the models have loaded.
 fn serve(args: &[&str]) -> (Server, String) {
   let mut child = Command::new(WAVO)
@@ -80,11 +90,7 @@ fn transcribes_like_run() {
   let text = output(Command::new(WAVO).args(["run", "whisper-tiny"]).arg(&jfk));
   assert_eq!(json, format!("{{\"text\": \"{}\"}}\n", text.trim_end()), "the default model");
 
-  // As Bazarr sends it: the WAV's samples without the header.
-  let wav = std::fs::read(&jfk).unwrap();
-  let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
-  let pcm = std::env::temp_dir().join(format!("wavo-serve-{}.pcm", std::process::id()));
-  std::fs::write(&pcm, &wav[data..]).unwrap();
+  let pcm = headerless(&jfk);
   let query = "task=transcribe&language=en&output=srt&encode=false&video_file=%2Fa.mkv";
   let audio_file = format!("audio_file=@{}", pcm.display());
   let srt = send(&format!("/asr?{query}"), &[&audio_file]);
@@ -157,4 +163,13 @@ fn hotwords() {
   assert_eq!(post(&["hotwords="]), plain, "an empty field");
   assert_eq!(post(&["hotwords=QuirkQuid,\nP3-Quattro"]), plain, "the request's own");
   assert_eq!(post(&[&format!("hotwords=QuirkQuid,{terms}")]), boosted, "the request's own");
+
+  // Bazarr's /asr names a language, which Parakeet v3 can't be told: without it, the server's
+  // hotwords stay.
+  let pcm = headerless(&clip);
+  let mut curl = Command::new("curl");
+  curl.args(["-sS", "--fail-with-body", "-F", &format!("audio_file=@{}", pcm.display())]);
+  let asr = output(curl.arg(format!("{url}/asr?language=uk&output=txt&encode=false")));
+  std::fs::remove_file(&pcm).unwrap();
+  assert_eq!(asr.trim_end(), boosted.trim_end(), "/asr");
 }
