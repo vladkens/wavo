@@ -338,8 +338,11 @@ def serve(model: str, backend: str) -> subprocess.Popen:
     sys.exit(f"wavo serve {model} didn't start: see {log.name}")
 
 
-def transcribe(model: str, info: dict, dataset: str, lang: str, name: str, backend: str) -> int:
-    """Every clip of a set not done yet, each saved as it comes; how many failed."""
+def transcribe(
+    model: str, info: dict, dataset: str, lang: str, name: str, backend: str
+) -> tuple[int, int]:
+    """Every clip of a set not done yet, each saved as it comes; how many failed and how many it
+    timed."""
     file = texts_of(backend, model, dataset)
     file.parent.mkdir(parents=True, exist_ok=True)
     done = {json.loads(x)["id"] for x in file.read_text().splitlines()} if file.exists() else set()
@@ -365,7 +368,7 @@ def transcribe(model: str, info: dict, dataset: str, lang: str, name: str, backe
             out.write(json.dumps({"id": id} | row, ensure_ascii=False) + "\n")
             out.flush()
 
-    return failed
+    return failed, len(todo) - failed
 
 
 def score(model: str, dataset: str, lang: str, backend: str) -> list[dict]:
@@ -552,6 +555,11 @@ def chosen_languages(args) -> list[str]:
     return sorted(names)
 
 
+def key(row: dict) -> tuple[str, str | None, str]:
+    """A report row's model, backend and set: rows from before backends had none."""
+    return row["model"], row.get("backend"), row["dataset"]
+
+
 def run(args):
     models_chosen = chosen_models(args)
     langs = chosen_languages(args)
@@ -564,7 +572,7 @@ def run(args):
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "--bin", "wavo"], cwd=REPO, check=True
     )
-    rows, failed, plan, past = [], 0, {}, []
+    rows, failed, plan, past, cached = [], 0, {}, [], set()
     backend = args.backend
     if backend == "ane":
         models_chosen = {k: v for k, v in models_chosen.items() if v["family"] in ON_ANE}
@@ -593,8 +601,13 @@ def run(args):
 
                 n += 1
                 name = f"{n:>2}/{total} {f'{model} {dataset}':<{width}}"
-                failed += transcribe(model, info, dataset, lang, name, backend)
-                rows += score(model, dataset, lang, backend)
+                bad, timed = transcribe(model, info, dataset, lang, name, backend)
+                failed += bad
+                scored = score(model, dataset, lang, backend)
+                if not timed:
+                    cached |= {(model, backend, x["dataset"]) for x in scored}
+
+                rows += scored
                 x = next(r for r in reversed(rows) if r["dataset"] == dataset)
                 rate, speed = x["rate"] or 0, x["speed"] or 0
                 print(f"{name}  {x['metric']} {rate:>5.2f}  {speed:>6.1f}x  {x['clips']:>4} clips")
@@ -631,13 +644,17 @@ def run(args):
     report = {"wavo": version, "machine": name, "chip": chip(), "date": date}
     out = REPO / "results" / f"wer-{name}.json"
     out.parent.mkdir(exist_ok=True)
-    measured = {(x["model"], x["backend"], x["dataset"]) for x in rows}
     old = json.loads(out.read_text()) if out.exists() else {"rows": []}
-    kept = [x for x in old["rows"] if (x["model"], x.get("backend"), x["dataset"]) not in measured]
-    # Each row keeps the build and date it was measured with, so that `scores` ranks rows: a run
-    # of a few models doesn't make the others' old rows newer than another machine's.
-    kept = [{"wavo": old.get("wavo"), "date": old.get("date")} | x for x in kept if "backend" in x]
-    rows = [x | {"wavo": version, "date": date} for x in rows]
+    stamp, now = {"wavo": old.get("wavo"), "date": old.get("date")}, {"wavo": version, "date": date}
+    before = {key(x): stamp | x for x in old["rows"] if "backend" in x}
+    measured = {key(x) for x in rows}
+    kept = [x for k, x in before.items() if k not in measured]
+    # Each row keeps the build and day its clips were timed on, and a set read back from saved
+    # texts its old row's: `scores` ranks rows and groups runs by when they were measured.
+    rows = [
+        x | ({k: before[key(x)][k] for k in now} if key(x) in cached & before.keys() else now)
+        for x in rows
+    ]
     out.write_text(json.dumps(report | {"rows": kept + rows}, ensure_ascii=False, indent=2) + "\n")
     print(out)
     if failed:
