@@ -599,6 +599,18 @@ fn gigaam_multilingual_large_ctc_ane() {
   check_ane("gigaam-multilingual-large-ctc", 40, &["ru", "ru-short", "ru-long", "jfk"]);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn gigaam_v4_e2e_rnnt_ane() {
+  check_ane("gigaam-v4-e2e-rnnt", 40, GIGAAM_V4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gigaam_multilingual_v2_e2e_rnnt_ane() {
+  check_ane("gigaam-multilingual-v2-e2e-rnnt", 40, GIGAAM_ML2);
+}
+
 #[test]
 fn parakeet_tdt_v2() {
   check("parakeet-tdt-0.6b-v2", ENGLISH);

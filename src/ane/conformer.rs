@@ -14,6 +14,8 @@ use crate::gpu::ConvNorm;
 pub struct Graph<'a> {
   pub p: &'a mut Program,
   pub g: &'a Gguf,
+  /// Q8_0 weights as int8 with one scale per output row, else F16.
+  pub int8: bool,
 }
 
 fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
@@ -49,6 +51,17 @@ impl Graph<'_> {
 
   pub fn scale(&mut self, x: &Var, s: f32) -> Var {
     let s = self.p.scalar(s);
+    self.binary("mul", x, &s)
+  }
+
+  /// SiLU as `x·(½ + ½·tanh(x/2))`: the Neural Engine's own `silu` is off by up to ~0.01, which
+  /// over GigaAM Multilingual-v2's 25 layers changed the text of a third of the pieces.
+  pub fn silu(&mut self, x: &Var) -> Var {
+    let h = self.scale(x, 0.5);
+    let t = self.unary("tanh", &h);
+    let t = self.scale(&t, 0.5);
+    let half = self.p.scalar(0.5);
+    let s = self.binary("add", &t, &half);
     self.binary("mul", x, &s)
   }
 
@@ -90,14 +103,28 @@ impl Graph<'_> {
     pad: usize,
     groups: usize,
   ) -> Var {
+    let pads = vec![pad; 2 * (x.shape.len() - 2)];
+    self.conv_padded(x, w, b, stride, &pads, groups)
+  }
+
+  /// [`conv`](Self::conv) with `pads` before and after each spatial axis in turn.
+  pub fn conv_padded(
+    &mut self,
+    x: &Var,
+    w: &Var,
+    b: Option<&Var>,
+    stride: usize,
+    pads: &[usize],
+    groups: usize,
+  ) -> Var {
     let spatial = x.shape.len() - 2;
     let strides = self.p.list(&vec![stride as i64; spatial]);
-    let pads = self.p.list(&vec![pad as i64; 2 * spatial]);
+    let pad = self.p.list(&pads.iter().map(|&p| p as i64).collect::<Vec<_>>());
     let dilations = self.p.list(&vec![1; spatial]);
     let (pad_type, groups_v) = (self.p.string("custom"), self.p.int(groups as i64));
     let mut shape = vec![1, w.shape[0]];
     for i in 0..spatial {
-      shape.push((x.shape[2 + i] + 2 * pad - w.shape[2 + i]) / stride + 1);
+      shape.push((x.shape[2 + i] + pads[2 * i] + pads[2 * i + 1] - w.shape[2 + i]) / stride + 1);
     }
 
     let mut inputs = vec![
@@ -105,7 +132,7 @@ impl Graph<'_> {
       ("weight", w),
       ("strides", &strides),
       ("pad_type", &pad_type),
-      ("pad", &pads),
+      ("pad", &pad),
       ("dilations", &dilations),
       ("groups", &groups_v),
     ];
@@ -129,22 +156,33 @@ impl Graph<'_> {
   }
 
   /// The linear layer `{name}.weight` (ggml `dims`, `[.., in, out]`) over the last axis of `x`,
-  /// with `{name}.bias` when `bias`. Q8_0 weights become int8 per output row, others F16.
+  /// with `{name}.bias` when `bias`. Q8_0 weights become int8 per output row when `int8`, others
+  /// F16.
   pub fn linear(&mut self, x: &Var, name: &str, dims: &[usize], bias: bool) -> Result<Var> {
-    let (n_in, n_out) = (dims[dims.len() - 2], dims[dims.len() - 1]);
+    let n_out = dims[dims.len() - 1];
     let t = self.g.tensor(&format!("{name}.weight"), dims)?;
-    let w = t.to_f32()?;
-    let w = match t.ty {
-      Type::Q8_0 => self.p.int8(n_out, n_in, &w),
-      _ => self.p.tensor(&[n_out, n_in], &w),
-    };
-    let b =
-      if bias { Some(self.constant(&format!("{name}.bias"), &[n_out], &[n_out])?) } else { None };
+    let b = if bias { Some(self.f32s(&format!("{name}.bias"), &[n_out])?) } else { None };
+    Ok(self.dense(x, &t.to_f32()?, self.int8 && t.ty == Type::Q8_0, n_out, b.as_deref()))
+  }
+
+  /// A linear layer of `w` `[n_out][in]` and `bias` over the last axis of `x`: int8 per output
+  /// row when `int8`, else F16.
+  pub fn dense(
+    &mut self,
+    x: &Var,
+    w: &[f32],
+    int8: bool,
+    n_out: usize,
+    bias: Option<&[f32]>,
+  ) -> Var {
+    let n_in = w.len() / n_out;
+    let w = if int8 { self.p.int8(n_out, n_in, w) } else { self.p.tensor(&[n_out, n_in], w) };
+    let b = bias.map(|b| self.p.tensor(&[n_out], b));
     let mut shape = x.shape.clone();
     *shape.last_mut().unwrap() = n_out;
     let mut inputs = vec![("x", x), ("weight", &w)];
     inputs.extend(b.as_ref().map(|b| ("bias", b)));
-    Ok(self.op("linear", &inputs, shape))
+    self.op("linear", &inputs, shape)
   }
 
   /// LayerNorm (eps 1e-5) over the last axis with `{name}.weight` and `{name}.bias`.

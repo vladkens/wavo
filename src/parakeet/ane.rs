@@ -28,7 +28,7 @@ pub fn build(g: &Gguf, p: &mut Program) -> Result<Vec<Var>> {
   let e2 = p.input("e2", &[1, 1, T2, 1]);
   let m3 = p.input("m3", &[T, 1]);
   let keys = p.input("keys", &[1, 1, T]);
-  let mut gr = Graph { p, g };
+  let mut gr = Graph { p, g, int8: true };
   // conv 0 (1 → ch channels), then twice depthwise and pointwise, each stride-2 stage masked.
   let conv = |gr: &mut Graph, x: &Var, i: usize, pointwise: bool| {
     let name = format!("enc.pre_encode.conv.{i}");
