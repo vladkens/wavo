@@ -172,10 +172,15 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
      wavo:
    ```
 
-2. In Bazarr's providers, turn on Whisper with `http://wavo:9000` as its endpoint.
+2. In Bazarr's providers, turn on Whisper with `http://wavo:9000` as its endpoint. The name `wavo` works only on Bazarr's compose network: for wavo in another compose file, join that network, or publish port 9000 and use the host's IP.
 3. Lower Bazarr's minimum scores below Whisper's fixed 61% for episodes and 33% for movies.
+4. Keep the audio's own language in the language profile: wavo doesn't translate, so English subtitles for audio in another language fail, with `Invalid subtitle` in Bazarr's log.
 
-`parakeet-ultra` knows [25 European languages](docs/models.md); for others, serve `whisper-turbo`. Untagged audio tracks get their language from wavo too. The rest is on [Bazarr's Whisper page](https://wiki.bazarr.media/Additional-Configuration/Whisper-Provider/).
+- On first start wavo downloads `parakeet-ultra` (0.74GB) and answers Bazarr only after that.
+- `docker compose logs wavo` then says where it runs: `parakeet-ultra on Intel(R) Graphics (…)` on the GPU, `parakeet-ultra on CPU (…)` without it; so does `device` in `GET /health`.
+- A wrong or missing `group_add` runs it on the CPU, with a warning that names the right group.
+
+`parakeet-ultra` knows [25 European languages](docs/models.md); for others, serve `whisper-turbo`. Untagged audio tracks get their language from wavo too. On an Intel N100, a 25-minute episode takes 4:19 from Bazarr's search to the saved subtitles on the GPU, 5:52 on the CPU; detecting an untagged track's language takes 21s. The rest is on [Bazarr's Whisper page](https://wiki.bazarr.media/Additional-Configuration/Whisper-Provider/).
 
 ## 🧠 Models
 
