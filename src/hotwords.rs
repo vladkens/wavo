@@ -188,10 +188,8 @@ pub fn build(tok: &Tokenizer, terms: &[String], score: f32, letters: usize) -> O
   let cased = tok.cased();
   let mut phrases = Vec::new();
   for term in terms {
-    let spellings = match cased {
-      true => [Some(term.clone()), flip(term)],
-      false => [Some(term.to_lowercase()), None],
-    };
+    let spellings =
+      if cased { [Some(term.clone()), flip(term)] } else { [Some(term.to_lowercase()), None] };
     phrases.extend(spellings.into_iter().flatten().filter_map(|t| Some((tok.encode(&t)?, free))));
   }
 
@@ -207,11 +205,14 @@ fn flip(term: &str) -> Option<String> {
   let term = term.trim_start();
   let mut chars = term.chars();
   let first = chars.next()?;
-  let flipped: String = match () {
-    _ if first.is_uppercase() => first.to_lowercase().collect(),
-    _ if first.is_lowercase() => first.to_uppercase().collect(),
-    _ => return None,
+  let flipped: String = if first.is_uppercase() {
+    first.to_lowercase().collect()
+  } else if first.is_lowercase() {
+    first.to_uppercase().collect()
+  } else {
+    return None;
   };
+
   Some(flipped + chars.as_str())
 }
 

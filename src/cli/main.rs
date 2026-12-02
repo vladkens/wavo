@@ -149,6 +149,7 @@ fn help(topic: Option<&str>) -> Result<String> {
       let line = format!("{:<width$}  {}  {}{full}", m.name, models::gb(m.size), models::about(m));
       list += &wrap(&line, 2, width + 13);
     }
+
     list
   };
   let hotwords = |text: &str| text.replace("{hotwords}", HOTWORDS_HELP);
@@ -186,6 +187,7 @@ fn wrap(line: &str, first: usize, rest: usize) -> String {
     out += word;
     width += word.chars().count();
   }
+
   out
 }
 

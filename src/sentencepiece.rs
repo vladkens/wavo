@@ -56,6 +56,7 @@ impl Tokenizer {
       }
       ends.push(bytes.len());
     }
+
     Self { bytes, ends, spells: Vec::new(), scores: Vec::new(), speller: OnceLock::new() }
   }
 

@@ -103,6 +103,7 @@ impl Decoder {
         (next, pred) = self.predict(Some(token), &state);
         at = boost.map_or(0, |b| b.next(at, token));
       }
+
       self.joint(&enc[t * width..][..j], &pred, boost.map(|b| (b, at)))
     })
   }

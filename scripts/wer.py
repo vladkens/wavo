@@ -320,6 +320,7 @@ def post(model: str, file: Path, language: str | None, hotwords: list[str] | Non
     fields = {"model": model, "response_format": "verbose_json"}
     if hotwords is not None:
         fields["hotwords"] = "\n".join(hotwords)
+
     start = time.perf_counter()
     r = httpx.post(
         f"http://127.0.0.1:{PORT}/v1/audio/transcriptions",
@@ -767,6 +768,7 @@ def bare(word: str) -> str:
     """`word` without the punctuation and symbols at its ends."""
     while word and unicodedata.category(word[0])[0] in "PS":
         word = word[1:]
+
     while word and unicodedata.category(word[-1])[0] in "PS":
         word = word[:-1]
 
@@ -786,6 +788,7 @@ def rare_words(dataset: str, lang: str) -> dict[str, list[str]]:
             t = tokens(word, lang)
             if len(t) == 1 and t[0] not in common and t[0].isalpha() and word not in words:
                 words.append(word)
+
         out[id] = words
 
     return out
@@ -920,6 +923,7 @@ def hotword_rows(model: str, dataset: str, lang: str, backend: str, lists: dict)
                     (x["words"], per[""][id]["edits"], x["edits"]) for id, x in per[variant].items()
                 ]
                 row["wer_change_95"] = [round(x, 3) for x in bootstrap(pairs)]
+
             rows.append(row)
 
     return rows
