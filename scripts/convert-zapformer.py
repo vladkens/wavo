@@ -23,6 +23,7 @@ import json
 import struct
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,9 @@ REPOS = {
 UINT32, INT32, FLOAT32, BOOL, STRING, ARRAY = 4, 5, 6, 7, 8, 9
 # tokenizer.ggml.token_type values, as llama.cpp's.
 NORMAL, UNKNOWN, CONTROL, UNUSED, BYTE = 1, 2, 3, 5, 6
+
+
+# MARK: Conversion
 
 
 def main():
@@ -78,7 +82,7 @@ def convert(source: Path, repo: str, out: Path):
     enc, pre, lang = cfg["encoder"], cfg["preprocessor"], cfg.get("language_conditioning")
     head = cfg["heads"]["e2e"]
     sd = Checkpoint(source / "model.safetensors")
-    tok = tokenizer(source / cfg["decodings"]["e2e"]["model_path"])
+    tok = Tokenizer.load(source / cfg["decodings"]["e2e"]["model_path"])
 
     layers, dims = ints(enc["num_encoder_layers"]), ints(enc["encoder_dim"])
     ds, kernels = ints(enc["downsampling_factor"]), ints(enc["conv_params"])
@@ -92,8 +96,8 @@ def convert(source: Path, repo: str, out: Path):
 
     pred, joint = head["decoder"], head["joint"]
     vocab = int(pred["num_classes"])
-    if len(tok["tokens"]) != vocab or tok["blank"] != vocab - 1:
-        sys.exit(f"{len(tok['tokens'])} tokens with blank {tok['blank']} for {vocab} classes")
+    if len(tok.tokens) != vocab or tok.blank != vocab - 1:
+        sys.exit(f"{len(tok.tokens)} tokens with blank {tok.blank} for {vocab} classes")
 
     slug = repo.rsplit("/", 1)[-1].lower()
     params = sum(
@@ -127,14 +131,14 @@ def convert(source: Path, repo: str, out: Path):
     kv.string("stt.gigaam.head_kind", "rnnt")
 
     kv.string("tokenizer.ggml.model", "bpe")
-    kv.array("tokenizer.ggml.tokens", STRING, tok["tokens"])
-    kv.array("tokenizer.ggml.scores", FLOAT32, tok["scores"])
-    kv.array("tokenizer.ggml.token_type", INT32, tok["types"])
-    for key in ("unknown", "bos", "eos"):
-        if tok[key] >= 0:
-            kv.uint32(f"tokenizer.ggml.{key}_token_id", tok[key])
+    kv.array("tokenizer.ggml.tokens", STRING, tok.tokens)
+    kv.array("tokenizer.ggml.scores", FLOAT32, tok.scores)
+    kv.array("tokenizer.ggml.token_type", INT32, tok.types)
+    for key, x in (("unknown", tok.unknown), ("bos", tok.bos), ("eos", tok.eos)):
+        if x >= 0:
+            kv.uint32(f"tokenizer.ggml.{key}_token_id", x)
 
-    kv.uint32("tokenizer.ggml.blank_token_id", tok["blank"])
+    kv.uint32("tokenizer.ggml.blank_token_id", tok.blank)
 
     e = "stt.gigaam.encoder"
     kv.string(f"{e}.type", "zapformer")
@@ -269,7 +273,7 @@ def convert(source: Path, repo: str, out: Path):
     write(out, kv, t)
 
 
-def language(kv, t: dict, sd, lang: dict):
+def language(kv: "Metadata", t: dict, sd, lang: dict):
     """Multilingual-v2's language conditioning: the embedding's slots (0 `auto`, 1 + i the i-th
     language), a FiLM after every n-th layer (by global index) and the late fusion's MLP after the
     encoder, its first layer split into the frames' part and the embedding's."""
@@ -313,6 +317,9 @@ def linear(t: dict, sd, src: str, dst: str):
         t[f"{dst}.{kind}"] = sd.f32(f"{src}.{kind}")
 
 
+# MARK: Reading
+
+
 class Checkpoint:
     """A safetensors file's tensors as F32 by name, remembering which were read."""
 
@@ -345,23 +352,38 @@ class Checkpoint:
         return float(self.f32(key).reshape(-1)[0])
 
 
-def tokenizer(path: Path) -> dict:
+@dataclass
+class Tokenizer:
     """The SentencePiece pieces with their scores and types, `<blank>` appended as the RNN-T's
     blank, and the special ids (-1 for none)."""
-    sp = spm.SentencePieceProcessor(model_file=str(path))
-    n = sp.vocab_size()
-    kinds = [(sp.is_unknown, UNKNOWN), (sp.is_control, CONTROL), (sp.is_unused, UNUSED)]
-    kinds.append((sp.is_byte, BYTE))
-    types = [next((k for test, k in kinds if test(i)), NORMAL) for i in range(n)]
-    return {
-        "tokens": [sp.id_to_piece(i) for i in range(n)] + ["<blank>"],
-        "scores": [sp.get_score(i) for i in range(n)] + [0.0],
-        "types": types + [CONTROL],
-        "unknown": sp.unk_id(),
-        "bos": sp.bos_id(),
-        "eos": sp.eos_id(),
-        "blank": n,
-    }
+
+    tokens: list[str]
+    scores: list[float]
+    types: list[int]
+    unknown: int
+    bos: int
+    eos: int
+    blank: int
+
+    @classmethod
+    def load(cls, path: Path) -> "Tokenizer":
+        sp = spm.SentencePieceProcessor(model_file=str(path))
+        n = sp.vocab_size()
+        kinds = [(sp.is_unknown, UNKNOWN), (sp.is_control, CONTROL), (sp.is_unused, UNUSED)]
+        kinds.append((sp.is_byte, BYTE))
+        types = [next((k for test, k in kinds if test(i)), NORMAL) for i in range(n)]
+        return cls(
+            tokens=[sp.id_to_piece(i) for i in range(n)] + ["<blank>"],
+            scores=[sp.get_score(i) for i in range(n)] + [0.0],
+            types=types + [CONTROL],
+            unknown=sp.unk_id(),
+            bos=sp.bos_id(),
+            eos=sp.eos_id(),
+            blank=n,
+        )
+
+
+# MARK: GGUF
 
 
 class Metadata:
