@@ -30,16 +30,24 @@ pub fn silu(x: f32) -> f32 {
   x / (1.0 + exp(-x))
 }
 
-/// GigaAM Zapformer's SwishR (`modeling_gigaam.py`).
+/// GigaAM Zapformer's SwishR (`modeling_gigaam.py`): `silu(a·x + b) + c·x + d` of `[a, b, c, d]`.
+pub const SWISH_R: [f32; 4] = [0.683_202_86, -0.316_02, -0.012_898_006_5, 0.133_248_58];
+/// GigaAM Zapformer's SwishL, in its ConvNeXt block.
+pub const SWISH_L: [f32; 4] = [0.639_521_6, -2.087_040_7, -0.021_007_253, 0.230_331_64];
+
 #[inline]
-pub fn swish_r(x: f32) -> f32 {
-  silu(0.683_202_86 * x - 0.316_02) - 0.012_898_006_5 * x + 0.133_248_58
+fn swish([a, b, c, d]: [f32; 4], x: f32) -> f32 {
+  silu(a * x + b) + c * x + d
 }
 
-/// GigaAM Zapformer's SwishL, in its ConvNeXt block.
+#[inline]
+pub fn swish_r(x: f32) -> f32 {
+  swish(SWISH_R, x)
+}
+
 #[inline]
 pub fn swish_l(x: f32) -> f32 {
-  silu(0.639_521_6 * x - 2.087_040_7) - 0.021_007_253 * x + 0.230_331_64
+  swish(SWISH_L, x)
 }
 
 /// GELU with erf as the GPU's `gelu` computes it: Abramowitz–Stegun 7.1.26, as ggml-metal.

@@ -217,18 +217,17 @@
 //! # Neural Engine
 //!
 //! On an Apple Silicon Mac with macOS 15 or later, Parakeet's and GigaAM's encoders also run on the
-//! Neural Engine, all but the Zapformer of `gigaam-v4` and `gigaam-multilingual-v2`: on an M1 a
-//! call over 11 s of audio takes 52–70 ms there against 170–250 ms on the GPU. The model needs
-//! preparing once, which writes its encoder as a Core ML program and has the system compile it
-//! (15–30 s, and as much disk as the GGUF): [`Hub::pull`][hub-pull] does it after the download, and
-//! [`Model::prepare`] does it for a file you manage. The system keeps its Neural Engine compile per
-//! program, so each program prepares for itself: in a program that prepared before, `prepare`
-//! returns at once; in another one, such as yours after `wavo pull`, it reuses the compiled model
-//! and loads it once for 10–30 s. A new build of the program or of macOS counts as a new program,
-//! and when the system drops its cache on its own, for example to free disk space, the next load
-//! takes that long once. [`Model::load`] then runs the model on the Neural Engine, and on the GPU
-//! in a program that hasn't prepared it; [`Model::load_with`] picks a [`Backend`], and
-//! [`Model::device`] tells which one runs.
+//! Neural Engine: on an M1 a call over 11 s of audio takes 52–70 ms there against 170–250 ms on the
+//! GPU. The model needs preparing once, which writes its encoder as a Core ML program and has the
+//! system compile it (15–30 s, and as much disk as the GGUF): [`Hub::pull`][hub-pull] does it after
+//! the download, and [`Model::prepare`] does it for a file you manage. The system keeps its Neural
+//! Engine compile per program, so each program prepares for itself: in a program that prepared
+//! before, `prepare` returns at once; in another one, such as yours after `wavo pull`, it reuses
+//! the compiled model and loads it once for 10–30 s. A new build of the program or of macOS counts
+//! as a new program, and when the system drops its cache on its own, for example to free disk
+//! space, the next load takes that long once. [`Model::load`] then runs the model on the Neural
+//! Engine, and on the GPU in a program that hasn't prepared it; [`Model::load_with`] picks a
+//! [`Backend`], and [`Model::device`] tells which one runs.
 //!
 //! ```no_run
 //! # fn main() -> wavo::Result<()> {
@@ -519,18 +518,8 @@ fn hardware_gpu() -> bool {
   gpu::devices(0).is_ok_and(|d| d.first().is_some_and(|d| d.kind != DeviceKind::SoftwareGpu))
 }
 
-/// The Neural Engine program of a model file's family, if it has one: GigaAM's is the Conformer
-/// of v3, not the Zapformer of v4 and Multilingual-v2.
-fn program(g: &gguf::Gguf) -> Option<ane::Build> {
-  if gigaam::zapformer(g) {
-    return None;
-  }
-
-  family_program(g.get::<&str>("general.architecture").ok()?)
-}
-
 /// The Neural Engine program of a `general.architecture`, if it has one.
-fn family_program(arch: &str) -> Option<ane::Build> {
+fn program(arch: &str) -> Option<ane::Build> {
   NEURAL_ENGINE.iter().find(|(a, _)| *a == arch).map(|&(_, build)| build)
 }
 
@@ -579,7 +568,7 @@ impl Model {
   /// # Errors
   ///
   /// Those of [`Model::load`]; [`Error::NeuralEngine`] for [`Backend::NeuralEngine`] when this
-  /// machine has no Neural Engine, the model has no Neural Engine program, the file isn't
+  /// machine has no Neural Engine, the family has no Neural Engine program, the file isn't
   /// [prepared](Model::prepare), or Core ML fails to load it; [`Error::Gpu`] for
   /// [`Backend::GpuAt`] with an index past the GPUs [`devices`] lists.
   ///
@@ -607,11 +596,11 @@ impl Model {
     let target = match backend {
       Backend::Gpu => Target::Gpu(None),
       Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      Backend::NeuralEngine => Target::Ane(neural_engine(path, &g, arch)?),
+      Backend::NeuralEngine => Target::Ane(neural_engine(path, arch)?),
       Backend::Cpu => Target::Cpu,
       // A file that isn't prepared in this program, or that Core ML fails to load, runs on the
       // GPU: a first load in this program would compile for the Neural Engine for 10–30 s.
-      Backend::Auto => match (program(&g).is_some() && ane::available())
+      Backend::Auto => match (program(arch).is_some() && ane::available())
         .then(|| ane::prepared(path))
         .flatten()
         .and_then(|compiled| ane::load_compiled(&compiled).ok())
@@ -1030,7 +1019,7 @@ impl Model {
   ) -> Result<bool> {
     let path = path.as_ref();
     let g = gguf::Gguf::open(path)?;
-    let Some(build) = program(&g) else {
+    let Some(build) = program(g.get::<&str>("general.architecture")?) else {
       return Ok(false);
     };
     ane::prepare(path, &g, build, progress)
@@ -1038,7 +1027,7 @@ impl Model {
 
   /// Whether a model file is [prepared](Model::prepare) for the Neural Engine in this program:
   /// `Some(true)` when [`Model::load`] runs it there, `Some(false)` when `prepare` would make it
-  /// so, `None` when the model or this machine has no Neural Engine path (or the file can't be
+  /// so, `None` when the family or this machine has no Neural Engine path (or the file can't be
   /// read). Another program's prepare doesn't count (see [Neural Engine](crate#neural-engine)).
   pub fn prepared(path: impl AsRef<Path>) -> Option<bool> {
     let path = path.as_ref();
@@ -1047,7 +1036,7 @@ impl Model {
     }
 
     let g = gguf::Gguf::open(path).ok()?;
-    program(&g)?;
+    program(g.get::<&str>("general.architecture").ok()?)?;
     Some(ane::prepared(path).is_some())
   }
 
@@ -1172,10 +1161,9 @@ fn diarization(g: &gguf::Gguf) -> bool {
   g.get::<&str>("parakeet.arch").is_ok_and(|a| a == "diarization")
 }
 
-fn neural_engine(path: &Path, g: &gguf::Gguf, arch: &str) -> Result<ane::Model> {
-  if program(g).is_none() {
-    let what = if gigaam::zapformer(g) { "GigaAM Zapformer" } else { arch };
-    return Err(Error::NeuralEngine(format!("{what} models have no Neural Engine program")));
+fn neural_engine(path: &Path, arch: &str) -> Result<ane::Model> {
+  if program(arch).is_none() {
+    return Err(Error::NeuralEngine(format!("{arch} models have no Neural Engine program")));
   }
 
   ane::load(path)

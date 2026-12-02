@@ -1,8 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! GigaAM: log-mel frontend on the CPU, an encoder, and one of two heads: RNN-T (greedy decoding on
 //! the CPU) or CTC (logits as the encoder's last layer, greedy collapse on the CPU). v3 and
-//! Multilingual have a Conformer encoder with rotary attention, on the GPU, the CPU or the Neural
-//! Engine; v4 and Multilingual-v2 the Zapformer (`zap`), on the GPU or the CPU, always with RNN-T.
+//! Multilingual have a Conformer encoder with rotary attention, v4 and Multilingual-v2 the
+//! Zapformer (`zap`), always with RNN-T; both run on the GPU, the CPU or the Neural Engine.
 //! The e2e variants use SentencePiece pieces, the others characters.
 
 pub mod ane;
@@ -36,7 +36,7 @@ enum Head {
 /// The encoder of a file: Conformer (v3, multilingual v1) or Zapformer (v4, multilingual v2).
 enum Encoders {
   Conformer(Backend<Encoder, cpu::Encoder>),
-  Zap(Backend<zap::Gpu, zap::Encoder>),
+  Zap(Backend<zap::Gpu, zap::Encoder>, zap::Config),
 }
 
 pub struct Gigaam {
@@ -61,8 +61,8 @@ struct Config {
   head: (&'static str, Vec<usize>),
 }
 
-/// Whether `g` holds the Zapformer (v4, Multilingual-v2), which has no Neural Engine program.
-pub fn zapformer(g: &Gguf) -> bool {
+/// Whether `g` holds the Zapformer (v4, Multilingual-v2).
+fn zapformer(g: &Gguf) -> bool {
   g.optional::<&str>("stt.gigaam.encoder.type").is_ok_and(|t| t == Some("zapformer"))
 }
 
@@ -180,7 +180,7 @@ impl Gigaam {
       |gpu| zap::Gpu::new(gpu, g, &cfg, joint),
       || zap::Encoder::new(g, &cfg, joint),
     )?;
-    Ok(Self { backend: Encoders::Zap(backend), frontend, head, tok, chars })
+    Ok(Self { backend: Encoders::Zap(backend, cfg), frontend, head, tok, chars })
   }
 
   pub fn chars(&self) -> bool {
@@ -190,7 +190,7 @@ impl Gigaam {
   pub fn device(&self) -> &crate::Device {
     match &self.backend {
       Encoders::Conformer(b) => b.device(),
-      Encoders::Zap(b) => b.device(),
+      Encoders::Zap(b, _) => b.device(),
     }
   }
 
@@ -203,9 +203,9 @@ impl Gigaam {
       Encoders::Conformer(Backend::Gpu(gpu)) => gpu.1.run(&gpu.0, &mel)?,
       Encoders::Conformer(Backend::Ane(model)) => ane::run(model, &mel, self.frontend.mels())?,
       Encoders::Conformer(Backend::Cpu(encoder)) => encoder.run(&mel),
-      Encoders::Zap(Backend::Gpu(gpu)) => gpu.1.run(&gpu.0, &mel)?,
-      Encoders::Zap(Backend::Ane(_)) => unreachable!("the Zapformer has no Neural Engine program"),
-      Encoders::Zap(Backend::Cpu(encoder)) => encoder.run(&mel),
+      Encoders::Zap(Backend::Gpu(gpu), _) => gpu.1.run(&gpu.0, &mel)?,
+      Encoders::Zap(Backend::Ane(model), cfg) => ane::run_zap(model, &mel, cfg)?,
+      Encoders::Zap(Backend::Cpu(encoder), _) => encoder.run(&mel),
     };
     let ids = match &self.head {
       Head::Rnnt(decoder) => decoder.decode(&enc),

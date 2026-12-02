@@ -56,7 +56,7 @@ impl Act {
   }
 
   /// The ConvNeXt block's: SwishL where the layers have SwishR.
-  fn convnext(self) -> Act {
+  pub fn convnext(self) -> Act {
     if self == Act::Silu { Act::Silu } else { Act::SwishL }
   }
 }
@@ -177,12 +177,12 @@ impl Config {
   }
 
   /// The width of each layer, by its index over all stacks.
-  fn layer_dims(&self) -> Vec<usize> {
+  pub fn layer_dims(&self) -> Vec<usize> {
     self.stages.iter().flat_map(|s| std::iter::repeat_n(s.dim, s.layers)).collect()
   }
 
   /// The largest number of frames a stack concatenates: the frames are padded to a multiple of it.
-  fn ds_max(&self) -> usize {
+  pub fn ds_max(&self) -> usize {
     self.stages.iter().map(|s| s.ds).max().unwrap_or(1)
   }
 }
@@ -193,7 +193,7 @@ impl Config {
 /// and their cosines and sines are rounded through F16. That is the checkpoint's table exactly up
 /// to position 824 (25 s is 625 frames at the full rate), past it a few entries are one F16 step
 /// off.
-fn rope(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
+pub fn rope(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
   let f16 = |x: f64| f16::from_f32(x as f32).to_f32();
   let inv: Vec<f32> = (0..qdim / 2)
     .map(|i| 1.0 / base.powf(f64::from((2 * i) as f32 / qdim as f32)) as f32)
@@ -209,25 +209,25 @@ fn rope(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
 
 /// A FiLM of the language conditioning after the layer of global index `layer`:
 /// `x · scale + shift`, `scale` being `1 + γ`.
-struct Film {
-  layer: usize,
-  scale: Vec<f32>,
-  shift: Vec<f32>,
+pub struct Film {
+  pub layer: usize,
+  pub scale: Vec<f32>,
+  pub shift: Vec<f32>,
 }
 
 /// Multilingual-v2's language conditioning in its `auto` mode, the embedding's slot 0: per FiLM
 /// layer (global index) `(1 + γ, β)`, and the bias of the late fusion's first layer with the
 /// embedding's part folded in. The fusion's layers are `lang.fusion.0` (the frames' part of its
 /// input) and `lang.fusion.1`.
-struct Language {
-  film: Vec<Film>,
-  hidden: usize,
-  bias: Vec<f32>,
+pub struct Language {
+  pub film: Vec<Film>,
+  pub hidden: usize,
+  pub bias: Vec<f32>,
 }
 
 impl Language {
   /// `None` for a file without language conditioning (GigaAM-v4).
-  fn load(g: &Gguf, layer_dims: &[usize]) -> Result<Option<Self>> {
+  pub fn load(g: &Gguf, layer_dims: &[usize]) -> Result<Option<Self>> {
     let codes = g.optional_array::<&str>("stt.gigaam.language.codes")?;
     if codes.is_empty() {
       return Ok(None);

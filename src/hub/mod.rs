@@ -130,10 +130,9 @@ impl ModelInfo {
     self.family == "Sortformer"
   }
 
-  /// Whether the model runs on the Neural Engine: Parakeet, and GigaAM except its Zapformer models
-  /// (v4, Multilingual-v2).
+  /// Whether the model's family runs on the Neural Engine (Parakeet, GigaAM).
   pub fn neural_engine(&self) -> bool {
-    crate::family_program(&self.family.to_lowercase()).is_some() && !ZAPFORMER.contains(&self.name)
+    crate::program(&self.family.to_lowercase()).is_some()
   }
 
   /// Word error rate in % on the FLEURS test set of a language, lower is better: wrong words per
@@ -189,8 +188,6 @@ const HC: &str = "handy-computer";
 const VK: &str = "vladkens";
 /// parakeet.cpp's author's account, for the diarization model.
 const MU: &str = "mudler";
-/// GigaAM's models with the Zapformer encoder, which has no Neural Engine program.
-const ZAPFORMER: &[&str] = &["gigaam-v4", "gigaam-multilingual-v2"];
 
 static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
@@ -680,7 +677,7 @@ mod tests {
     }
 
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
-    assert!(!lookup("gigaam-v4").unwrap().neural_engine());
+    assert!(lookup("gigaam-v4").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());
   }
 

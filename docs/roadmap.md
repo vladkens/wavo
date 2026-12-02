@@ -30,7 +30,9 @@ at a time: port it, match the reference exactly, make it fast, move on. Tick a p
 - [x] **GigaAM v4 and Multilingual v2:** Sber's Zapformer models on the GPU and the CPU. v4 is the
       GGUF of 70sh1's prototype in transcribe.cpp's open
       [issue #279](https://github.com/handy-computer/transcribe.cpp/issues/279), and Multilingual v2
-      uses the same format plus its language conditioning (#120).
+      uses the same format plus its language conditioning (#120). On the Neural Engine too, as
+      accurate as the GPU on FLEURS clips up to 15 s at a third of its energy (#124).
+      [Plan](plans/completed/20261202-zapformer-ane.md)
 - [x] **Ukrainian:** Yurii Ihnatov's Parakeet v3 fine-tune, converted by `scripts/convert.py` and
       published under `vladkens` (#98).
 - [x] **Server:** `wavo serve`, OpenAI's transcription API on `std::net`.
@@ -78,7 +80,8 @@ Open:
   spoken language. [Plan](plans/20261116-auto-language.md)
 - **Subtitles for Bazarr, Plex and Jellyfin.** [Plan](plans/20261116-subtitles.md)
 - **GigaAM on the Neural Engine** in overlapping windows with one decode, as Parakeet (#78):
-  its 15 s pieces break sentences too.
+  its 15 s pieces break sentences too. On FLEURS's Russian clips over 15 s, wrong words per 100
+  on the ANE against the GPU in one pass: v3 6.1 / 5.8, v4 4.8 / 3.6, Multilingual-v2 4.7 / 3.7.
 - **Other kinds of models,** each its own type beside `Model` and `Diarizer`, not a mode of a
   speech model; `ModelInfo` gains the kind later, additively (`diarization()` stays):
   - translation (#83): a separate model from the text, for every speech model; candidates
