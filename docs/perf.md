@@ -839,6 +839,21 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
+  to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a
+  slow path: their joint 540 µs with three of five bound, 284 with all). wavo binds none of its one
+  output, so it never takes that path. Per call it makes its F16 input arrays, converts the mel and
+  masks into them and reads the output with its strides: 0.03 + 0.03 ms of gigaam-v3 `ru`'s 24.7 ms
+  `predict`; a program with no work on the same inputs and output takes 0.10 ms per `predict`.
+  Tried: the input arrays and their feature provider made once and refilled, with the output bound
+  to an array made once (`outputBackings`, which Core ML used); the same over IOSurface pixel
+  buffers (`OneComponent16Half`). The three in turn per call in one process, warm medians, ms, now
+  / reused and bound / IOSurface: v3 jfk 33.99 / 33.93 / 33.88, ru 27.42 / 27.44 / 27.40, ru-long
+  94.23 / 94.15 / 94.27; v4 27.20 / 27.17 / 27.15, 24.15 / 24.11 / 24.07, 85.30 / 85.12 / 85.08;
+  Parakeet 47.69 / 47.98 / 48.16, 36.58 / 36.99 / 36.44, 167.7 / 164.2 / 162.2. As separate
+  binaries A/B/A the same where the two main runs agree (Parakeet ru-long 157.1 / 158.4 against
+  157.7 / 158.5); medians of separate processes jump by up to 11 ms between runs on the Air.
+  Rejected: the call is the ANE's own time.
 - 2026-12-02, GigaAM v4 and Multilingual-v2 against the GPU on the M2, on an hour of Russian cut at
   pauses (392 pieces), same text / WER: Core ML's `silu` is off by up to ~0.01 on the ANE (the first
   conv's output 1.2% off Core ML's CPU, 0.22% as `x·(½ + ½·tanh(x/2))` or `x / (1 + exp(−x))`). The
