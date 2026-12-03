@@ -539,8 +539,10 @@ pub mod tests {
   #[test]
   fn cues_keep_the_fixture_text() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for file in std::fs::read_dir(fixtures).unwrap() {
-      let fixture = std::fs::read_to_string(file.unwrap().path()).unwrap();
+    // The files, not `hotwords/` with its term lists.
+    let files = std::fs::read_dir(fixtures).unwrap().map(|f| f.unwrap().path());
+    for file in files.filter(|f| f.is_file()) {
+      let fixture = std::fs::read_to_string(file).unwrap();
       // A block per clip: a `## <clip>` header, then body lines, none of which starts with `## `.
       for block in fixture.strip_prefix("## ").unwrap().split("\n## ") {
         let mut lines = block.lines().skip(1).filter(|l| !l.is_empty());
@@ -549,6 +551,7 @@ pub mod tests {
         if head.starts_with("speaker segments: ") {
           continue;
         }
+
         let text = head.strip_prefix("text: ").unwrap().replace("(empty)", "");
         // A block of text alone has no pieces to check.
         let Some(head) = lines.next() else { continue };
@@ -564,6 +567,7 @@ pub mod tests {
             }
           })
           .collect();
+
         let pieces: Vec<(&str, u32)> = pieces.iter().map(|p| (p.as_str(), 0)).collect();
         let cues = cues(&tokens(&pieces), &[], 1000, true);
         let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();

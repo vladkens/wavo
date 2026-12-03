@@ -55,6 +55,9 @@ at a time: port it, match the reference exactly, make it fast, move on. Tick a p
 - [x] **Docker image** `ghcr.io/vladkens/wavo`, x86_64 and arm64, pushed on main and on release:
       Intel and AMD GPUs through `/dev/dri` on x86_64, else the CPU; on an N100 as fast as outside
       it (#116).
+- [x] **Hotwords:** `Options::hotwords`, `--hotwords` in `wavo run` and `wavo serve`, and serve's
+      `hotwords` field: names and jargon for Parakeet and GigaAM's RNN-T models, transcribe.cpp's
+      phrase boosting in the greedy decoders (#129). [Plan](plans/20261202-phrase-boost.md)
 
 Open:
 
@@ -67,6 +70,8 @@ Open:
   rest of the [speed plan](plans/20261012-speed.md), the tier on AMD and Intel Arc, and the Linux
   plan's portable-encoder items. On Apple M5 and newer the GEMM runs on the Metal 4 tensor API:
   GigaAM, Parakeet and Whisper 1.5–1.9× faster there, ahead of transcribe.cpp on every model.
+- **Hotwords, more:** Whisper (the same hook in its CPU-side search, against the reference's
+  prompt) and the CTC heads (NeMo's word spotter). [Plan](plans/20261202-phrase-boost.md)
 - **Server, more:** the Wyoming protocol (Home Assistant).
 - **Diarization, more:** the low-latency streaming presets, the Neural Engine (fixed shapes).
 - **Fast build.** The in-house FFT replaced `rustfft` (#15); left: wgpu features per target.

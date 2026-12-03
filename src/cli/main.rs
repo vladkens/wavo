@@ -32,80 +32,163 @@ const USAGE: &str = "\
 Usage: wavo COMMAND ...
 
 Commands:
-  run [MODEL] AUDIO [OPTIONS]  transcribe AUDIO with MODEL (parakeet-ultra by default)
+  run [MODEL] AUDIO [OPTIONS]  transcribe AUDIO with MODEL (parakeet-ultra)
   pull MODEL...                download models
   list                         list downloaded models
   rm MODEL                     delete a downloaded model
-  bench MODEL AUDIO [-n N]     time the model load, the first call and N more calls (10);
-                               takes --backend and --device too
-  serve [MODEL...] [OPTIONS]   serve the models (parakeet-ultra by default; the first
-                               answers unknown model names) over OpenAI's transcription API
+  bench MODEL AUDIO [OPTIONS]  time loading MODEL and transcribing AUDIO
+  serve [MODEL...] [OPTIONS]   serve models over OpenAI's transcription API
   devices                      list the GPUs, numbered for --device
-  debug                        print the system, its GPUs and the models, for a bug report
+  debug                        print the system and its GPUs for a bug report
+  help COMMAND                 a command's options, such as wavo help run
+  help models                  the models MODEL names
 
 Quick start:
-  wavo AUDIO [OPTIONS]         the same as wavo run AUDIO: transcribe with parakeet-ultra,
+  wavo AUDIO [OPTIONS]         wavo run AUDIO: transcribe with parakeet-ultra,
                                offering to download it first if it is missing
 
-Run options:
-  --json                       print the text, its language and its tokens with start times
-                               as JSON
-  --srt                        print subtitles
-  --segment SECS               split longer audio at pauses into parts of up to SECS
-                               (25 for GigaAM, 30 for Whisper and Moonshine, else 60;
-                               0 for one pass, up to 37.5 s for GigaAM and 45 s for
-                               Moonshine; at most 15 on the Neural Engine)
-  --language CODE              the language of the speech (en, he, ...) for multilingual
-                               Whisper models, instead of detecting it
-  --diarize                    tell who speaks with nemotron-diarization (downloaded as
-                               MODEL is): Speaker 1: ... lines, the utterances in --json,
-                               cues split where the speaker changes in --srt; not with
-                               Moonshine, which doesn't time its words
-  -y, --yes                    download a missing model without asking
-  --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes the Neural
-                               Engine for Parakeet and GigaAM once `wavo pull` prepared
-                               them on a Mac, the CPU without a hardware GPU, else the
-                               GPU
-  --device auto|N|NAME         the GPU to run on: its number in wavo devices or part of its
-                               name, ignoring case (the first that matches); auto: wavo's
-                               default GPU (0 in wavo devices), or the Neural Engine as
-                               --backend picks
+Models live in the Hugging Face cache (HF_HUB_CACHE or HF_HOME), shared with the
+hf CLI. Only pull downloads, and run and serve a missing model after asking (or
+with -y).
 
-Serve options:
+More: https://github.com/vladkens/wavo";
+
+/// `--hotwords`, the same in `run` and `serve`.
+const HOTWORDS: &str = "--hotwords";
+/// Its lines in the help of `run` and `serve`.
+const HOTWORDS_HELP: &str =
+  "  --hotwords TERMS|@FILE       nudge the decoder toward TERMS (comma-separated)
+                               or FILE's lines: names, jargon; repeatable.
+                               Parakeet and GigaAM's RNN-T models take them, the
+                               others ignore them";
+
+const RUN_HELP: &str = "\
+Usage: wavo run [MODEL] AUDIO [OPTIONS]
+
+Transcribes AUDIO with MODEL, parakeet-ultra by default: a name from wavo help
+models, its full name or a path to a .gguf file. AUDIO is wav, mp3, m4a, flac or
+ogg (Vorbis), downmixed to mono and resampled to 16 kHz. nemotron-diarization
+prints who speaks when instead (as text or --json), up to 8 speakers numbered
+from 1. wavo AUDIO is wavo run AUDIO.
+
+Options:
+  --json                       print the text, its language and its tokens with
+                               start times as JSON
+  --srt                        print subtitles
+  --segment SECS               split longer audio at pauses into parts of up to
+                               SECS (25 for GigaAM, 30 for Whisper and
+                               Moonshine, else 60; 0 for one pass, up to 37.5 s
+                               for GigaAM and 45 s for Moonshine; at most 15 on
+                               the Neural Engine)
+  --language CODE              the language of the speech (en, he, ...) for
+                               multilingual Whisper models, instead of
+                               detecting it
+{hotwords}
+  --diarize                    tell who speaks with nemotron-diarization
+                               (downloaded as MODEL is): Speaker 1: ... lines,
+                               the utterances in --json, cues split where the
+                               speaker changes in --srt; not with Moonshine,
+                               which doesn't time its words
+  -y, --yes                    download a missing model without asking
+  --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes
+                               the Neural Engine for Parakeet and GigaAM once
+                               wavo pull prepared them on a Mac, the CPU without
+                               a hardware GPU, else the GPU
+  --device auto|N|NAME         the GPU to run on: its number in wavo devices or
+                               part of its name, ignoring case (the first that
+                               matches); auto: wavo's default GPU (0 in wavo
+                               devices), or the Neural Engine as --backend picks";
+
+const SERVE_HELP: &str = "\
+Usage: wavo serve [MODEL...] [OPTIONS]
+
+Serves the models (parakeet-ultra by default) over OpenAI's transcription API;
+the first answers model names wavo doesn't know. MODEL is a name from wavo help
+models.
+
+Options:
   --host ADDR                  the address to listen on (127.0.0.1)
   --port PORT                  the port to listen on (8000)
-  --api-key KEY                require `Authorization: Bearer KEY` (or set WAVO_API_KEY)
-  --backend auto|gpu|ane|cpu   where the encoder runs, as in run
-  --device auto|N|NAME         the GPU every model runs on, as in run, chosen at start
-  --unload-after DURATION      free a model's memory after DURATION without requests (30s,
-                               10m, 1h; 0 right after they stop); its next request loads it
-                               again. Without it, the models given stay loaded
+  --api-key KEY                require `Authorization: Bearer KEY` (or set
+                               WAVO_API_KEY)
+{hotwords};
+                               for each request without a hotwords field
+  --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
+  --device auto|N|NAME         the GPU every model runs on, as in wavo run,
+                               chosen at start
+  --unload-after DURATION      free a model's memory after DURATION without
+                               requests (30s, 10m, 1h; 0 right after they
+                               stop); its next request loads it again. Without
+                               it, the models given stay loaded
   -y, --yes                    download missing models without asking
-  POST /v1/audio/transcriptions takes OpenAI's fields file, model, language and
-  response_format (json, text, srt, vtt, verbose_json, diarized_json); GET /v1/models lists
-  the downloaded models, GET /health the GPU and the loaded models. A downloaded model not
-  listed loads on first use, one at a time; so does nemotron-diarization for diarized_json,
-  unless listed (then it is downloaded as the others are). POST /asr, POST /detect-language
-  and GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with the
-  first model.
 
-MODEL is a name below, its full name or a path to a .gguf file (for serve, a name); for
-nemotron-diarization, wavo run prints who speaks when (as text or --json), up to 8 speakers
-numbered from 1. AUDIO is wav, mp3, m4a, flac or ogg (Vorbis), downmixed to mono and
-resampled to 16 kHz.
-Models live in the Hugging Face cache (HF_HUB_CACHE or HF_HOME), shared with the hf CLI;
-only `wavo pull`, and `wavo run` and `wavo serve` for a missing model (after asking, or with
--y), download.
+POST /v1/audio/transcriptions takes OpenAI's fields file, model, language and
+response_format (json, text, srt, vtt, verbose_json, diarized_json), and
+{field}: terms separated by commas or line breaks, which replace --hotwords
+(empty for none). GET /v1/models lists the downloaded models, GET /health the
+GPU and the loaded models. A downloaded model not listed loads on first use, one
+at a time; so does nemotron-diarization for diarized_json, unless listed (then
+it is downloaded as the others are). POST /asr, POST /detect-language and GET
+/status answer as whisper-asr-webservice does, for Bazarr's subtitles, with the
+first model and --hotwords.";
 
-Models:";
+const BENCH_HELP: &str = "\
+Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]
 
-fn usage() -> String {
-  let mut usage = USAGE.to_string();
-  for m in MODELS {
-    let full = if m.name == m.full_name { String::new() } else { format!(" ({})", m.full_name) };
-    usage += &format!("\n  {:<18} {}  {}{full}", m.name, models::gb(m.size), models::about(m));
+Loads MODEL, transcribes AUDIO once and then N more times (10), and prints the
+load, the first call, and the median and fastest of the others in milliseconds.
+--backend and --device as in wavo run.";
+
+/// The help of `topic`: a command, or `models`; `None` for the overview.
+fn help(topic: Option<&str>) -> Result<String> {
+  let models = || {
+    let mut list = "Models, by name (or full name):".to_string();
+    let width = MODELS.iter().map(|m| m.name.len()).max().unwrap_or(0);
+    for m in MODELS {
+      let full = if m.name == m.full_name { String::new() } else { format!(" ({})", m.full_name) };
+      let line = format!("{:<width$}  {}  {}{full}", m.name, models::gb(m.size), models::about(m));
+      list += &wrap(&line, 2, width + 13);
+    }
+
+    list
+  };
+  let hotwords = |text: &str| text.replace("{hotwords}", HOTWORDS_HELP);
+  Ok(match topic {
+    None => USAGE.into(),
+    Some("run") => hotwords(RUN_HELP),
+    Some("serve") => hotwords(SERVE_HELP).replace("{field}", serve::HOTWORDS_FIELD),
+    Some("bench") => BENCH_HELP.into(),
+    Some("models") => models(),
+    Some("pull") => format!("Usage: wavo pull MODEL...\n\n{}", models()),
+    Some(command @ ("list" | "ls" | "rm" | "devices" | "debug")) => {
+      let command = if command == "ls" { "list" } else { command };
+      let line = USAGE.lines().find(|l| l.trim_start().starts_with(command)).unwrap_or_default();
+      let (usage, about) = line.trim().split_once("  ").unwrap_or_default();
+      format!("Usage: wavo {usage}\n\n{}", about.trim())
+    }
+    Some(topic) => bail!("no help for {topic}: try wavo help run, serve, bench or models"),
+  })
+}
+
+/// `line` broken at spaces to fit 80 columns, after a line break: indented by `first`, the lines
+/// it wraps onto by `rest`.
+fn wrap(line: &str, first: usize, rest: usize) -> String {
+  let mut out = format!("\n{}", " ".repeat(first));
+  let mut width = first;
+  for (i, word) in line.split(' ').enumerate() {
+    if i > 0 && width + 1 + word.chars().count() > 80 {
+      out += &format!("\n{}", " ".repeat(rest));
+      width = rest;
+    } else if i > 0 {
+      out.push(' ');
+      width += 1;
+    }
+
+    out += word;
+    width += word.chars().count();
   }
-  usage
+
+  out
 }
 
 fn main() -> ExitCode {
@@ -131,9 +214,18 @@ const COMMANDS: &[&str] =
   &["help", "run", "pull", "list", "ls", "rm", "bench", "serve", "devices", "debug"];
 
 fn cli(args: &[&str]) -> Result<()> {
-  let help = matches!(args, [] | ["help"]) || args.iter().any(|a| matches!(*a, "-h" | "--help"));
+  // `wavo help run` and `wavo run --help`; `wavo AUDIO --help` is the overview.
+  let topic = match args {
+    ["help", topic] if !topic.starts_with('-') => Some(Some(*topic)),
+    [] | ["help"] => Some(None),
+    [command, ..] if args.iter().any(|a| matches!(*a, "-h" | "--help")) => {
+      Some(COMMANDS.contains(command).then_some(*command).filter(|c| *c != "help"))
+    }
+    _ => None,
+  };
+
   match args {
-    _ if help => out!("{}", usage())?,
+    _ if let Some(topic) = topic => out!("{}", help(topic)?)?,
     ["-V" | "--version"] => out!("wavo {}", env!("CARGO_PKG_VERSION"))?,
     ["run", args @ ..] => run(args)?,
     ["pull", names @ ..] if !names.is_empty() => pull(names)?,
@@ -267,6 +359,28 @@ fn target(on: Backend, device: Option<&str>) -> Result<Backend> {
   Ok(Backend::GpuAt(i))
 }
 
+/// Adds the terms of a `--hotwords` value, `a,b` or `@FILE` with one per line, to `terms`.
+fn hotwords(arg: Option<&&str>, terms: &mut Vec<String>) -> Result<()> {
+  let arg =
+    arg.context("--hotwords takes terms separated by commas, or @FILE with one per line")?;
+  let text = match arg.strip_prefix('@') {
+    Some(path) => std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?,
+    None => arg.replace(',', "\n"),
+  };
+
+  add_terms(terms, &text);
+  Ok(())
+}
+
+/// Adds the lines of `text` to `terms`, each once.
+fn add_terms(terms: &mut Vec<String>, text: &str) {
+  for term in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+    if !term.is_empty() && !terms.iter().any(|t| t == term) {
+      terms.push(term.to_string());
+    }
+  }
+}
+
 /// The value of `--device`.
 fn device<'a>(arg: Option<&&'a str>) -> Result<&'a str> {
   let arg = arg.copied().filter(|a| !a.is_empty());
@@ -304,16 +418,21 @@ const DIARIZER: &str = "nemotron-diarization";
 
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
-                       [--language CODE] [--diarize] [--backend B] [--device D] [-y]";
+                       [--language CODE] [--hotwords TERMS|@FILE] [--diarize] [--backend B] \
+                       [--device D] [-y]";
+
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let mut diarize = false;
   let mut options = wavo::Options::default();
   let (mut on, mut gpu) = (Backend::Auto, None);
+
   let mut args = args.iter();
   while let Some(&arg) = args.next() {
     match arg {
+      HOTWORDS => hotwords(args.next(), &mut options.hotwords)?,
       "--backend" => on = backend(args.next())?,
       "--device" => gpu = Some(device(args.next())?),
+
       "--json" | "--srt" if format.is_none() => format = Some(arg),
       "--json" | "--srt" if format != Some(arg) => bail!("--json and --srt: choose one"),
       "--segment" if segment.is_none() => {
@@ -326,12 +445,14 @@ fn run(args: &[&str]) -> Result<()> {
         let code = args.next().context("--language takes a code such as en or he")?;
         options.language = Some(code.to_string());
       }
+
       "-y" | "--yes" => download = Download::Yes,
       "--diarize" if !diarize => diarize = true,
       _ if arg.starts_with('-') => bail!("unknown or repeated option {arg}\n{USAGE}"),
       _ => rest.push(arg),
     }
   }
+
   let (model, audio) = match *rest {
     [arg] if hub::lookup(arg).is_ok() && !Path::new(arg).exists() => {
       bail!("no audio file given: wavo run {arg} AUDIO")
@@ -346,6 +467,7 @@ fn run(args: &[&str]) -> Result<()> {
     }
     _ => bail!(USAGE),
   };
+
   // Before anything is asked or downloaded.
   let on = target(on, gpu)?;
   let meta = match std::fs::metadata(audio) {
@@ -353,6 +475,7 @@ fn run(args: &[&str]) -> Result<()> {
     meta => meta.with_context(|| format!("reading {audio}"))?,
   };
   ensure!(!meta.is_dir(), "{audio}: a folder, not an audio file");
+
   // The family, from the name or a .gguf file's header, so that wrong options fail before a
   // download is offered.
   let arch = match hub::lookup(model) {
@@ -366,9 +489,9 @@ fn run(args: &[&str]) -> Result<()> {
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
     ensure!(
-      !diarize && segment.is_none() && options.language.is_none(),
-      "--diarize, --segment and --language are for speech-to-text models; {model} only tells \
-       who speaks when"
+      !diarize && segment.is_none() && options.language.is_none() && options.hotwords.is_empty(),
+      "--diarize, --segment, --language and {HOTWORDS} are for speech-to-text models; {model} \
+       only tells who speaks when"
     );
     ensure!(format != Some("--srt"), "{model} prints its turns as text or --json, not --srt");
   }
@@ -664,6 +787,7 @@ mod tests {
     assert_eq!(error("tlak.m4a"), "no such file: tlak.m4a");
     assert_eq!(error("dir/talk"), "no such file: dir/talk");
     assert_eq!(error("run gigaam-v3 TALK.WAV"), "no such file: TALK.WAV");
+
     let one = "wavo takes one audio file at a time: run it once per file";
     assert_eq!(error("a.mp3 b.mp3"), one);
     assert_eq!(error("run a.mp3 b.wav c.ogg"), one);
@@ -675,6 +799,7 @@ mod tests {
       error("gigaam-v3 talk.wav"),
       "gigaam-v3 is a model, not a command; to transcribe with it: wavo run gigaam-v3 talk.wav"
     );
+
     assert_eq!(error("frobnicate"), "unknown command: wavo frobnicate; see wavo --help");
     assert_eq!(error("pull"), "usage: wavo pull MODEL...");
     assert_eq!(error("bench gigaam-v3"), BENCH);
@@ -683,19 +808,25 @@ mod tests {
       error("bench gigaam-v3 talk.wav -n 0"),
       "-n takes a whole number of calls, at least 1"
     );
+
     assert!(error("talk.wav --jsn").starts_with("unknown or repeated option --jsn\nusage: "));
     assert!(error("talk.wav -n 5").starts_with("unknown or repeated option -n\n"));
     assert_eq!(error("talk.wav --json --srt"), "--json and --srt: choose one");
+
     // Options that don't fit the model, before any download (Cargo.toml stands in for audio).
-    let only = "--diarize, --segment and --language are for speech-to-text models; nemotron-diarization \
-                only tells who speaks when";
+    let only = "--diarize, --segment, --language and --hotwords are for speech-to-text models; \
+                nemotron-diarization only tells who speaks when";
     assert_eq!(error("run nemotron-diarization Cargo.toml --segment 10"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --diarize"), only);
+    assert_eq!(error("run nemotron-diarization Cargo.toml --hotwords wavo"), only);
+    assert_eq!(error("help frob"), "no help for frob: try wavo help run, serve, bench or models");
+
     let srt = "nemotron-diarization prints its turns as text or --json, not --srt";
     assert_eq!(error("run nemotron-diarization Cargo.toml --srt"), srt);
     assert!(
       error("run moonshine-tiny Cargo.toml --diarize").starts_with("--diarize needs the time")
     );
+
     assert_eq!(error("serve --port 99999"), "--port takes a port");
     let unload = "--unload-after takes a duration such as 30s, 10m or 1h";
     assert_eq!(error("serve --unload-after -1"), unload);
@@ -708,6 +839,37 @@ mod tests {
     assert_eq!(error("talk.wav --device"), device);
     assert_eq!(cli(&["talk.wav", "--device", ""]).unwrap_err().to_string(), device);
     assert_eq!(error("devices x"), "usage: wavo devices");
+  }
+
+  /// The overview fits a terminal, and every help 80 columns.
+  #[test]
+  fn help_fits() {
+    assert!(help(None).unwrap().lines().count() <= 30);
+    for topic in [None, Some("run"), Some("serve"), Some("bench"), Some("pull"), Some("rm")] {
+      let text = help(topic).unwrap();
+      assert!(!text.contains('{'), "{topic:?}: a placeholder left");
+      for line in text.lines() {
+        assert!(line.chars().count() <= 80, "{topic:?}: {line}");
+      }
+    }
+
+    assert_eq!(help(Some("ls")).unwrap(), "Usage: wavo list\n\nlist downloaded models");
+  }
+
+  #[test]
+  fn hotwords_lists() {
+    let mut terms = Vec::new();
+    hotwords(Some(&"QuirkQuid, P3-Quattro,,QuirkQuid"), &mut terms).unwrap();
+    assert_eq!(terms, ["QuirkQuid", "P3-Quattro"]);
+    // A file has a term per line, commas kept; a byte-order mark, blank lines and repeats go.
+    let path = std::env::temp_dir().join(format!("wavo-hotwords-{}.txt", std::process::id()));
+    std::fs::write(&path, "\u{feff}Smith, John\n\n  Kubernetes \r\nP3-Quattro\n").unwrap();
+    let arg = format!("@{}", path.display());
+    hotwords(Some(&arg.as_str()), &mut terms).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(terms, ["QuirkQuid", "P3-Quattro", "Smith, John", "Kubernetes"]);
+    assert!(hotwords(Some(&"@/no/such/file"), &mut terms).is_err());
+    assert!(hotwords(None, &mut terms).is_err());
   }
 
   #[test]

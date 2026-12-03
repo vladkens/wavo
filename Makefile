@@ -50,7 +50,7 @@ ALL_MODELS := $(shell sed -n 's/.*full_name: "\([^"]*\)".*/\1/p' src/hub/mod.rs)
 # keep it on one line.
 MODELS := gigaam-v3-e2e-rnnt parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v2 whisper-tiny moonshine-tiny Nemotron-3-Diarization
 SMOKE_TESTS := gigaam_v3_e2e_rnnt gigaam_v3_e2e_rnnt_cpu parakeet_tdt_v3 parakeet_tdt_v2 whisper_tiny moonshine_tiny nemotron_diarization nemotron_diarization_cpu
-REFERENCE_REV := 5bb2deb2a4afb1fd50534ecb51cfcb521ef94944
+REFERENCE_REV := af4ea6d44ebf23ab6b70b6d698b8bb50d2ec3982
 # Whisper has segment timestamps only: TIMESTAMPS=segment; Moonshine none: TIMESTAMPS=none.
 TIMESTAMPS := token
 
@@ -78,7 +78,7 @@ samples:
 		&& git -C 3rd/transcribe.cpp sparse-checkout set samples \
 		&& git -C 3rd/transcribe.cpp checkout -q --detach $(REFERENCE_REV); }
 
-# The Hebrew clips transcribe.cpp lacks, from FLEURS into 3rd/samples/ (see the script).
+# The FLEURS clips transcribe.cpp lacks, into 3rd/samples/ (see the script).
 samples-he:
 	scripts/samples-he.sh
 

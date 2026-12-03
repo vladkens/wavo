@@ -3,7 +3,9 @@
 //! and its start time (for Whisper every segment's text and start); a diarization model's turns,
 //! its speaker segments. Every GGUF must list the
 //! languages `hub::MODELS` gives its model. Missing models or samples fail the test. A sample
-//! `<clip>+lang=<code>` is `<clip>` transcribed with `Options::language` set to `<code>`. On macOS
+//! `<clip>+lang=<code>` is `<clip>` transcribed with `Options::language` set to `<code>`, and
+//! `<clip>+hotwords=<list>` with `Options::hotwords` from `tests/fixtures/hotwords/<list>.txt`, a
+//! term per line. On macOS
 //! the Neural Engine runs the Parakeet and GigaAM models too, in agreement with the fixtures rather
 //! than exactly (`check_ane`).
 //!
@@ -128,6 +130,24 @@ fn detect(name: &str, expected: &[(&str, &str)]) {
   }
 }
 
+/// The clip of a sample and its options: `<clip>+lang=<code>` or `<clip>+hotwords=<list>`.
+fn options(sample: &str) -> (&str, wavo::Options) {
+  let mut options = wavo::Options::default();
+  let Some((clip, option)) = sample.split_once('+') else { return (sample, options) };
+  match option.split_once('=') {
+    Some(("lang", code)) => options.language = Some(code.to_string()),
+    Some(("hotwords", list)) => {
+      let path = format!("{}/tests/fixtures/hotwords/{list}.txt", env!("CARGO_MANIFEST_DIR"));
+      let terms = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+      let terms = terms.lines().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+      options.hotwords = terms.collect();
+    }
+    _ => panic!("{sample}: an option other than lang= and hotwords="),
+  }
+
+  (clip, options)
+}
+
 /// Kernels round differently, so a token's start may land one encoder frame away; text may not.
 const START_SLACK_MS: u32 = 80;
 
@@ -144,23 +164,21 @@ fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
   let model = wavo::Model::load_with(model_path(name), backend).unwrap();
   check_languages(name, &model);
+
   for sample in samples {
-    let (clip, language) = match sample.split_once("+lang=") {
-      Some((clip, code)) => (clip, Some(code.to_string())),
-      None => (*sample, None),
-    };
+    let (clip, options) = options(sample);
     let pcm = read_sample(clip);
     let (text, tokens, segments) = read_fixture(name, sample);
-    let mut options = wavo::Options::default();
-    options.language = language;
     let got = model.transcribe_with(&pcm, &options).unwrap();
     assert_eq!(got.text, text, "{name} {sample}: text");
+
     let Some(tokens) = tokens else {
       // Text only (Moonshine): the pieces make the text, but for one leading space.
       let joined: String = got.tokens.iter().map(|t| t.piece.replace('▁', " ")).collect();
       assert_eq!(joined.strip_prefix(' ').unwrap_or(&joined), text, "{name} {sample}: pieces");
       continue;
     };
+
     let mut got: Vec<(String, u32)> =
       got.tokens.into_iter().map(|t| (t.piece.replace('▁', " "), t.start_ms)).collect();
     if segments {
@@ -172,9 +190,11 @@ fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
           _ => joined.push((piece, start)),
         }
       }
+
       let trim = |s: String| s.trim_matches([' ', '\t', '\n', '\r']).to_string();
       got = joined.into_iter().map(|(text, start)| (trim(text), start)).collect();
     }
+
     let close =
       |(a, b): (&(String, u32), &(String, u32))| a.0 == b.0 && a.1.abs_diff(b.1) <= START_SLACK_MS;
     let same = got.len() == tokens.len() && got.iter().zip(&tokens).all(close);
@@ -489,6 +509,15 @@ fn gigaam_v3_e2e_rnnt() {
   long("gigaam-v3-e2e-rnnt", "ru", false);
 }
 
+// Hotwords: GigaAM writes "Wildcart" without them (transcribe.cpp ignores them for GigaAM, so the
+// block with them is wavo's own). ru-wild-card comes from make samples-he.
+#[test]
+fn gigaam_v3_e2e_rnnt_hotwords() {
+  let samples = &["ru-wild-card", "ru-wild-card+hotwords=fleurs-ru"];
+  check_on("gigaam-v3-e2e-rnnt", wavo::Backend::Gpu, samples);
+  check_on("gigaam-v3-e2e-rnnt", wavo::Backend::Cpu, samples);
+}
+
 #[test]
 fn gigaam_v3_e2e_ctc() {
   check("gigaam-v3-e2e-ctc", GIGAAM);
@@ -611,14 +640,27 @@ fn gigaam_multilingual_v2_e2e_rnnt_ane() {
   check_ane("gigaam-multilingual-v2-e2e-rnnt", 40, GIGAAM_ML2);
 }
 
+// The `+hotwords=` blocks stay off the Neural Engine, which is held to its own tolerances.
+const PARAKEET_V2: &[&str] =
+  &["jfk", "dots", "jobs-silence", "jobs-silence+hotwords=product-names"];
+const PARAKEET_V3: &[&str] = &["jfk", "ru-short", "uk-short", "uk-short+hotwords=fleurs-uk"];
+const ULTRA: &[&str] = &[
+  "jfk",
+  "ru-short",
+  "uk-long",
+  "jobs-silence",
+  "uk-long+hotwords=fleurs-uk",
+  "jobs-silence+hotwords=product-names",
+];
+
 #[test]
 fn parakeet_tdt_v2() {
-  check("parakeet-tdt-0.6b-v2", ENGLISH);
+  check("parakeet-tdt-0.6b-v2", PARAKEET_V2);
 }
 
 #[test]
 fn parakeet_tdt_v3() {
-  check("parakeet-tdt-0.6b-v3", &["jfk", "ru-short", "uk-short"]);
+  check("parakeet-tdt-0.6b-v3", PARAKEET_V3);
   long("parakeet-tdt-0.6b-v3", "jfk", false);
 }
 
@@ -626,23 +668,22 @@ fn parakeet_tdt_v3() {
 // splits the audio, which wavo doesn't.
 #[test]
 fn parakeet_ultra() {
-  check("parakeet-ultra", &["jfk", "ru-short", "uk-long", "jobs-silence"]);
+  check("parakeet-ultra", ULTRA);
 }
 
 #[test]
 fn parakeet_tdt_v2_cpu() {
-  check_on("parakeet-tdt-0.6b-v2", wavo::Backend::Cpu, ENGLISH);
+  check_on("parakeet-tdt-0.6b-v2", wavo::Backend::Cpu, PARAKEET_V2);
 }
 
 #[test]
 fn parakeet_tdt_v3_cpu() {
-  check_on("parakeet-tdt-0.6b-v3", wavo::Backend::Cpu, &["jfk", "ru-short", "uk-short"]);
+  check_on("parakeet-tdt-0.6b-v3", wavo::Backend::Cpu, PARAKEET_V3);
 }
 
 #[test]
 fn parakeet_ultra_cpu() {
-  let samples = &["jfk", "ru-short", "uk-long", "jobs-silence"];
-  check_on("parakeet-ultra", wavo::Backend::Cpu, samples);
+  check_on("parakeet-ultra", wavo::Backend::Cpu, ULTRA);
 }
 
 #[cfg(target_os = "macos")]
