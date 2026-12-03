@@ -94,7 +94,7 @@ main() {
       dir=${HOME:?set HOME or WAVO_INSTALL_DIR}/.local/bin
     fi
   fi
-  mkdir -p "$dir"
+  mkdir -p -- "$dir"
   dir=$(CDPATH='' cd -- "$dir" && pwd)
   [ -w "$dir" ] || fail "can't write to $dir: set WAVO_INSTALL_DIR to another folder"
   [ ! -d "$dir/wavo" ] || fail "$dir/wavo is a folder: remove it or set WAVO_INSTALL_DIR"
