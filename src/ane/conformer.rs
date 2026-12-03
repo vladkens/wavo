@@ -16,6 +16,8 @@ pub struct Graph<'a> {
   pub g: &'a Gguf,
   /// Q8_0 weights as int8 with one scale per output row, else F16.
   pub int8: bool,
+  /// SiLU as `x·(½ + ½·tanh(x/2))`, else Core ML's `silu`: faster, off by up to ~0.01.
+  pub tanh_silu: bool,
 }
 
 fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
@@ -54,9 +56,14 @@ impl Graph<'_> {
     self.binary("mul", x, &s)
   }
 
-  /// SiLU as `x·(½ + ½·tanh(x/2))`: the Neural Engine's own `silu` is off by up to ~0.01, which
-  /// over GigaAM Multilingual-v2's 25 layers changed the text of a third of the pieces.
+  /// SiLU, as `x·(½ + ½·tanh(x/2))` with `tanh_silu`: the Neural Engine's own `silu` is off by up
+  /// to ~0.01, which over GigaAM Multilingual-v2's 25 layers changed the text of a third of the
+  /// pieces, and over v3's 16 more than a tenth.
   pub fn silu(&mut self, x: &Var) -> Var {
+    if !self.tanh_silu {
+      return self.unary("silu", x);
+    }
+
     let h = self.scale(x, 0.5);
     let t = self.unary("tanh", &h);
     let t = self.scale(&t, 0.5);
@@ -225,7 +232,7 @@ pub fn blocks(
 fn feed_forward(gr: &mut Graph, c: &Config, b: &str, n: &str, x: &Var) -> Result<Var> {
   let y = gr.layer_norm(x, &format!("{b}norm_{n}"))?;
   let y = gr.linear(&y, &format!("{b}{n}.linear1"), &[c.d, c.d_ff], c.bias)?;
-  let y = gr.unary("silu", &y);
+  let y = gr.silu(&y);
   let y = gr.linear(&y, &format!("{b}{n}.linear2"), &[c.d_ff, c.d], c.bias)?;
   let y = gr.scale(&y, 0.5);
   Ok(gr.binary("add", x, &y))
@@ -365,7 +372,7 @@ fn conv(gr: &mut Graph, c: &Config, b: &str, x: &Var, m: &Var) -> Result<Var> {
     ConvNorm::LayerNorm => gr.layer_norm(&y, &format!("{b}conv.ln"))?,
     ConvNorm::Affine => y,
   };
-  let y = gr.unary("silu", &y);
+  let y = gr.silu(&y);
   let y = gr.linear(&y, &format!("{b}conv.pointwise2"), &[1, d, d], c.bias)?;
   Ok(gr.binary("add", x, &y))
 }

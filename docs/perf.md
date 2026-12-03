@@ -74,14 +74,14 @@ repetition guard run on the CPU.
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
 Q8_0 linear weights re-quantized to int8 with an F16 scale per output row
 (`constexpr_blockwise_shift_scale`), the rest F16, relative positions projected on the CPU into a
-constant per block, BatchNorm folded into the depthwise conv. Per call the CPU mel (padded with
-zeros to the window, F16), per-stage frame masks and an additive key mask go in, the head's
-projection `[t][width]` in F16 comes out, and the decoders run as on the GPU path. The system
-compiles the program for the ANE at the first load per program (10–30 s) and caches it. GigaAM's
-Zapformer (v4, Multilingual-v2) is such a program too, with a frame mask, a key mask and the conv
-module's mean row per stack rate, SiLU as `x·(½ + ½·tanh(x/2))`, RMS norm as `layer_norm` of
-`[8x, −8x]`, and F16 weights where the program stays under ~1 GiB (v4's 0.46 GB, not
-Multilingual-v2's 1.4 GB, which is int8 at 0.75 GB).
+constant per block, BatchNorm folded into the depthwise conv, SiLU as `x·(½ + ½·tanh(x/2))` for
+GigaAM and Core ML's `silu` for Parakeet. Per call the CPU mel (padded with zeros to the window,
+F16), per-stage frame masks and an additive key mask go in, the head's projection `[t][width]` in
+F16 comes out, and the decoders run as on the GPU path. The system compiles the program for the
+ANE at the first load per program (10–30 s) and caches it. GigaAM's Zapformer (v4,
+Multilingual-v2) is such a program too, with a frame mask, a key mask and the conv module's mean
+row per stack rate, RMS norm as `layer_norm` of `[8x, −8x]`, and F16 weights where the program
+stays under ~1 GiB (v4's 0.46 GB, not Multilingual-v2's 1.4 GB, which is int8 at 0.75 GB).
 
 ## Not tried yet
 
@@ -839,6 +839,21 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
+  to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a
+  slow path: their joint 540 µs with three of five bound, 284 with all). wavo binds none of its one
+  output, so it never takes that path. Per call it makes its F16 input arrays, converts the mel and
+  masks into them and reads the output with its strides: 0.03 + 0.03 ms of gigaam-v3 `ru`'s 24.7 ms
+  `predict`; a program with no work on the same inputs and output takes 0.10 ms per `predict`.
+  Tried: the input arrays and their feature provider made once and refilled, with the output bound
+  to an array made once (`outputBackings`, which Core ML used); the same over IOSurface pixel
+  buffers (`OneComponent16Half`). The three in turn per call in one process, warm medians, ms, now
+  / reused and bound / IOSurface: v3 jfk 33.99 / 33.93 / 33.88, ru 27.42 / 27.44 / 27.40, ru-long
+  94.23 / 94.15 / 94.27; v4 27.20 / 27.17 / 27.15, 24.15 / 24.11 / 24.07, 85.30 / 85.12 / 85.08;
+  Parakeet 47.69 / 47.98 / 48.16, 36.58 / 36.99 / 36.44, 167.7 / 164.2 / 162.2. As separate
+  binaries A/B/A the same where the two main runs agree (Parakeet ru-long 157.1 / 158.4 against
+  157.7 / 158.5); medians of separate processes jump by up to 11 ms between runs on the Air.
+  Rejected: the call is the ANE's own time.
 - 2026-12-02, GigaAM v4 and Multilingual-v2 against the GPU on the M2, on an hour of Russian cut at
   pauses (392 pieces), same text / WER: Core ML's `silu` is off by up to ~0.01 on the ANE (the first
   conv's output 1.2% off Core ML's CPU, 0.22% as `x·(½ + ½·tanh(x/2))` or `x / (1 + exp(−x))`). The
@@ -849,10 +864,18 @@ for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#resu
   (1.4 GB) runs on Core ML's CPU there, F16 for its attention alone (0.94 GB) gave 91.6%, and its
   int8 program on Core ML's CPU 93.4%: its int8 weights now set the limit, not the ANE's
   arithmetic. Scaling the weights' columns before per-row int8 (as SmoothQuant) lowers their error
-  by 5–15% only, not tried end to end. The Conformer programs keep Core ML's `silu` for now: with
-  the tanh form GigaAM v3 gives 95.2% / 0.18% against 88.5% / 0.41% (96.9% / 0.09% with F16
-  weights, 0.42 GB), Parakeet V3 on an hour of English 98.0% / 0.10% against 96.7% / 0.09%, at
-  24.7 s per hour instead of 22.4.
+  by 5–15% only, not tried end to end. In the Conformer programs the tanh form gives GigaAM v3
+  95.2% / 0.18% against 88.5% / 0.41% (96.9% / 0.09% with F16 weights, 0.42 GB), Parakeet V3 on an
+  hour of English 98.0% / 0.10% against 96.7% / 0.09%, at 24.7 s per hour instead of 22.4: GigaAM's
+  take it, Parakeet's keep Core ML's `silu` (next entry).
+- 2026-12-02, the tanh form in GigaAM's Conformer programs (v3, Multilingual Large), on the M5:
+  v3 against the GPU on the hour of Russian 95.4% / 0.16% instead of 88.3% / 0.41%; on FLEURS
+  Russian within 15 s ANE / GPU 4.09 / 4.11 instead of 4.14 / 4.11, 13 clips differing in words
+  instead of 31; 37.8 ms per call on jfk instead of 33.9 / 33.5 (A/B/A), 104.2 on ru-long instead
+  of 93.5 / 93.7, 13.7 s per hour instead of 12.4. Kept. Parakeet V3 with it on the hour of English
+  97.2% / 0.12% instead of 96.7% / 0.09%, at 20.4 s per hour instead of 19.5: no closer to the GPU,
+  rejected. SiLU as `x·sigmoid(x)`, two ops instead of five: the same texts as Core ML's `silu`
+  (the compiler fuses it, or its `sigmoid` errs alike), rejected.
 - 2026-12-02, FLEURS on the M2, the ANE against the GPU: on clips up to 15 s the same rate (v4 3.49
   / 3.51 Russian, 4.83 / 4.83 English; Multilingual-v2 2.90 / 2.89, 4.43 / 4.42); on the longer
   ones, which the ANE splits at 15 s and the GPU runs whole, v4 4.70 / 3.54 and 6.83 / 5.58,
