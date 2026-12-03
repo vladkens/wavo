@@ -1,3 +1,21 @@
+## v0.7.0 – 2026-12-03
+
+### Features
+
+- Added Sber's GigaAM v4 and Multilingual v2 models, `gigaam-v4` and `gigaam-multilingual-v2` (#120, by @kalpakprod)
+- Added the Neural Engine for GigaAM v4 and Multilingual v2 (#124)
+- Added hotwords: names and terms to favor with Parakeet and GigaAM's RNN-T models, in the library, `wavo run --hotwords` and `wavo serve` (#129)
+- Added a one-line install script for macOS and Linux (#128)
+
+### Improvements
+
+- Improved GigaAM v3's accuracy on the Neural Engine (#127)
+- Improved `wavo --help` to list only the commands; each command's options are in `wavo help <command>` (#129)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.6.0...v0.7.0
+
+---
+
 ## v0.6.0 – 2026-11-18
 
 ### Features
