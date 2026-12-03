@@ -24,9 +24,7 @@ const ROOT: usize = 0;
 
 pub struct Boost {
   nodes: Vec<Node>,
-  /// Per state, the tokens that rank differently from a token that leaves every term, with what
-  /// they earn over it, sorted by token: those that extend the match, and those that fall back
-  /// onto the later part of another term.
+  /// Per state, what each token earns over one that leaves every term, sorted by token.
   bonus: Vec<Vec<(u32, f32)>>,
   /// The state a piece of audio starts in.
   start: usize,
@@ -49,13 +47,12 @@ fn child(nodes: &[Node], state: usize, token: u32) -> Option<usize> {
 }
 
 impl Boost {
-  /// The automaton of `phrases`, each token ids and how many of its first tokens earn nothing;
-  /// every later token earns `score` logits (natural log). Empty phrases are skipped, duplicates
-  /// merge. A piece of audio starts as if `start` was just written: the token between words when
-  /// the first word has none before it.
+  /// The automaton of `phrases`: token ids, and how many first tokens earn nothing; each later one
+  /// earns `score` logits. Audio starts as if `start`, the token between words, was just written.
   pub fn new(phrases: &[(Vec<u32>, usize)], score: f32, start: Option<u32>) -> Self {
     let mut nodes = vec![Node::default()];
     let mut end = vec![false];
+
     for (phrase, free) in phrases.iter().filter(|p| !p.0.is_empty()) {
       let mut state = ROOT;
       for (depth, &token) in phrase.iter().enumerate() {
@@ -66,6 +63,7 @@ impl Boost {
             let earned = nodes[state].earned + if depth < *free { 0.0 } else { score };
             nodes.push(Node { earned, ..Node::default() });
             end.push(false);
+
             let c = &mut nodes[state].children;
             c.insert(c.partition_point(|x| x.0 < token), (token, next));
             next
@@ -76,8 +74,7 @@ impl Boost {
       end[state] = true;
     }
 
-    // Failure links and kept bonuses, breadth first, so that a node's parent and the target of its
-    // failure link are done before it.
+    // Breadth first: a node's parent and failure target are done before it.
     let mut queue = VecDeque::from([ROOT]);
     while let Some(u) = queue.pop_front() {
       for i in 0..nodes[u].children.len() {
@@ -93,11 +90,9 @@ impl Boost {
       }
     }
 
-    // What each token earns from each state over one that leaves every term, along the failure
-    // chain, the deepest match first. Extending keeps what was earned; falling back gives back
-    // the unfinished part, keeps the completed terms, and earns the matching suffix again. The
-    // root's children earn nothing on any path, so the chain stops before the root: a large list
-    // doesn't copy them into every state.
+    // What each token earns in each state, the deepest match first along the failure chain: a
+    // fallback gives back the unfinished part. The root's children earn nothing, so the chain
+    // stops before the root and a long list doesn't copy them into every state.
     let mut bonus = Vec::with_capacity(nodes.len());
     for s in 0..nodes.len() {
       let mut out: Vec<(u32, f32)> = Vec::new();
@@ -172,16 +167,9 @@ impl Boost {
   }
 }
 
-/// The automaton of `terms` for a model with the tokenizer `tok`, `None` when it can spell none of
-/// them. `score` is the family's bonus per matched token. `letters`: the tokens after a term's
-/// first piece that earn nothing too, 1 with a character vocabulary, where that piece is a letter.
-///
-/// Each term is spelled as written and with its first letter's case flipped, as sentence position
-/// decides it; all in lowercase for a model without capitals. A spelling the model can't write
-/// (a character it has no piece for) is skipped. A term starts at a word: with the `▁` its first
-/// piece carries (Parakeet, then its first piece earns nothing, as in transcribe.cpp), or the
-/// separator token before it (GigaAM's characters and Multilingual-v2, then that token and the
-/// piece after it earn nothing).
+/// The automaton of `terms` spelled from a word start, as written and with the first letter's
+/// case flipped (lowercase without capitals); `None` when `tok` spells none. The first piece, a
+/// separator before it, and `letters` more (a character vocabulary's first letter) earn nothing.
 pub fn build(tok: &Tokenizer, terms: &[String], score: f32, letters: usize) -> Option<Boost> {
   let separator = tok.separator();
   let free = if separator.is_some() { 2 } else { 1 } + letters;
@@ -199,8 +187,7 @@ pub fn build(tok: &Tokenizer, terms: &[String], score: f32, letters: usize) -> O
   (!boost.is_empty()).then_some(boost)
 }
 
-/// `term` with the case of its first letter flipped, in any script; `None` when it starts with no
-/// cased letter.
+/// `term` with its first letter's case flipped; `None` without a cased first letter.
 fn flip(term: &str) -> Option<String> {
   let term = term.trim_start();
   let mut chars = term.chars();
@@ -245,8 +232,7 @@ mod tests {
     Boost::new(&phrases, 1.0, None)
   }
 
-  /// transcribe.cpp's `tests/phrase_boost_unit.cpp`: the scores are the whole contract, as a wrong
-  /// one either invents terms or never finds them.
+  /// As transcribe.cpp's `tests/phrase_boost_unit.cpp`.
   #[test]
   fn scores_as_the_reference() {
     let b = boost(&[&[1, 2, 3], &[2, 4], &[], &[1, 2, 3]], 1);

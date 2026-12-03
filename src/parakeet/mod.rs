@@ -27,8 +27,7 @@ use crate::{Token, Transcript};
 /// Encoder frame length: 10 ms hop × subsampling 8.
 const FRAME_MS: u32 = 80;
 
-/// A hotword's bonus per matched token after its first, in logits: transcribe.cpp's, the lowest
-/// that kept its term-recall gains while leaving unrelated speech alone.
+/// A hotword's bonus per matched token, in logits: transcribe.cpp's.
 const BOOST: f32 = 3.0;
 
 pub struct Parakeet {
@@ -148,6 +147,7 @@ impl Parakeet {
       Backend::Ane(model) => ane::run(model, &mel, valid)?,
       Backend::Cpu(encoder) => encoder.run(&mel, valid),
     };
+
     let (ids, frames): (Vec<usize>, Vec<u32>) =
       (self.decoder.decode(&enc, width, boost).into_iter())
         .filter(|&(id, _)| !self.special[id as usize])

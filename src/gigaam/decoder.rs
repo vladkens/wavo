@@ -56,26 +56,24 @@ impl Decoder {
     })
   }
 
-  /// Greedy search over `enc` `[frames][joint]` (encoder projection with bias), biased by
-  /// `boost`. Returns `(token, frame)` pairs. The first predictor input is zero; the predictor
-  /// state advances only when a token is emitted, so frames are scored `SPAN` at a time against
-  /// one predictor output, and the frames after a token are scored again. So does the boost's
-  /// state.
+  /// Greedy search over `enc` `[frames][joint]` (encoder projection with bias): `(token, frame)`
+  /// pairs. The predictor and `boost`'s state advance only on a token, so frames are scored `SPAN`
+  /// at a time against one predictor output, and the frames after a token again.
   pub fn decode(&self, enc: &[f32], boost: Option<&Boost>) -> Vec<(u32, u32)> {
     let (n, j) = (self.hidden, self.joint);
     let zero = State { h: vec![0.0; n], c: vec![0.0; n] };
     let mut next = self.lstm(&vec![0.0; n], &zero);
     let mut pred = self.predict(&next.h);
     let mut at = boost.map_or(0, Boost::start);
-    let mut out = Vec::new();
-    let frames = enc.len() / j;
-    let mut t = 0;
+
+    let (mut out, frames, mut t) = (Vec::new(), enc.len() / j, 0);
     while t < frames {
       let span = self.joint(&enc[t * j..(t + SPAN).min(frames) * j], &pred, boost.map(|b| (b, at)));
       let Some(skip) = span.iter().position(|&token| token != self.blank) else {
         t += span.len();
         continue;
       };
+
       t += skip;
       let mut token = span[skip];
       for _ in 0..MAX_SYMBOLS {
@@ -88,8 +86,10 @@ impl Decoder {
           break;
         }
       }
+
       t += 1;
     }
+
     out
   }
 

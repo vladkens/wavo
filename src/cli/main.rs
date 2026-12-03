@@ -223,6 +223,7 @@ fn cli(args: &[&str]) -> Result<()> {
     }
     _ => None,
   };
+
   match args {
     _ if let Some(topic) = topic => out!("{}", help(topic)?)?,
     ["-V" | "--version"] => out!("wavo {}", env!("CARGO_PKG_VERSION"))?,
@@ -358,8 +359,7 @@ fn target(on: Backend, device: Option<&str>) -> Result<Backend> {
   Ok(Backend::GpuAt(i))
 }
 
-/// Adds the terms of a `--hotwords` value to `terms`: split at commas, or with `@` the lines of
-/// that file; blank ones skipped, and each term once.
+/// Adds the terms of a `--hotwords` value, `a,b` or `@FILE` with one per line, to `terms`.
 fn hotwords(arg: Option<&&str>, terms: &mut Vec<String>) -> Result<()> {
   let arg =
     arg.context("--hotwords takes terms separated by commas, or @FILE with one per line")?;
@@ -367,11 +367,12 @@ fn hotwords(arg: Option<&&str>, terms: &mut Vec<String>) -> Result<()> {
     Some(path) => std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?,
     None => arg.replace(',', "\n"),
   };
+
   add_terms(terms, &text);
   Ok(())
 }
 
-/// Adds each line of `text` to `terms`, trimmed, skipping blank ones and those already there.
+/// Adds the lines of `text` to `terms`, each once.
 fn add_terms(terms: &mut Vec<String>, text: &str) {
   for term in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
     if !term.is_empty() && !terms.iter().any(|t| t == term) {
@@ -419,16 +420,19 @@ fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--hotwords TERMS|@FILE] [--diarize] [--backend B] \
                        [--device D] [-y]";
+
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let mut diarize = false;
   let mut options = wavo::Options::default();
   let (mut on, mut gpu) = (Backend::Auto, None);
+
   let mut args = args.iter();
   while let Some(&arg) = args.next() {
     match arg {
       HOTWORDS => hotwords(args.next(), &mut options.hotwords)?,
       "--backend" => on = backend(args.next())?,
       "--device" => gpu = Some(device(args.next())?),
+
       "--json" | "--srt" if format.is_none() => format = Some(arg),
       "--json" | "--srt" if format != Some(arg) => bail!("--json and --srt: choose one"),
       "--segment" if segment.is_none() => {
@@ -441,12 +445,14 @@ fn run(args: &[&str]) -> Result<()> {
         let code = args.next().context("--language takes a code such as en or he")?;
         options.language = Some(code.to_string());
       }
+
       "-y" | "--yes" => download = Download::Yes,
       "--diarize" if !diarize => diarize = true,
       _ if arg.starts_with('-') => bail!("unknown or repeated option {arg}\n{USAGE}"),
       _ => rest.push(arg),
     }
   }
+
   let (model, audio) = match *rest {
     [arg] if hub::lookup(arg).is_ok() && !Path::new(arg).exists() => {
       bail!("no audio file given: wavo run {arg} AUDIO")
@@ -461,6 +467,7 @@ fn run(args: &[&str]) -> Result<()> {
     }
     _ => bail!(USAGE),
   };
+
   // Before anything is asked or downloaded.
   let on = target(on, gpu)?;
   let meta = match std::fs::metadata(audio) {
@@ -468,6 +475,7 @@ fn run(args: &[&str]) -> Result<()> {
     meta => meta.with_context(|| format!("reading {audio}"))?,
   };
   ensure!(!meta.is_dir(), "{audio}: a folder, not an audio file");
+
   // The family, from the name or a .gguf file's header, so that wrong options fail before a
   // download is offered.
   let arch = match hub::lookup(model) {
@@ -779,6 +787,7 @@ mod tests {
     assert_eq!(error("tlak.m4a"), "no such file: tlak.m4a");
     assert_eq!(error("dir/talk"), "no such file: dir/talk");
     assert_eq!(error("run gigaam-v3 TALK.WAV"), "no such file: TALK.WAV");
+
     let one = "wavo takes one audio file at a time: run it once per file";
     assert_eq!(error("a.mp3 b.mp3"), one);
     assert_eq!(error("run a.mp3 b.wav c.ogg"), one);
@@ -790,6 +799,7 @@ mod tests {
       error("gigaam-v3 talk.wav"),
       "gigaam-v3 is a model, not a command; to transcribe with it: wavo run gigaam-v3 talk.wav"
     );
+
     assert_eq!(error("frobnicate"), "unknown command: wavo frobnicate; see wavo --help");
     assert_eq!(error("pull"), "usage: wavo pull MODEL...");
     assert_eq!(error("bench gigaam-v3"), BENCH);
@@ -798,9 +808,11 @@ mod tests {
       error("bench gigaam-v3 talk.wav -n 0"),
       "-n takes a whole number of calls, at least 1"
     );
+
     assert!(error("talk.wav --jsn").starts_with("unknown or repeated option --jsn\nusage: "));
     assert!(error("talk.wav -n 5").starts_with("unknown or repeated option -n\n"));
     assert_eq!(error("talk.wav --json --srt"), "--json and --srt: choose one");
+
     // Options that don't fit the model, before any download (Cargo.toml stands in for audio).
     let only = "--diarize, --segment, --language and --hotwords are for speech-to-text models; \
                 nemotron-diarization only tells who speaks when";
@@ -808,11 +820,13 @@ mod tests {
     assert_eq!(error("run nemotron-diarization Cargo.toml --diarize"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --hotwords wavo"), only);
     assert_eq!(error("help frob"), "no help for frob: try wavo help run, serve, bench or models");
+
     let srt = "nemotron-diarization prints its turns as text or --json, not --srt";
     assert_eq!(error("run nemotron-diarization Cargo.toml --srt"), srt);
     assert!(
       error("run moonshine-tiny Cargo.toml --diarize").starts_with("--diarize needs the time")
     );
+
     assert_eq!(error("serve --port 99999"), "--port takes a port");
     let unload = "--unload-after takes a duration such as 30s, 10m or 1h";
     assert_eq!(error("serve --unload-after -1"), unload);

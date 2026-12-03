@@ -143,9 +143,8 @@ impl Decoder {
   }
 }
 
-/// The token and duration index of the joint's `logits`, `classes` token logits then one per
-/// duration: each argmax takes the first maximum, and when the token isn't blank, `boost` picks it
-/// again. The duration stays the model's.
+/// The token and duration index of the joint's `logits` (`classes` tokens, then durations), each
+/// the first maximum; `boost` picks a non-blank token again.
 fn choose(
   logits: &mut [f32],
   classes: usize,
@@ -157,6 +156,7 @@ fn choose(
     (token, Some((b, state))) if token != blank => b.pick(state, tokens, blank),
     (token, _) => token,
   };
+
   (token, argmax(durations))
 }
 

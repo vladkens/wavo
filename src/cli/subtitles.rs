@@ -551,6 +551,7 @@ pub mod tests {
         if head.starts_with("speaker segments: ") {
           continue;
         }
+
         let text = head.strip_prefix("text: ").unwrap().replace("(empty)", "");
         // A block of text alone has no pieces to check.
         let Some(head) = lines.next() else { continue };
@@ -566,6 +567,7 @@ pub mod tests {
             }
           })
           .collect();
+
         let pieces: Vec<(&str, u32)> = pieces.iter().map(|p| (p.as_str(), 0)).collect();
         let cues = cues(&tokens(&pieces), &[], 1000, true);
         let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();

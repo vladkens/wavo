@@ -96,11 +96,13 @@ fn transcribes_like_run() {
   let srt = send(&format!("/asr?{query}"), &[&audio_file]);
   let detected = send("/detect-language?encode=false&video_file=%2Fa.mkv", &[&audio_file]);
   std::fs::remove_file(&pcm).unwrap();
+
   let english = "{\"detected_language\": \"english\", \"language_code\": \"en\", \"confidence\": ";
   assert!(detected.starts_with(english), "/detect-language: {detected}");
   let run =
     output(Command::new(WAVO).args(["run", "whisper-tiny", "--srt", "--language", "en"]).arg(&jfk));
   assert_eq!(srt, run, "/asr");
+
   let mut curl = Command::new("curl");
   let status =
     output(curl.args(["-sS", "-H", "Authorization: Bearer k", &format!("{url}/status")]));

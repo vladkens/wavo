@@ -135,6 +135,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
   let (mut names, mut hotwords) = (Vec::new(), Vec::new());
+
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
     match arg {
@@ -153,6 +154,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
       _ => names.push(crate::named(arg)?),
     }
   }
+
   // The diarization model given loads with the others, for `diarized_json`.
   let diarize = names.iter().any(|m| m.diarization());
   names.retain(|m| !m.diarization());
@@ -186,11 +188,13 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let mut names: Vec<&str> = models.iter().map(|m| m.info.name).collect();
   names.extend(speakers.as_ref().map(|s| s.name()));
   eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
+
   let models = models.into_iter().map(|m| (m.info, Mutex::new(Some(m)))).collect();
   let (extra, speakers) =
     (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
   let open = AtomicUsize::new(0);
   let server = Server { models, extra, speakers, backend: on, device, hotwords, key, open };
+
   std::thread::scope(|s| {
     if let Some(after) = unload {
       let server = &server;
@@ -384,10 +388,9 @@ impl Server {
     Reply { content_type: JSON, body, note: String::new() }
   }
 
-  /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language` and
-  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`; `prompt`,
-  /// `temperature`, `known_speaker_names` and the rest are ignored. `prompt` is free text, context
-  /// for Whisper: split into terms, it would boost arbitrary runs of words.
+  /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
+  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`. The rest is ignored,
+  /// `prompt` too: free text for Whisper, split into terms it would boost arbitrary words.
   fn transcribe(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
@@ -412,6 +415,7 @@ impl Server {
       }
       None => self.hotwords.clone(),
     };
+
     let name = field("model")?.unwrap_or_default();
     // Before a model loads: Moonshine's tokens have no times to give words their speakers.
     let info = wanted(&name).unwrap_or(self.models[0].0);
@@ -742,7 +746,6 @@ mod tests {
     assert!(field(body.as_bytes(), &parts(256), "model").is_ok());
     let e = fail(400, "the form field model is over 256 bytes");
     assert_eq!(field(body.as_bytes(), &parts(257), "model"), Err(e));
-    // Hotwords may run to thousands of terms.
     assert!(text(body.as_bytes(), &parts(266), "model", MAX_HOTWORDS).is_ok());
   }
 

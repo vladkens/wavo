@@ -164,18 +164,21 @@ fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
   let model = wavo::Model::load_with(model_path(name), backend).unwrap();
   check_languages(name, &model);
+
   for sample in samples {
     let (clip, options) = options(sample);
     let pcm = read_sample(clip);
     let (text, tokens, segments) = read_fixture(name, sample);
     let got = model.transcribe_with(&pcm, &options).unwrap();
     assert_eq!(got.text, text, "{name} {sample}: text");
+
     let Some(tokens) = tokens else {
       // Text only (Moonshine): the pieces make the text, but for one leading space.
       let joined: String = got.tokens.iter().map(|t| t.piece.replace('▁', " ")).collect();
       assert_eq!(joined.strip_prefix(' ').unwrap_or(&joined), text, "{name} {sample}: pieces");
       continue;
     };
+
     let mut got: Vec<(String, u32)> =
       got.tokens.into_iter().map(|t| (t.piece.replace('▁', " "), t.start_ms)).collect();
     if segments {
@@ -187,9 +190,11 @@ fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
           _ => joined.push((piece, start)),
         }
       }
+
       let trim = |s: String| s.trim_matches([' ', '\t', '\n', '\r']).to_string();
       got = joined.into_iter().map(|(text, start)| (trim(text), start)).collect();
     }
+
     let close =
       |(a, b): (&(String, u32), &(String, u32))| a.0 == b.0 && a.1.abs_diff(b.1) <= START_SLACK_MS;
     let same = got.len() == tokens.len() && got.iter().zip(&tokens).all(close);

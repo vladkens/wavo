@@ -34,13 +34,11 @@ struct Speller {
   space: Option<(Box<str>, u32)>,
   /// The longest piece, in characters.
   longest: usize,
-  /// Unigram scores (log-probabilities): the best segmentation wins, not merges by rank. The GGUF
-  /// names both models `bpe`; GigaAM v3's e2e vocabulary is a unigram one.
+  /// Fractional scores: a unigram vocabulary (GigaAM v3 e2e), though the GGUF says `bpe`.
   unigram: bool,
   /// Whether any piece has a capital letter.
   cased: bool,
-  /// Whether word pieces carry the `▁` (Parakeet), rather than a `▁` or space token going
-  /// between words (GigaAM's characters and Multilingual-v2).
+  /// Whether word pieces carry the `▁` (Parakeet), not a separator token between words.
   joined: bool,
 }
 
@@ -119,12 +117,9 @@ impl Tokenizer {
     s.space.as_ref().filter(|_| !s.joined).map(|s| s.1)
   }
 
-  /// The ids that spell `text` as a word start, as SentencePiece encodes it with a dummy prefix:
-  /// spaces are the space piece, and a BPE vocabulary merges the adjacent pair of the lowest id
-  /// first (the leftmost on ties), as transcribe.cpp's `encode_sentencepiece_bpe`
-  /// (`src/transcribe-tokenizer.cpp`) does, while a unigram one takes the segmentation of the
-  /// highest score. Whitespace runs are one space, and the ends are trimmed. `None` when a
-  /// character has no piece, or the text is empty.
+  /// The ids that spell `text` from a word start, as SentencePiece with a dummy prefix: BPE merges
+  /// the lowest-id pair first, as transcribe.cpp's `encode_sentencepiece_bpe`; unigram takes the
+  /// best-scoring segmentation. `None` when a character has no piece, or `text` is blank.
   pub fn encode(&self, text: &str) -> Option<Vec<u32>> {
     let s = self.speller();
     let space: &str = &s.space.as_ref()?.0;
@@ -161,15 +156,14 @@ impl Tokenizer {
   }
 }
 
-/// SentencePiece's `nmt_nfkc`, approximated as transcribe.cpp does: whitespace (tabs, line
-/// breaks, no-break and ideographic spaces) is a space, `…` three dots, full-width ASCII and the
-/// f ligatures plain letters; then whitespace runs collapse and the ends are trimmed.
+/// SentencePiece's `nmt_nfkc`, approximated as transcribe.cpp does, with whitespace runs collapsed
+/// and the ends trimmed.
 fn normalize(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
   for c in text.chars() {
     match c as u32 {
       0x2026 => out += "...",
-      0xFF01..=0xFF5E => out.push(char::from_u32(c as u32 - 0xFF01 + 0x21).unwrap()),
+      0xFF01..=0xFF5E => out.push((c as u32 - 0xFF01 + 0x21) as u8 as char),
       0xFB00..=0xFB04 => out += ["ff", "fi", "fl", "ffi", "ffl"][c as usize - 0xFB00],
       _ if c.is_whitespace() => out.push(' '),
       _ => out.push(c),
@@ -195,6 +189,7 @@ fn viterbi(
       (_, Some(b)) => b.0,
       (_, None) => continue,
     };
+
     for j in i + 1..=n.min(i + longest) {
       let Some((id, score)) = piece(bounds[i]..bounds[j]) else { continue };
       if best[j].is_none_or(|b| from + score > b.0) {
@@ -246,6 +241,7 @@ mod tests {
       [] => (0..vocab.len()).map(|i| -(i as f32)).collect(),
       s => s.to_vec(),
     };
+
     Tokenizer::new(vocab).spelling(&vec![1; vocab.len()], scores)
   }
 

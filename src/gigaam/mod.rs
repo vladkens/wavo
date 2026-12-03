@@ -28,16 +28,12 @@ use crate::{Token, Transcript};
 /// Encoder frame length: 10 ms hop × subsampling 4.
 const FRAME_MS: u32 = 40;
 
-/// A hotword's bonus per matched token after its first, in logits, for v3's and Multilingual-v2's
-/// pieces. Lower than Parakeet's 3.0, and [`BOOST_SHORT`] lower still: as breaking off a match
-/// gives back all it earned, the pull toward a term's ending grows with each token, so the shorter
-/// a vocabulary's tokens, the likelier it turns a spoken word into a listed one that starts like
-/// it. Each is the largest tried that added no errors on FLEURS' dev half with lists of unrelated
-/// terms (`scripts/wer.py hotwords`): 2.5 added them on v3.
+/// A hotword's bonus per matched token, in logits, for v3's and Multilingual-v2's pieces: the
+/// highest that added no errors with unrelated terms on FLEURS (`scripts/wer.py hotwords`).
 const BOOST: f32 = 2.0;
 
-/// The bonus for v4's pieces, 1024 for both English and Russian, and for characters: 1.5 added
-/// errors on v4, 2.0 on characters.
+/// The bonus for shorter tokens, v4's and characters: the more tokens a word is, the harder a
+/// broken match pulls toward a listed one.
 const BOOST_SHORT: f32 = 1.0;
 
 enum Head {
@@ -63,7 +59,6 @@ pub struct Gigaam {
   chars: bool,
   /// A character vocabulary (`ctc`, `rnnt`): a hotword's first letter is no piece of its own.
   letters: bool,
-  /// A hotword's bonus: [`BOOST`] or [`BOOST_SHORT`].
   bonus: f32,
 }
 
@@ -191,15 +186,18 @@ impl Gigaam {
     check_frontend(g)?;
     g.check("stt.gigaam.head_kind", &["rnnt"])?;
     g.check("tokenizer.ggml.model", &["bpe"])?;
+
     let cfg = zap::Config::load(g)?;
     let classes = g.get::<u32>("stt.gigaam.joint.num_classes")? as usize;
     let (tok, blank) = vocabulary(g, classes)?;
+
     // Multilingual-v2's pieces carry no `▁`: a `▁` token goes between words, as a space token
     // goes in a character vocabulary.
     let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
     let chars = !pieces.iter().any(|p| *p != "▁" && p.starts_with('▁'));
     // Multilingual-v2's 4k pieces are longer than v4's 1k.
     let bonus = if chars { BOOST } else { BOOST_SHORT };
+
     let head = rnnt(g, classes, blank)?;
     let frontend = Frontend::new(g, cfg.mels)?;
     let joint = g.get::<u32>("stt.gigaam.joint.hidden")? as usize;
@@ -216,8 +214,7 @@ impl Gigaam {
     self.chars
   }
 
-  /// The RNN-T decoder's bias toward `terms`; `None` for a CTC head, or when it can spell none of
-  /// them.
+  /// The decoder's bias toward `terms`; `None` for a CTC head, or when it spells none of them.
   pub fn boost(&self, terms: &[String]) -> Option<Boost> {
     match self.head {
       Head::Rnnt(_) => hotwords::build(&self.tok, terms, self.bonus, self.letters as usize),
