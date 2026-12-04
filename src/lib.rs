@@ -538,6 +538,13 @@ fn program(arch: &str) -> Option<ane::Build> {
   NEURAL_ENGINE.iter().find(|(a, _)| *a == arch).map(|&(_, build)| build)
 }
 
+/// The Neural Engine program of a GGUF's model, if it has one: none for the diarization model,
+/// whose GGUF names its architecture `parakeet` too.
+fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
+  let arch = g.get::<&str>("general.architecture")?;
+  Ok(program(arch).filter(|_| !diarization(g)))
+}
+
 /// What [`Model::prepare`] is doing, passed to its callback when each step starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1014,8 +1021,8 @@ impl Model {
   /// Prepares a model file for the Neural Engine, so that [`Model::load`] runs it there: writes
   /// its encoder as a Core ML program, has Core ML compile it, and loads it once. Returns `true`
   /// when the file is prepared, `false` when there is nothing to do: a family that runs on the
-  /// GPU only (Whisper, Moonshine), or a machine without a Neural Engine (not macOS, macOS before
-  /// 15, an Intel Mac, a virtual machine).
+  /// GPU only (Whisper, Moonshine), the diarization model, or a machine without a Neural Engine
+  /// (not macOS, macOS before 15, an Intel Mac, a virtual machine).
   ///
   /// It blocks for 15–40 s the first time, mostly while the system compiles the program for the
   /// Neural Engine: run it on a thread of your own, as `Hub::pull` (the `hub` feature), which calls
@@ -1059,7 +1066,7 @@ impl Model {
   ) -> Result<bool> {
     let path = path.as_ref();
     let g = gguf::Gguf::open(path)?;
-    let Some(build) = program(g.get::<&str>("general.architecture")?) else {
+    let Some(build) = program_of(&g)? else {
       return Ok(false);
     };
     ane::prepare(path, &g, build, progress)
@@ -1076,7 +1083,7 @@ impl Model {
     }
 
     let g = gguf::Gguf::open(path).ok()?;
-    program(g.get::<&str>("general.architecture").ok()?)?;
+    program_of(&g).ok()??;
     Some(ane::prepared(path).is_some())
   }
 
@@ -1261,6 +1268,41 @@ mod tests {
     }
     // Far apart logits don't overflow.
     assert_eq!(softmax(&[1000.0, 0.0]), [1.0, 0.0]);
+  }
+
+  /// A GGUF file of string metadata only.
+  fn write_gguf(path: &Path, meta: &[(&str, &str)]) {
+    let string = |f: &mut Vec<u8>, s: &str| {
+      f.extend((s.len() as u64).to_le_bytes());
+      f.extend(s.as_bytes());
+    };
+    let mut f = b"GGUF".to_vec();
+    f.extend(3u32.to_le_bytes());
+    f.extend(0u64.to_le_bytes());
+    f.extend((meta.len() as u64).to_le_bytes());
+    for (key, value) in meta {
+      string(&mut f, key);
+      f.extend(8u32.to_le_bytes());
+      string(&mut f, value);
+    }
+    std::fs::write(path, f).unwrap();
+  }
+
+  #[test]
+  fn diarization_has_no_neural_engine_program() {
+    let path = std::env::temp_dir().join(format!("wavo-{}-program.gguf", std::process::id()));
+    let program = |meta: &[(&str, &str)]| {
+      write_gguf(&path, meta);
+      program_of(&gguf::Gguf::open(&path).unwrap()).unwrap().is_some()
+    };
+    assert!(program(&[("general.architecture", "parakeet")]));
+    assert!(program(&[("general.architecture", "gigaam")]));
+    assert!(!program(&[("general.architecture", "whisper")]));
+    // parakeet.cpp's GGUF of the diarization model names its architecture parakeet too.
+    assert!(!program(&[("general.architecture", "parakeet"), ("parakeet.arch", "diarization")]));
+    assert!(!Model::prepare(&path, |_| ControlFlow::Continue(())).unwrap());
+    assert_eq!(Model::prepared(&path), None);
+    std::fs::remove_file(&path).unwrap();
   }
 
   #[test]
