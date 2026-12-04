@@ -27,6 +27,7 @@ Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, 
 ## External sources
 
 - Keep models only in the shared Hugging Face cache (`make models`), never in the repository.
+- `hub::MODELS` pins each model to a commit of its repository, so an upload there changes nothing for wavo: move a pin (commit, `sha256`, `size`) only on purpose, in a change whose model tests pass on the new file.
 - Keep third-party checkouts in `3rd/` (gitignored) and never modify them. transcribe.cpp, at the Makefile's `REFERENCE_REV` and built by `make reference`, is where wavo's port came from: use it to read source and benchmark, never as a dependency. It isn't the measure of correct: wavo differs from it wherever the text gets better. Its `scripts/convert-<family>.py` is the spec of the `stt.*` GGUF keys, tensor names and bundled frontend tensors.
 - When adapting code from `3rd/` (MIT), name the source file in a comment next to it and add the upstream copyright line to `LICENSE` once.
 - Take test audio from `3rd/transcribe.cpp/samples/`, or `3rd/samples/` for clips it lacks (`make samples-he`); never copy audio into the repository.
@@ -34,7 +35,7 @@ Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, 
 
 ## Adding a model
 
-1. Add the variant from `3rd/transcribe.cpp/catalog/<variant>.json` to `hub::MODELS`; add it to `docs/models.md` too; `make test-unit` then names every other list to update. Run `make models MODELS=<name>`.
+1. Add the variant from `3rd/transcribe.cpp/catalog/<variant>.json` to `hub::MODELS`, pinned to its repository's current commit, with the file's `lfs.oid` and `lfs.size` at it from `https://huggingface.co/api/models/<repo>/tree/<commit>` as `sha256` and `size`; add it to `docs/models.md` too; `make test-unit` then names every other list to update. Run `make models MODELS=<name>`.
 2. Read the reference's `scripts/convert-<family>.py`, `src/arch/<family>/` and `docs/models/<variant>.md`.
 3. Generate fixtures with `make fixtures MODEL=<name> SAMPLES="..."`: 2–4 clips in the model's language (short, ~11 s, long, plus silence where relevant). The model's first commit already produces a transcript.
 4. Pass the fixtures of every model in the family exactly, then benchmark against the reference; if wavo is slower, work through `docs/perf.md` or report the gap to the person.
