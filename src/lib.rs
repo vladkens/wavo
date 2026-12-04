@@ -96,6 +96,9 @@
 //! # }
 //! ```
 //!
+//! [`Transcript::words`] cuts the text into words with their start and end times, as fine as the
+//! model's token times.
+//!
 //! [`Model::transcribe_with`] takes [`Options`] as well: the language of the speech, for Whisper
 //! to transcribe instead of detecting one, and hotwords, names and jargon for Parakeet and
 //! GigaAM's RNN-T models to write as they are spelled. Both run the audio through the model as it
@@ -285,6 +288,7 @@ mod speakers;
 mod split;
 mod transformer;
 mod whisper;
+mod words;
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -295,6 +299,7 @@ pub use error::{Error, Result};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
 pub use speakers::{Turn, Utterance};
 pub use split::split;
+pub use words::Word;
 
 /// Every GPU adapter wavo can run a model on, through Vulkan, Metal or DX12, starting with the
 /// one [`Model::load`] picks on the GPU (see [`Model::device`] for how), and last the Mac's
