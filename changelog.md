@@ -1,3 +1,17 @@
+## v0.7.1 – 2026-12-04
+
+### Improvements
+
+- Pinned each model to the exact file wavo was tested with, so a new upload to the model's repository or another program updating the Hugging Face cache can't break wavo (#131)
+
+### Fixes
+
+- Fixed a false warning from `wavo pull nemotron-diarization` on a Mac: the diarization model has no Neural Engine path to prepare (#131)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.7.0...v0.7.1
+
+---
+
 ## v0.7.0 – 2026-12-03
 
 ### Features
