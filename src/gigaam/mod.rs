@@ -23,7 +23,7 @@ use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::hotwords::{self, Boost};
 use crate::sentencepiece::{self, Tokenizer};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, silence};
 
 /// Encoder frame length: 10 ms hop × subsampling 4.
 const FRAME_MS: u32 = 40;
@@ -230,6 +230,13 @@ impl Gigaam {
   }
 
   pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
+    // Multilingual v2 drops and makes up words past seconds of silence: cut digital silence short.
+    if let Some((pcm, cuts)) = silence::squeeze(pcm) {
+      let mut transcript = self.transcribe(&pcm, boost)?;
+      silence::restore(&mut transcript.tokens, &cuts);
+      return Ok(transcript);
+    }
+
     let mel = self.frontend.compute(pcm);
     if mel.is_empty() {
       return Ok(Transcript::default());
