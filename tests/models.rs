@@ -326,7 +326,7 @@ fn long(name: &str, sample: &str, chars: bool) {
 /// says (GigaAM v4 hears "Okay." in 0.3 s of noise on both).
 ///
 /// Prepares the model first (15–40 s the first time), and fails on a Mac without a Neural
-/// Engine. The corpus check that goes with it is `scripts/wer.py run --backend ane` (agents.md).
+/// Engine. The corpus check that goes with it is `scripts/wer.py run --backend ane` (AGENTS.md).
 #[cfg(target_os = "macos")]
 fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   use wavo::{Backend, DeviceKind, Model};

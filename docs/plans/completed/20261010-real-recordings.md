@@ -4,7 +4,7 @@ Done: 2026-10-10, PR #6
 
 Roadmap phase 10: check on a few thousand real dictation recordings, not the 15 fixture clips,
 that wavo gives transcribe.cpp's text and is faster. The recordings are private voice notes: only
-aggregates go into the repository. Follow `agents.md`; log the measurements in `docs/perf.md`.
+aggregates go into the repository. Follow `AGENTS.md`; log the measurements in `docs/perf.md`.
 
 ## Design
 
@@ -25,7 +25,7 @@ aggregates go into the repository. Follow `agents.md`; log the measurements in `
 ## Tasks
 
 - [x] Inventory of the recordings (count, format, duration distribution) and the sample.
-- [x] `examples/batch.rs`, `make compare`, a pointer in `agents.md`.
+- [x] `examples/batch.rs`, `make compare`, a pointer in `AGENTS.md`.
 - [x] `gigaam-v3` and `parakeet-v3` A/B/A over the sample.
 - [x] Mismatches inspected and categorized; agreement with Handy's stored transcripts.
 - [x] `docs/perf.md` "Real recordings" and a Log entry; roadmap phase 10 ticked.

@@ -3,7 +3,7 @@
 Done: 2026-10-09, commit 7720de8
 
 Roadmap phase 3: `gigaam-v3-e2e-ctc`, `gigaam-v3-rnnt` and `gigaam-v3-ctc` on the existing
-GigaAM code. Follow `agents.md` → "Adding a model".
+GigaAM code. Follow `AGENTS.md` → "Adding a model".
 
 ## Goal
 

@@ -939,4 +939,4 @@ controls varying 2–3×), so their verdicts are not reliable and they may be re
 4. Fused online-softmax attention on cooperative matrices, 16 queries × 32 keys per workgroup:
    −28% peak memory, +12.6% time on ru-long. Rejected. A larger query tile was not tried.
 5. Whisper: compensated (Neumaier) summation in GEMM/LayerNorm to bit-match the CPU reference.
-   Correct but several times slower. Never do this; see agents.md → Correctness.
+   Correct but several times slower. Never do this; see AGENTS.md → Correctness.

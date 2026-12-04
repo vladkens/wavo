@@ -3,7 +3,7 @@
 Done: 2026-10-10, commit 31bfebf
 
 Roadmap phase 6: `parakeet-tdt-0.6b-v3` (25 European languages) as a variant of the Parakeet
-family. Follow `agents.md` → "Adding a model"; read `docs/perf.md` before speed work.
+family. Follow `AGENTS.md` → "Adding a model"; read `docs/perf.md` before speed work.
 
 ## Goal
 

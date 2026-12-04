@@ -3,7 +3,7 @@
 A fourth family, on the person's request, after the Whisper variants and model downloads (roadmap
 13–14): `moonshine-tiny` and `moonshine-base` first, then the twelve single-language fine-tunes as
 config. `moonshine-streaming-*` is a separate architecture and an optional later phase. Follow
-`agents.md` → "Adding a model"; read `docs/perf.md` before speed work. Benchmark numbers go in
+`AGENTS.md` → "Adding a model"; read `docs/perf.md` before speed work. Benchmark numbers go in
 this plan's final `## Result` and the PRs; `docs/perf.md` gets only log entries of attempts.
 
 ## Goal
@@ -230,7 +230,7 @@ It can share `src/moonshine/`'s decoder and tokenizer, with a second encoder. Th
 fits today's batch API, which is how the reference's `transcribe_run` runs it. New pieces: masks
 in both attention paths, a K tail in the GEMM (620, and 80 for the frontend Linear), self-attention
 over up to 4096 keys, the time-domain frontend and the adapter. Real incremental streaming (feed,
-partial results, finalize) needs a new public API, which `agents.md` reserves for the person's
+partial results, finalize) needs a new public API, which `AGENTS.md` reserves for the person's
 approval; the roadmap lists streaming as "later, only on request". It is not in this plan.
 
 ## Line budget
@@ -238,7 +238,7 @@ approval; the roadmap lists streaming as "later, only on request". It is not in 
 Non-test lines of the core Moonshine uses, on main at the start: ~2.83k (`gguf.rs` 273,
 `gpu/mod.rs` 903, `lib.rs` + `error.rs` 369; kernels `gemm` 217, `gemm_fast` 216, `ops` 198,
 `ops_fast` 147, `attention` 122, `flash` 275, `decode` 111), already near the ~3k of
-`agents.md`. Moonshine adds ~0.2k to the core (GEMM widths, tanh, `rope`, `group_norm`, `swiglu`,
+`AGENTS.md`. Moonshine adds ~0.2k to the core (GEMM widths, tanh, `rope`, `group_norm`, `swiglu`,
 `argmax`, `attend` blocks), the transformer pieces shared with Whisper, and ~0.4k in
 `src/moonshine/`. Above ~3.2k for core + Moonshine, simplify before speed work.
 
@@ -291,7 +291,7 @@ Decided with the person:
 
 - [x] This plan agreed, with decisions 1–6.
 - [x] Roadmap phases 15 (tiny and base, correct), 16 (fast), 17 (language variants), 18
-      (streaming one-shot, optional). `agents.md` needs nothing: `scripts/fixtures.sh` documents
+      (streaming one-shot, optional). `AGENTS.md` needs nothing: `scripts/fixtures.sh` documents
       text-only fixtures and the rustdoc a Moonshine token's start time.
 
 ### Task 2: model and fixtures (phase 15)
