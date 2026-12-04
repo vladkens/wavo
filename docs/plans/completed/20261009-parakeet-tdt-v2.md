@@ -3,7 +3,7 @@
 Done: 2026-10-10, commit 9aae69c
 
 Roadmap phase 4: `parakeet-tdt-0.6b-v2` as a second family on the shared core, matched exactly
-against the reference, plus a first benchmark. Follow `agents.md` → "Adding a model".
+against the reference, plus a first benchmark. Follow `AGENTS.md` → "Adding a model".
 
 ## Goal
 
@@ -121,7 +121,7 @@ Sources in `3rd/transcribe.cpp`: `scripts/convert-parakeet.py`,
 ### Task 2: shared core (GigaAM output and speed unchanged)
 
 - [x] Own commit first: `Token::start_ms` replaces `frame` (frame × 40 / 80 ms); `--tokens`
-      prints ms; the test compares ms with the fixture t0; `agents.md` and `readme.md` updated.
+      prints ms; the test compares ms with the fixture t0; `AGENTS.md` and `readme.md` updated.
 - [x] `gguf.rs`: bools, negative INT32, INT32 arrays; unit test.
 - [x] `Gpu::linear`: layers without bias (zeros) and an F32 bias vector from the caller.
 - [x] Move the Conformer block (weights + `record`) from `src/gigaam/encoder.rs` to

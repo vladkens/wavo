@@ -28,7 +28,7 @@ out. Saved texts aren't tied to a build: after changing wavo or a model, start o
 `scores` writes `src/hub/scores.rs`, the numbers `wavo::hub` gives apps, from `results/wer-*.json`.
 
 With `--backend ane` the Neural Engine is held to the GPU's texts of the same model (a run without
-`--backend` first), both against the reference, as agents.md asks. On the clips that fit the Neural
+`--backend` first), both against the reference, as AGENTS.md asks. On the clips that fit the Neural
 Engine's window, each set gets how many clips differ in words or only in punctuation and case, and
 both rates twice: in words, and as written (case and punctuation kept, FLEURS only), each with the
 bound of the difference and on how many clips the Neural Engine is worse and better; then both rates
@@ -688,7 +688,7 @@ def run(args):
         sys.exit(f"{failed} clips failed: run it again to retry them")
 
     if past:
-        sys.exit("the Neural Engine is off the GPU (agents.md):\n" + "\n".join(past))
+        sys.exit("the Neural Engine is off the GPU (AGENTS.md):\n" + "\n".join(past))
 
 
 def write_scores(args):

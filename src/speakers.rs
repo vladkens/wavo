@@ -5,14 +5,6 @@ use std::ops::Range;
 
 use crate::Transcript;
 
-/// The longest a word is taken to last, in milliseconds, when the next one starts later or there
-/// is none.
-const WORD_MS: u32 = 1000;
-/// How long a word is taken to last after its last token starts, in milliseconds: about a token,
-/// so that the pause after it doesn't count. On AMI's test meetings this gives 7% fewer words to
-/// the wrong speaker than spans that run until the next word.
-const TAIL_MS: u32 = 200;
-
 /// A stretch of audio where one speaker talks, from
 /// [`Diarizer::diarize`](crate::Diarizer::diarize). Two speakers' turns overlap where they talk at
 /// once.
@@ -36,8 +28,7 @@ pub struct Utterance {
   pub speaker: Option<u32>,
   /// Where its first word starts, in milliseconds from the start of the audio.
   pub start_ms: u32,
-  /// Where its last word ends, in milliseconds: when the next word starts, at most 200 ms after
-  /// the word's last token starts and 1 s after the word starts.
+  /// Where its last word ends, in milliseconds, as [`Word::end_ms`](crate::Word::end_ms).
   pub end_ms: u32,
   /// Its words, as in [`Transcript::text`].
   pub text: String,
@@ -47,16 +38,13 @@ pub struct Utterance {
 
 impl Transcript {
   /// The transcript cut into utterances by speaker, given the [`Turn`]s of the same audio: each
-  /// word goes to the speaker whose turns overlap it most, from the start of its first token that
-  /// is more than a space to the next word's start (at most 200 ms after its last token starts and
-  /// 1 s after its own start), or when none does to the speaker of the nearest turn;
-  /// consecutive words of a speaker make an utterance. The utterances hold every token, in order.
+  /// of its [`words`](Transcript::words) goes to the speaker whose turns overlap the word's span
+  /// most, or when none does to the speaker of the nearest turn; consecutive words of a speaker
+  /// make an utterance. The utterances hold every token, in order; there are none without words.
   ///
-  /// A word starts at a token whose piece starts with `▁` or a space, or that starts more than 1 s
-  /// after the token before; words that start together share their span. The attribution is only
-  /// as fine as the token times: per word for Parakeet and GigaAM; per segment for Whisper, whose
-  /// tokens carry their segment's start; none for Moonshine, whose tokens all start at 0. An
-  /// utterance's text is its tokens' pieces, `▁` as a space, trimmed.
+  /// The attribution is only as fine as the words' times: per word for Parakeet and GigaAM; per
+  /// segment for Whisper; none for Moonshine. An utterance's text is its tokens' pieces, `▁` as a
+  /// space, trimmed.
   ///
   /// # Examples
   ///
@@ -71,64 +59,34 @@ impl Transcript {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub fn utterances(&self, turns: &[Turn]) -> Vec<Utterance> {
-    let tokens = &self.tokens;
-    // A pause starts a word too: between Whisper's segments of text without spaces. SentencePiece
-    // marks every word's start with `▁`, so there a piece without one continues a word, however
-    // late it comes.
-    let marked = tokens.iter().any(|t| t.piece.starts_with('▁'));
-    let firsts: Vec<usize> = (0..tokens.len())
-      .filter(|&i| {
-        i == 0
-          || tokens[i].piece.starts_with(['▁', ' '])
-          || !marked && tokens[i].start_ms > tokens[i - 1].start_ms.saturating_add(WORD_MS)
-      })
-      .collect();
-    // Per word its tokens, start: that of its first token with more than a space (a space token of
-    // a character vocabulary comes right after the word before), and its last token's start.
-    let words: Vec<(Range<usize>, u32, u32)> = (firsts.iter().enumerate())
-      .map(|(k, &first)| {
-        let end = firsts.get(k + 1).copied().unwrap_or(tokens.len());
-        let blank = |i: &usize| tokens[*i].piece.trim_matches([' ', '▁']).is_empty();
-        let shown = (first..end).find(|i| !blank(i)).unwrap_or(first);
-        (first..end, tokens[shown].start_ms, tokens[end - 1].start_ms)
-      })
-      .collect();
+    let mut out: Vec<Utterance> = Vec::new();
+    for w in self.words() {
+      let speaker = speaker(turns, w.start_ms, w.end_ms);
+      match out.last_mut() {
+        Some(u) if u.speaker == speaker => (u.end_ms, u.tokens.end) = (w.end_ms, w.tokens.end),
+        last => {
+          // Spaces between words, which no word holds, go to the utterance before.
+          if let Some(u) = last {
+            u.tokens.end = w.tokens.start;
+          }
 
-    // Each word lasts until the next start after its own and a token after its last token starts:
-    // words that start together (a Whisper segment's, untimed) share their span to the next start,
-    // and so their speaker.
-    let mut ends = vec![0; words.len()];
-    let mut later = u32::MAX;
-    for k in (0..words.len()).rev() {
-      let (start, last) = (words[k].1, words[k].2);
-      if let Some(next) = words.get(k + 1).filter(|w| w.1 != start) {
-        later = next.1;
+          let (start_ms, end_ms) = (w.start_ms, w.end_ms);
+          out.push(Utterance { speaker, start_ms, end_ms, tokens: w.tokens, ..Default::default() });
+        }
       }
-
-      let together =
-        k > 0 && words[k - 1].1 == start || words.get(k + 1).is_some_and(|w| w.1 == start);
-      let tail = if together { u32::MAX } else { last.saturating_add(TAIL_MS) };
-      ends[k] = later.min(start.saturating_add(WORD_MS)).min(tail).max(start + 1);
     }
 
-    let mut out: Vec<Utterance> = Vec::new();
-    for ((range, start, _), end) in words.into_iter().zip(ends) {
-      let speaker = speaker(turns, start, end);
-      match out.last_mut() {
-        Some(u) if u.speaker == speaker => (u.end_ms, u.tokens.end) = (end, range.end),
-        _ => out.push(Utterance {
-          speaker,
-          start_ms: start,
-          end_ms: end,
-          tokens: range,
-          ..Default::default()
-        }),
-      }
+    if let Some(u) = out.first_mut() {
+      u.tokens.start = 0;
+    }
+
+    if let Some(u) = out.last_mut() {
+      u.tokens.end = self.tokens.len();
     }
 
     for u in &mut out {
       let text: String =
-        tokens[u.tokens.clone()].iter().map(|t| t.piece.replace('▁', " ")).collect();
+        self.tokens[u.tokens.clone()].iter().map(|t| t.piece.replace('▁', " ")).collect();
       u.text = text.trim().to_string();
     }
 

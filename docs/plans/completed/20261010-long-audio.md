@@ -3,7 +3,7 @@
 Done: 2026-10-10, PR #3
 
 Roadmap phase 9: `wavo run` transcribes recordings of any length by splitting them at pauses into
-segments each model handles well. Follow `agents.md`; log every measurement in `docs/perf.md`.
+segments each model handles well. Follow `AGENTS.md`; log every measurement in `docs/perf.md`.
 
 ## Goal
 
@@ -93,7 +93,7 @@ the fixture text on repeat; Parakeet against its own one-pass text, which matche
 
 - [x] This plan; the user chose `max_audio_ms` in the library, splitting for every model and a
       `--segment` override.
-- [x] `agents.md`: the public API gains `max_audio_ms`, `wavo run` gains `--segment`, the CLI
+- [x] `AGENTS.md`: the public API gains `max_audio_ms`, `wavo run` gains `--segment`, the CLI
       splits long audio at pauses. Roadmap phase 9.
 
 ### Task 2: library

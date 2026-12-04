@@ -253,7 +253,7 @@ The [API docs](https://docs.rs/wavo) have the rest: downloading models, long rec
 
 ## 🤝 Contributing
 
-Pull requests are welcome, including ones made with agents: point yours at [agents.md](agents.md). When reporting a bug, include the output of `wavo debug`: it shows the GPU wavo runs on and which of its kernels the GPU allows.
+Pull requests are welcome, including ones made with agents: point yours at [AGENTS.md](AGENTS.md). When reporting a bug, include the output of `wavo debug`: it shows the GPU wavo runs on and which of its kernels the GPU allows.
 
 <details>
 <summary>Installing a branch</summary>

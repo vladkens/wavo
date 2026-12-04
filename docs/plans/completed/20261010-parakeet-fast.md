@@ -2,7 +2,7 @@
 
 Done: 2026-10-10, commit 5c15289
 
-Roadmap phase 5. Follow `agents.md`; read `docs/perf.md` first and log every attempt there.
+Roadmap phase 5. Follow `AGENTS.md`; read `docs/perf.md` first and log every attempt there.
 
 ## Goal
 
