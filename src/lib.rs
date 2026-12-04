@@ -102,7 +102,8 @@
 //! [`Model::transcribe_with`] takes [`Options`] as well: the language of the speech, for Whisper
 //! to transcribe instead of detecting one, and hotwords, names and jargon for Parakeet and
 //! GigaAM's RNN-T models to write as they are spelled. Both run the audio through the model as it
-//! is, in one pass: for recordings longer than the model's window, see [Long audio](#long-audio).
+//! is (but for GigaAM's long digital silence, see [`Model::transcribe`]), in one pass: for
+//! recordings longer than the model's window, see [Long audio](#long-audio).
 //!
 //! Load a model once and call `transcribe` as often as needed; loading takes about 0.1–0.2 s on
 //! an Apple M2. [`Model::device`] names the GPU and API it runs on, for a log line or a settings
@@ -264,7 +265,8 @@
 //! - **Decoding and resampling.** `transcribe` takes 16 kHz mono `f32` only. Decode other formats,
 //!   downmix to mono and resample yourself; the `wavo` CLI uses `symphonia` and `rubato`.
 //! - **Voice activity detection and streaming.** Neither is built in: pass whole recordings or the
-//!   pieces your own VAD cuts.
+//!   pieces your own VAD cuts. `gigaam-multilingual-v2` drops and makes up words around pauses of
+//!   seconds that are not digital silence, as in a microphone's track of a call: cut those out.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
@@ -283,6 +285,7 @@ pub mod hub;
 mod moonshine;
 mod parakeet;
 mod sentencepiece;
+mod silence;
 mod sortformer;
 mod speakers;
 mod split;
@@ -650,6 +653,10 @@ impl Model {
   }
 
   /// Transcribes 16 kHz mono PCM samples in [-1, 1], passed to the model as they are, in one pass.
+  ///
+  /// GigaAM hears a run of exact zeros longer than 0.5 s, digital silence such as a muted or idle
+  /// track, as 0.5 s of it: after seconds of it, `gigaam-multilingual-v2` drops words and makes
+  /// some up. The token times stay those of `pcm`.
   ///
   /// For audio longer than [`max_audio_ms`](Self::max_audio_ms), use
   /// [`transcribe_long`](Self::transcribe_long) (see [Long audio](crate#long-audio)): GigaAM and
