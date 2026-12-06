@@ -1,3 +1,17 @@
+## v0.7.2 – 2026-12-06
+
+### Features
+
+- Added `Transcript::words()` to the library: each word of a transcript with its start and end times, as fine as the model's timing (#133)
+
+### Fixes
+
+- Fixed an empty speaker line, with no text, that `wavo run --diarize`, `wavo serve`'s `diarized_json` and the library's `Transcript::utterances` could give (#133)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.7.1...v0.7.2
+
+---
+
 ## v0.7.1 – 2026-12-04
 
 ### Improvements
