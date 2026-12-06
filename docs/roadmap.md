@@ -33,8 +33,9 @@ Open:
 - **GigaAM on the Neural Engine** in overlapping windows with one decode, as Parakeet (#78):
   its 15 s pieces break sentences too. On FLEURS's Russian clips over 15 s, wrong words per 100
   on the ANE against the GPU in one pass: v3 6.1 / 5.8, v4 4.8 / 3.6, Multilingual-v2 4.7 / 3.7.
-- **Other kinds of models,** each its own type beside `Model` and `Diarizer`, not a mode of a
-  speech model; `ModelInfo` gains the kind later, additively (`diarization()` stays):
+- **Other kinds of models,** each its own type beside `Model`, `Diarizer` and `Vad`, not a mode
+  of a speech model; `ModelInfo` gains the kind later, additively (`diarization()` and `vad()`
+  stay):
   - translation (#83): a separate model from the text, for every speech model; candidates
     NLLB, MADLAD-400, small LLMs, to research;
   - text cleanup, text to text: punctuation, numbers as digits (#78; wavo-app's Russian rules),

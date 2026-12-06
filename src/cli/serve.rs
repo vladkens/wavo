@@ -8,7 +8,8 @@
 //! on the command line or loaded from the cache on first use. With `--unload-after`, a model idle
 //! that long is freed, and its next request loads it again from the cache. Every model runs on the
 //! device `--backend` and `--device` chose at start. `--hotwords` go to every request that sends
-//! no `hotwords` field of its own.
+//! no `hotwords` field of its own. With `--vad`, every request's audio is cut by the voice
+//! activity detector, loaded at start and freed with the models.
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -28,7 +29,7 @@ use crate::output::{self, quote};
 use crate::{Download, audio, lid, models, split, subtitles};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
-                     [--hotwords TERMS|@FILE] [-y]";
+                     [--hotwords TERMS|@FILE] [--vad] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.
@@ -106,6 +107,23 @@ impl Idle for Speakers {
   }
 }
 
+/// The voice activity detector of `--vad`.
+struct Detector {
+  vad: Arc<wavo::Vad>,
+  /// As `Loaded::used`.
+  used: Mutex<Instant>,
+}
+
+impl Idle for Detector {
+  fn name(&self) -> &'static str {
+    crate::DETECTOR
+  }
+
+  fn used(&self) -> &Mutex<Instant> {
+    &self.used
+  }
+}
+
 struct Server {
   /// The models given on the command line, `None` while freed; the first is the default.
   models: Vec<(&'static ModelInfo, Mutex<Option<Arc<Loaded>>>)>,
@@ -113,6 +131,8 @@ struct Server {
   extra: Mutex<Extra<Loaded>>,
   /// The diarization model, `None` until a request needs it and while freed.
   speakers: Mutex<Option<Arc<Speakers>>>,
+  /// `--vad`: the voice activity detector, `None` while freed.
+  detector: Option<Mutex<Option<Arc<Detector>>>>,
   /// Where every model runs.
   backend: Backend,
   /// The first model's device, for `/health` also while it is freed.
@@ -134,7 +154,7 @@ struct Reply {
 pub fn serve(args: &[&str]) -> Result<()> {
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
-  let (mut names, mut hotwords) = (Vec::new(), Vec::new());
+  let (mut names, mut hotwords, mut vad) = (Vec::new(), Vec::new(), false);
 
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
@@ -150,9 +170,14 @@ pub fn serve(args: &[&str]) -> Result<()> {
         unload = Some(after.context("--unload-after takes a duration such as 30s, 10m or 1h")?);
       }
       "-y" | "--yes" => download = Download::Yes,
+      "--vad" => vad = true,
       _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
       _ => names.push(crate::named(arg)?),
     }
+  }
+
+  if let Some(m) = names.iter().find(|m| m.vad()) {
+    bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
   }
 
   // The diarization model given loads with the others, for `diarized_json`.
@@ -175,6 +200,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
     true => Some(speakers(&crate::model_path(crate::DIARIZER, download, Backend::Gpu)?, on)?),
     false => None,
   };
+  let detector = match vad {
+    true => Some(detector(&crate::model_path(crate::DETECTOR, download, Backend::Gpu)?, on)?),
+    false => None,
+  };
   let device = models[0].model.device().clone();
   if let Some(warning) = device.warning() {
     eprintln!("warning: {warning}");
@@ -187,13 +216,15 @@ pub fn serve(args: &[&str]) -> Result<()> {
 
   let mut names: Vec<&str> = models.iter().map(|m| m.info.name).collect();
   names.extend(speakers.as_ref().map(|s| s.name()));
+  names.extend(detector.as_ref().map(|d| d.name()));
   eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
 
   let models = models.into_iter().map(|m| (m.info, Mutex::new(Some(m)))).collect();
   let (extra, speakers) =
     (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
-  let open = AtomicUsize::new(0);
-  let server = Server { models, extra, speakers, backend: on, device, hotwords, key, open };
+  let (open, detector) = (AtomicUsize::new(0), detector.map(|d| Mutex::new(Some(d))));
+  let server =
+    Server { models, extra, speakers, detector, backend: on, device, hotwords, key, open };
 
   std::thread::scope(|s| {
     if let Some(after) = unload {
@@ -207,6 +238,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
 
           free(&mut server.extra.lock().unwrap_or_else(PoisonError::into_inner).last, after);
           free(&mut server.speakers.lock().unwrap_or_else(PoisonError::into_inner), after);
+          if let Some(d) = &server.detector {
+            free(&mut d.lock().unwrap_or_else(PoisonError::into_inner), after);
+          }
         }
       });
     }
@@ -243,6 +277,12 @@ fn speakers(path: &Path, on: Backend) -> Result<Arc<Speakers>> {
   let diarizer =
     wavo::Diarizer::load_with(path, on).with_context(|| format!("loading {}", path.display()))?;
   Ok(Arc::new(Speakers { diarizer, used: Mutex::new(Instant::now()) }))
+}
+
+/// The voice activity detector at `path`, on the GPU as the diarization model.
+fn detector(path: &Path, on: Backend) -> Result<Arc<Detector>> {
+  let vad = Arc::new(crate::load_vad(path, on)?);
+  Ok(Arc::new(Detector { vad, used: Mutex::new(Instant::now()) }))
 }
 
 /// Frees the model in `slot` when no request holds it and none used it for `after`.
@@ -364,7 +404,9 @@ impl Server {
     let extra = self.extra.try_lock().map(|x| x.used.iter().filter_map(Weak::upgrade).collect());
     let extra: Vec<_> = extra.unwrap_or_default();
     let speakers = self.speakers.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.name()));
-    let names = given.chain(extra).map(|m| m.info.name).chain(speakers);
+    let detector =
+      self.detector.as_ref().and_then(|d| d.try_lock().ok()?.as_ref().map(|d| d.name()));
+    let names = given.chain(extra).map(|m| m.info.name).chain(speakers).chain(detector);
     let names: Vec<String> = names.map(quote).collect();
     let warning = device.warning().map(|w| quote(&w)).unwrap_or_default();
     let (device, names) = (quote(&device.to_string()), names.join(", "));
@@ -376,7 +418,7 @@ impl Server {
   /// The downloaded models in OpenAI's list format, the ones given on the command line first.
   fn list(&self) -> Reply {
     let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
-    let mut found: Vec<_> = found.filter(|m| !m.diarization()).collect();
+    let mut found: Vec<_> = found.filter(|m| !m.diarization() && !m.vad()).collect();
     let given = |m: &ModelInfo| self.models.iter().position(|x| x.0.name == m.name);
     found.sort_by_key(|m| given(m).unwrap_or(usize::MAX));
     let model = |m: &ModelInfo| {
@@ -428,6 +470,7 @@ impl Server {
 
     let model = self.pick(&name)?;
     let speakers = if diarize { Some(self.speakers()?) } else { None };
+    let _detector = self.vad(&mut options)?;
     let pcm = decode(body, &parts, "file", false)?;
     let turns = match speakers {
       Some(s) => Some(s.diarizer.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
@@ -462,6 +505,7 @@ impl Server {
     let mut options = wavo::Options::default();
     options.language = query("language").map(str::to_string);
     options.hotwords.clone_from(&self.hotwords);
+    let _detector = self.vad(&mut options)?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
     let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"))?;
@@ -554,6 +598,27 @@ impl Server {
     Ok(slot.insert(loaded).clone())
   }
 
+  /// With `--vad`, the voice activity detector in `options`, loaded again from the cache when it
+  /// was freed; 404 when it is not downloaded. Hold the result while `options` is used.
+  fn vad(&self, options: &mut wavo::Options) -> Res<Option<Arc<Detector>>> {
+    let Some(slot) = &self.detector else { return Ok(None) };
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let d = match &*slot {
+      Some(d) => d.clone(),
+      None => {
+        let name = crate::DETECTOR;
+        let not_found = || fail(404, format!("{name} is not downloaded; run: wavo pull {name}"));
+        let path = Hub::new().find(name).ok_or_else(not_found)?;
+        let loaded = detector(&path, self.backend).map_err(|e| fail(500, format!("{e:#}")))?;
+        slot.insert(loaded).clone()
+      }
+    };
+
+    d.touch();
+    options.vad = Some(d.vad.clone());
+    Ok(Some(d))
+  }
+
   /// Loads a downloaded model from the cache; 404 for one not downloaded.
   fn fetch(&self, m: &'static ModelInfo) -> Res<Arc<Loaded>> {
     let not_found = || fail(404, format!("{0} is not downloaded; run: wavo pull {0}", m.name));
@@ -596,9 +661,10 @@ fn duration(s: &str) -> Option<Duration> {
 }
 
 /// The wavo model a request's `model` names exactly, by its short or full name; `None` for the
-/// default: an empty or unknown name, such as OpenAI's `whisper-1`, or the diarization model's.
+/// default: an empty or unknown name, such as OpenAI's `whisper-1`, or the diarization model's or
+/// the voice activity detector's.
 fn wanted(name: &str) -> Option<&'static ModelInfo> {
-  let mut speech_to_text = hub::MODELS.iter().filter(|m| !m.diarization());
+  let mut speech_to_text = hub::MODELS.iter().filter(|m| !m.diarization() && !m.vad());
   speech_to_text.find(|m| m.name == name || m.full_name == name)
 }
 
@@ -735,6 +801,7 @@ mod tests {
     assert_eq!(wanted("gigaam-v3-e2e-rnnt").unwrap().name, "gigaam-v3", "a full name");
     assert_eq!(wanted("whisper-tiny").unwrap().name, "whisper-tiny");
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
+    assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
   }
 
   #[test]
