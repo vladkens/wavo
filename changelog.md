@@ -1,3 +1,18 @@
+## v0.8.0 – 2026-12-07
+
+### Breaking Changes
+
+- `Options` is no longer `UnwindSafe` or `RefUnwindSafe`, since it can now hold a voice activity detector (#136)
+
+### Features
+
+- Added `--vad` to `wavo run` and `wavo serve` for meetings and other long recordings with pauses: GigaAM's voice activity detector (`gigaam-vad`, 2.9MB) finds the speech, and the model transcribes only that, losing fewer words after long pauses (#136)
+- Added `wavo::Vad` and `Options::vad` to the library, so `Model::transcribe_long` cuts long audio the same way (#136)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.7.2...v0.8.0
+
+---
+
 ## v0.7.2 – 2026-12-06
 
 ### Features
