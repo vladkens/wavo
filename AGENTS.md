@@ -10,7 +10,7 @@ Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, 
 - Keep the build fast, also for crates that depend on wavo: prefer a small own routine to a generic dependency that compiles far more code than wavo uses (`cargo build --timings`), and add a heavy dependency only with the person's approval. Change dependencies only with `cargo add` / `cargo remove` / `cargo upgrade`, never by hand.
 - Change the public API (what the rustdoc documents) or the CLI (what `wavo --help` shows and its output formats: JSON and SRT fields, `serve` responses) only with the person's approval. Every public struct and enum is `#[non_exhaustive]`.
 - Only `wavo pull`, `wavo run`, `wavo serve` and `Hub::pull` use the network: `run` downloads a missing model only after a confirmation on a terminal or with `-y`, and `bench` never does; `serve` downloads only its startup models, as `run` does, never for a request; `pull` blocks, and the library starts no download threads.
-- The library leaves resampling to the caller (the CLI does it) and has no VAD or streaming.
+- The library leaves resampling to the caller (the CLI does it) and has no streaming. Its one VAD, GigaAM's, cuts long audio in `transcribe_long` only when the caller passes it (`Options::vad`, `--vad`); `transcribe`, dictation's call, never uses one.
 
 ## Code
 

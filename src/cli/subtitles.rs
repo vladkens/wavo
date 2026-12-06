@@ -547,12 +547,9 @@ pub mod tests {
       for block in fixture.strip_prefix("## ").unwrap().split("\n## ") {
         let mut lines = block.lines().skip(1).filter(|l| !l.is_empty());
         let head = lines.next().unwrap();
-        // A diarization model's speaker segments have no text.
-        if head.starts_with("speaker segments: ") {
-          continue;
-        }
-
-        let text = head.strip_prefix("text: ").unwrap().replace("(empty)", "");
+        // Speaker turns and speech segments have no text.
+        let Some(text) = head.strip_prefix("text: ") else { continue };
+        let text = text.replace("(empty)", "");
         // A block of text alone has no pieces to check.
         let Some(head) = lines.next() else { continue };
         let segments = head.starts_with("segments: ");

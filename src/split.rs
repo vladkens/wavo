@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Long audio split at its quietest moments, by frame energy without a VAD model, and the pieces'
-//! transcripts joined back into one.
+//! Long audio split at its quietest moments, by frame energy without a VAD model (the pieces of
+//! [`Options::vad`](crate::Options::vad) are its speech instead), and the pieces' transcripts
+//! joined back into one.
 
 use std::ops::Range;
 
@@ -23,8 +24,9 @@ const MIN_MS: u32 = 5000;
 /// latest 300 ms window there with at most twice the least energy, at its quietest 10 ms. Only
 /// relative energy counts, so the level and steady noise don't matter, and without a pause the
 /// cut still lands on a quiet moment. It is no voice activity detection: silence stays in the
-/// pieces. `max_ms` below 5000 counts as 5000; `u32::MAX` (49 days) keeps any real recording in
-/// one piece. It never fails: empty audio gives one empty range.
+/// pieces ([`Vad::speech`](crate::Vad::speech) finds the speech instead). `max_ms` below 5000
+/// counts as 5000; `u32::MAX` (49 days) keeps any real recording in one piece. It never fails:
+/// empty audio gives one empty range.
 ///
 /// [`Model::transcribe_long`](crate::Model::transcribe_long) splits with it; use it directly to
 /// transcribe the pieces in your own way, and shift each piece's token `start_ms` by its start

@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Transcripts must match the reference fixtures (`make fixtures`) exactly: text, every token piece
 //! and its start time (for Whisper every segment's text and start); a diarization model's turns,
-//! its speaker segments. Every GGUF must list the
+//! its speaker segments; the voice activity detector's speech segments. Every GGUF must list the
 //! languages `hub::MODELS` gives its model. Missing models or samples fail the test. A sample
 //! `<clip>+lang=<code>` is `<clip>` transcribed with `Options::language` set to `<code>`, and
 //! `<clip>+hotwords=<list>` with `Options::hotwords` from `tests/fixtures/hotwords/<list>.txt`, a
@@ -14,7 +14,7 @@
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// One model at a time: they share the GPU anyway, and several large ones at once overrun the
 /// memory of an 8 GB card.
@@ -149,8 +149,13 @@ fn check(name: &str, samples: &[&str]) {
 
 /// `check` on `backend`.
 fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
-  if wavo::hub::lookup(name).unwrap().diarization() {
+  let m = wavo::hub::lookup(name).unwrap();
+  if m.diarization() {
     return check_turns(name, backend, samples);
+  }
+
+  if m.vad() {
+    return check_speech(name, backend, samples);
   }
 
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
@@ -246,6 +251,46 @@ fn read_turns(name: &str, sample: &str) -> Vec<(u32, u32, u32)> {
   want
 }
 
+/// Each sample's speech segments at a limit of 25 s have the bounds of its block within one frame
+/// (40 ms): arithmetic tips probabilities near the thresholds. The blocks are GigaAM's own
+/// `segment_audio_file` (salute-developers/GigaAM at e9bbf2e, torch on the CPU): `segments: N`,
+/// then lines `  [   0.120 ->    2.400]` in seconds.
+fn check_speech(name: &str, backend: wavo::Backend, samples: &[&str]) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let vad = wavo::Vad::load_with(model_path(name), backend).unwrap();
+  let ms = |r: &std::ops::Range<usize>| ((r.start / 16) as u32, (r.end / 16) as u32);
+  for sample in samples {
+    let got: Vec<(u32, u32)> =
+      vad.speech(&read_sample(sample), 25_000).unwrap().iter().map(ms).collect();
+    let want = read_segments(name, sample);
+    let close =
+      |(a, b): (&(u32, u32), &(u32, u32))| a.0.abs_diff(b.0) <= 40 && a.1.abs_diff(b.1) <= 40;
+    let same = got.len() == want.len() && got.iter().zip(&want).all(close);
+    assert!(same, "{name} {sample}: segments\n got {got:?}\nwant {want:?}");
+  }
+}
+
+/// `(start ms, end ms)` of a block of speech segments.
+fn read_segments(name: &str, sample: &str) -> Vec<(u32, u32)> {
+  let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.txt"));
+  let fixture = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+  let header = format!("## {sample}");
+  let mut lines = fixture.lines().skip_while(|l| *l != header);
+  assert!(lines.next().is_some(), "{path:?}: no {header}");
+  let mut lines = lines.take_while(|l| !l.starts_with("## ")).filter(|l| !l.is_empty());
+  let count = lines.next().and_then(|l| l.strip_prefix("segments: ")).expect("count");
+  let ms = |s: &str| (s.trim().parse::<f64>().unwrap() * 1000.0).round() as u32;
+  let want: Vec<(u32, u32)> = lines
+    .map(|line| {
+      let times = line.trim().strip_prefix('[').and_then(|l| l.strip_suffix(']')).unwrap();
+      let (start, end) = times.split_once("->").unwrap();
+      (ms(start), ms(end))
+    })
+    .collect();
+  assert_eq!(want.len(), count.parse::<usize>().unwrap(), "{path:?}: {sample}: count");
+  want
+}
+
 /// A clip played twice, past 1.5 times the model's `max_audio_ms`, fails with `AudioTooLong`.
 fn too_long(name: &str, sample: &str) {
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
@@ -310,6 +355,62 @@ fn long(name: &str, sample: &str, chars: bool) {
   });
   assert!(matches!(cancelled, Err(wavo::Error::Cancelled)), "{name} {sample}: {cancelled:?}");
   assert_eq!(calls, 1, "{name} {sample}: calls after Break");
+}
+
+/// `transcribe_long` with the voice activity detector, on a clip three times between silence and
+/// noise, in pieces of up to 20 s: the pieces are the detector's speech at that limit, a segment
+/// each for GigaAM (`joined` false), else consecutive segments joined up to it; each is the
+/// transcript `transcribe` gives its audio, with token times in its segments of the whole; the
+/// pieces make the transcript; and silence and noise give no pieces.
+fn long_vad(name: &str, sample: &str, joined: bool) {
+  type Ranges = Vec<std::ops::Range<usize>>;
+
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
+  let vad = wavo::Vad::load_with(model_path("gigaam-vad"), wavo::Backend::Gpu).unwrap();
+  let (clip, noise, silence) = (read_sample(sample), read_sample("noise"), vec![0.0; 16_000 * 3]);
+  let pcm = [&silence[..], &clip, &noise, &clip, &silence, &clip, &silence].concat();
+  let speech = vad.speech(&pcm, 20_000).unwrap();
+  let mut options = wavo::Options::default();
+  (options.window_ms, options.vad) = (Some(20_000), Some(Arc::new(vad)));
+
+  let mut want: Vec<Ranges> = Vec::new();
+  let len = |p: &Ranges| p.iter().map(|r| r.len()).sum::<usize>();
+  for r in speech {
+    match want.last_mut() {
+      Some(p) if joined && len(p) + r.len() <= 16 * 20_000 => p.push(r),
+      _ => want.push(vec![r]),
+    }
+  }
+
+  let n = want.len();
+  assert!(n >= 2, "{name} {sample}: {n} pieces");
+  let mut pieces = Vec::new();
+  let got = model.transcribe_long(&pcm, &options, |p| {
+    pieces.push((p.index, p.count, p.start_ms, p.transcript.clone()));
+    ControlFlow::Continue(())
+  });
+  let got = got.unwrap();
+  assert_eq!(pieces.len(), n, "{name} {sample}: pieces");
+  let mut text = Vec::new();
+  let tokens = |t: &wavo::Transcript| t.tokens.iter().map(|t| t.piece.clone()).collect::<Vec<_>>();
+  for (i, ((index, count, start_ms, piece), ranges)) in pieces.into_iter().zip(&want).enumerate() {
+    let at = format!("{name} {sample}: piece {i}");
+    assert_eq!((index, count, start_ms), (i, n, (ranges[0].start / 16) as u32), "{at}");
+    let audio: Vec<f32> = ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect();
+    let alone = model.transcribe(&audio).unwrap();
+    assert_eq!((&piece.text, tokens(&piece)), (&alone.text, tokens(&alone)), "{at}");
+    // A token past the end of its segment's audio counts in it, as in the last one.
+    let ms = |r: &std::ops::Range<usize>| r.start / 16..=r.end / 16 + START_SLACK_MS as usize;
+    let within = |t: &wavo::Token| ranges.iter().any(|r| ms(r).contains(&(t.start_ms as usize)));
+    assert!(piece.tokens.iter().all(within), "{at}: token times");
+    text.extend((!piece.text.is_empty()).then_some(piece.text));
+  }
+
+  assert_eq!(got.text, text.join(" "), "{name} {sample}: joined");
+  let quiet = [&silence[..], &noise, &silence].concat();
+  let none = model.transcribe_long(&quiet, &options, |_| panic!("{name}: a piece of silence"));
+  assert!(none.unwrap().text.is_empty(), "{name}: silence and noise");
 }
 
 /// Neural Engine agreement. F16 activations, 8-bit weights and arithmetic that differs between
@@ -499,6 +600,7 @@ fn gigaam_v3_e2e_rnnt() {
   check("gigaam-v3-e2e-rnnt", GIGAAM);
   too_long("gigaam-v3-e2e-rnnt", "ru-long");
   long("gigaam-v3-e2e-rnnt", "ru", false);
+  long_vad("gigaam-v3-e2e-rnnt", "ru-short", false);
 }
 
 // Hotwords: GigaAM writes "Wildcart" without them (transcribe.cpp ignores them for GigaAM, so the
@@ -654,6 +756,7 @@ fn parakeet_tdt_v2() {
 fn parakeet_tdt_v3() {
   check("parakeet-tdt-0.6b-v3", PARAKEET_V3);
   long("parakeet-tdt-0.6b-v3", "jfk", false);
+  long_vad("parakeet-tdt-0.6b-v3", "jfk", true);
 }
 
 // uk-long (29 s) is within the 30 s that transcribe.cpp takes in one pass; past them its VAD head
@@ -908,6 +1011,19 @@ fn moonshine_tiny_cpu() {
 #[test]
 fn moonshine_base_cpu() {
   check_on("moonshine-base", wavo::Backend::Cpu, ENGLISH);
+}
+
+// Speech in silence, noise, a clip past the limit and minutes of talk.
+const VAD: &[&str] = &["jfk", "jobs-silence", "noise", "ru-long", "german", "dots-full"];
+
+#[test]
+fn gigaam_vad() {
+  check("gigaam-vad", VAD);
+}
+
+#[test]
+fn gigaam_vad_cpu() {
+  check_on("gigaam-vad", wavo::Backend::Cpu, VAD);
 }
 
 #[test]

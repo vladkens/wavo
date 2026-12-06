@@ -34,7 +34,8 @@
 //!
 //! # Models
 //!
-//! [`Model::load`] takes the Q8_0 GGUF file of one of these models. With the `hub` feature,
+//! [`Model::load`] takes the Q8_0 GGUF file of one of these models, [`Vad::load`] that of
+//! `gigaam-vad`, a voice activity detector ([Long audio](#long-audio)). With the `hub` feature,
 //! [`hub::MODELS`][hub-models] lists them, and [`hub::Hub`][hub-hub] downloads them by short or
 //! full name.
 //!
@@ -68,13 +69,15 @@
 //! | `breeze-asr-25` | `Breeze-ASR-25` | 1.67 GB | Taiwanese Mandarin and English | cased, punctuated |
 //! | `moonshine-tiny` | `moonshine-tiny` | 0.04 GB | English | cased, punctuated |
 //! | `moonshine-base` | `moonshine-base` | 0.08 GB | English | cased, punctuated |
+//! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
 //!
 //! A model `<full name>` lives in the Hugging Face repository `<owner>/<full name>-gguf` as
 //! `<full name>-Q8_0.gguf`. The owner is `handy-computer`, transcribe.cpp's account, except for the
 //! Hebrew models, the Ukrainian Parakeet and GigaAM Multilingual: transcribe.cpp doesn't publish
 //! them, so their conversions are under `vladkens`; and for the diarization model, published by
-//! parakeet.cpp's author as `mudler/Nemotron-3-Diarization-GGUF` with a lowercase file name.
+//! parakeet.cpp's author as `mudler/Nemotron-3-Diarization-GGUF` with a lowercase file name. The
+//! voice activity detector is F16, `vladkens/gigaam-vad-gguf`'s `gigaam-vad-F16.gguf`.
 //!
 //! # Transcribe
 //!
@@ -134,6 +137,12 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! In meetings and other recordings with long pauses or noise between the speech, models drop or
+//! make up words around the pauses. [`Vad::load`] takes the GGUF of `gigaam-vad`, GigaAM's voice
+//! activity detector; with it in [`Options::vad`], `transcribe_long` transcribes only the speech
+//! it finds ([`Vad::speech`]), as GigaAM cuts long audio. Short audio for dictation needs none:
+//! `transcribe` and `transcribe_with` don't use it.
 //!
 //! # Speakers
 //!
@@ -263,8 +272,9 @@
 //!
 //! - **Decoding and resampling.** `transcribe` takes 16 kHz mono `f32` only. Decode other formats,
 //!   downmix to mono and resample yourself; the `wavo` CLI uses `symphonia` and `rubato`.
-//! - **Voice activity detection and streaming.** Neither is built in: pass whole recordings or the
-//!   pieces your own VAD cuts.
+//! - **Streaming, and voice activity detection outside long audio.** `transcribe` takes whole
+//!   recordings or the pieces your own VAD cuts; only `transcribe_long` cuts by a [`Vad`] ([Long
+//!   audio](#long-audio)).
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
@@ -287,11 +297,14 @@ mod sortformer;
 mod speakers;
 mod split;
 mod transformer;
+mod vad;
 mod whisper;
 mod words;
 
-use std::ops::ControlFlow;
+use std::borrow::Cow;
+use std::ops::{ControlFlow, Range};
 use std::path::Path;
+use std::sync::Arc;
 
 use ane::Target;
 use error::bail;
@@ -299,6 +312,7 @@ pub use error::{Error, Result};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
 pub use speakers::{Turn, Utterance};
 pub use split::split;
+pub use vad::Vad;
 pub use words::Word;
 
 /// Every GPU adapter wavo can run a model on, through Vulkan, Metal or DX12, starting with the
@@ -380,7 +394,8 @@ pub struct Piece<'a> {
   pub index: usize,
   /// How many pieces the audio is cut into, the same for each piece: 1 when it fits in one.
   pub count: usize,
-  /// Where the piece starts, in milliseconds from the start of the audio.
+  /// Where the piece starts, in milliseconds from the start of the audio: with
+  /// [`Options::vad`], where its first segment starts (its audio is its segments, joined).
   pub start_ms: u32,
   /// The piece's transcript, with token `start_ms` from the start of the whole audio: it is
   /// joined to the previous pieces' as it is, but for the space a character vocabulary's first
@@ -453,6 +468,30 @@ pub struct Options {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub hotwords: Vec<String>,
+  /// A voice activity detector for [`Model::transcribe_long`] to cut the audio by instead of
+  /// [`split`]: it transcribes only the speech [`Vad::speech`] finds, in segments of up to the
+  /// piece's length ([`window_ms`](Self::window_ms) or the model's default). GigaAM gets one
+  /// segment per piece; the other families get consecutive segments joined without the silence
+  /// between them into pieces of up to that length. Token times stay those of the whole audio.
+  /// Audio without speech gives no pieces: an empty transcript, its language only a model of
+  /// one's, and `on_piece` is never called. `None`, the default, cuts by energy;
+  /// `transcribe_with` ignores it.
+  ///
+  /// It costs well under a second per hour of audio on a GPU, and on meetings and other audio
+  /// with long pauses it keeps Parakeet and GigaAM from dropping the speech that follows a pause.
+  ///
+  /// ```no_run
+  /// use std::ops::ControlFlow;
+  /// use std::sync::Arc;
+  ///
+  /// let model = wavo::Model::load("parakeet-tdt-0.6b-v3-Q8_0.gguf")?;
+  /// let mut options = wavo::Options::default();
+  /// options.vad = Some(Arc::new(wavo::Vad::load("gigaam-vad-F16.gguf")?));
+  /// # let pcm = vec![0.0f32; 16_000];
+  /// let transcript = model.transcribe_long(&pcm, &options, |_| ControlFlow::Continue(()))?;
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub vad: Option<Arc<Vad>>,
 }
 
 /// One token of a [`Transcript`].
@@ -544,10 +583,11 @@ fn program(arch: &str) -> Option<ane::Build> {
 }
 
 /// The Neural Engine program of a GGUF's model, if it has one: none for the diarization model,
-/// whose GGUF names its architecture `parakeet` too.
+/// whose GGUF names its architecture `parakeet` too, nor for the voice activity detector
+/// (`gigaam`).
 fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
   let arch = g.get::<&str>("general.architecture")?;
-  Ok(program(arch).filter(|_| !diarization(g)))
+  Ok(program(arch).filter(|_| !diarization(g) && !detector(g)))
 }
 
 /// What [`Model::prepare`] is doing, passed to its callback when each step starts.
@@ -576,8 +616,8 @@ impl Model {
   ///
   /// - [`Error::Io`]: the file can't be read.
   /// - [`Error::Model`]: not a GGUF, an architecture other than `gigaam`, `parakeet`, `whisper` and
-  ///   `moonshine` (a diarization model is for [`Diarizer::load`]), or a missing or mismatched
-  ///   tensor or metadata key.
+  ///   `moonshine` (a diarization model is for [`Diarizer::load`], a voice activity detector for
+  ///   [`Vad::load`]), or a missing or mismatched tensor or metadata key.
   /// - [`Error::Adapter`], [`Error::Device`]: no GPU, or not one the model can run on.
   ///
   /// # Examples
@@ -618,6 +658,10 @@ impl Model {
     let arch = g.get::<&str>("general.architecture")?;
     if diarization(&g) {
       bail!("a speaker diarization model: load it with wavo::Diarizer::load");
+    }
+
+    if detector(&g) {
+      bail!("a voice activity detector: load it with wavo::Vad::load");
     }
 
     let target = match backend {
@@ -725,8 +769,8 @@ impl Model {
     };
 
     if self.on_ane() && pcm.len() > ane::WINDOW {
-      let window = (ane::WINDOW / 16) as u32;
-      return self.pieces(pcm, window, options, boost, |_| ControlFlow::Continue(()));
+      let pieces = split(pcm, (ane::WINDOW / 16) as u32).into_iter().map(|r| vec![r]).collect();
+      return self.pieces(pcm, pieces, options, boost, |_| ControlFlow::Continue(()));
     }
 
     // One pass over the whole audio: a little past the window still matches the reference (the
@@ -843,10 +887,11 @@ impl Model {
 
   /// Transcribes 16 kHz mono PCM samples in [-1, 1] of any length: cut at pauses by [`split`]
   /// into pieces of up to [`Options::window_ms`] (by default the model's
-  /// [`max_audio_ms`](Self::max_audio_ms), or 60 s for Parakeet), each transcribed by
-  /// [`transcribe_with`](Self::transcribe_with) on its own. The texts are joined with a space
-  /// (an empty one is skipped), and the tokens follow each other with `start_ms` from the start of
-  /// `pcm`. Audio that fits in one piece gives the same transcript as `transcribe_with`.
+  /// [`max_audio_ms`](Self::max_audio_ms), or 60 s for Parakeet), or into the speech that
+  /// [`Options::vad`] finds, each transcribed by [`transcribe_with`](Self::transcribe_with) on its
+  /// own. The texts are joined with a space (an empty one is skipped), and the tokens follow each
+  /// other with `start_ms` from the start of `pcm`. Without a VAD, audio that fits in one piece
+  /// gives the same transcript as `transcribe_with`.
   ///
   /// Each piece's first token starts a word. With a character vocabulary it has no `▁` or space
   /// of its own (GigaAM `ctc` and `rnnt` spell words letter by letter with a space token between
@@ -861,10 +906,10 @@ impl Model {
   ///
   /// # Errors
   ///
-  /// As [`transcribe_with`](Self::transcribe_with), from the first piece that fails: also
-  /// [`Error::AudioTooLong`] when [`Options::window_ms`] is past 1.5 times the window of GigaAM or
-  /// Moonshine, and [`Error::Cancelled`] when `on_piece` returned [`ControlFlow::Break`], also
-  /// after the last piece.
+  /// As [`transcribe_with`](Self::transcribe_with), from the first piece that fails, or as
+  /// [`Vad::speech`]: also [`Error::AudioTooLong`] when [`Options::window_ms`] is past 1.5 times
+  /// the window of GigaAM or Moonshine, and [`Error::Cancelled`] when `on_piece` returned
+  /// [`ControlFlow::Break`], also after the last piece.
   ///
   /// # Examples
   ///
@@ -893,29 +938,44 @@ impl Model {
       window = window.min((ane::WINDOW / 16) as u32);
     }
 
-    self.pieces(pcm, window, options, self.boost(&options.hotwords).as_ref(), on_piece)
+    let pieces = match &options.vad {
+      None => split(pcm, window).into_iter().map(|r| vec![r]).collect(),
+      Some(vad) => {
+        let speech = vad.speech(pcm, window)?;
+        match &self.family {
+          // On meetings GigaAM loses words in longer pieces.
+          Family::Gigaam(_) => speech.into_iter().map(|r| vec![r]).collect(),
+          _ => vad::pack(speech, (window as usize).saturating_mul(16)),
+        }
+      }
+    };
+    self.pieces(pcm, pieces, options, self.boost(&options.hotwords).as_ref(), on_piece)
   }
 
-  /// `pcm` cut by [`split`] into pieces of up to `window_ms`, each through `transcribe_with` and
+  /// Each piece, the audio of its ranges of `pcm` joined, through `transcribe_with` and
   /// `on_piece`, and the transcripts joined; `boost` starts over at each piece.
   fn pieces(
     &self,
     pcm: &[f32],
-    window_ms: u32,
+    pieces: Vec<Vec<Range<usize>>>,
     options: &Options,
     boost: Option<&hotwords::Boost>,
     mut on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
-    let ranges = split(pcm, window_ms);
-    let (count, mut out) = (ranges.len(), Transcript::default());
+    let (count, mut out) = (pieces.len(), Transcript::default());
     let chars = matches!(&self.family, Family::Gigaam(m) if m.chars());
     // Samples per language among the pieces with text.
     let mut heard: Vec<(String, usize)> = Vec::new();
-    for (index, r) in ranges.into_iter().enumerate() {
-      let start_ms = (r.start / 16) as u32; // a multiple of 160 samples: whole ms
-      let len = r.len();
-      let mut transcript = self.transcribe_one(&pcm[r], options, boost)?;
-      transcript.tokens.iter_mut().for_each(|t| t.start_ms += start_ms);
+    for (index, ranges) in pieces.into_iter().enumerate() {
+      // Cuts fall on multiples of 160 samples, a VAD's on 320 but at the end: whole ms.
+      let start_ms = (ranges[0].start / 16) as u32;
+      let len = ranges.iter().map(Range::len).sum();
+      let audio = match &ranges[..] {
+        [r] => Cow::Borrowed(&pcm[r.clone()]),
+        _ => Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect()),
+      };
+      let mut transcript = self.transcribe_one(&audio, options, boost)?;
+      shift(&mut transcript.tokens, &ranges);
       if on_piece(Piece { index, count, start_ms, transcript: &transcript }).is_break() {
         return Err(Error::Cancelled);
       }
@@ -938,6 +998,11 @@ impl Model {
     let most = heard.into_iter().reduce(|best, h| if h.1 > best.1 { h } else { best });
     if let Some((code, _)) = most {
       out.language = Some(code);
+    }
+
+    // No speech: the language of a model of one, as `transcribe_with` names it.
+    if let (0, [only]) = (count, &self.languages[..]) {
+      out.language = Some(only.clone());
     }
 
     Ok(out)
@@ -1103,6 +1168,22 @@ impl Model {
   }
 }
 
+/// Token times in audio made of `ranges` of the whole, from the start of the whole: a time past
+/// the audio counts in the last range.
+fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
+  for t in tokens {
+    let mut at = t.start_ms as usize * 16;
+    for (i, r) in ranges.iter().enumerate() {
+      if at < r.len() || i + 1 == ranges.len() {
+        t.start_ms = ((r.start + at) / 16) as u32;
+        break;
+      }
+
+      at -= r.len();
+    }
+  }
+}
+
 /// Softmax of logits, in F64 for the sum.
 fn softmax(logits: &[f32]) -> Vec<f32> {
   let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1213,6 +1294,11 @@ fn diarization(g: &gguf::Gguf) -> bool {
   g.get::<&str>("parakeet.arch").is_ok_and(|a| a == "diarization")
 }
 
+/// Whether `g` is a voice activity detector: GigaAM's, `stt.gigaam.head_kind` `vad`.
+fn detector(g: &gguf::Gguf) -> bool {
+  g.get::<&str>("stt.gigaam.head_kind").is_ok_and(|k| k == "vad")
+}
+
 fn neural_engine(path: &Path, arch: &str) -> Result<ane::Model> {
   if program(arch).is_none() {
     return Err(Error::NeuralEngine(format!("{arch} models have no Neural Engine program")));
@@ -1305,6 +1391,7 @@ mod tests {
     assert!(!program(&[("general.architecture", "whisper")]));
     // parakeet.cpp's GGUF of the diarization model names its architecture parakeet too.
     assert!(!program(&[("general.architecture", "parakeet"), ("parakeet.arch", "diarization")]));
+    assert!(!program(&[("general.architecture", "gigaam"), ("stt.gigaam.head_kind", "vad")]));
     assert!(!Model::prepare(&path, |_| ControlFlow::Continue(())).unwrap());
     assert_eq!(Model::prepared(&path), None);
     std::fs::remove_file(&path).unwrap();
@@ -1315,6 +1402,18 @@ mod tests {
     fn check<T: Send + Sync>() {}
     check::<super::Model>();
     check::<super::Diarizer>();
+    check::<super::Vad>();
     check::<super::Device>();
+  }
+
+  /// Token times in audio of joined ranges go back to the whole audio's.
+  #[test]
+  fn shifted_tokens() {
+    let token = |start_ms| Token { id: 0, piece: String::new(), start_ms };
+    let mut tokens: Vec<Token> = [0, 500, 1000, 1999, 2500].into_iter().map(token).collect();
+    // 1–2 s and 3–4 s of the whole: 2 s of audio, the last time past its end.
+    shift(&mut tokens, &[16_000..32_000, 48_000..64_000]);
+    let starts: Vec<u32> = tokens.iter().map(|t| t.start_ms).collect();
+    assert_eq!(starts, [1000, 1500, 3000, 3999, 4500]);
   }
 }

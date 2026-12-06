@@ -21,6 +21,7 @@ mod subtitles;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -89,6 +90,10 @@ Options:
                                the utterances in --json, cues split where the
                                speaker changes in --srt; not with Moonshine,
                                which doesn't time its words
+  --vad                        transcribe only the speech gigaam-vad finds
+                               (downloaded as MODEL is), in parts of up to
+                               --segment, instead of cutting at quiet moments:
+                               for meetings and recordings with long pauses
   -y, --yes                    download a missing model without asking
   --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes
                                the Neural Engine for Parakeet and GigaAM once
@@ -113,6 +118,8 @@ Options:
                                WAVO_API_KEY)
 {hotwords};
                                for each request without a hotwords field
+  --vad                        cut every request's audio with gigaam-vad, as
+                               wavo run --vad does
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
   --device auto|N|NAME         the GPU every model runs on, as in wavo run,
                                chosen at start
@@ -415,14 +422,16 @@ fn devices() -> Result<()> {
 
 /// The diarization model of `--diarize`.
 const DIARIZER: &str = "nemotron-diarization";
+/// The voice activity detector of `--vad`.
+const DETECTOR: &str = "gigaam-vad";
 
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
-                       [--language CODE] [--hotwords TERMS|@FILE] [--diarize] [--backend B] \
-                       [--device D] [-y]";
+                       [--language CODE] [--hotwords TERMS|@FILE] [--diarize] [--vad] \
+                       [--backend B] [--device D] [-y]";
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
-  let mut diarize = false;
+  let (mut diarize, mut vad) = (false, false);
   let mut options = wavo::Options::default();
   let (mut on, mut gpu) = (Backend::Auto, None);
 
@@ -448,6 +457,7 @@ fn run(args: &[&str]) -> Result<()> {
 
       "-y" | "--yes" => download = Download::Yes,
       "--diarize" if !diarize => diarize = true,
+      "--vad" if !vad => vad = true,
       _ if arg.starts_with('-') => bail!("unknown or repeated option {arg}\n{USAGE}"),
       _ => rest.push(arg),
     }
@@ -482,16 +492,18 @@ fn run(args: &[&str]) -> Result<()> {
     Ok(m) => Some(m.family.to_lowercase()),
     Err(_) => models::architecture(Path::new(model)),
   };
-  let diarizer = match hub::lookup(model) {
-    Ok(m) => m.diarization(),
-    Err(_) => models::diarization(Path::new(model)),
+  let (diarizer, detector) = match hub::lookup(model) {
+    Ok(m) => (m.diarization(), m.vad()),
+    Err(_) => (models::diarization(Path::new(model)), models::detector(Path::new(model))),
   };
+  ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
+    let plain = !diarize && !vad && segment.is_none();
     ensure!(
-      !diarize && segment.is_none() && options.language.is_none() && options.hotwords.is_empty(),
-      "--diarize, --segment, --language and {HOTWORDS} are for speech-to-text models; {model} \
-       only tells who speaks when"
+      plain && options.language.is_none() && options.hotwords.is_empty(),
+      "--diarize, --vad, --segment, --language and {HOTWORDS} are for speech-to-text models; \
+       {model} only tells who speaks when"
     );
     ensure!(format != Some("--srt"), "{model} prints its turns as text or --json, not --srt");
   }
@@ -501,9 +513,17 @@ fn run(args: &[&str]) -> Result<()> {
     "--diarize needs the time of each word, which {model} doesn't give: use Parakeet, GigaAM or \
      Whisper"
   );
+  ensure!(
+    !vad || segment != Some(0),
+    "--segment 0 runs one pass, and --vad cuts the audio: drop one of them"
+  );
   let path = model_path(model, download, on)?;
   let speakers = match diarize && !diarizer {
     true => Some(model_path(DIARIZER, download, Backend::Gpu)?),
+    false => None,
+  };
+  let detector = match vad {
+    true => Some(model_path(DETECTOR, download, Backend::Gpu)?),
     false => None,
   };
   let bar = spinner(); // cleared on errors too
@@ -524,6 +544,11 @@ fn run(args: &[&str]) -> Result<()> {
   let model = load(&path, on)?;
   if let Some(warning) = model.device().warning() {
     bar.suspend(|| eprintln!("warning: {warning}"));
+  }
+
+  if let Some(path) = detector {
+    bar.set_message("loading the voice activity detector");
+    options.vad = Some(Arc::new(load_vad(&path, on)?));
   }
 
   bar.set_message("transcribing");
@@ -574,6 +599,13 @@ fn diarize_with(
     wavo::Diarizer::load_with(path, on).with_context(|| format!("loading {}", path.display()))?;
   bar.set_message("telling the speakers apart");
   Ok(diarizer.diarize(pcm)?)
+}
+
+/// The voice activity detector at `path`, on the GPU `on` names also when the model runs on the
+/// Neural Engine, as the diarization model.
+fn load_vad(path: &Path, on: Backend) -> Result<wavo::Vad> {
+  let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
+  wavo::Vad::load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
 /// A model by name, for the commands that manage the cache.
@@ -740,15 +772,22 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
   let (pcm, path) = (audio::read(audio)?, model_path(model, Download::Never, on)?);
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
   let t = Instant::now();
-  // The call: `diarize` for a diarization model.
+  // The call: `diarize` for a diarization model, `speech` for a voice activity detector.
   let pcm = &pcm;
-  let (call, device): (Box<dyn Fn() -> wavo::Result<()>>, String) = match models::diarization(&path)
-  {
-    true => {
-      ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
-      let d = wavo::Diarizer::load_with(&path, on)?;
+  let ane = "runs on the GPU or the CPU, not --backend ane";
+  let (call, device): (Box<dyn Fn() -> wavo::Result<()>>, String) = match path.as_path() {
+    path if models::diarization(path) => {
+      ensure!(on != Backend::NeuralEngine, "{model} {ane}");
+      let d = wavo::Diarizer::load_with(path, on)?;
       let device = d.device().to_string();
       (Box::new(move || d.diarize(pcm).map(drop)), device)
+    }
+    path if models::detector(path) => {
+      ensure!(on != Backend::NeuralEngine, "{model} {ane}");
+      let vad = wavo::Vad::load_with(path, on)?;
+      let device = vad.device().to_string();
+      // The longest segment costs nothing next to the detector itself.
+      (Box::new(move || vad.speech(pcm, 30_000).map(drop)), device)
     }
     _ => {
       let m = load(&path, on)?;
@@ -814,11 +853,16 @@ mod tests {
     assert_eq!(error("talk.wav --json --srt"), "--json and --srt: choose one");
 
     // Options that don't fit the model, before any download (Cargo.toml stands in for audio).
-    let only = "--diarize, --segment, --language and --hotwords are for speech-to-text models; \
-                nemotron-diarization only tells who speaks when";
+    let only = "--diarize, --vad, --segment, --language and --hotwords are for speech-to-text \
+                models; nemotron-diarization only tells who speaks when";
     assert_eq!(error("run nemotron-diarization Cargo.toml --segment 10"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --diarize"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --hotwords wavo"), only);
+    assert_eq!(error("run nemotron-diarization Cargo.toml --vad"), only);
+    let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo run AUDIO --vad";
+    assert_eq!(error("run gigaam-vad Cargo.toml"), vad);
+    let one = "--segment 0 runs one pass, and --vad cuts the audio: drop one of them";
+    assert_eq!(error("run gigaam-v3 Cargo.toml --vad --segment 0"), one);
     assert_eq!(error("help frob"), "no help for frob: try wavo help run, serve, bench or models");
 
     let srt = "nemotron-diarization prints its turns as text or --json, not --srt";
@@ -832,6 +876,8 @@ mod tests {
     assert_eq!(error("serve --unload-after -1"), unload);
     assert!(error("serve --jsn").starts_with("unknown option --jsn\nusage: wavo serve "));
     assert_eq!(error("serve dir/m.gguf"), "expected a model name, not a path: dir/m.gguf");
+    let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo serve --vad";
+    assert_eq!(error("serve parakeet-v3 gigaam-vad"), vad);
     let ane = "--device picks a GPU, and --backend ane runs on the Neural Engine: drop one of them";
     assert_eq!(error("bench gigaam-v3 talk.wav --device 1 --backend ane"), ane);
     assert_eq!(error("serve --backend ane --device nvidia"), ane);
