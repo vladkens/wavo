@@ -83,11 +83,12 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `breeze-asr-25` | 1.67GB | Taiwanese Mandarin and English | cased, punctuated | 0.5× |
 | `moonshine-tiny` | 0.04GB | English | cased, punctuated | 15.2× |
 | `moonshine-base` | 0.08GB | English | cased, punctuated | 10.2× |
+| `gigaam-vad` | 2.9MB | any language | speech segments | – |
 | `nemotron-diarization` | 0.11GB | any language | speaker turns | – |
 
 Speed is how many times faster than `whisper-turbo`, on the same clips of the same machine, or through a model of about the same speed run next to it on another machine. Trust the order, not the digits.
 
-`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
+`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
 ## Credits
 
@@ -96,7 +97,7 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT): the reference wavo matches, its GGUF format, converters, models and test clips. wavo's FFT, mel frontends, TDT and Whisper decoding, repetition guard and SentencePiece decoding follow its code.
 - [ggml](https://github.com/ggml-org/ggml) (MIT): kernels adapted from it. Flash attention after Vulkan's `flash_attn_cm1.comp`, the Q8_0 matrix multiplication after ggml-metal's `kernel_mul_mm`, and GELU's erf.
 - [parakeet.cpp](https://github.com/mudler/parakeet.cpp) (MIT): the diarization model's GGUF and the reference wavo's diarization matches; its streaming speaker cache follows parakeet.cpp's code.
-- [GigaAM](https://huggingface.co/ai-sage/GigaAM-v4) (MIT): wavo's Zapformer encoder follows its `modeling_gigaam.py`.
+- [GigaAM](https://huggingface.co/ai-sage/GigaAM-v4) (MIT): wavo's Zapformer encoder follows its `modeling_gigaam.py`, and the cuts of `--vad` follow `segment_audio_file` in [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM)'s `gigaam/vad_utils.py`.
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT), [Hugging Face transformers](https://github.com/huggingface/transformers) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) (Apache-2.0): algorithms that reached wavo through transcribe.cpp's ports.
 
 **Models.** wavo ships no weights: `wavo pull` downloads the GGUF conversions that [handy-computer](https://huggingface.co/handy-computer) publishes on Hugging Face, and [vladkens](https://huggingface.co/vladkens) for the Hebrew models, the Ukrainian Parakeet, and GigaAM Multilingual, v4 and Multilingual-v2, under the original licenses:

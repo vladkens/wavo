@@ -117,6 +117,7 @@ wavo run gigaam-v3 talk.mp3           # or with another model
 wavo run talk.wav --srt > talk.srt    # subtitles
 wavo run talk.wav --json              # text, its language and every token with its start time
 wavo run talk.wav --diarize           # Speaker 1: ... lines, also with --json and --srt
+wavo run meeting.m4a --vad            # only the speech, cut by a voice activity detector
 wavo talk.wav --hotwords @names.txt   # names and jargon as you spell them, one per line
 wavo pull gigaam-v3 whisper-turbo     # download models
 wavo list                             # downloaded models
@@ -128,6 +129,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 
 - `wavo run` asks before downloading a model; `-y` skips the question.
 - Long recordings are split at pauses by themselves; `--segment SECS` sets the piece length.
+- `--vad` transcribes only the speech GigaAM's VAD finds (2.9MB): for meetings.
 - Whisper detects the language; `--language CODE` sets it.
 - `--hotwords QuirkQuid,Kubernetes` leans Parakeet and GigaAM toward these spellings.
 - Subtitles follow Netflix's style: two lines of up to 42 characters, 5/6s to 7s a cue.
@@ -150,6 +152,7 @@ wavo serve whisper-turbo gigaam-v3 --port 9000   # these models, loaded up front
 wavo serve --host 0.0.0.0 --api-key KEY          # on the network, with a key
 wavo serve --unload-after 10m                    # free the memory after 10 idle minutes
 wavo serve parakeet-ultra nemotron-diarization   # also who speaks: diarized_json
+wavo serve --vad                                 # every request cut as wavo run --vad does
 
 curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcriptions
 ```

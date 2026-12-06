@@ -1,7 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Encoder on the GPU: two conv1d (kernel 5, stride 2) + ReLU subsampling, the Conformer blocks
-//! with rotary attention, then the head's linear layer (the RNN-T joint's encoder projection or the
-//! CTC logits). All dispatches of a call go into one compute pass over a preallocated arena.
+//! Encoder on the GPU: two conv1d (kernel 5, or 3 for the VAD, stride 2) + ReLU subsampling, the
+//! Conformer blocks with rotary attention, then the head's linear layer (the RNN-T joint's encoder
+//! projection or the CTC logits). All dispatches of a call go into one compute pass over a
+//! preallocated arena.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -12,6 +13,8 @@ use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, half};
 
 pub struct Encoder {
   mels: usize,
+  /// The subsampling convs' kernel.
+  subs: usize,
   /// RoPE base: GigaAM passes `pos_emb_max_len` (5000) as theta.
   theta: f64,
   conv0: Linear,
@@ -35,12 +38,13 @@ struct Arena {
 }
 
 impl Encoder {
-  /// `head` names the last linear layer and gives its weight's dims.
+  /// `(mels, subs)` are the mel bands and the subsampling convs' kernel; `head` names the last
+  /// linear layer and gives its weight's dims.
   pub fn new(
     gpu: &Gpu,
     g: &Gguf,
     cfg: conformer::Config,
-    mels: usize,
+    (mels, subs): (usize, usize),
     theta: f64,
     head: (&str, &[usize]),
   ) -> Result<Self> {
@@ -48,11 +52,15 @@ impl Encoder {
     let linear = |name: &str, dims: &[usize]| conformer::linear(gpu, g, &[name.into()], dims, true);
     Ok(Self {
       mels,
+      subs,
       theta,
-      conv0: linear("enc.pre_encode.conv.0", &[5, mels, d])?,
-      conv2: linear("enc.pre_encode.conv.2", &[5, d, d])?,
+      conv0: linear("enc.pre_encode.conv.0", &[subs, mels, d])?,
+      conv2: linear("enc.pre_encode.conv.2", &[subs, d, d])?,
       conformer: Conformer::load(gpu, g, cfg)?,
-      head: linear(head.0, head.1)?,
+      head: {
+        let (w, b) = super::head(g, head.0, head.1)?;
+        gpu.linear(&[w], &b)?
+      },
       outputs: head.1[head.1.len() - 1],
       arena: Mutex::new(None),
     })
@@ -84,9 +92,10 @@ impl Encoder {
     let d = self.conformer.cfg.d;
     let t1 = half(mel_frames);
     let t = half(t1);
-    p.im2col(mel, &b.h, mel_frames, self.mels, [5, 2, 2]);
+    let conv = [self.subs, 2, self.subs / 2];
+    p.im2col(mel, &b.h, mel_frames, self.mels, conv);
     p.gemm(&b.h, &self.conv0, &b.qk, t1, Epilogue::Relu);
-    p.im2col(&b.qk, &b.h, t1, d, [5, 2, 2]);
+    p.im2col(&b.qk, &b.h, t1, d, conv);
     p.gemm(&b.h, &self.conv2, &b.x, t, Epilogue::Relu);
     let x = self.conformer.record(p, b, t);
     p.gemm(x, &self.head, out, t, Epilogue::Bias);
@@ -99,8 +108,8 @@ impl Encoder {
     let bufs = Buffers {
       x: gpu.buffer(frames * d),
       y: gpu.buffer(frames * d),
-      // Also the im2col columns of both convs: frames rows of 5·d, 2·frames rows of 5·mels.
-      h: gpu.buffer(frames * c.d_ff.max(5 * d).max(10 * self.mels)),
+      // Also the im2col columns of both convs: frames rows of subs·d, 2·frames rows of subs·mels.
+      h: gpu.buffer(frames * c.d_ff.max(self.subs * d).max(2 * self.subs * self.mels)),
       // Also the first conv's output: 2·frames rows of d.
       qk: gpu.buffer(frames * 2 * d),
       s: gpu.buffer(gpu.scores_len(frames, c.heads, hd, false)),

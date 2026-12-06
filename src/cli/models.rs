@@ -14,6 +14,10 @@ pub fn about(m: &ModelInfo) -> String {
     return "who speaks when, up to 8 speakers".into();
   }
 
+  if m.vad() {
+    return "speech or not, for --vad".into();
+  }
+
   let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
   let ctc = if m.full_name.ends_with("-ctc") { ", CTC head" } else { "" };
   format!("{}{lower}{ctc}", m.languages)
@@ -27,6 +31,11 @@ pub fn architecture(path: &Path) -> Option<String> {
 /// Whether the model file is a speaker diarization model: `parakeet.arch` is `diarization`.
 pub fn diarization(path: &Path) -> bool {
   meta(path, "parakeet.arch").as_deref() == Some("diarization")
+}
+
+/// Whether the model file is a voice activity detector: `stt.gigaam.head_kind` is `vad`.
+pub fn detector(path: &Path) -> bool {
+  meta(path, "stt.gigaam.head_kind").as_deref() == Some("vad")
 }
 
 /// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other
@@ -82,8 +91,12 @@ fn skip(f: &mut impl Read, ty: u64) -> Option<()> {
   }
 }
 
+/// A size as `0.27 GB`, or `2.91 MB` under 10 MB.
 pub fn gb(bytes: u64) -> String {
-  format!("{:.2} GB", bytes as f64 / 1e9)
+  match bytes {
+    ..10_000_000 => format!("{:.2} MB", bytes as f64 / 1e6),
+    _ => format!("{:.2} GB", bytes as f64 / 1e9),
+  }
 }
 
 #[cfg(test)]
@@ -125,5 +138,8 @@ mod tests {
     assert_eq!(about("gigaam-v3-ctc"), "Russian, lowercase without punctuation, CTC head");
     assert_eq!(about("whisper-turbo"), "100 languages");
     assert_eq!(about("nemotron-diarization"), "who speaks when, up to 8 speakers");
+    assert_eq!(about("gigaam-vad"), "speech or not, for --vad");
+    assert_eq!(gb(255_076_352), "0.26 GB");
+    assert_eq!(gb(2_914_848), "2.91 MB");
   }
 }

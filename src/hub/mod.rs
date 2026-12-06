@@ -3,8 +3,8 @@
 //!
 //! [`MODELS`] lists the models wavo knows by name: Q8_0 GGUF files in the Hugging Face repositories
 //! `<owner>/<full name>-gguf`, transcribe.cpp's own under `handy-computer` and a few more
-//! conversions under `vladkens`. A [`Hub`] finds, downloads and removes them in a cache folder laid
-//! out as the
+//! conversions under `vladkens`, and the F16 file of the voice activity detector. A [`Hub`] finds,
+//! downloads and removes them in a cache folder laid out as the
 //! [Hub local cache spec](https://huggingface.co/docs/hub/local-cache) says, so `wavo`, the `hf`
 //! CLI, Python's `huggingface_hub` and your app all find what any of them downloaded.
 //!
@@ -62,16 +62,17 @@ pub struct ModelInfo {
   /// The name it is published under, such as `parakeet-tdt-0.6b-v3`; the same as `name` for most
   /// models. Every function that takes a name accepts this one too.
   pub full_name: &'static str,
-  /// Size of the Q8_0 GGUF file in bytes.
+  /// Size of the GGUF file in bytes.
   pub size: u64,
   /// The languages it transcribes, for people: `English`, `Russian`, `25 European languages`, …;
-  /// `any language` for the [diarization](Self::diarization) model.
+  /// `any language` for the [diarization](Self::diarization) model and the [voice activity
+  /// detector](Self::vad).
   pub languages: &'static str,
   /// The languages it is meant for, for programs: `["he"]` for the Hebrew fine-tunes, `["zh",
   /// "en"]` for Breeze-ASR-25, every language for the multilingual models, none for the
-  /// [diarization](Self::diarization) model, which tells voices apart in any. The codes are short
-  /// BCP-47, ISO 639-1 where one exists (`en`, `ru`), else ISO 639-3 (`haw`, `yue`); Whisper's
-  /// keep its own `jw` for Javanese (ISO `jv`).
+  /// [diarization](Self::diarization) model and the [voice activity detector](Self::vad), which
+  /// hear any. The codes are short BCP-47, ISO 639-1 where one exists (`en`, `ru`), else ISO
+  /// 639-3 (`haw`, `yue`); Whisper's keep its own `jw` for Javanese (ISO `jv`).
   ///
   /// A fine-tune takes more codes in [`Options::language`](crate::Options::language) than it is
   /// meant for: those of its base model, which its GGUF lists in `general.languages` and the
@@ -95,10 +96,11 @@ pub struct ModelInfo {
   /// ```
   pub langs: &'static [&'static str],
   /// Whether the text comes cased and punctuated; `false` is lowercase without punctuation, and
-  /// for a [diarization](Self::diarization) model, which writes no text.
+  /// for the [diarization](Self::diarization) model and the [voice activity detector](Self::vad),
+  /// which write no text.
   pub punctuated: bool,
-  /// The model family, as the crate docs name it: `Parakeet`, `GigaAM`, `Whisper` or `Moonshine`,
-  /// or `Sortformer` for the speaker diarization model.
+  /// The model family, as the crate docs name it: `Parakeet`, `GigaAM` (the voice activity
+  /// detector too), `Whisper` or `Moonshine`, or `Sortformer` for the speaker diarization model.
   pub family: &'static str,
   /// Who made the model, such as `NVIDIA` or `ivrit.ai`; for a fine-tune, who tuned it.
   pub maker: &'static str,
@@ -123,9 +125,11 @@ impl ModelInfo {
   }
 
   /// The file name in [`repo`](Self::repo), such as `parakeet-tdt-0.6b-v3-Q8_0.gguf`; lowercase
-  /// for `mudler`, `nemotron-3-diarization-q8_0.gguf`.
+  /// for `mudler`, `nemotron-3-diarization-q8_0.gguf`; F16 for the [voice activity
+  /// detector](Self::vad), `gigaam-vad-F16.gguf`.
   pub fn file(&self) -> String {
-    let file = format!("{}-Q8_0.gguf", self.full_name);
+    let quant = if self.vad() { "F16" } else { "Q8_0" };
+    let file = format!("{}-{quant}.gguf", self.full_name);
     if self.owner == MU { file.to_lowercase() } else { file }
   }
 
@@ -141,9 +145,21 @@ impl ModelInfo {
     self.family == "Sortformer"
   }
 
-  /// Whether the model's family runs on the Neural Engine (Parakeet, GigaAM).
+  /// Whether it is a voice activity detector, for [`Vad::load`](crate::Vad::load) rather than
+  /// [`Model::load`](crate::Model::load): `gigaam-vad`.
+  ///
+  /// ```
+  /// let vad = wavo::hub::MODELS.iter().filter(|m| m.vad());
+  /// assert_eq!(vad.map(|m| m.name).collect::<Vec<_>>(), ["gigaam-vad"]);
+  /// ```
+  pub fn vad(&self) -> bool {
+    self.name == "gigaam-vad"
+  }
+
+  /// Whether the model runs on the Neural Engine: Parakeet and GigaAM, but not GigaAM's voice
+  /// activity detector.
   pub fn neural_engine(&self) -> bool {
-    crate::program(&self.family.to_lowercase()).is_some()
+    !self.vad() && crate::program(&self.family.to_lowercase()).is_some()
   }
 
   /// Word error rate in % on the FLEURS test set of a language, lower is better: wrong words per
@@ -277,6 +293,7 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "breeze-asr-25", owner: HC, full_name: "Breeze-ASR-25", size: 1_667_964_224, languages: "Taiwanese Mandarin and English", langs: ZH_EN, punctuated: true, family: "Whisper", maker: "MediaTek Research", card: "https://huggingface.co/MediaTek-Research/Breeze-ASR-25", commit: "c827f209c3fcb4956f49f9935ae04a0d88b7fae9", sha256: "1650c163cd1623d13b585368ffd87d7e669c5ff23014511e0fa91bb4ce994756" },
   ModelInfo { name: "moonshine-tiny", owner: HC, full_name: "moonshine-tiny", size: 35_466_912, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-tiny", commit: "c71a93b8f1cb2b7f7336f31bb54bc96960c16f41", sha256: "2fd348d7b38f97d309cc3ec6848f3f57f537b80244950f07d2637e463f95a3a1" },
   ModelInfo { name: "moonshine-base", owner: HC, full_name: "moonshine-base", size: 77_476_480, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-base", commit: "124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97", sha256: "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8" },
+  ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00" },
   ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9" },
 ];
 
@@ -652,6 +669,9 @@ mod tests {
     let m = lookup("nemotron-diarization").unwrap();
     assert_eq!(m.repo(), "mudler/Nemotron-3-Diarization-GGUF");
     assert_eq!(m.file(), "nemotron-3-diarization-q8_0.gguf");
+    let m = lookup("gigaam-vad").unwrap();
+    assert_eq!(m.repo(), "vladkens/gigaam-vad-gguf");
+    assert_eq!(m.file(), "gigaam-vad-F16.gguf");
   }
 
   #[test]
@@ -670,7 +690,7 @@ mod tests {
   fn langs() {
     for m in MODELS {
       let codes = m.langs;
-      assert_eq!(codes.is_empty(), m.diarization(), "{}", m.name);
+      assert_eq!(codes.is_empty(), m.diarization() || m.vad(), "{}", m.name);
       for c in codes {
         let ok = (2..=3).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase());
         assert!(ok, "{}: {c:?}", m.name);
@@ -706,6 +726,7 @@ mod tests {
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
     assert!(lookup("gigaam-v4").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());
+    assert!(!lookup("gigaam-vad").unwrap().neural_engine());
   }
 
   #[test]
@@ -777,12 +798,17 @@ mod tests {
   fn model_lists_match() {
     let read = |path: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
     let row = |m: &ModelInfo| {
-      let output = match (m.diarization(), m.punctuated) {
-        (true, _) => "speaker turns",
-        (_, true) => "cased, punctuated",
+      let output = match (m.diarization(), m.vad(), m.punctuated) {
+        (true, ..) => "speaker turns",
+        (_, true, _) => "speech segments",
+        (.., true) => "cased, punctuated",
         _ => "lowercase, no punctuation",
       };
-      format!("{:.2} GB | {} | {output} |", m.size as f64 / 1e9, m.languages)
+      let size = match m.size {
+        ..10_000_000 => format!("{:.2} MB", m.size as f64 / 1e6),
+        _ => format!("{:.2} GB", m.size as f64 / 1e9),
+      };
+      format!("{size} | {} | {output} |", m.languages)
     };
 
     let docs: Vec<&str> =

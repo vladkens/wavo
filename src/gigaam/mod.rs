@@ -11,6 +11,7 @@ mod cpu;
 mod decoder;
 mod encoder;
 mod frontend;
+pub mod vad;
 mod zap;
 
 use decoder::Decoder;
@@ -20,7 +21,7 @@ use frontend::Frontend;
 use crate::ane::{Backend, Target};
 use crate::conformer::{self, Attention};
 use crate::error::{Result, bail};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Tensor};
 use crate::hotwords::{self, Boost};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::{Token, Transcript};
@@ -66,6 +67,8 @@ pub struct Gigaam {
 struct Config {
   conformer: conformer::Config,
   mels: usize,
+  /// The subsampling convs' kernel: 5, or 3 for the VAD.
+  subs: usize,
   /// RoPE base: GigaAM passes `pos_emb_max_len` (5000) as theta.
   theta: f64,
   /// `rnnt` or `ctc`.
@@ -92,15 +95,20 @@ fn check_frontend(g: &Gguf) -> Result<()> {
 fn config(g: &Gguf) -> Result<Config> {
   check_frontend(g)?;
   g.check("stt.gigaam.encoder.self_attention_model", &["rotary"])?;
-  g.check("tokenizer.ggml.model", &["bpe", "char"])?;
-  g.check("stt.gigaam.encoder.subs_kernel_size", &[5u32])?;
+  let kind = g.get::<&str>("stt.gigaam.head_kind")?;
+  if kind != "vad" {
+    g.check("tokenizer.ggml.model", &["bpe", "char"])?;
+  }
+
+  // The speech-to-text models subsample with kernel 5, as their Neural Engine program does.
+  let subs = if kind == "vad" { 3 } else { 5 };
+  g.check("stt.gigaam.encoder.subs_kernel_size", &[subs as u32])?;
   let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
   let cfg = conformer::Config::load(g, "gigaam", Attention::Rotary, true)?;
   let d = cfg.d;
-  let kind = g.get::<&str>("stt.gigaam.head_kind")?;
   let (rnnt, head) = match kind {
     "rnnt" => (true, ("joint.enc", vec![d, u("joint.hidden")?])),
-    "ctc" => {
+    "ctc" | "vad" => {
       g.check("stt.gigaam.head.feat_in", &[d as u32])?;
       (false, ("head.ctc", vec![1, d, u("head.num_classes")?]))
     }
@@ -109,10 +117,24 @@ fn config(g: &Gguf) -> Result<Config> {
   Ok(Config {
     conformer: cfg,
     mels: g.get::<u32>("stt.frontend.num_mels")? as usize,
+    subs,
     theta: u("encoder.pos_emb_max_len")? as f64,
     rnnt,
     head,
   })
+}
+
+/// The weight of the head's linear layer `name`, as `dims`, and its bias. A head of one output,
+/// the VAD's `[1, d, 1]`, is stored as `[1, d]`: ggml drops a tensor's trailing dims of 1.
+fn head<'a>(g: &'a Gguf, name: &str, dims: &'a [usize]) -> Result<(Tensor<'a>, Vec<f32>)> {
+  let stored = match dims {
+    [.., 1] => &dims[..dims.len() - 1],
+    _ => dims,
+  };
+  let mut w = g.tensor(&format!("{name}.weight"), stored)?;
+  w.dims = dims;
+  let b = g.tensor(&format!("{name}.bias"), &dims[dims.len() - 1..])?.to_f32()?;
+  Ok((w, b))
 }
 
 /// The tokenizer of a head of `classes` outputs, and its blank.
@@ -173,7 +195,7 @@ impl Gigaam {
       target,
       |gpu| {
         let (name, dims) = &cfg.head;
-        Encoder::new(gpu, g, cfg.conformer, cfg.mels, cfg.theta, (name, dims))
+        Encoder::new(gpu, g, cfg.conformer, (cfg.mels, cfg.subs), cfg.theta, (name, dims))
       },
       || cpu::Encoder::new(g, config(g)?),
     )?;

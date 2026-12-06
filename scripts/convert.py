@@ -113,10 +113,11 @@ def main():
     print(f"converter: {commit}")
 
 
-def quantize(src: Path, dst: Path):
+def quantize(src: Path, dst: Path, f16: bool = False):
     """The F32/F16 GGUF `src` as `transcribe-quantize src dst --quant Q8_0` writes it, byte for
     byte: the same metadata with `general.file_type` 7 and the tokenizer tables last, the tensors in
-    their order, 32-byte aligned (tools/transcribe-quantize/main.cpp, ggml/src/gguf.cpp)."""
+    their order, 32-byte aligned (tools/transcribe-quantize/main.cpp, ggml/src/gguf.cpp). With `f16`
+    as `--quant F16` does: F16 for Q8_0, `general.file_type` 1."""
     with open(src, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         version, n_tensors, n_kv = struct.unpack_from("<IQQ", buf, 4)
         if buf[:4] != b"GGUF" or version != 3:
@@ -129,7 +130,7 @@ def quantize(src: Path, dst: Path):
             kvs[key] = buf[start:pos]
 
         kvs.pop("general.file_type", None)
-        kvs["general.file_type"] = struct.pack("<II", 4, 7)
+        kvs["general.file_type"] = struct.pack("<II", 4, 1 if f16 else 7)
         for key in BULK:
             if key in kvs:
                 kvs[key] = kvs.pop(key)
@@ -155,6 +156,7 @@ def quantize(src: Path, dst: Path):
         for name, ne, kind, at in tensors:
             n = int(np.prod(ne))
             to = target(name, ne[0])
+            to = F16 if f16 and to == Q8_0 else to
             ne = ne[: max((i + 1 for i, x in enumerate(ne) if x > 1), default=1)]  # ggml_n_dims
             header += pack_string(name) + struct.pack(f"<I{len(ne)}qIQ", len(ne), *ne, to, offset)
             size = {F32: 4 * n, F16: 2 * n, Q8_0: n // 32 * 34}[to]
