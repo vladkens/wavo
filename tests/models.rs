@@ -253,8 +253,9 @@ fn read_turns(name: &str, sample: &str) -> Vec<(u32, u32, u32)> {
 
 /// Each sample's speech segments at a limit of 25 s have the bounds of its block within one frame
 /// (40 ms): arithmetic tips probabilities near the thresholds. The blocks are GigaAM's own
-/// `segment_audio_file` (salute-developers/GigaAM at e9bbf2e, torch on the CPU): `segments: N`,
-/// then lines `  [   0.120 ->    2.400]` in seconds.
+/// `segment_audio_file` (salute-developers/GigaAM at e9bbf2e, torch on the CPU), written by
+/// `scripts/fixtures-gigaam-vad.py`: `segments: N`, then lines `  [   0.120 ->    2.400]` in
+/// seconds.
 fn check_speech(name: &str, backend: wavo::Backend, samples: &[&str]) {
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
   let vad = wavo::Vad::load_with(model_path(name), backend).unwrap();

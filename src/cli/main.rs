@@ -688,7 +688,7 @@ fn pull_one(hub: &Hub, m: &hub::ModelInfo, bars: &MultiProgress) -> Result<PathB
     let (bar, _) = bar.get_or_insert_with(|| {
       if plain {
         let resume = (p.done > 0).then(|| format!(", resuming at {:.0} MB", mb(p.done)));
-        eprintln!("downloading {file} ({:.2} GB{})", mb(p.total) / 1e3, resume.unwrap_or_default());
+        eprintln!("downloading {file} ({}{})", models::gb(p.total), resume.unwrap_or_default());
       }
       let bar = ProgressBar::new(p.total).with_style(style.clone()).with_message(file.clone());
       let bar = bars.add(bar.with_finish(ProgressFinish::AndClear));
