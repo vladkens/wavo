@@ -477,8 +477,9 @@ pub struct Options {
   /// one's, and `on_piece` is never called. `None`, the default, cuts by energy;
   /// `transcribe_with` ignores it.
   ///
-  /// It costs well under a second per hour of audio on a GPU, and on meetings and other audio
-  /// with long pauses it keeps Parakeet and GigaAM from dropping the speech that follows a pause.
+  /// It costs about a second per hour of audio on an Apple M2's GPU, and on meetings and other
+  /// audio with long pauses it keeps Parakeet and GigaAM from dropping the speech that follows a
+  /// pause.
   ///
   /// ```no_run
   /// use std::ops::ControlFlow;

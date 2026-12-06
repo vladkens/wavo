@@ -98,8 +98,8 @@ impl Vad {
   /// at least a tenth of `max_ms` from its ends; and a segment still past it in the middle of its
   /// longest pause. Silence, noise and audio of less than 20 ms give none.
   ///
-  /// The detector hears the audio in independent windows of 10 s, each in one call on the GPU, so
-  /// an hour takes about 360 calls; on an Apple M2 that's under a second.
+  /// The detector hears the audio in independent windows of 10 s, one call each: an hour takes
+  /// about 1.2 s on an Apple M2's GPU and 4.4 s on its CPU.
   ///
   /// # Errors
   ///
