@@ -11,6 +11,12 @@ use crate::hotwords::Boost;
 
 /// At most this many tokens per encoder frame.
 const MAX_SYMBOLS: usize = 10;
+/// Taken off blank's logit until the first token. Audio that starts right on the speech (a
+/// dictation opens the microphone as the person starts talking) splits the first word's weight over
+/// several tokens ("К", "Как", "О" at 0.30, 0.09, 0.05 against blank's 0.48), and greedy then drops
+/// the word, often the phrase up to the next clear one. Once a token is out, decoding is as before:
+/// on every frame the penalty writes letters twice ("смержилл").
+const START_BLANK_PENALTY: f32 = 2.0;
 /// Frames scored at once while the predictor output stays fixed.
 const SPAN: usize = 2;
 
@@ -68,7 +74,9 @@ impl Decoder {
 
     let (mut out, frames, mut t) = (Vec::new(), enc.len() / j, 0);
     while t < frames {
-      let span = self.joint(&enc[t * j..(t + SPAN).min(frames) * j], &pred, boost.map(|b| (b, at)));
+      let penalty = if out.is_empty() { START_BLANK_PENALTY } else { 0.0 };
+      let frames_at = &enc[t * j..(t + SPAN).min(frames) * j];
+      let span = self.joint(frames_at, &pred, penalty, boost.map(|b| (b, at)));
       let Some(skip) = span.iter().position(|&token| token != self.blank) else {
         t += span.len();
         continue;
@@ -81,7 +89,7 @@ impl Decoder {
         next = self.lstm(&self.embed[token * n..][..n], &next);
         pred = self.predict(&next.h);
         at = boost.map_or(0, |b| b.next(at, token));
-        token = self.joint(&enc[t * j..][..j], &pred, boost.map(|b| (b, at)))[0];
+        token = self.joint(&enc[t * j..][..j], &pred, 0.0, boost.map(|b| (b, at)))[0];
         if token == self.blank {
           break;
         }
@@ -112,24 +120,37 @@ impl Decoder {
     d.iter().zip(&self.pred_b).map(|(d, b)| b + d).collect()
   }
 
-  /// The token of each frame in `enc`, with `boost` in its state: see `choose`.
-  fn joint(&self, enc: &[f32], pred: &[f32], boost: Option<(&Boost, usize)>) -> Vec<usize> {
+  /// The token of each frame in `enc`, blank's logit lowered by `penalty`, with `boost` in its
+  /// state: see `choose`.
+  fn joint(
+    &self,
+    enc: &[f32],
+    pred: &[f32],
+    penalty: f32,
+    boost: Option<(&Boost, usize)>,
+  ) -> Vec<usize> {
     let z: Vec<f32> = (enc.chunks_exact(self.joint))
       .flat_map(|e| e.iter().zip(pred).map(|(e, p)| (e + p).max(0.0)))
       .collect();
     let logits = matmul(&self.out_w, &z, self.joint);
     (logits.chunks_exact(self.out_w.len() / self.joint))
-      .map(|l| choose(l, &self.out_b, self.blank, boost))
+      .map(|l| choose(l, &self.out_b, self.blank, penalty, boost))
       .collect()
   }
 }
 
-/// The token of the joint's outputs `d` plus `bias`: the argmax, ties to the lowest id, and when
-/// that isn't blank, `boost` picks it again.
-fn choose(d: &[f32], bias: &[f32], blank: usize, boost: Option<(&Boost, usize)>) -> usize {
+/// The token of the joint's outputs `d` plus `bias`, blank's lowered by `penalty`: the argmax, ties
+/// to the lowest id, and when that isn't blank, `boost` picks it again.
+fn choose(
+  d: &[f32],
+  bias: &[f32],
+  blank: usize,
+  penalty: f32,
+  boost: Option<(&Boost, usize)>,
+) -> usize {
   let mut best = (0, f32::NEG_INFINITY);
   for (v, (d, b)) in d.iter().zip(bias).enumerate() {
-    let logit = d + b;
+    let logit = d + b - if v == blank { penalty } else { 0.0 };
     if logit > best.1 {
       best = (v, logit);
     }
@@ -177,10 +198,20 @@ mod tests {
     let after = boost.next(boost.start(), 4);
     let bias = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
     let d = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-    assert_eq!(super::choose(&d, &bias, 0, None), 6);
-    assert_eq!(super::choose(&d, &bias, 0, Some((&boost, after))), 5);
-    assert_eq!(super::choose(&d, &bias, 0, Some((&boost, boost.start()))), 6, "nothing begun");
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, None), 6);
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, after))), 5);
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, boost.start()))), 6, "nothing begun");
     let d = [2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-    assert_eq!(super::choose(&d, &bias, 0, Some((&boost, after))), 0, "blank stays");
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, after))), 0, "blank stays");
+  }
+
+  #[test]
+  fn penalty_lowers_only_blank() {
+    // Blank (0) leads token 2 by 1: a penalty of 2 lets the token through, the others stay put.
+    let bias = [0.0; 4];
+    let d = [3.0, 1.0, 2.0, 0.5];
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, None), 0);
+    assert_eq!(super::choose(&d, &bias, 0, 2.0, None), 2);
+    assert_eq!(super::choose(&d, &bias, 0, 0.5, None), 0, "still ahead");
   }
 }
