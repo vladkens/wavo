@@ -301,6 +301,17 @@ fn too_long(name: &str, sample: &str) {
   assert!(matches!(got, Err(wavo::Error::AudioTooLong { .. })), "{name} {sample}: {got:?}");
 }
 
+/// Digital silence of 0.3–5 s gives no text: GigaAM v4 wrote "Ohh." in 0.3 s and "They are the
+/// first time." in 1 s while the decoder lowered blank up to the first token, however late.
+fn silence(name: &str) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
+  for ms in [300, 1_000, 5_000] {
+    let got = model.transcribe(&vec![0.0; ms * 16]).unwrap().text;
+    assert!(got.is_empty(), "{name}: {ms} ms of silence: {got:?}");
+  }
+}
+
 /// `transcribe_long` on a clip repeated past 40 s, in pieces of up to 15 s: the callback gets
 /// each piece in order, with its start and the transcript `transcribe` gives its audio, shifted
 /// there; the pieces make the transcript, the tokens' pieces spelling its words: with a character
@@ -647,6 +658,7 @@ fn gigaam_v4_e2e_rnnt() {
   check("gigaam-v4-e2e-rnnt", GIGAAM_V4);
   too_long("gigaam-v4-e2e-rnnt", "ru-long");
   long("gigaam-v4-e2e-rnnt", "ru", false);
+  silence("gigaam-v4-e2e-rnnt");
 }
 
 #[test]
