@@ -11,14 +11,21 @@ use crate::hotwords::Boost;
 
 /// At most this many tokens per encoder frame.
 const MAX_SYMBOLS: usize = 10;
-/// Taken off blank's logit until the first token. Audio that starts right on the speech (a
-/// dictation opens the microphone as the person starts talking) splits the first word's weight over
-/// several tokens ("К", "Как", "О" at 0.30, 0.09, 0.05 against blank's 0.48), and greedy then drops
-/// the word, often the phrase up to the next clear one. Once a token is out, decoding is as before:
-/// on every frame the penalty writes letters twice ("смержилл").
+/// Taken off blank's logit in the first [START_FRAMES] until the first token. Audio that starts
+/// right on the speech (a dictation opens the microphone as the person starts talking) splits the
+/// first word's weight over several tokens ("К", "Как", "О" at 0.30, 0.09, 0.05 against blank's
+/// 0.48), and greedy then drops the word, often the phrase up to the next clear one. Once a token
+/// is out, decoding is as before: on every frame the penalty writes letters twice ("смержилл").
 const START_BLANK_PENALTY: f32 = 2.0;
+/// The frames [START_BLANK_PENALTY] covers, a multiple of [SPAN]: 160 ms. FLEURS clips cut at the
+/// speech lose their first word to v4 in 15 of 775 in Russian and 32 of 647 in English (25 and 52
+/// without the penalty, 13 and 30 with no limit). Past the speech it writes into silence: with no
+/// limit v4 hears "They are the first time." in 1 s of zeros, and with 6 frames Multilingual-v2
+/// "Okay." in 12 of 159 cuts of a microphone's room tone, against 1 with 4.
+const START_FRAMES: usize = 4;
 /// Frames scored at once while the predictor output stays fixed.
 const SPAN: usize = 2;
+const _: () = assert!(START_FRAMES.is_multiple_of(SPAN));
 
 pub struct Decoder {
   hidden: usize,
@@ -74,7 +81,8 @@ impl Decoder {
 
     let (mut out, frames, mut t) = (Vec::new(), enc.len() / j, 0);
     while t < frames {
-      let penalty = if out.is_empty() { START_BLANK_PENALTY } else { 0.0 };
+      // Until a token, `t` steps by `SPAN`: the span ends within `START_FRAMES` too.
+      let penalty = if out.is_empty() && t < START_FRAMES { START_BLANK_PENALTY } else { 0.0 };
       let frames_at = &enc[t * j..(t + SPAN).min(frames) * j];
       let span = self.joint(frames_at, &pred, penalty, boost.map(|b| (b, at)));
       let Some(skip) = span.iter().position(|&token| token != self.blank) else {
