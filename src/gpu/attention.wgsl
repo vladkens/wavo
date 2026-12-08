@@ -1,5 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Portable multi-head attention, heads of head_dim ≤ 128 (ch = heads · head_dim). The projections
+// Portable multi-head attention (ch = heads · head_dim), over a head in blocks of up to 128 of its
+// dims; flash and relative take heads of up to 128. The projections
 // are rows of `stride` floats with q at 0 and k at ch: [q | k], or [q + u | k | v | q + v] for
 // relative positions. scores writes scale · q·k into s [heads][t][t], softmax (in ops.wgsl)
 // normalizes each row in place, values computes o [t][ch] = s·v. For relative positions, scores
@@ -25,7 +26,7 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> sc_pos: array<f32>;
 @group(0) @binding(2) var<storage, read_write> sc_s: array<f32>;
 
-// [16][head_dim + 1] tiles of query rows and key rows.
+// [16][w + 1] tiles of query rows and key rows, w ≤ 128 dims of a block.
 var<workgroup> qs: array<f32, 2064>;
 var<workgroup> ks: array<f32, 2064>;
 
@@ -36,24 +37,33 @@ fn scores(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l:
   let h = wg.z;
   let i0 = wg.y * 16u;
   let j0 = wg.x * 16u;
-  for (var e = l.y * 16u + l.x; e < 16u * hd; e += 256u) {
-    let r = e / hd;
-    let c = e % hd;
-    var q = 0.0;
-    var k = 0.0;
-    if (i0 + r < p.t) {
-      q = sc_qk[(i0 + r) * p.stride + h * hd + c];
-    }
-    if (j0 + r < p.t) {
-      k = sc_qk[(j0 + r) * p.stride + p.ch + h * hd + c];
-    }
-    qs[r * (hd + 1u) + c] = q;
-    ks[r * (hd + 1u) + c] = k;
-  }
-  workgroupBarrier();
   var acc = 0.0;
-  for (var c = 0u; c < hd; c++) {
-    acc += qs[l.y * (hd + 1u) + c] * ks[l.x * (hd + 1u) + c];
+  for (var c0 = 0u; c0 < hd; c0 += 128u) {
+    let w = min(hd - c0, 128u);
+    // The same trip count for all threads: FXC (DX12) rejects a barrier after a loop whose length
+    // varies.
+    for (var e0 = 0u; e0 < 16u * w; e0 += 256u) {
+      let e = e0 + l.y * 16u + l.x;
+      if (e < 16u * w) {
+        let r = e / w;
+        let c = c0 + e % w;
+        var q = 0.0;
+        var k = 0.0;
+        if (i0 + r < p.t) {
+          q = sc_qk[(i0 + r) * p.stride + h * hd + c];
+        }
+        if (j0 + r < p.t) {
+          k = sc_qk[(j0 + r) * p.stride + p.ch + h * hd + c];
+        }
+        qs[r * (w + 1u) + c - c0] = q;
+        ks[r * (w + 1u) + c - c0] = k;
+      }
+    }
+    workgroupBarrier();
+    for (var c = 0u; c < w; c++) {
+      acc += qs[l.y * (w + 1u) + c] * ks[l.x * (w + 1u) + c];
+    }
+    workgroupBarrier();
   }
   let i = i0 + l.y;
   let j = j0 + l.x;
@@ -75,53 +85,57 @@ fn scores(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l:
 @group(0) @binding(1) var<storage, read> va_v: array<f32>;
 @group(0) @binding(2) var<storage, read_write> va_o: array<f32>;
 
-// [16 queries][16 keys] probabilities (padded) and [16 keys][head_dim] values.
+// [16 queries][16 keys] probabilities (padded) and [16 keys][w] values of a block of w ≤ 128
+// dims.
 var<workgroup> ps: array<f32, 272>;
 var<workgroup> vs: array<f32, 2048>;
 
 // One workgroup per 16 queries (wg.x) of one head (wg.y); thread (x, y) owns query y and
-// columns x + 16u.
+// columns x + 16u of each block.
 @compute @workgroup_size(16, 16)
 fn values(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {
   let hd = p.head_dim;
   let h = wg.y;
   let i = wg.x * 16u + l.y;
-  var acc: array<f32, 8>;
-  for (var j0 = 0u; j0 < p.t; j0 += 16u) {
-    var pv = 0.0;
-    if (i < p.t && j0 + l.x < p.t) {
-      pv = va_s[(h * p.t + i) * p.t + j0 + l.x];
-    }
-    ps[l.y * 17u + l.x] = pv;
-    // The same trip count for all threads: FXC (DX12) rejects the barrier below after a loop whose
-    // length varies.
-    for (var e0 = 0u; e0 < 16u * hd; e0 += 256u) {
-      let e = e0 + l.y * 16u + l.x;
-      if (e < 16u * hd) {
-        var x = 0.0;
-        if (j0 + e / hd < p.t) {
-          x = va_v[(j0 + e / hd) * p.v_stride + p.v_offset + h * hd + e % hd];
-        }
-        vs[e] = x;
+  for (var c0 = 0u; c0 < hd; c0 += 128u) {
+    let w = min(hd - c0, 128u);
+    var acc: array<f32, 8>;
+    for (var j0 = 0u; j0 < p.t; j0 += 16u) {
+      var pv = 0.0;
+      if (i < p.t && j0 + l.x < p.t) {
+        pv = va_s[(h * p.t + i) * p.t + j0 + l.x];
       }
+      ps[l.y * 17u + l.x] = pv;
+      // The same trip count for all threads: FXC (DX12) rejects the barrier below after a loop
+      // whose length varies.
+      for (var e0 = 0u; e0 < 16u * w; e0 += 256u) {
+        let e = e0 + l.y * 16u + l.x;
+        if (e < 16u * w) {
+          var x = 0.0;
+          if (j0 + e / w < p.t) {
+            x = va_v[(j0 + e / w) * p.v_stride + p.v_offset + h * hd + c0 + e % w];
+          }
+          vs[e] = x;
+        }
+      }
+      workgroupBarrier();
+      for (var jj = 0u; jj < 16u; jj++) {
+        let pj = ps[l.y * 17u + jj];
+        for (var u = 0u; u < 8u; u++) {
+          let c = l.x + 16u * u;
+          if (c < w) {
+            acc[u] += pj * vs[jj * w + c];
+          }
+        }
+      }
+      workgroupBarrier();
     }
-    workgroupBarrier();
-    for (var jj = 0u; jj < 16u; jj++) {
-      let pj = ps[l.y * 17u + jj];
+    if (i < p.t) {
       for (var u = 0u; u < 8u; u++) {
         let c = l.x + 16u * u;
-        if (c < hd) {
-          acc[u] += pj * vs[jj * hd + c];
+        if (c < w) {
+          va_o[i * p.ch + h * hd + c0 + c] = acc[u];
         }
-      }
-    }
-    workgroupBarrier();
-  }
-  if (i < p.t) {
-    for (var u = 0u; u < 8u; u++) {
-      let c = l.x + 16u * u;
-      if (c < hd) {
-        va_o[i * p.ch + h * hd + c] = acc[u];
       }
     }
   }

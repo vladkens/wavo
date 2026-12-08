@@ -137,7 +137,17 @@ wait on a thread); starting the device while the GGUF header is read (≤ 3 ms l
 (RTX 4060) the Vulkan instance takes ~110 ms of Parakeet V3's ~296 ms load and the device ~35:
 reading the weights into memory meanwhile would hide part of it, at the cost of a copy and the
 weights' size in RAM. Whisper's and Moonshine's first call still compiles the decoder pipelines
-(first − warm: whisper-tiny ~5, moonshine-tiny ~12 ms on the RTX 4060).
+(first − warm: whisper-tiny ~5, moonshine-tiny ~12 ms on the RTX 4060). transcribe.cpp 0.6.0 maps
+the GGUF and wraps it as Metal buffers without a copy, so its load skips the upload and its peak
+footprint leaves the weights out: on the Cohere 2B (2.35 GB, M5) wavo's load + first call on `jfk`
+is ~393 vs ~339 ms (the upload ~115 ms on 48 threads, the first pass ~33 ms over warm, likely the
+GPU's first touch of the weights), footprint 2279 vs 186 MiB (2419 with `--no-mmap`). wgpu has no
+buffer over host memory, so it needs Metal interop.
+
+Cohere: the portable flash kernel for heads over 64 dims (96, 160): without Apple's 8×8 kernel
+the encoder runs scores, softmax and values, which took ~70 of the nano's 135 ms encoder on 32.5 s
+on the M5 before that kernel; the decoder step (nano ~1.37 vs the reference's ~1.30 ms per token);
+the frontend, one thread in f64 (10 vs 2.8 ms on 32.5 s; Parakeet's too).
 
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
@@ -339,6 +349,12 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
+  A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
+  (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
+  which took ~70 of the nano's 135 ms encoder on 32.5 s. A/B/A nano `jfk` 81.6 / 73.9 / 83.2,
+  `dots` 356.1 / 299.3 / 363.7; 2B `jfk` 282.2 / 254.2 / 291.3, `dots` 1093.7 / 893.6 / 1181.2 ms
+  (the reference 83.5 / 306, 220.8 / 796 when cool). Fixtures exact. Kept.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and

@@ -2,11 +2,14 @@
 //! Conformer blocks on the GPU, shared by the families: `x += ½·ffn(LN x)`, `x += mhsa(LN x)`,
 //! `x += conv(LN x)`, `x += ½·ffn(LN x)`, `x = LN x`. The conv module is pointwise1, GLU,
 //! depthwise conv, a norm (LayerNorm, or BatchNorm folded into a per-channel affine at load), SiLU
-//! and pointwise2. The attention is rotary (GigaAM) or with relative positions (Parakeet).
+//! and pointwise2. The attention is rotary (GigaAM), with relative positions (Parakeet), or rotary
+//! after an RMS norm of each head of q and k (Cohere, whose norms are RMS norms, its FFNs SwiGLU,
+//! and which has no norm after a block). Also NeMo's 8× subsampling of a mel image (Parakeet,
+//! Cohere).
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, ConvNorm, Epilogue, Gpu, Linear, Pass, pos_rows};
+use crate::gpu::{Buffer, Channels, ConvNorm, Epilogue, Gpu, Linear, Pass, half, pos_rows};
 
 #[derive(Clone, Copy)]
 pub enum Attention {
@@ -14,8 +17,12 @@ pub enum Attention {
   Rotary,
   /// Transformer-XL relative positions with learned biases u and v, no layer biases.
   Relative,
+  /// An RMS norm of each head of q and k, then rotary embedding of GPT-NeoX's pairs; no q, k and
+  /// v biases (Cohere).
+  Normed,
 }
 
+#[derive(Clone, Copy)]
 pub struct Config {
   pub layers: usize,
   pub d: usize,
@@ -27,6 +34,10 @@ pub struct Config {
   pub attention: Attention,
   /// Linear and conv layers have biases.
   pub bias: bool,
+  /// RMS norms with this eps in place of LayerNorms, and none after each block (Cohere).
+  pub rms: Option<f32>,
+  /// SwiGLU FFNs, `down(SiLU(gate(x)) · up(x))` (Cohere), in place of `linear2(SiLU(linear1(x)))`.
+  pub gated: bool,
 }
 
 impl Config {
@@ -48,16 +59,25 @@ impl Config {
       conv_norm,
       attention,
       bias,
+      rms: None,
+      gated: false,
     };
-    let (d, heads, hd) = (cfg.d, cfg.heads, cfg.head_dim());
-    // Kernels keep a row of up to 1024 channels and a head of up to 128 in shared memory.
-    if !d.is_multiple_of(heads) || d > 1024 || hd > 128 || !hd.is_multiple_of(2) {
+    cfg.check()?;
+    Ok(cfg)
+  }
+
+  /// Fails on shapes the kernels don't take.
+  pub fn check(&self) -> Result<()> {
+    let (d, heads, hd) = (self.d, self.heads, self.head_dim());
+    // LayerNorms, the conv module's too, keep a row of up to 1024 channels in shared memory.
+    let layer_norm = self.rms.is_none() || self.conv_norm == ConvNorm::LayerNorm;
+    if !d.is_multiple_of(heads) || !hd.is_multiple_of(2) || layer_norm && d > 1024 {
       bail!("unsupported attention shape: d_model {d}, {heads} heads");
     }
-    if cfg.kernel.is_multiple_of(2) {
-      bail!("conv kernel {}: only odd kernels are supported", cfg.kernel);
+    if self.kernel.is_multiple_of(2) {
+      bail!("conv kernel {}: only odd kernels are supported", self.kernel);
     }
-    Ok(cfg)
+    Ok(())
   }
 
   pub fn head_dim(&self) -> usize {
@@ -73,16 +93,17 @@ pub struct Buffers {
   pub y: Buffer,
   /// FFN hidden `[t][d_ff]`; also v for rotary attention.
   pub h: Buffer,
-  /// Attention projections, `[t][q | k]` (rotary) or `[t][q + u | k | v | q + v]` (relative);
-  /// also the pointwise1 output `[t][2·d]`.
+  /// Attention projections, `[t][q | k]` (rotary), `[t][q + u | k | v | q + v]` (relative) or
+  /// `[t][q | k | v]` (normed); also the pointwise1 output `[t][2·d]` and a gated FFN's `[t][up |
+  /// gate]`.
   pub qk: Buffer,
   /// Attention scores: `Gpu::scores_len` floats.
   pub s: Buffer,
   /// Rotary: the normalized rows rotated `[t][d]`. Relative: the projected positions
   /// `[pos_rows(t) + 64][d]`.
   pub yr: Buffer,
-  /// Rotary: per frame head_dim / 2 cosines, then as many sines. Relative: the sinusoidal position
-  /// table `[pos_rows(t)][d]` (row r is position t + 15 − r).
+  /// Rotary and normed: per frame head_dim / 2 cosines, then as many sines. Relative: the
+  /// sinusoidal position table `[pos_rows(t)][d]` (row r is position t + 15 − r).
   pub pos: Buffer,
 }
 
@@ -108,7 +129,10 @@ impl Conformer {
     let (mut x, mut y) = (&b.x, &b.y);
     p.layers(&self.blocks, |p, k| {
       k.record(p, &self.cfg, b, x, y, t);
-      std::mem::swap(&mut x, &mut y);
+      // A block with a norm after it leaves its output in y.
+      if k.norm_out.is_some() {
+        std::mem::swap(&mut x, &mut y);
+      }
       x
     });
     x
@@ -152,6 +176,7 @@ pub fn rel_positions(d: usize, first: i64, rows: usize) -> Vec<f32> {
     .collect()
 }
 
+/// The FFNs are `[linear1, linear2]`, or gated `[up | gate, down]`.
 struct Block {
   norm_ff1: Channels,
   ff1: [Linear; 2],
@@ -165,7 +190,7 @@ struct Block {
   pw2: Linear,
   norm_ff2: Channels,
   ff2: [Linear; 2],
-  norm_out: Channels,
+  norm_out: Option<Channels>,
 }
 
 enum Mhsa {
@@ -174,6 +199,8 @@ enum Mhsa {
   /// `[q | k | v]` with biases `[pos_bias_u | 0 | 0]` and q again with `pos_bias_v`, and
   /// `linear_pos`.
   Relative { qkv: Linear, pos: Linear },
+  /// `[q | k | v]`, and the norms of q's and k's heads `[q_norm | k_norm]`.
+  Normed { qkv: Linear, norms: Buffer },
 }
 
 impl Block {
@@ -184,8 +211,25 @@ impl Block {
       linear(gpu, g, &names.iter().map(|n| p(n)).collect::<Vec<_>>(), dims, c.bias)
     };
     let f32s = |name: &str, dims: &[usize]| g.tensor(&p(name), dims)?.to_f32();
+    // An RMS norm's bias is unused: zeros.
     let norm = |n: &str| {
-      gpu.channels(&f32s(&format!("{n}.weight"), &[d])?, &f32s(&format!("{n}.bias"), &[d])?)
+      let b = if c.rms.is_some() { vec![0.0; d] } else { f32s(&format!("{n}.bias"), &[d])? };
+      gpu.channels(&f32s(&format!("{n}.weight"), &[d])?, &b)
+    };
+    // Cohere's pointwise convs are stored as linear layers.
+    let pw = |n: &str, out: usize| match c.rms {
+      Some(_) => linear(&[n], &[d, out]),
+      None => linear(&[n], &[1, d, out]),
+    };
+    let ffn = |n: &str| match c.gated {
+      true => Ok::<_, crate::Error>([
+        linear(&[&format!("{n}.up_proj"), &format!("{n}.gate_proj")], &[d, f])?,
+        linear(&[&format!("{n}.down_proj")], &[f, d])?,
+      ]),
+      false => Ok([
+        linear(&[&format!("{n}.linear1")], &[d, f])?,
+        linear(&[&format!("{n}.linear2")], &[f, d])?,
+      ]),
     };
     let mhsa = match c.attention {
       Attention::Rotary => Mhsa::Rotary {
@@ -201,6 +245,14 @@ impl Block {
           pos: self::linear(gpu, g, &[p("attn.linear_pos")], &[d, d], false)?,
         }
       }
+      Attention::Normed => {
+        let names = ["q", "k", "v"].map(|n| p(&format!("attn.linear_{n}")));
+        let norm = |n: &str| f32s(&format!("attn.{n}_norm.weight"), &[c.head_dim()]);
+        Mhsa::Normed {
+          qkv: self::linear(gpu, g, &names, &[d, d], false)?,
+          norms: gpu.upload(&[norm("q")?, norm("k")?].concat())?,
+        }
+      }
     };
     let conv_norm = match c.conv_norm {
       ConvNorm::LayerNorm => norm("conv.ln")?,
@@ -213,27 +265,41 @@ impl Block {
     let dw = gpu.channels(&f32s("conv.depthwise.weight", &[c.kernel, 1, d])?, &dw_b)?;
     Ok(Self {
       norm_ff1: norm("norm_ff1")?,
-      ff1: [linear(&["ff1.linear1"], &[d, f])?, linear(&["ff1.linear2"], &[f, d])?],
+      ff1: ffn("ff1")?,
       norm_attn: norm("norm_attn")?,
       mhsa,
       out: linear(&["attn.linear_out"], &[d, d])?,
       norm_conv: norm("norm_conv")?,
-      pw1: linear(&["conv.pointwise1"], &[1, d, 2 * d])?,
+      pw1: pw("conv.pointwise1", 2 * d)?,
       dw,
       conv_norm,
-      pw2: linear(&["conv.pointwise2"], &[1, d, d])?,
+      pw2: pw("conv.pointwise2", d)?,
       norm_ff2: norm("norm_ff2")?,
-      ff2: [linear(&["ff2.linear1"], &[d, f])?, linear(&["ff2.linear2"], &[f, d])?],
-      norm_out: norm("norm_out")?,
+      ff2: ffn("ff2")?,
+      norm_out: if c.rms.is_some() { None } else { Some(norm("norm_out")?) },
     })
   }
 
-  /// Records the block from `x` into `y`; `x` is scratch.
+  /// Records the block from `x` into `y`, or in place with no norm after it; `x` is scratch.
   fn record(&self, p: &mut Pass, c: &Config, b: &Buffers, x: &Buffer, y: &Buffer, t: usize) {
     let (d, hd) = (c.d, c.head_dim());
-    p.layer_norm(x, &self.norm_ff1, y, t, d, None);
-    p.gemm(y, &self.ff1[0], &b.h, t, Epilogue::Silu);
-    p.gemm(&b.h, &self.ff1[1], x, t, Epilogue::Residual(0.5));
+    let norm = |p: &mut Pass, n: &Channels| match c.rms {
+      Some(eps) => p.rms_norm(x, n, y, None, t, d, eps),
+      None => p.layer_norm(x, n, y, t, d, None),
+    };
+    let ffn = |p: &mut Pass, [up, down]: &[Linear; 2]| match c.gated {
+      true => {
+        p.gemm(y, up, &b.qk, t, Epilogue::Bias);
+        p.swiglu_rows(&b.qk, &b.h, t, c.d_ff);
+        p.gemm(&b.h, down, x, t, Epilogue::Residual(0.5));
+      }
+      false => {
+        p.gemm(y, up, &b.h, t, Epilogue::Silu);
+        p.gemm(&b.h, down, x, t, Epilogue::Residual(0.5));
+      }
+    };
+    norm(p, &self.norm_ff1);
+    ffn(p, &self.ff1);
 
     match &self.mhsa {
       Mhsa::Rotary { qk, v } => {
@@ -248,19 +314,109 @@ impl Block {
         p.gemm(&b.pos, pos, &b.yr, pos_rows(t), Epilogue::Bias);
         p.attention(&b.qk, None, Some(&b.yr), &b.s, y, t, c.heads, hd);
       }
+      Mhsa::Normed { qkv, norms } => {
+        norm(p, &self.norm_attn);
+        p.gemm(y, qkv, &b.qk, t, Epilogue::Bias);
+        let eps = c.rms.unwrap_or(0.0);
+        let rope = Some((&b.pos, 0));
+        p.head_norm(&b.qk, (norms, 0), t, [3 * d, 0, c.heads, hd], eps, rope);
+        p.head_norm(&b.qk, (norms, hd), t, [3 * d, d, c.heads, hd], eps, rope);
+        p.attention(&b.qk, None, None, &b.s, y, t, c.heads, hd);
+      }
     }
     p.gemm(y, &self.out, x, t, Epilogue::Residual(1.0));
 
-    p.layer_norm(x, &self.norm_conv, y, t, d, None);
+    norm(p, &self.norm_conv);
     p.gemm(y, &self.pw1, &b.qk, t, Epilogue::Bias);
     p.conv_glu(&b.qk, &self.dw, c.kernel, &self.conv_norm, c.conv_norm, y, t, d);
     p.gemm(y, &self.pw2, x, t, Epilogue::Residual(1.0));
 
-    p.layer_norm(x, &self.norm_ff2, y, t, d, None);
-    p.gemm(y, &self.ff2[0], &b.h, t, Epilogue::Silu);
-    p.gemm(&b.h, &self.ff2[1], x, t, Epilogue::Residual(0.5));
+    norm(p, &self.norm_ff2);
+    ffn(p, &self.ff2);
 
     // The block output is norm_out(x), not the residual stream.
-    p.layer_norm(x, &self.norm_out, y, t, d, None);
+    if let Some(n) = &self.norm_out {
+      p.layer_norm(x, n, y, t, d, None);
+    }
+  }
+}
+
+/// Subsampling convs run in this many chunks of output rows, so their outputs (4× the blocks'
+/// activations) never exist whole.
+const CHUNKS: usize = 8;
+
+/// NeMo's 8× subsampling of a mel image `[t][mels]` by 3×3 stride-2 convs: conv0 + act, depthwise
+/// conv2, pointwise conv3 + act, depthwise conv5, pointwise conv6 + act, flattened to `[t][channel
+/// · mels / 8 + freq]` and projected to d. The activation is ReLU (Parakeet) or SiLU (Cohere).
+pub struct Subsampling {
+  /// Channels.
+  pub ch: usize,
+  mels: usize,
+  conv0: Channels,
+  conv2: Channels,
+  conv3: Linear,
+  conv5: Channels,
+  conv6: Linear,
+  out: Linear,
+  /// Cohere's: SiLU, and conv3's outputs past their valid rows are zero, as the others'.
+  cohere: bool,
+}
+
+impl Subsampling {
+  pub fn load(gpu: &Gpu, g: &Gguf, [ch, mels, d]: [usize; 3], cohere: bool) -> Result<Self> {
+    let f32s = |name: String, dims: &[usize]| g.tensor(&name, dims)?.to_f32();
+    // Weights from [ch][time tap][frequency tap] to [tap][ch].
+    let conv = |i: usize| {
+      let p = format!("enc.pre_encode.conv.{i}");
+      let w = f32s(format!("{p}.weight"), &[3, 3, 1, ch])?;
+      let w: Vec<f32> = (0..9 * ch).map(|e| w[e % ch * 9 + e / ch]).collect();
+      gpu.channels(&w, &f32s(format!("{p}.bias"), &[ch])?)
+    };
+    let linear = |name: &str, dims: &[usize]| linear(gpu, g, &[name.into()], dims, true);
+    Ok(Self {
+      ch,
+      mels,
+      conv0: conv(0)?,
+      conv2: conv(2)?,
+      conv3: linear("enc.pre_encode.conv.3", &[1, 1, ch, ch])?,
+      conv5: conv(5)?,
+      conv6: linear("enc.pre_encode.conv.6", &[1, 1, ch, ch])?,
+      out: linear("enc.pre_encode.out", &[ch * half(half(half(mels))), d])?,
+      cohere,
+    })
+  }
+
+  /// The floats `record` needs in `Buffers::yr` and `qk` (a chunk of the first two outputs, the
+  /// third output) and in `h` (the third output) for up to `frames` output frames.
+  pub fn lens(&self, frames: usize) -> [usize; 2] {
+    let chunk = (2 * frames / CHUNKS + 1) * half(half(self.mels)) * self.ch;
+    [chunk, frames * half(half(half(self.mels))) * self.ch]
+  }
+
+  /// Records the subsampling of `mel` `[mel frames][mels]` into `t` frames of `b.x`, through
+  /// `b.yr`, `b.qk` and `b.h`. `frames` are the mel frames and the valid ones of them: the frames
+  /// past those are padding, and each conv's output past its valid length is zero, as
+  /// transcribe.cpp's masking has it; with Parakeet's but conv3's.
+  pub fn record(&self, p: &mut Pass, b: &Buffers, mel: &Buffer, frames: [usize; 2], t: usize) {
+    let (ch, mels, [mel_frames, valid]) = (self.ch, self.mels, frames);
+    // The first conv's output past its valid rows is zero, as is the second's: the fused kernel
+    // sees the valid mel frames only (the frame past them is zero) and zeroes conv2's rows past
+    // its own. conv5 sees conv3's output of those rows (or zeros, Cohere), then zero padding.
+    let t2 = half(half(if self.cohere { valid } else { mel_frames }));
+    let (f2, f) = (half(half(mels)), half(half(half(mels))));
+    let act = if self.cohere { Epilogue::Silu } else { Epilogue::Relu };
+    // Always CHUNKS chunks, some maybe empty, so the dispatches match the cached bind groups.
+    let c = t.div_ceil(CHUNKS);
+    for t0 in (0..CHUNKS).map(|i| i * c) {
+      let n = c.min(t.saturating_sub(t0));
+      let rows = if n == 0 { 0 } else { 2 * n + 1 };
+      let first = Some((&self.conv0, self.cohere));
+      p.depthwise(mel, first, &self.conv2, &b.yr, [valid, mels, ch], t0, rows);
+      p.gemm(&b.yr, &self.conv3, &b.qk, rows * f2, act);
+      p.depthwise(&b.qk, None, &self.conv5, &b.h, [t2, f2, ch], t0, n);
+    }
+    p.gemm(&b.h, &self.conv6, &b.qk, t * f, act);
+    p.flatten(&b.qk, &b.h, t, f, ch);
+    p.gemm(&b.h, &self.out, &b.x, t, Epilogue::Bias);
   }
 }

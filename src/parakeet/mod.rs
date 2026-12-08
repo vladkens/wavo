@@ -13,7 +13,7 @@ pub(crate) mod frontend;
 
 use decoder::Decoder;
 use encoder::Encoder;
-use frontend::{F_MAX, Frontend, HOP, MELS, N_FFT, PRE_EMPHASIS, WINDOW};
+use frontend::{Frontend, MELS};
 
 use crate::ane::{Backend, Target};
 use crate::conformer::{self, Attention};
@@ -56,25 +56,11 @@ fn config(g: &Gguf) -> Result<(conformer::Config, usize, usize)> {
     ("stt.parakeet.head_kind", "tdt"),
     ("stt.parakeet.encoder.att_context_style", "regular"),
     ("tokenizer.ggml.model", "bpe"),
-    ("stt.frontend.type", "mel"),
-    ("stt.frontend.window", "hann"),
-    ("stt.frontend.normalize", "per_feature"),
   ] {
     g.check(key, &[want])?;
   }
-  for (key, want) in [
-    ("stt.parakeet.encoder.subsampling_factor", 8),
-    ("stt.frontend.sample_rate", 16000),
-    ("stt.frontend.num_mels", MELS),
-    ("stt.frontend.n_fft", N_FFT),
-    ("stt.frontend.win_length", WINDOW),
-    ("stt.frontend.hop_length", HOP),
-  ] {
-    g.check(key, &[want as u32])?;
-  }
-  for (key, want) in [("pre_emphasis", PRE_EMPHASIS), ("f_min", 0.0), ("f_max", F_MAX)] {
-    g.check(&format!("stt.frontend.{key}"), &[want])?;
-  }
+  g.check("stt.parakeet.encoder.subsampling_factor", &[8u32])?;
+  frontend::check(g)?;
 
   g.check("stt.parakeet.encoder.use_bias", &[false])?;
   g.check("stt.parakeet.encoder.xscaling", &[false])?;

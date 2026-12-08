@@ -83,12 +83,14 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `breeze-asr-25` | 1.67GB | Taiwanese Mandarin and English | cased, punctuated | 0.5× |
 | `moonshine-tiny` | 0.04GB | English | cased, punctuated | 15.2× |
 | `moonshine-base` | 0.08GB | English | cased, punctuated | 10.2× |
+| `cohere-v2-nano` | 0.53GB | 14 languages | cased, punctuated | – |
+| `cohere-v2` | 2.35GB | 14 languages | cased, punctuated | – |
 | `gigaam-vad` | 2.9MB | any language | speech segments | – |
 | `nemotron-diarization` | 0.11GB | any language | speaker turns | – |
 
 Speed is how many times faster than `whisper-turbo`, on the same clips of the same machine, or through a model of about the same speed run next to it on another machine. Trust the order, not the digits.
 
-`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
+`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine gives no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
 ## Credits
 
@@ -110,6 +112,7 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - Whisper © OpenAI, MIT for [large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) and Apache-2.0 for the other sizes (such as [large-v3](https://huggingface.co/openai/whisper-large-v3)), as their model cards state
 - Moonshine ([tiny](https://huggingface.co/UsefulSensors/moonshine-tiny), [base](https://huggingface.co/UsefulSensors/moonshine-base)) © Useful Sensors, MIT
 - [Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25) © MediaTek Research, Apache-2.0
+- Cohere Transcribe 2 ([nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), [2B](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)) © Cohere, Apache-2.0
 - [ivrit-ai/whisper-large-v3-turbo](https://huggingface.co/ivrit-ai/whisper-large-v3-turbo) © ivrit.ai, Apache-2.0
 - [parakeet-tdt-0.6b-v3-he](https://huggingface.co/thewh1teagle/parakeet-tdt-0.6b-v3-he) © Yakov Kolani, CC-BY-4.0
 - [parakeet-tdt-0.6b-v3-uk](https://huggingface.co/ihnatov-yuri/parakeet-tdt-0.6b-v3-uk) © Yurii Ihnatov, CC-BY-4.0

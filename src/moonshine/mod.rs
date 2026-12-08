@@ -98,6 +98,8 @@ impl Moonshine {
         rot,
         neox: false,
         gated: part == "decoder",
+        kv_heads: heads,
+        rms: None,
       })
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);
@@ -159,8 +161,9 @@ impl Moonshine {
         let table = self.table(t.max(self.context));
         let enc = on.encoder.run(pcm, &table);
         let mut cache = on.decoder.cache(&enc, t);
-        self
-          .greedy(|token, pos| Ok(argmax(&on.decoder.step(&mut cache, token, pos, Some(&table)))))?
+        self.greedy(|token, pos| {
+          Ok(argmax(&on.decoder.step(&mut cache, token, pos, Some(&table), true)))
+        })?
       }
       Backend::Ane(_) => unreachable!("Moonshine has no Neural Engine program"),
     };
@@ -218,10 +221,10 @@ impl Moonshine {
         run(window, &|p| {
           on.encoder.record(p, enc, n, rope);
           on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, t);
-          on.decoder.record_step(p, dec, (next, 0), 0, t, Some(rope));
+          on.decoder.record_step(p, dec, (next, 0), 0, t, Some(rope), true);
         })
       }
-      _ => run(steps, &|p| on.decoder.record_step(p, dec, (next, 0), pos, t, Some(rope))),
+      _ => run(steps, &|p| on.decoder.record_step(p, dec, (next, 0), pos, t, Some(rope), true)),
     })
   }
 

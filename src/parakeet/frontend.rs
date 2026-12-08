@@ -8,7 +8,9 @@
 use std::f64::consts::PI;
 use std::ops::Range;
 
+use crate::error::Result;
 use crate::fft::Fft;
+use crate::gguf::Gguf;
 
 pub const MELS: usize = 128;
 pub const N_FFT: usize = 512;
@@ -18,6 +20,26 @@ pub const PRE_EMPHASIS: f32 = 0.97;
 pub const F_MAX: f32 = 8000.0;
 const BINS: usize = N_FFT / 2 + 1;
 const LOG_EPS: f32 = 1.0 / (1 << 24) as f32;
+
+/// Checks that the GGUF's `stt.frontend.*` keys describe this frontend.
+pub fn check(g: &Gguf) -> Result<()> {
+  for (key, want) in [("type", "mel"), ("window", "hann"), ("normalize", "per_feature")] {
+    g.check(&format!("stt.frontend.{key}"), &[want])?;
+  }
+  for (key, want) in [
+    ("sample_rate", 16000),
+    ("num_mels", MELS),
+    ("n_fft", N_FFT),
+    ("win_length", WINDOW),
+    ("hop_length", HOP),
+  ] {
+    g.check(&format!("stt.frontend.{key}"), &[want as u32])?;
+  }
+  for (key, want) in [("pre_emphasis", PRE_EMPHASIS), ("f_min", 0.0), ("f_max", F_MAX)] {
+    g.check(&format!("stt.frontend.{key}"), &[want])?;
+  }
+  Ok(())
+}
 
 pub struct Frontend {
   window: Vec<f64>,

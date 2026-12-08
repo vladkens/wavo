@@ -62,6 +62,11 @@ const HOTWORDS_HELP: &str =
                                or FILE's lines: names, jargon; repeatable.
                                Parakeet and GigaAM's RNN-T models take them, the
                                others ignore them";
+/// `--clean`'s lines in the help of `run`.
+const CLEAN_HELP: &str =
+  "  --clean                      a clean transcript, without fillers (um, uh),
+                               repetitions and false starts: Cohere Transcribe
+                               writes one, the others ignore it";
 
 const RUN_HELP: &str = "\
 Usage: wavo run [MODEL] AUDIO [OPTIONS]
@@ -78,18 +83,19 @@ Options:
   --srt                        print subtitles
   --segment SECS               split longer audio at pauses into parts of up to
                                SECS (25 for GigaAM, 30 for Whisper and
-                               Moonshine, else 60; 0 for one pass, up to 37.5 s
-                               for GigaAM and 45 s for Moonshine; at most 15 on
-                               the Neural Engine)
+                               Moonshine, 35 for Cohere, else 60; 0 for one
+                               pass, up to 37.5 s for GigaAM and 45 s for
+                               Moonshine; at most 15 on the Neural Engine)
   --language CODE              the language of the speech (en, he, ...) for
-                               multilingual Whisper models, instead of
-                               detecting it
+                               multilingual Whisper and Cohere models, instead
+                               of detecting it
 {hotwords}
+{clean}
   --diarize                    tell who speaks with nemotron-diarization
                                (downloaded as MODEL is): Speaker 1: ... lines,
                                the utterances in --json, cues split where the
-                               speaker changes in --srt; not with Moonshine,
-                               which doesn't time its words
+                               speaker changes in --srt; not with Moonshine or
+                               Cohere, which don't time their words
   --vad                        transcribe only the speech gigaam-vad finds
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
@@ -118,6 +124,8 @@ Options:
                                WAVO_API_KEY)
 {hotwords};
                                for each request without a hotwords field
+  --clean                      clean transcripts, as in wavo run, for each
+                               request without a clean field
   --vad                        cut every request's audio with gigaam-vad, as
                                wavo run --vad does
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
@@ -130,14 +138,14 @@ Options:
   -y, --yes                    download missing models without asking
 
 POST /v1/audio/transcriptions takes OpenAI's fields file, model, language and
-response_format (json, text, srt, vtt, verbose_json, diarized_json), and
-{field}: terms separated by commas or line breaks, which replace --hotwords
-(empty for none). GET /v1/models lists the downloaded models, GET /health the
-GPU and the loaded models. A downloaded model not listed loads on first use, one
-at a time; so does nemotron-diarization for diarized_json, unless listed (then
-it is downloaded as the others are). POST /asr, POST /detect-language and GET
-/status answer as whisper-asr-webservice does, for Bazarr's subtitles, with the
-first model and --hotwords.";
+response_format (json, text, srt, vtt, verbose_json, diarized_json), {field}:
+terms separated by commas or line breaks, which replace --hotwords (empty for
+none), and clean, true or false, which replaces --clean. GET /v1/models lists
+the downloaded models, GET /health the GPU and the loaded models. A downloaded
+model not listed loads on first use, one at a time; so does nemotron-diarization
+for diarized_json, unless listed (then it is downloaded as the others are). POST
+/asr, POST /detect-language and GET /status answer as whisper-asr-webservice
+does, for Bazarr's subtitles, with the first model, --hotwords and --clean.";
 
 const BENCH_HELP: &str = "\
 Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]
@@ -159,7 +167,8 @@ fn help(topic: Option<&str>) -> Result<String> {
 
     list
   };
-  let hotwords = |text: &str| text.replace("{hotwords}", HOTWORDS_HELP);
+  let hotwords =
+    |text: &str| text.replace("{hotwords}", HOTWORDS_HELP).replace("{clean}", CLEAN_HELP);
   Ok(match topic {
     None => USAGE.into(),
     Some("run") => hotwords(RUN_HELP),
@@ -427,8 +436,8 @@ const DETECTOR: &str = "gigaam-vad";
 
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
-                       [--language CODE] [--hotwords TERMS|@FILE] [--diarize] [--vad] \
-                       [--backend B] [--device D] [-y]";
+                       [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
+                       [--vad] [--backend B] [--device D] [-y]";
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let (mut diarize, mut vad) = (false, false);
@@ -456,6 +465,7 @@ fn run(args: &[&str]) -> Result<()> {
       }
 
       "-y" | "--yes" => download = Download::Yes,
+      "--clean" if !options.clean => options.clean = true,
       "--diarize" if !diarize => diarize = true,
       "--vad" if !vad => vad = true,
       _ if arg.starts_with('-') => bail!("unknown or repeated option {arg}\n{USAGE}"),
@@ -509,7 +519,7 @@ fn run(args: &[&str]) -> Result<()> {
   }
 
   ensure!(
-    !diarize || arch.as_deref() != Some("moonshine"),
+    !diarize || !matches!(arch.as_deref(), Some("moonshine" | "cohere" | "cohere_v2")),
     "--diarize needs the time of each word, which {model} doesn't give: use Parakeet, GigaAM or \
      Whisper"
   );

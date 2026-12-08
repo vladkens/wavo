@@ -13,6 +13,7 @@
 # `Options::language`. `CLIP+hotwords=LIST` runs it with the terms of
 # tests/fixtures/hotwords/LIST.txt, one per line (`--vocabulary-file`): `Options::hotwords`. The
 # reference boosts Parakeet only and ignores the terms elsewhere, so GigaAM's such blocks are wavo's.
+# `CLIP+clean` runs it with `--style clean`: `Options::clean`, Cohere Transcribe's clean transcript.
 #
 # The clips come from transcribe.cpp's samples/, or 3rd/samples/ for the ones it lacks
 # (scripts/samples-he.sh), and stay there; some are Google FLEURS recordings (CC-BY-4.0). The
@@ -35,17 +36,18 @@ fi
 
 for s in "$@"; do
   clip=${s%%+*}
-  lang='' hotwords=''
+  lang='' hotwords='' style=''
   case ${s#"$clip"} in
     '') ;;
     +lang=*) lang=${s#*+lang=} ;;
     +hotwords=*) hotwords=tests/fixtures/hotwords/${s#*+hotwords=}.txt ;;
-    *) echo "$s: an option other than +lang= and +hotwords=" >&2; exit 1 ;;
+    +clean) style=clean ;;
+    *) echo "$s: an option other than +lang=, +hotwords= and +clean" >&2; exit 1 ;;
   esac
   wav=3rd/samples/$clip.wav
   [ -f "$wav" ] || wav=3rd/transcribe.cpp/samples/$clip.wav
   "$cli" -m "$model" --timestamps "$timestamps" ${lang:+-l "$lang"} \
-    ${hotwords:+--vocabulary-file "$hotwords"} "$wav" \
+    ${hotwords:+--vocabulary-file "$hotwords"} ${style:+--style "$style"} "$wav" \
     > "$tmp/raw" 2> /dev/null || { echo "$s: transcribe-cli failed" >&2; exit 1; }
   grep -qx 'run: ok' "$tmp/raw" || { echo "$s: $(grep '^run: ' "$tmp/raw")" >&2; exit 1; }
   # From `text:` to `realtime:` every line must be known, so the filter below drops no part of

@@ -100,7 +100,8 @@ pub struct ModelInfo {
   /// which write no text.
   pub punctuated: bool,
   /// The model family, as the crate docs name it: `Parakeet`, `GigaAM` (the voice activity
-  /// detector too), `Whisper` or `Moonshine`, or `Sortformer` for the speaker diarization model.
+  /// detector too), `Whisper`, `Moonshine` or `Cohere` (Cohere Transcribe), or `Sortformer` for
+  /// the speaker diarization model.
   pub family: &'static str,
   /// Who made the model, such as `NVIDIA` or `ivrit.ai`; for a fine-tune, who tuned it.
   pub maker: &'static str,
@@ -250,6 +251,9 @@ static WHISPER: &[&str] = &[
   "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi",
   "yi", "yo", "zh",
 ];
+/// Cohere Transcribe 2's, in its config's order.
+static COHERE: &[&str] =
+  &["en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar"];
 /// [`WHISPER`] and Cantonese, which large-v3 added.
 static WHISPER_V3: &[&str] = &[
   "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
@@ -293,6 +297,8 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "breeze-asr-25", owner: HC, full_name: "Breeze-ASR-25", size: 1_667_964_224, languages: "Taiwanese Mandarin and English", langs: ZH_EN, punctuated: true, family: "Whisper", maker: "MediaTek Research", card: "https://huggingface.co/MediaTek-Research/Breeze-ASR-25", commit: "c827f209c3fcb4956f49f9935ae04a0d88b7fae9", sha256: "1650c163cd1623d13b585368ffd87d7e669c5ff23014511e0fa91bb4ce994756" },
   ModelInfo { name: "moonshine-tiny", owner: HC, full_name: "moonshine-tiny", size: 35_466_912, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-tiny", commit: "c71a93b8f1cb2b7f7336f31bb54bc96960c16f41", sha256: "2fd348d7b38f97d309cc3ec6848f3f57f537b80244950f07d2637e463f95a3a1" },
   ModelInfo { name: "moonshine-base", owner: HC, full_name: "moonshine-base", size: 77_476_480, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-base", commit: "124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97", sha256: "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8" },
+  ModelInfo { name: "cohere-v2-nano", owner: HC, full_name: "cohere-transcribe-2.0-nano", size: 527_797_280, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano", commit: "e964315c3683c5c767418452ccce0819f455ac11", sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89" },
+  ModelInfo { name: "cohere-v2", owner: HC, full_name: "cohere-transcribe-2.0", size: 2_352_361_856, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", commit: "c5ee570b152bafdede71a08da15a10526d889209", sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca" },
   ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00" },
   ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9" },
 ];
@@ -708,7 +714,7 @@ mod tests {
   #[test]
   fn catalog_fields() {
     for m in MODELS {
-      let families = ["Parakeet", "GigaAM", "Whisper", "Moonshine", "Sortformer"];
+      let families = ["Parakeet", "GigaAM", "Whisper", "Moonshine", "Cohere", "Sortformer"];
       assert!(families.contains(&m.family), "{}", m.name);
       assert!(!m.maker.is_empty() && !m.languages.is_empty(), "{}", m.name);
       let repo: Vec<&str> =

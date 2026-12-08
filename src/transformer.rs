@@ -1,11 +1,14 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Pre-LN transformer pieces of the encoder–decoder families (Whisper, Moonshine), on the GPU and
-//! in transcribe.cpp's tensor names. Encoder blocks `x += out(attn(LN x))`, `x += fc2(GELU(fc1(LN
-//! x)))` and a final LayerNorm. The decoder runs one token per pass: its embedding (plus a learned
-//! position), layers of causal self-attention over a K/V cache, cross-attention over the encoder
-//! output and an FFN, a final LayerNorm and logits from the tied embedding. Caches are F16, as
-//! Whisper's reference keeps them. Whisper has biases on q, v, the outputs and the LayerNorms;
-//! Moonshine has none, rotates part of q and k (RoPE) and gates its decoder FFN (SwiGLU).
+//! Pre-LN transformer pieces of the encoder–decoder families (Whisper, Moonshine, Cohere), on the
+//! GPU and in transcribe.cpp's tensor names. Encoder blocks `x += out(attn(LN x))`, `x +=
+//! fc2(GELU(fc1(LN x)))` and a final LayerNorm. The decoder runs one token per pass: its embedding
+//! (plus a learned position), layers of causal self-attention over a K/V cache, cross-attention
+//! over the encoder output and an FFN, a final LayerNorm and logits from the tied embedding.
+//! Caches are F16, as Whisper's reference keeps them. Whisper has biases on q, v, the outputs and
+//! the LayerNorms; Moonshine has none, rotates part of q and k (RoPE) and gates its decoder FFN
+//! (SwiGLU). Cohere's decoder is Moonshine's with RMS norms, all of q and k rotated as GPT-NeoX
+//! does, an RMS norm on each head of q and k in both attentions, and fewer K/V heads than q heads
+//! in the self-attention (grouped-query attention).
 
 use crate::conformer;
 use crate::error::Result;
@@ -26,11 +29,22 @@ pub struct Config {
   pub neox: bool,
   /// The decoder FFN is SwiGLU: fc1 gives `[x | gate]`, 2·d_ff wide.
   pub gated: bool,
+  /// The decoder self-attention's K/V heads: fewer than `heads` (Cohere) share each among
+  /// `heads / kv_heads` q heads.
+  pub kv_heads: usize,
+  /// Cohere's decoder: RMS norms with this eps, q and k of both attentions RMS-normed per head,
+  /// and the SwiGLU FFN `ffn.down_proj(SiLU(ffn.gate_proj x) · ffn.up_proj x)`.
+  pub rms: Option<f32>,
 }
 
 impl Config {
   pub fn head_dim(&self) -> usize {
     self.d / self.heads
+  }
+
+  /// The self-attention's K (or V) floats per position.
+  pub fn kv_dim(&self) -> usize {
+    self.kv_heads * self.head_dim()
   }
 }
 
@@ -40,20 +54,21 @@ pub fn norm(gpu: &Gpu, g: &Gguf, name: &str, d: usize, bias: bool) -> Result<Cha
   gpu.channels(&t("weight")?, &if bias { t("bias")? } else { vec![0.0; d] })
 }
 
-/// `{prefix}.{name}` for `names` stacked; with `bias`, each has its bias but k (zeros).
+/// `{prefix}.{name}` for `names` stacked, each `d` to its width; with `bias`, each has its bias
+/// but k (zeros).
 fn stacked(
   gpu: &Gpu,
   g: &Gguf,
   prefix: &str,
-  names: &[&str],
+  names: &[(&str, usize)],
   d: usize,
   bias: bool,
 ) -> Result<Linear> {
   let tensor = |n: &str, p: &str, dims: &[usize]| g.tensor(&format!("{prefix}.{n}.{p}"), dims);
-  let w = names.iter().map(|n| tensor(n, "weight", &[d, d])).collect::<Result<Vec<_>>>()?;
+  let w = names.iter().map(|&(n, w)| tensor(n, "weight", &[d, w])).collect::<Result<Vec<_>>>()?;
   let mut b = Vec::new();
-  for &n in names.iter().filter(|_| bias) {
-    b.extend(if n == "k" { vec![0.0; d] } else { tensor(n, "bias", &[d])?.to_f32()? });
+  for &(n, w) in names.iter().filter(|_| bias) {
+    b.extend(if n == "k" { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
   }
   gpu.linear(&w, &b)
 }
@@ -107,7 +122,7 @@ impl Encoder {
       let linear = |n: &str, dims: &[usize], b| conformer::linear(gpu, g, &[p(n)], dims, b);
       Ok(Block {
         norm_attn: norm(gpu, g, &p("norm_attn"), d, bias)?,
-        qkv: stacked(gpu, g, &p("attn"), &["q", "k", "v"], d, bias)?,
+        qkv: stacked(gpu, g, &p("attn"), &[("q", d), ("k", d), ("v", d)], d, bias)?,
         out: linear("attn.out", &[d, d], bias)?,
         norm_ffn: norm(gpu, g, &p("norm_ffn"), d, bias)?,
         fc1: linear("ffn.fc1", &[d, f], true)?,
@@ -151,6 +166,7 @@ pub struct Decoder {
   positions: Buffer,
 }
 
+/// `qkv` is `[q | k | v]`, k and v `kv_dim` wide.
 struct Layer {
   norm_self: Channels,
   qkv: Linear,
@@ -163,6 +179,9 @@ struct Layer {
   norm_ffn: Channels,
   fc1: Linear,
   fc2: Linear,
+  /// Cohere's norms of the heads of self-attention q and k, then of cross-attention q and k,
+  /// head_dim each.
+  heads: Option<Buffer>,
 }
 
 /// One token's activations and the caches, F16 in `Pass::pack`'s layout.
@@ -176,7 +195,7 @@ pub struct Steps {
   /// `Pass::attend`'s scratch.
   part: Buffer,
   pub logits: Buffer,
-  /// Per layer `[context][d]` words.
+  /// Per layer `[context][kv_dim]` words.
   own: Vec<Buffer>,
   /// Per layer `[encoder frames][d]` words.
   cross: Vec<Buffer>,
@@ -184,27 +203,43 @@ pub struct Steps {
 
 impl Decoder {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize, context: usize) -> Result<Self> {
-    let (d, f, bias) = (cfg.d, cfg.d_ff, cfg.bias);
+    let (d, f, bias, kv) = (cfg.d, cfg.d_ff, cfg.bias, cfg.kv_dim());
     let up = if cfg.gated { 2 * f } else { f };
+    let cohere = cfg.rms.is_some();
     let layers = |i: usize| {
       let p = |n: &str| format!("dec.blocks.{i}.{n}");
       let linear = |n: &str, dims: &[usize], b| conformer::linear(gpu, g, &[p(n)], dims, b);
+      let (fc1, fc2, heads) = match cohere {
+        true => {
+          let w = |n: &str| g.tensor(&p(&format!("{n}_norm.weight")), &[cfg.head_dim()])?.to_f32();
+          let heads = ["self_attn.q", "self_attn.k", "cross_attn.q", "cross_attn.k"].map(w);
+          let gated = [p("ffn.up_proj"), p("ffn.gate_proj")];
+          (
+            conformer::linear(gpu, g, &gated, &[d, f], false)?,
+            linear("ffn.down_proj", &[f, d], false)?,
+            Some(gpu.upload(&heads.into_iter().collect::<Result<Vec<_>>>()?.concat())?),
+          )
+        }
+        false => (linear("ffn.fc1", &[d, up], true)?, linear("ffn.fc2", &[f, d], true)?, None),
+      };
       Ok(Layer {
         norm_self: norm(gpu, g, &p("norm_self"), d, bias)?,
-        qkv: stacked(gpu, g, &p("self_attn"), &["q", "k", "v"], d, bias)?,
+        qkv: stacked(gpu, g, &p("self_attn"), &[("q", d), ("k", kv), ("v", kv)], d, bias)?,
         self_out: linear("self_attn.out", &[d, d], bias)?,
         norm_cross: norm(gpu, g, &p("norm_cross"), d, bias)?,
         cross_q: linear("cross_attn.q", &[d, d], bias)?,
-        cross_kv: stacked(gpu, g, &p("cross_attn"), &["k", "v"], d, bias)?,
+        cross_kv: stacked(gpu, g, &p("cross_attn"), &[("k", d), ("v", d)], d, bias)?,
         cross_out: linear("cross_attn.out", &[d, d], bias)?,
-        norm_ffn: norm(gpu, g, &p("norm_ffn"), d, bias)?,
-        fc1: linear("ffn.fc1", &[d, up], true)?,
-        fc2: linear("ffn.fc2", &[f, d], true)?,
+        norm_ffn: norm(gpu, g, &p(if cohere { "norm_ff" } else { "norm_ffn" }), d, bias)?,
+        fc1,
+        fc2,
+        heads,
       })
     };
+    let embed = if cohere { "dec.embed.token.weight" } else { "dec.token_embd.weight" };
     let (layers, embed) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layers));
-      let embed = gpu.linear(&[g.tensor("dec.token_embd.weight", &[d, vocab])?], &[]);
+      let embed = gpu.linear(&[g.tensor(embed, &[d, vocab])?], &[]);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
     let positions = match cfg.rot {
@@ -224,7 +259,7 @@ impl Decoder {
 
   pub fn steps(&self, gpu: &Gpu, frames: usize) -> Steps {
     let c = &self.cfg;
-    let cache = |rows: usize| (0..c.layers).map(|_| gpu.buffer(rows * c.d)).collect();
+    let cache = |words: usize| (0..c.layers).map(|_| gpu.buffer(words)).collect();
     Steps {
       x: gpu.buffer(c.d),
       y: gpu.buffer(c.d),
@@ -233,23 +268,27 @@ impl Decoder {
       att: gpu.buffer(c.d),
       part: gpu.buffer(attend_len(frames.max(self.context), c.heads, c.head_dim())),
       logits: gpu.buffer(self.embed.width()),
-      own: cache(self.context),
-      cross: cache(frames),
+      own: cache(self.context * c.kv_dim()),
+      cross: cache(frames * c.d),
     }
   }
 
   /// Records the cross-attention K and V of every layer from the encoder output `enc` (`t` rows),
   /// through `scratch` (`t` × 2·d floats).
   pub fn record_cross(&self, p: &mut Pass, b: &Steps, enc: &Buffer, scratch: &Buffer, t: usize) {
+    let (d, heads, hd) = (self.cfg.d, self.cfg.heads, self.cfg.head_dim());
     for (l, cache) in self.layers.iter().zip(&b.cross) {
       p.gemm(enc, &l.cross_kv, scratch, t, Epilogue::Bias);
-      p.pack(scratch, [0, 2 * self.cfg.d], cache, t, self.cfg.d, [t, 0]);
+      if let (Some(w), Some(eps)) = (&l.heads, self.cfg.rms) {
+        p.head_norm(scratch, (w, 3 * hd), t, [2 * d, 0, heads, hd], eps, None);
+      }
+      p.pack(scratch, [0, 2 * d], cache, t, d, [t, 0]);
     }
   }
 
-  /// Records the decoder on a token at position `pos`, attending to `frames` encoder frames; the
-  /// logits end up in `b.logits`. The token is `ids[i]` (u32 bits) when the step runs. With
-  /// rotary dims, `rope` is the table of `Pass::rope` from position 0.
+  /// Records the decoder on a token at position `pos`, attending to `frames` encoder frames; with
+  /// `logits`, they end up in `b.logits`. The token is `ids[i]` (u32 bits) when the step runs.
+  /// With rotary dims, `rope` is the table of `Pass::rope` from position 0.
   #[allow(clippy::too_many_arguments)]
   pub fn record_step(
     &self,
@@ -259,33 +298,52 @@ impl Decoder {
     pos: usize,
     frames: usize,
     rope: Option<&Buffer>,
+    logits: bool,
   ) {
-    let (d, heads, hd, f) = (self.cfg.d, self.cfg.heads, self.cfg.head_dim(), self.cfg.d_ff);
-    let at = if self.cfg.rot == 0 { pos * d } else { 0 };
+    let c = &self.cfg;
+    let (d, heads, hd, f, kv) = (c.d, c.heads, c.head_dim(), c.d_ff, c.kv_dim());
+    let at = if c.rot == 0 { pos * d } else { 0 };
+    let norm = |p: &mut Pass, x: &Buffer, n: &Channels| match c.rms {
+      Some(eps) => p.rms_norm(x, n, &b.y, None, 1, d, eps),
+      None => p.layer_norm_row(x, n, &b.y, d),
+    };
+    let eps = c.rms.unwrap_or(0.0);
     p.embed(&self.embed, &self.positions, &b.x, token, at);
     for (l, (own, cross)) in self.layers.iter().zip(b.own.iter().zip(&b.cross)) {
-      p.layer_norm_row(&b.x, &l.norm_self, &b.y, d);
+      norm(p, &b.x, &l.norm_self);
       p.gemv(&b.y, &l.qkv, &b.qkv, Epilogue::Bias, 0);
-      if let Some(table) = rope {
-        p.rope(table, &b.qkv, 1, pos, [heads, hd, self.cfg.rot], self.cfg.neox);
+      match (&l.heads, rope) {
+        (Some(w), rope) => {
+          let rope = rope.map(|table| (table, pos));
+          p.head_norm(&b.qkv, (w, 0), 1, [0, 0, heads, hd], eps, rope);
+          p.head_norm(&b.qkv, (w, hd), 1, [0, d, c.kv_heads, hd], eps, rope);
+        }
+        (None, Some(table)) => p.rope(table, &b.qkv, 1, pos, [heads, hd, c.rot], c.neox),
+        (None, None) => {}
       }
-      // k and v (2·d floats from d) into the cache at `pos`.
-      p.pack(&b.qkv, [d, 0], own, 1, d, [self.context, pos]);
-      p.attend(&b.qkv, own, &b.part, &b.att, pos + 1, self.context, heads, hd);
+      // k and v (2·kv_dim floats from d) into the cache at `pos`.
+      p.pack(&b.qkv, [d, 0], own, 1, kv, [self.context, pos]);
+      let group = heads / c.kv_heads;
+      p.attend(&b.qkv, own, &b.part, &b.att, pos + 1, self.context, heads, hd, group);
       p.gemv(&b.att, &l.self_out, &b.x, Epilogue::Residual(1.0), 0);
-      p.layer_norm_row(&b.x, &l.norm_cross, &b.y, d);
+      norm(p, &b.x, &l.norm_cross);
       p.gemv(&b.y, &l.cross_q, &b.qkv, Epilogue::Bias, 0);
-      p.attend(&b.qkv, cross, &b.part, &b.att, frames, frames, heads, hd);
+      if let Some(w) = &l.heads {
+        p.head_norm(&b.qkv, (w, 2 * hd), 1, [0, 0, heads, hd], eps, None);
+      }
+      p.attend(&b.qkv, cross, &b.part, &b.att, frames, frames, heads, hd, 1);
       p.gemv(&b.att, &l.cross_out, &b.x, Epilogue::Residual(1.0), 0);
-      p.layer_norm_row(&b.x, &l.norm_ffn, &b.y, d);
-      let act = if self.cfg.gated { Epilogue::Bias } else { Epilogue::Gelu };
+      norm(p, &b.x, &l.norm_ffn);
+      let act = if c.gated { Epilogue::Bias } else { Epilogue::Gelu };
       p.gemv(&b.y, &l.fc1, &b.h, act, 0);
-      if self.cfg.gated {
+      if c.gated {
         p.swiglu(&b.h, f);
       }
       p.gemv(&b.h, &l.fc2, &b.x, Epilogue::Residual(1.0), 0);
     }
-    p.layer_norm_row(&b.x, &self.norm, &b.y, d);
-    p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
+    if logits {
+      norm(p, &b.x, &self.norm);
+      p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
+    }
   }
 }

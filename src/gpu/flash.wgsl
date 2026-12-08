@@ -2,9 +2,10 @@
 // attention.wgsl's attention without relative positions (same Params and layouts) as a flash kernel
 // on 8×8 F32 cooperative matrices, heads of head_dim 32..64 (a multiple of 4: a last fragment of 4
 // columns takes q from a zero-padded copy, reads 4 floats past each v row and writes only its first
-// 4 output columns). Each 32-lane
-// subgroup owns 16 queries of one head and walks the keys in blocks of 32 on its own, loading q, k
-// and v fragments straight from memory; its output stays in registers. The softmax runs against a
+// 4 output columns) or a multiple of 32. Each 32-lane subgroup owns 16 queries of one head and walks
+// the keys in blocks of 32 on its own, loading q, k and v fragments straight from memory; its
+// output stays in registers, so it sums 64 of the head's v columns, those from 64·wg.z on, and
+// heads over 64 columns score each key once per block of 64. The softmax runs against a
 // reference maximum per row that moves (rescaling the output) only when a score passes it by more
 // than 8, so a probability stays below e⁸. Rows of qk and v past t up to the next multiple of 32 are
 // read (and masked), so must be finite: the arenas keep them so. A dispatch with t == 0 is a probe:
@@ -50,8 +51,8 @@ fn rescale(f: CM, x: u32, sl: u32, r: u32) -> CM {
   return coopLoadT<CM>(&xs[x], 8u);
 }
 
-// Writes rows r..r + 8 of a subgroup's output fragment `f` (columns c..) over the sums to o[at..],
-// rows below t and columns below head_dim.
+// Writes rows r..r + 8 of a subgroup's output fragment `f` (head columns c..) over the sums to
+// o[at..], rows below t and columns below head_dim.
 fn finish(f: CM, x: u32, sl: u32, r: u32, at: u32, q0: u32, c: u32) {
   coopStoreT(f, &xs[x], 8u);
   subgroupBarrier();
@@ -106,6 +107,9 @@ fn flash(
   let qa = q0 * qs + wg.y * hd;
   let sb = sg * 512u;
   let x = sg * 96u;
+  // The block's first v column and its width, 32 or more.
+  let c0 = wg.z * 64u;
+  let w = min(hd - c0, 64u);
   // A lane takes half h of row r, its keys in the order i = (n + r) % 16 for n = 0..16: no two
   // lanes on one bank.
   let r = sl % 16u;
@@ -252,7 +256,7 @@ fn flash(
     let pb1 = coopLoadT<AM>(&sc[sb + 264u], 32u);
     let pb2 = coopLoadT<AM>(&sc[sb + 272u], 32u);
     let pb3 = coopLoadT<AM>(&sc[sb + 280u], 32u);
-    let vb = j0 * p.v_stride + p.v_offset + wg.y * hd;
+    let vb = j0 * p.v_stride + p.v_offset + wg.y * hd + c0;
     o00 = pv(o00, pa0, pa1, pa2, pa3, vb);
     o10 = pv(o10, pb0, pb1, pb2, pb3, vb);
     o01 = pv(o01, pa0, pa1, pa2, pa3, vb + 8u);
@@ -261,47 +265,47 @@ fn flash(
     o12 = pv(o12, pb0, pb1, pb2, pb3, vb + 16u);
     o03 = pv(o03, pa0, pa1, pa2, pa3, vb + 24u);
     o13 = pv(o13, pb0, pb1, pb2, pb3, vb + 24u);
-    if (hd > 32u) {
+    if (w > 32u) {
       o04 = pv(o04, pa0, pa1, pa2, pa3, vb + 32u);
       o14 = pv(o14, pb0, pb1, pb2, pb3, vb + 32u);
     }
-    if (hd > 40u) {
+    if (w > 40u) {
       o05 = pv(o05, pa0, pa1, pa2, pa3, vb + 40u);
       o15 = pv(o15, pb0, pb1, pb2, pb3, vb + 40u);
     }
-    if (hd > 48u) {
+    if (w > 48u) {
       o06 = pv(o06, pa0, pa1, pa2, pa3, vb + 48u);
       o16 = pv(o16, pb0, pb1, pb2, pb3, vb + 48u);
     }
-    if (hd > 56u) {
+    if (w > 56u) {
       o07 = pv(o07, pa0, pa1, pa2, pa3, vb + 56u);
       o17 = pv(o17, pb0, pb1, pb2, pb3, vb + 56u);
     }
     subgroupBarrier();
   }
-  let ob = q0 * p.ch + wg.y * hd;
-  finish(o00, x, sl, 0u, ob, q0, 0u);
-  finish(o01, x, sl, 0u, ob + 8u, q0, 8u);
-  finish(o02, x, sl, 0u, ob + 16u, q0, 16u);
-  finish(o03, x, sl, 0u, ob + 24u, q0, 24u);
-  finish(o10, x, sl, 8u, ob, q0, 0u);
-  finish(o11, x, sl, 8u, ob + 8u, q0, 8u);
-  finish(o12, x, sl, 8u, ob + 16u, q0, 16u);
-  finish(o13, x, sl, 8u, ob + 24u, q0, 24u);
-  if (hd > 32u) {
-    finish(o04, x, sl, 0u, ob + 32u, q0, 32u);
-    finish(o14, x, sl, 8u, ob + 32u, q0, 32u);
+  let ob = q0 * p.ch + wg.y * hd + c0;
+  finish(o00, x, sl, 0u, ob, q0, c0);
+  finish(o01, x, sl, 0u, ob + 8u, q0, c0 + 8u);
+  finish(o02, x, sl, 0u, ob + 16u, q0, c0 + 16u);
+  finish(o03, x, sl, 0u, ob + 24u, q0, c0 + 24u);
+  finish(o10, x, sl, 8u, ob, q0, c0);
+  finish(o11, x, sl, 8u, ob + 8u, q0, c0 + 8u);
+  finish(o12, x, sl, 8u, ob + 16u, q0, c0 + 16u);
+  finish(o13, x, sl, 8u, ob + 24u, q0, c0 + 24u);
+  if (w > 32u) {
+    finish(o04, x, sl, 0u, ob + 32u, q0, c0 + 32u);
+    finish(o14, x, sl, 8u, ob + 32u, q0, c0 + 32u);
   }
-  if (hd > 40u) {
-    finish(o05, x, sl, 0u, ob + 40u, q0, 40u);
-    finish(o15, x, sl, 8u, ob + 40u, q0, 40u);
+  if (w > 40u) {
+    finish(o05, x, sl, 0u, ob + 40u, q0, c0 + 40u);
+    finish(o15, x, sl, 8u, ob + 40u, q0, c0 + 40u);
   }
-  if (hd > 48u) {
-    finish(o06, x, sl, 0u, ob + 48u, q0, 48u);
-    finish(o16, x, sl, 8u, ob + 48u, q0, 48u);
+  if (w > 48u) {
+    finish(o06, x, sl, 0u, ob + 48u, q0, c0 + 48u);
+    finish(o16, x, sl, 8u, ob + 48u, q0, c0 + 48u);
   }
-  if (hd > 56u) {
-    finish(o07, x, sl, 0u, ob + 56u, q0, 56u);
-    finish(o17, x, sl, 8u, ob + 56u, q0, 56u);
+  if (w > 56u) {
+    finish(o07, x, sl, 0u, ob + 56u, q0, c0 + 56u);
+    finish(o17, x, sl, 8u, ob + 56u, q0, c0 + 56u);
   }
 }

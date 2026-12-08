@@ -1,0 +1,17 @@
+## dots
+text: Of course, it was impossible to connect the dots looking forward when I was in college, but it was very, very clear looking backwards ten years later. Again, you can't connect the dots looking forward. You can only connect them looking backwards. So you have to trust that the dots will somehow connect in your future. You have to trust in something your gut, destiny, life, karma, whatever because believing that the dots will connect down the road will give you the confidence to follow your heart even when it leads you off the well worn path. And that will make all the difference.
+
+## jfk
+text: And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.
+
+## jobs-silence
+text: (empty)
+
+## turn-uncertain-en
+text: Uh, the historical period
+
+## turn-uncertain-en+clean
+text: The historical period
+
+## zh-short+lang=zh
+text: 日本原子能机构表示,核电站检测出了放射性物质(燕)核电。

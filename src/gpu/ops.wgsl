@@ -144,8 +144,17 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         acc += conv_w[i * p.kernel + k] * conv_h[base + i] / (1.0 + exp(-conv_h[base + p.ch + i]));
       }
     }
-    row[i] = acc;
-    s += acc;
+    // Without a LayerNorm the row needs no statistics, so it may be past 1024 channels.
+    if (p.layer_norm == 0u) {
+      let y = acc * conv_g[i] + conv_beta[i];
+      conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
+    } else {
+      row[i] = acc;
+      s += acc;
+    }
+  }
+  if (p.layer_norm == 0u) {
+    return;
   }
   let mean = reduce(s, lid, false) / f32(p.ch);
   var q = 0.0;
@@ -155,10 +164,7 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   }
   let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
   for (var i = lid; i < p.ch; i += 256u) {
-    var y = row[i] * conv_g[i] + conv_beta[i];
-    if (p.layer_norm != 0u) {
-      y = (row[i] - mean) * rstd * conv_g[i] + conv_beta[i];
-    }
+    let y = (row[i] - mean) * rstd * conv_g[i] + conv_beta[i];
     conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
   }
 }

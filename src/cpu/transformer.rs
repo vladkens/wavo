@@ -1,12 +1,12 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! The pre-LN transformer of `src/transformer.rs` (Whisper, Moonshine) on the CPU: the encoder
-//! blocks and the decoder, one token per step, with its caches in f32 rounded to f16 as the GPU
-//! keeps them.
+//! The pre-LN transformer of `src/transformer.rs` (Whisper, Moonshine, Cohere) on the CPU: the
+//! encoder blocks and the decoder, one token per step, with its caches in f32 rounded to f16 as
+//! the GPU keeps them.
 
 use half::f16;
 
 use super::gemm::{Linear, gemm, gemv};
-use super::ops::{attend, attention, layer_norm, rope, silu};
+use super::ops::{attend, attention, head_norm, layer_norm, rms_norm, rope, silu};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::Epilogue;
@@ -25,14 +25,20 @@ fn n(n: &Norm) -> (&[f32], &[f32]) {
   (&n.0, &n.1)
 }
 
-/// `{prefix}.{name}` for `names` stacked, `[d] → [d]` each; with `bias`, each has its bias but k
-/// (zeros).
-fn stacked(g: &Gguf, prefix: &str, names: &[&str], d: usize, bias: bool) -> Result<Linear> {
+/// `{prefix}.{name}` for `names` stacked, `[d] → [width]` each; with `bias`, each has its bias
+/// but k (zeros).
+fn stacked(
+  g: &Gguf,
+  prefix: &str,
+  names: &[(&str, usize)],
+  d: usize,
+  bias: bool,
+) -> Result<Linear> {
   let tensor = |n: &str, p: &str, dims: &[usize]| g.tensor(&format!("{prefix}.{n}.{p}"), dims);
-  let w = names.iter().map(|n| tensor(n, "weight", &[d, d])).collect::<Result<Vec<_>>>()?;
+  let w = names.iter().map(|&(n, w)| tensor(n, "weight", &[d, w])).collect::<Result<Vec<_>>>()?;
   let mut b = Vec::new();
-  for &n in names.iter().filter(|_| bias) {
-    b.extend(if n == "k" { vec![0.0; d] } else { tensor(n, "bias", &[d])?.to_f32()? });
+  for &(n, w) in names.iter().filter(|_| bias) {
+    b.extend(if n == "k" { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
   }
 
   Linear::new(&w, b)
@@ -79,7 +85,7 @@ impl Encoder {
       let p = |n: &str| format!("enc.blocks.{i}.{n}");
       Ok(Block {
         norm_attn: norm(g, &p("norm_attn"), d, bias)?,
-        qkv: stacked(g, &p("attn"), &["q", "k", "v"], d, bias)?,
+        qkv: stacked(g, &p("attn"), &[("q", d), ("k", d), ("v", d)], d, bias)?,
         out: linear(g, &p("attn.out"), &[d, d], bias)?,
         norm_ffn: norm(g, &p("norm_ffn"), d, bias)?,
         fc1: linear(g, &p("ffn.fc1"), &[d, f], true)?,
@@ -141,9 +147,12 @@ struct Layer {
   norm_ffn: Norm,
   fc1: Linear,
   fc2: Linear,
+  /// Cohere's norms of the heads of self-attention q and k, then of cross-attention q and k.
+  heads: Option<[Vec<f32>; 4]>,
 }
 
-/// The caches of a decoding, per layer K then V, each `[heads][positions][head_dim]`.
+/// The caches of a decoding, per layer K then V, each `[heads][positions][head_dim]` (the
+/// self-attention's of its K/V heads).
 pub struct Cache {
   own: Vec<Vec<f32>>,
   cross: Vec<Vec<f32>>,
@@ -152,26 +161,45 @@ pub struct Cache {
 
 impl Decoder {
   pub fn load(g: &Gguf, cfg: Config, vocab: usize, context: usize) -> Result<Self> {
-    let (d, f, bias) = (cfg.d, cfg.d_ff, cfg.bias);
+    let (d, f, bias, kv) = (cfg.d, cfg.d_ff, cfg.bias, cfg.kv_dim());
     let up = if cfg.gated { 2 * f } else { f };
+    let cohere = cfg.rms.is_some();
     let layers = |i: usize| {
       let p = |n: &str| format!("dec.blocks.{i}.{n}");
+      let (fc1, fc2, heads) = match cohere {
+        true => {
+          let w = |n: &str| g.tensor(&p(&format!("{n}_norm.weight")), &[cfg.head_dim()])?.to_f32();
+          let heads =
+            [w("self_attn.q")?, w("self_attn.k")?, w("cross_attn.q")?, w("cross_attn.k")?];
+          let gated =
+            ["up_proj", "gate_proj"].map(|n| g.tensor(&p(&format!("ffn.{n}.weight")), &[d, f]));
+          let gated = Linear::new(&gated.into_iter().collect::<Result<Vec<_>>>()?, Vec::new())?;
+          (gated, linear(g, &p("ffn.down_proj"), &[f, d], false)?, Some(heads))
+        }
+        false => (
+          linear(g, &p("ffn.fc1"), &[d, up], true)?,
+          linear(g, &p("ffn.fc2"), &[f, d], true)?,
+          None,
+        ),
+      };
       Ok(Layer {
         norm_self: norm(g, &p("norm_self"), d, bias)?,
-        qkv: stacked(g, &p("self_attn"), &["q", "k", "v"], d, bias)?,
+        qkv: stacked(g, &p("self_attn"), &[("q", d), ("k", kv), ("v", kv)], d, bias)?,
         self_out: linear(g, &p("self_attn.out"), &[d, d], bias)?,
         norm_cross: norm(g, &p("norm_cross"), d, bias)?,
         cross_q: linear(g, &p("cross_attn.q"), &[d, d], bias)?,
-        cross_kv: stacked(g, &p("cross_attn"), &["k", "v"], d, bias)?,
+        cross_kv: stacked(g, &p("cross_attn"), &[("k", d), ("v", d)], d, bias)?,
         cross_out: linear(g, &p("cross_attn.out"), &[d, d], bias)?,
-        norm_ffn: norm(g, &p("norm_ffn"), d, bias)?,
-        fc1: linear(g, &p("ffn.fc1"), &[d, up], true)?,
-        fc2: linear(g, &p("ffn.fc2"), &[f, d], true)?,
+        norm_ffn: norm(g, &p(if cohere { "norm_ff" } else { "norm_ffn" }), d, bias)?,
+        fc1,
+        fc2,
+        heads,
       })
     };
+    let embed = if cohere { "dec.embed.token" } else { "dec.token_embd" };
     let (layers, embed) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layers));
-      let embed = linear(g, "dec.token_embd", &[d, vocab], false);
+      let embed = linear(g, embed, &[d, vocab], false);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
     let positions = match cfg.rot {
@@ -192,24 +220,27 @@ impl Decoder {
   /// The caches for a decoding over the encoder output `enc` (`t` rows): every layer's
   /// cross-attention K and V, and an empty self-attention cache.
   pub fn cache(&self, enc: &[f32], t: usize) -> Cache {
-    let d = self.cfg.d;
+    let c = &self.cfg;
+    let (d, hd) = (c.d, c.head_dim());
     let mut kv = vec![0.0; t * 2 * d];
     let cross = (self.layers.iter())
       .map(|l| {
         gemm(enc, &l.cross_kv, &mut kv, t, Epilogue::Bias);
+        if let (Some(w), Some(eps)) = (&l.heads, c.rms) {
+          head_norm(&mut kv, [2 * d, 0, c.heads], &w[3], eps, None);
+        }
         let mut cache = vec![0.0; t * 2 * d];
-        self.pack(&kv, &mut cache, t, 0);
+        self.pack(&kv, &mut cache, [t, 0], d, hd);
         cache
       })
       .collect();
-    let own = (0..self.cfg.layers).map(|_| vec![0.0; self.context * 2 * d]).collect();
+    let own = (0..c.layers).map(|_| vec![0.0; self.context * 2 * c.kv_dim()]).collect();
     Cache { own, cross, frames: t }
   }
 
-  /// Rows `[k | v]` of `kv` into `cache` (of `cols` positions) at positions `col..`, rounded to
-  /// f16.
-  fn pack(&self, kv: &[f32], cache: &mut [f32], cols: usize, col: usize) {
-    let (d, hd) = (self.cfg.d, self.cfg.head_dim());
+  /// Rows `[k | v]` of `kv`, each `d` wide, into `cache` (of `cols` positions) at positions
+  /// `col..`, rounded to f16.
+  fn pack(&self, kv: &[f32], cache: &mut [f32], [cols, col]: [usize; 2], d: usize, hd: usize) {
     for (j, row) in kv.chunks_exact(2 * d).enumerate() {
       for (h, x) in row.chunks_exact(hd).enumerate() {
         // K's heads, then V's.
@@ -221,33 +252,57 @@ impl Decoder {
     }
   }
 
-  /// The decoder on `token` at position `pos`; returns the logits. With rotary dims, `table` is
-  /// the table of `ops::rope` from position 0.
-  pub fn step(&self, c: &mut Cache, token: usize, pos: usize, table: Option<&[f32]>) -> Vec<f32> {
+  /// The decoder on `token` at position `pos`; returns the logits, or nothing without `logits`.
+  /// With rotary dims, `table` is the table of `ops::rope` from position 0.
+  pub fn step(
+    &self,
+    c: &mut Cache,
+    token: usize,
+    pos: usize,
+    table: Option<&[f32]>,
+    logits: bool,
+  ) -> Vec<f32> {
     let cfg = &self.cfg;
-    let (d, heads, hd, f) = (cfg.d, cfg.heads, cfg.head_dim(), cfg.d_ff);
+    let (d, heads, hd, f, kv) = (cfg.d, cfg.heads, cfg.head_dim(), cfg.d_ff, cfg.kv_dim());
     let mut x = self.embed.row(token);
     if cfg.rot == 0 {
       x.iter_mut().zip(&self.positions[pos * d..]).for_each(|(x, p)| *x += p);
     }
 
-    let (mut y, mut qkv, mut att) = (vec![0.0; d], vec![0.0; 3 * d], vec![0.0; d]);
+    let norm = |x: &[f32], w: &Norm, y: &mut [f32]| match cfg.rms {
+      Some(eps) => rms_norm(x, &w.0, y, eps),
+      None => layer_norm(x, n(w), y, None),
+    };
+    let eps = cfg.rms.unwrap_or(0.0);
+    let (mut y, mut qkv, mut att) = (vec![0.0; d], vec![0.0; d + 2 * kv], vec![0.0; d]);
     let mut h = vec![0.0; if cfg.gated { 2 * f } else { f }];
     for (l, (own, cross)) in self.layers.iter().zip(c.own.iter_mut().zip(&c.cross)) {
-      layer_norm(&x, n(&l.norm_self), &mut y, None);
+      norm(&x, &l.norm_self, &mut y);
       gemv(&y, &l.qkv, &mut qkv, Epilogue::Bias);
-      if let Some(table) = table {
-        rope(&mut qkv, &table[pos * cfg.rot..], [heads, hd, cfg.rot], cfg.neox);
+      match (&l.heads, table) {
+        (Some(w), table) => {
+          let table = table.map(|t| &t[pos * hd..]);
+          head_norm(&mut qkv, [d + 2 * kv, 0, heads], &w[0], eps, table);
+          head_norm(&mut qkv, [d + 2 * kv, d, cfg.kv_heads], &w[1], eps, table);
+        }
+        (None, Some(table)) => {
+          rope(&mut qkv, &table[pos * cfg.rot..], [heads, hd, cfg.rot], cfg.neox)
+        }
+        (None, None) => {}
       }
 
-      self.pack(&qkv[d..], own, self.context, pos);
-      attend(&qkv[..d], own, self.context, pos + 1, &mut att, heads);
+      self.pack(&qkv[d..], own, [self.context, pos], kv, hd);
+      let group = heads / cfg.kv_heads;
+      attend(&qkv[..d], own, [self.context, pos + 1], &mut att, heads, group);
       gemv(&att, &l.self_out, &mut x, Epilogue::Residual(1.0));
-      layer_norm(&x, n(&l.norm_cross), &mut y, None);
+      norm(&x, &l.norm_cross, &mut y);
       gemv(&y, &l.cross_q, &mut qkv[..d], Epilogue::Bias);
-      attend(&qkv[..d], cross, c.frames, c.frames, &mut att, heads);
+      if let Some(w) = &l.heads {
+        head_norm(&mut qkv[..d], [d, 0, heads], &w[2], eps, None);
+      }
+      attend(&qkv[..d], cross, [c.frames, c.frames], &mut att, heads, 1);
       gemv(&att, &l.cross_out, &mut x, Epilogue::Residual(1.0));
-      layer_norm(&x, n(&l.norm_ffn), &mut y, None);
+      norm(&x, &l.norm_ffn, &mut y);
       gemv(&y, &l.fc1, &mut h, if cfg.gated { Epilogue::Bias } else { Epilogue::Gelu });
       if cfg.gated {
         // SwiGLU: [x | gate] to SiLU(gate) · x.
@@ -258,7 +313,11 @@ impl Decoder {
       gemv(&h[..f], &l.fc2, &mut x, Epilogue::Residual(1.0));
     }
 
-    layer_norm(&x, n(&self.norm), &mut y, None);
+    if !logits {
+      return Vec::new();
+    }
+
+    norm(&x, &self.norm, &mut y);
     let mut logits = vec![0.0; self.vocab];
     gemv(&y, &self.embed, &mut logits, Epilogue::Bias);
     logits

@@ -1,0 +1,504 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+//! Cohere Transcribe 2: Parakeet's log-mel frontend on the CPU, a Conformer encoder (8× conv
+//! subsampling, RMS norms, SwiGLU FFNs, rotary attention over RMS-normed heads) and an
+//! autoregressive decoder, both on the GPU or the CPU, greedy as transcribe.cpp runs it
+//! (`src/arch/cohere_v2/model.cpp`): the prompt `▁ <|startofcontext|> <|startoftranscript|>
+//! <|pnc|>` with the style and the language, decoding stops at `<|endoftext|>` or when the sequence
+//! fills `generation.max_length`, with no repetition guard. Audio past 35 s is cut into pieces of
+//! up to 35 s at the quietest 100 ms of the last 5 s before each 35 s mark (`longform.cpp`). The
+//! text has no timestamps: the tokens of a piece start where it does.
+
+mod cpu;
+mod encoder;
+
+use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
+
+use encoder::Encoder;
+
+use crate::ane::{Backend, Target};
+use crate::conformer::{self, Attention, Buffers};
+use crate::cpu::transformer as on_cpu;
+use crate::error::{Result, bail};
+use crate::gguf::Gguf;
+use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, half};
+use crate::parakeet::frontend::{self, Frontend, HOP, MELS};
+use crate::sentencepiece::{self, Tokenizer};
+use crate::transformer::{self, Decoder, Steps};
+use crate::{Token, Transcript};
+
+const ARCH: &str = "cohere_v2";
+
+pub struct Cohere {
+  frontend: Frontend,
+  tok: Tokenizer,
+  /// Tokens left out of the text: unknown and control ones.
+  special: Vec<bool>,
+  /// The prompt before the style and the language.
+  prefix: Vec<u32>,
+  /// `<|verbatim|>` and `<|clean|>`.
+  styles: [u32; 2],
+  /// Language codes and their tokens; `<|unklang|>` when none is given.
+  languages: Vec<(String, u32)>,
+  auto: u32,
+  /// Languages whose pieces join without a space.
+  no_space: Vec<String>,
+  eos: usize,
+  /// The longest sequence, the prompt included.
+  context: usize,
+  chunks: Chunks,
+  /// Rotary tables, per position head_dim / 2 cosines, then as many sines: the encoder's for
+  /// `table_frames` frames, the decoder's for its context.
+  enc_table: Vec<f32>,
+  dec_table: Vec<f32>,
+  backend: Backend<OnGpu, OnCpu>,
+}
+
+struct OnGpu {
+  encoder: Encoder,
+  decoder: Decoder,
+  arena: Mutex<Option<Arena>>,
+}
+
+struct OnCpu {
+  encoder: cpu::Encoder,
+  decoder: on_cpu::Decoder,
+}
+
+/// Activations, caches and the bind groups recorded over them, for the longest piece so far.
+struct Arena {
+  /// Encoder frames the buffers hold.
+  frames: usize,
+  enc: Buffers,
+  mel: Buffer,
+  /// The encoder's output in the decoder's width.
+  out: Buffer,
+  dec: Steps,
+  /// The decoder's rotary table.
+  rope: Buffer,
+  /// The prompt's tokens, then the next token, as the bits of floats.
+  ids: Buffer,
+  read: Buffer,
+  first: Groups,
+  steps: Groups,
+}
+
+/// The long-form cut (`longform.cpp`): pieces of up to `size` samples, each ending at the quietest
+/// `window` samples in its last `context`.
+struct Chunks {
+  size: usize,
+  context: usize,
+  window: usize,
+}
+
+impl Cohere {
+  pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+    let key = |name: &str| format!("stt.{ARCH}.{name}");
+    let u = |name: &str| g.get::<u32>(&key(name)).map(|v| v as usize);
+    frontend::check(g)?;
+    for (name, want) in [
+      ("encoder.norm", "rms_norm"),
+      ("encoder.ffn_act", "swiglu_silu"),
+      ("encoder.rope_style", "neox"),
+      ("encoder.conv_act", "silu"),
+      ("encoder.subsampling_act", "silu"),
+      ("decoder.ffn_act", "swiglu_silu"),
+      ("decoder.rope_style", "neox"),
+      ("generation.strategy", "greedy"),
+      ("prompt.default_transcript_style", "verbatim"),
+    ] {
+      g.check(&key(name), &[want])?;
+    }
+    for (name, want) in [
+      ("encoder.mlp_bias", true),
+      ("encoder.attention_bias", false),
+      ("encoder.attention_output_bias", true),
+      ("encoder.qk_norm", true),
+      ("encoder.conv_bias", true),
+      ("decoder.mlp_bias", false),
+      ("decoder.attention_bias", false),
+      ("decoder.qk_norm", true),
+      ("decoder.tied_head", true),
+    ] {
+      g.check(&key(name), &[want])?;
+    }
+    for (name, want) in
+      [("subsampling_factor", 8), ("subsampling_kernel", 3), ("subsampling_stride", 2)]
+    {
+      g.check(&key(&format!("encoder.{name}")), &[want as u32])?;
+    }
+    // `batch_norm`, the frontend's log and its normalization have these built in.
+    g.check(&key("encoder.ffn_residual_scale"), &[0.5f32])?;
+    g.check(&key("encoder.conv_bn_eps"), &[1e-5f32])?;
+    g.check(&key("frontend.normalize_eps"), &[1e-5f32])?;
+    g.check(&key("frontend.log_zero_guard"), &[1.0 / (1 << 24) as f32])?;
+    g.check("tokenizer.ggml.model", &["bpe"])?;
+
+    let eps = g.get::<f32>(&key("encoder.rms_norm_eps"))?;
+    let enc = conformer::Config {
+      layers: u("encoder.n_layers")?,
+      d: u("encoder.d_model")?,
+      heads: u("encoder.n_heads")?,
+      d_ff: u("encoder.d_ff")?,
+      kernel: u("encoder.conv_kernel")?,
+      conv_norm: ConvNorm::Affine,
+      attention: Attention::Normed,
+      bias: true,
+      rms: Some(eps),
+      gated: true,
+    };
+    enc.check()?;
+    let (d, heads) = (u("decoder.d_model")?, u("decoder.n_heads")?);
+    let dec = transformer::Config {
+      d,
+      heads,
+      layers: u("decoder.n_layers")?,
+      d_ff: u("decoder.d_ff")?,
+      bias: false,
+      rot: d / heads.max(1),
+      neox: true,
+      gated: true,
+      kv_heads: u("decoder.n_kv_heads")?,
+      rms: Some(g.get::<f32>(&key("decoder.rms_norm_eps"))?),
+    };
+    // `attend` keeps a head of up to 128; GQA shares each K/V head among as many q heads.
+    if u("encoder.head_dim")? != enc.head_dim()
+      || u("decoder.head_dim")? != dec.head_dim()
+      || dec.head_dim() * heads != d
+      || dec.head_dim() > 128
+      || u("decoder.cross_n_heads")? != heads
+      || dec.kv_heads == 0
+      || !heads.is_multiple_of(dec.kv_heads)
+      || u("decoder.encoder_d_model")? != enc.d
+    {
+      bail!("unsupported shape: decoder d_model {d}, {heads} heads, {} K/V heads", dec.kv_heads);
+    }
+
+    let vocab = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let types = g.array::<i32>("tokenizer.ggml.token_type")?;
+    let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")? as usize;
+    if types.len() != vocab.len() || u("decoder.vocab_size")? != vocab.len() || eos >= vocab.len() {
+      bail!("vocabulary of {} tokens, {} token types, eos {eos}", vocab.len(), types.len());
+    }
+    // SentencePiece token types 2 and 3: unknown and control.
+    let special = types.iter().map(|t| matches!(t, 2 | 3)).collect();
+    let tok = Tokenizer::new(&vocab);
+
+    let prefix = g.array::<u32>(&key("prompt.prefix_token_ids"))?;
+    let codes = g.array::<&str>(&key("prompt.languages"))?;
+    let ids = g.array::<u32>(&key("prompt.language_token_ids"))?;
+    let styles = g.array::<u32>(&key("prompt.transcript_style_token_ids"))?;
+    if g.array::<&str>(&key("prompt.transcript_styles"))? != ["verbatim", "clean"] {
+      bail!("{}: expected verbatim and clean", key("prompt.transcript_styles"));
+    }
+    let languages: Vec<_> = codes.iter().map(|c| c.to_string()).zip(ids).collect();
+    let listed = g.array::<&str>("general.languages")?;
+    if codes.len() != languages.len()
+      || styles.len() != 2
+      || listed.iter().any(|l| !codes.contains(l))
+    {
+      bail!("prompt languages {codes:?} differ from general.languages {listed:?}");
+    }
+    let auto = g.get::<u32>(&key("prompt.auto_language_token_id"))?;
+    let context = u("generation.max_length")?;
+    let mut tokens = prefix.iter().chain(&styles).chain(languages.iter().map(|l| &l.1));
+    if tokens.any(|&t| t as usize >= vocab.len())
+      || auto as usize >= vocab.len()
+      || prefix.len() + 3 > context
+    {
+      bail!("prompt tokens out of the vocabulary, or longer than the context of {context}");
+    }
+    let no_space = g.array::<&str>(&key("no_space_languages"))?;
+
+    let secs = |name: &str| g.get::<f32>(&key(&format!("chunk.{name}")));
+    let (clip, overlap) = (secs("max_audio_clip_s")?, secs("overlap_s")?);
+    let rate = |s: f32| (s as f64 * 16000.0).round() as usize;
+    let chunks = Chunks {
+      size: rate(clip).max(1),
+      context: rate(overlap).max(1),
+      window: u("chunk.energy_window_samples")?.max(1),
+    };
+
+    let theta = |part: &str| g.get::<f32>(&key(&format!("{part}.rope_theta")));
+    // Encoder frames of the longest piece, as `on_gpu` rounds them.
+    let frames = half(half(half(chunks.size / HOP + 1)));
+    let enc_table = table(theta("encoder")?, enc.head_dim(), frames.next_multiple_of(64));
+    let dec_table = table(theta("decoder")?, dec.head_dim(), context);
+    let ch = u("encoder.subsampling_channels")?;
+    let gpu = |gpu: &Gpu| {
+      let encoder = Encoder::load(gpu, g, enc, ch, d)?;
+      let decoder = Decoder::load(gpu, g, dec, vocab.len(), context)?;
+      Ok(OnGpu { encoder, decoder, arena: Mutex::new(None) })
+    };
+    let cpu = || {
+      let encoder = cpu::Encoder::load(g, enc, ch, d)?;
+      Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, dec, vocab.len(), context)? })
+    };
+    let backend = Backend::new(target, gpu, cpu)?;
+    Ok(Self {
+      frontend: Frontend::new(),
+      tok,
+      special,
+      prefix,
+      styles: [styles[0], styles[1]],
+      languages,
+      auto,
+      no_space: no_space.iter().map(|l| l.to_string()).collect(),
+      eos,
+      context,
+      chunks,
+      enc_table,
+      dec_table,
+      backend,
+    })
+  }
+
+  pub fn device(&self) -> &crate::Device {
+    self.backend.device()
+  }
+
+  /// Transcribes `pcm` in `language` (one of `general.languages`), or in the one the model hears
+  /// with `None`; with `clean`, without fillers and false starts.
+  pub fn transcribe(&self, pcm: &[f32], language: Option<&str>, clean: bool) -> Result<Transcript> {
+    let lang = match language {
+      Some(code) => match self.languages.iter().find(|l| l.0 == code) {
+        Some(l) => l.1,
+        None => bail!("language {code:?} has no prompt token"),
+      },
+      None => self.auto,
+    };
+    let mut prompt = self.prefix.clone();
+    prompt.extend([self.styles[clean as usize], lang]);
+
+    let mut texts = Vec::new();
+    let mut tokens = Vec::new();
+    for span in self.chunks.split(pcm) {
+      let start_ms = (span.start / 16) as u32;
+      let ids: Vec<usize> =
+        (self.piece(&pcm[span], &prompt)?.into_iter()).filter(|&id| !self.special[id]).collect();
+      let pieces = self.tok.pieces(&ids);
+      let text = sentencepiece::text(&pieces).trim().to_string();
+      // A piece of silence can be a lone `▁`: no text, no tokens.
+      if text.is_empty() {
+        continue;
+      }
+      texts.push(text);
+      let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
+      tokens.extend(ids.iter().zip(pieces).map(token));
+    }
+
+    let no_space = match language {
+      Some(code) => self.no_space.iter().any(|l| l == code),
+      None => chinese_or_japanese(&texts.concat()),
+    };
+    let text = texts.join(if no_space { "" } else { " " });
+    Ok(Transcript { text, tokens, language: language.map(str::to_string) })
+  }
+
+  /// The tokens of one piece after `prompt`, up to `<|endoftext|>`; none for audio too short for
+  /// the frontend.
+  fn piece(&self, pcm: &[f32], prompt: &[u32]) -> Result<Vec<usize>> {
+    let mel = self.frontend.compute(pcm);
+    if mel.is_empty() {
+      return Ok(Vec::new());
+    }
+    // As the reference's masks: the last mel frame is padding.
+    let valid = mel.len() / MELS - 1;
+    let t = half(half(half(valid)));
+    match &self.backend {
+      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, t, prompt),
+      Backend::Cpu(on) => {
+        let enc = on.encoder.run(&mel, valid, t, &self.enc_table);
+        let mut cache = on.decoder.cache(&enc, t);
+        let table = Some(&self.dec_table[..]);
+        let last = prompt.len() - 1;
+        for (pos, &token) in prompt[..last].iter().enumerate() {
+          on.decoder.step(&mut cache, token as usize, pos, table, false);
+        }
+        self.greedy(prompt[last] as usize, last, |token, pos| {
+          Ok(argmax(&on.decoder.step(&mut cache, token, pos, table, true)))
+        })
+      }
+      Backend::Ane(_) => unreachable!("Cohere Transcribe has no Neural Engine program"),
+    }
+  }
+
+  /// As the reference's loop: `step(token, pos)` gives the token after `token` at `pos`, from the
+  /// prompt's last token at `pos`, until `<|endoftext|>` or the context is full.
+  fn greedy(
+    &self,
+    last: usize,
+    pos: usize,
+    mut step: impl FnMut(usize, usize) -> Result<usize>,
+  ) -> Result<Vec<usize>> {
+    let mut token = step(last, pos)?;
+    let mut ids = Vec::new();
+    while token != self.eos {
+      ids.push(token);
+      if pos + 1 + ids.len() >= self.context {
+        break;
+      }
+
+      token = step(token, pos + ids.len())?;
+    }
+
+    Ok(ids)
+  }
+
+  fn on_gpu(
+    &self,
+    gpu: &Gpu,
+    on: &OnGpu,
+    mel: &[f32],
+    t: usize,
+    prompt: &[u32],
+  ) -> Result<Vec<usize>> {
+    let mel_frames = mel.len() / MELS;
+    let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+    // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
+    let all = half(half(half(mel_frames)));
+    let a = match arena.take() {
+      Some(a) if a.frames >= all => arena.insert(a),
+      old => {
+        drop(old);
+        arena.insert(self.arena(gpu, on, all.next_multiple_of(64)))
+      }
+    };
+    gpu.write(&a.mel, mel);
+    let bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
+    gpu.write(&a.ids, &bits);
+    let Arena { enc, mel, out, dec, rope, ids, read, first, steps, .. } = a;
+    let (enc, mel, out, dec, rope, ids) = (&*enc, &*mel, &*out, &*dec, &*rope, &*ids);
+    let frames = [mel_frames, mel_frames - 1];
+    let vocab = on.decoder.vocab;
+    let last = prompt.len() - 1;
+    // The encoder, the cross K/V and the prompt in one pass; each step after reads its token from
+    // `ids`, where the step before left it.
+    self.greedy(prompt[last] as usize, last, |_, pos| {
+      let groups = if pos == last { &mut *first } else { &mut *steps };
+      let out = gpu.run(groups, ids, read, 1, |p| {
+        if pos == last {
+          on.encoder.record(p, enc, mel, frames, t, out);
+          on.decoder.record_cross(p, dec, out, &enc.qk, t);
+          for i in 0..last {
+            on.decoder.record_step(p, dec, (ids, i), i, t, Some(rope), false);
+          }
+          on.decoder.record_step(p, dec, (ids, last), last, t, Some(rope), true);
+        } else {
+          on.decoder.record_step(p, dec, (ids, 0), pos, t, Some(rope), true);
+        }
+        p.argmax(&dec.logits, ids, vocab);
+      })?;
+      Ok(out[0].to_bits() as usize)
+    })
+  }
+
+  /// Buffers for up to `frames` encoder frames.
+  fn arena(&self, gpu: &Gpu, on: &OnGpu, frames: usize) -> Arena {
+    let d = on.decoder.cfg.d;
+    let rope = gpu.buffer(self.dec_table.len());
+    gpu.write(&rope, &self.dec_table);
+    Arena {
+      frames,
+      enc: on.encoder.buffers(gpu, frames, d, &self.enc_table),
+      mel: gpu.buffer(8 * frames * MELS),
+      out: gpu.buffer(frames * d),
+      dec: on.decoder.steps(gpu, frames),
+      rope,
+      ids: gpu.buffer(self.prefix.len() + 2),
+      read: gpu.readback(1),
+      first: Vec::new(),
+      steps: Vec::new(),
+    }
+  }
+}
+
+/// The rotary table of `positions` from 0 for heads of `hd`, as transcribe.cpp's `rope_tables`
+/// computes it: per position the hd / 2 cosines of `pos · θ^(−2i/hd)`, then as many sines, the
+/// frequencies and the angles in f32, cos and sin in f64.
+fn table(theta: f32, hd: usize, positions: usize) -> Vec<f32> {
+  let inv: Vec<f32> = (0..hd / 2)
+    .map(|i| 1.0 / (theta as f64).powf((2 * i) as f32 as f64 / hd as f32 as f64) as f32)
+    .collect();
+  let mut out = Vec::with_capacity(positions * hd);
+  for pos in 0..positions {
+    let angles = inv.iter().map(|f| (pos as f32 * f) as f64);
+    out.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
+  }
+  out
+}
+
+impl Chunks {
+  /// The pieces of `pcm`, as `longform.cpp`'s `split_audio_chunks_energy` cuts it (the reference
+  /// takes audio up to 30 s whole before it, the same as the cut does).
+  fn split(&self, pcm: &[f32]) -> Vec<Range<usize>> {
+    let total = pcm.len();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < total {
+      if at + self.size >= total {
+        out.push(at..total);
+        break;
+      }
+      let start = if self.size > self.context { at + self.size - self.context } else { at };
+      let end = (at + self.size).min(total);
+      let split = match end <= start {
+        true => at + self.size,
+        false => self.quietest(&pcm[start..end]) + start,
+      };
+      let split = split.min(total).max(at + 1);
+      out.push(at..split);
+      at = split;
+    }
+    out
+  }
+
+  /// The start of the quietest of the windows from the start of `pcm`, `window` apart (the first
+  /// on a tie), as `_find_split_point_energy`: the window's RMS from f32 squares, their mean in
+  /// f64 rounded to f32; the middle when `pcm` is no longer than a window.
+  fn quietest(&self, pcm: &[f32]) -> usize {
+    let w = self.window;
+    if pcm.len() <= w {
+      return pcm.len() / 2;
+    }
+    let mut best = (f32::INFINITY, 0);
+    for i in (0..pcm.len() - w).step_by(w) {
+      let sum: f64 = pcm[i..i + w].iter().map(|x| (x * x) as f64).sum();
+      let rms = ((sum / w as f64) as f32).sqrt();
+      if rms < best.0 {
+        best = (rms, i);
+      }
+    }
+    best.1
+  }
+}
+
+/// Whether most letters of `text` are Chinese characters or kana, as the reference's
+/// `is_chinese_or_japanese_script`.
+fn chinese_or_japanese(text: &str) -> bool {
+  let letters = text.chars().filter(|c| c.is_alphabetic());
+  let cjk = |c: &char| {
+    let c = *c as u32;
+    [
+      0x4E00..=0x9FFF,
+      0x3400..=0x4DBF,
+      0x20000..=0x2A6DF,
+      0x2A700..=0x2B73F,
+      0x2B740..=0x2B81F,
+      0x2B820..=0x2CEAF,
+      0xF900..=0xFAFF,
+      0x2F800..=0x2FA1F,
+      0x3040..=0x30FF,
+      0x31F0..=0x31FF,
+      0xFF66..=0xFF9F,
+    ]
+    .iter()
+    .any(|r| r.contains(&c))
+  };
+  2 * letters.clone().filter(cjk).count() > letters.count()
+}
+
+/// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
+fn argmax(logits: &[f32]) -> usize {
+  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
+}
