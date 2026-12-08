@@ -210,7 +210,8 @@ ENGINES = {
     "transcribe.cpp": {
         "backend": "Metal",
         "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0", "cohere-v2-nano": "Q8_0"},
-        "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time",
+        "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time; "
+        "Cohere with --timestamps segment",
     },
     "fluidaudio": {
         "backend": "Neural Engine",
@@ -524,6 +525,9 @@ def command(row: dict, listed: Path, offline: bool) -> list[str]:
 
     if engine == "transcribe.cpp":
         cmd = [str(TRANSCRIBE_CLI), "-m", gguf(model), "--backend", "metal", "-q"]
+        # wavo times Cohere's pieces, not its words: the reference would also run its aligner.
+        if model.startswith("cohere"):
+            cmd += ["--timestamps", "segment"]
         return [TIME, "-l", *cmd, "--batch", str(listed), "--batch-jsonl"]
 
     if engine == "fluidaudio":

@@ -354,7 +354,10 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
   which took ~70 of the nano's 135 ms encoder on 32.5 s. A/B/A nano `jfk` 81.6 / 73.9 / 83.2,
   `dots` 356.1 / 299.3 / 363.7; 2B `jfk` 282.2 / 254.2 / 291.3, `dots` 1093.7 / 893.6 / 1181.2 ms
-  (the reference 83.5 / 306, 220.8 / 796 when cool). Fixtures exact. Kept.
+  (the reference 83.5 / 306, 220.8 / 796 when cool, with its word alignment). Fixtures exact.
+  Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
+  pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
+  vs 197, `dots` 669 vs 689 ms.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
