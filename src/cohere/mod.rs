@@ -24,6 +24,7 @@ use crate::gguf::Gguf;
 use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, half};
 use crate::parakeet::frontend::{self, Frontend, HOP, MELS};
 use crate::sentencepiece::{self, Tokenizer};
+use crate::split::chinese_or_japanese;
 use crate::transformer::{self, Decoder, Steps};
 use crate::{Token, Transcript};
 
@@ -471,31 +472,6 @@ impl Chunks {
     }
     best.1
   }
-}
-
-/// Whether most letters of `text` are Chinese characters or kana, as the reference's
-/// `is_chinese_or_japanese_script`.
-fn chinese_or_japanese(text: &str) -> bool {
-  let letters = text.chars().filter(|c| c.is_alphabetic());
-  let cjk = |c: &char| {
-    let c = *c as u32;
-    [
-      0x4E00..=0x9FFF,
-      0x3400..=0x4DBF,
-      0x20000..=0x2A6DF,
-      0x2A700..=0x2B73F,
-      0x2B740..=0x2B81F,
-      0x2B820..=0x2CEAF,
-      0xF900..=0xFAFF,
-      0x2F800..=0x2FA1F,
-      0x3040..=0x30FF,
-      0x31F0..=0x31FF,
-      0xFF66..=0xFF9F,
-    ]
-    .iter()
-    .any(|r| r.contains(&c))
-  };
-  2 * letters.clone().filter(cjk).count() > letters.count()
 }
 
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.

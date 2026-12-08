@@ -912,8 +912,9 @@ impl Model {
   /// into pieces of up to [`Options::window_ms`] (by default the model's
   /// [`max_audio_ms`](Self::max_audio_ms), or 60 s for Parakeet), or into the speech that
   /// [`Options::vad`] finds, each transcribed by [`transcribe_with`](Self::transcribe_with) on its
-  /// own. The texts are joined with a space (an empty one is skipped), and the tokens follow each
-  /// other with `start_ms` from the start of `pcm`. Without a VAD, audio that fits in one piece
+  /// own. The texts are joined with a space (an empty one is skipped), but where Chinese or
+  /// Japanese text goes on, and the tokens follow each other with `start_ms` from the start of
+  /// `pcm`. Without a VAD, audio that fits in one piece
   /// gives the same transcript as `transcribe_with`.
   ///
   /// Each piece's first token starts a word. With a character vocabulary it has no `▁` or space

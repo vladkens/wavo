@@ -67,10 +67,13 @@ pub fn split(pcm: &[f32], max_ms: u32) -> Vec<Range<usize>> {
 }
 
 /// Appends the transcript of the next piece, its token times already from the start of the
-/// audio: texts joined with a space, an empty one skipped. With a character vocabulary (`chars`),
-/// whose words have no `▁`, the space also starts the piece's first token unless it is a space.
+/// audio: texts joined with a space, an empty one skipped, and none where Chinese or Japanese text
+/// goes on, which has no spaces. With a character vocabulary (`chars`), whose words have no `▁`,
+/// the space also starts the piece's first token unless it is a space.
 pub(crate) fn append(out: &mut Transcript, mut part: Transcript, chars: bool) {
-  if !part.text.is_empty() && !out.text.is_empty() {
+  let last = out.text.chars().rev().find(|c| c.is_alphabetic());
+  let unspaced = last.is_some_and(cjk) && chinese_or_japanese(&part.text);
+  if !unspaced && !part.text.is_empty() && !out.text.is_empty() {
     out.text.push(' ');
     if let (true, Some(first)) = (chars, part.tokens.first_mut())
       && !first.piece.starts_with(' ')
@@ -81,6 +84,33 @@ pub(crate) fn append(out: &mut Transcript, mut part: Transcript, chars: bool) {
 
   out.text += &part.text;
   out.tokens.extend(part.tokens);
+}
+
+/// Whether most letters of `text` are Chinese characters or kana, as the reference's
+/// `is_chinese_or_japanese_script` in `src/arch/cohere_v2/text.cpp`.
+pub(crate) fn chinese_or_japanese(text: &str) -> bool {
+  let letters = text.chars().filter(|c| c.is_alphabetic());
+  2 * letters.clone().filter(|&c| cjk(c)).count() > letters.count()
+}
+
+/// Whether `c` is a Chinese character (CJK ideographs and their extensions) or kana.
+fn cjk(c: char) -> bool {
+  let c = c as u32;
+  [
+    0x4E00..=0x9FFF,
+    0x3400..=0x4DBF,
+    0x20000..=0x2A6DF,
+    0x2A700..=0x2B73F,
+    0x2B740..=0x2B81F,
+    0x2B820..=0x2CEAF,
+    0xF900..=0xFAFF,
+    0x2F800..=0x2FA1F,
+    0x3040..=0x30FF,
+    0x31F0..=0x31FF,
+    0xFF66..=0xFF9F,
+  ]
+  .iter()
+  .any(|r| r.contains(&c))
 }
 
 #[cfg(test)]
@@ -200,5 +230,11 @@ mod tests {
     let (text, pieces, _) = join(false, &[("a", &["▁a"]), ("b", &[" b"]), ("中文", &["中", "文"])]);
     assert_eq!(text, "a b 中文");
     assert_eq!(pieces, ["▁a", " b", "中", "文"]);
+
+    // Chinese and Japanese go on without a space, past punctuation and a word in Latin letters.
+    let parts: &[(&str, &[&str])] = &[("中文。", &[]), ("日本語", &[]), ("iPhone 很好", &[])];
+    assert_eq!(join(false, parts).0, "中文。日本語 iPhone 很好");
+    let parts: &[(&str, &[&str])] = &[("用 iPhone", &[]), ("很好", &[]), ("ok", &[])];
+    assert_eq!(join(false, parts).0, "用 iPhone 很好 ok");
   }
 }
