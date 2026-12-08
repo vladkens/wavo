@@ -206,6 +206,8 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
 | `gigaam-v4` | Russian, English | 0.26GB | 2.0 | 3.5 | 12s |
 | `gigaam-multilingual-v2` | 21 | 0.83GB | 1.9 | 3.0 | 28s |
 | `parakeet-v2` | English | 0.73GB | 1.7 | – | 36s |
+| `cohere-v2-nano` | 14 | 0.53GB | 1.6 | – | 35s |
+| `cohere-v2` | 14 | 2.35GB | 1.4 | – | 1.7m |
 | `whisper-turbo` | 100 | 0.89GB | 2.0 | 4.5 | 4.5m |
 | `moonshine-base` | English | 0.08GB | 3.3 | – | 22s |
 
@@ -227,7 +229,7 @@ How fast each engine gives you the text. Every engine runs the same model (Parak
 
 *5s phrase* is the whole cycle of a short recording: start the program, load the model, transcribe, exit. *Long audio* is how many times faster than real time an hour-long recording goes. *Energy* is what that hour costs on the CPU, GPU and Neural Engine, measured with [macmon](https://github.com/vladkens/macmon). ANE is Apple's Neural Engine. Measured on a MacBook Pro with an Apple M5.
 
-GigaAM, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
+GigaAM, Cohere Transcribe, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## 📚 Library usage
 

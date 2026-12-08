@@ -9,6 +9,9 @@ Open:
 
 - **Moonshine:** fast (phase 16), the language fine-tunes (17), the streaming variants one-shot
   (18, optional). [Plan](plans/20261011-moonshine.md)
+- **Cohere Transcribe 2** (nano and 2B, 14 languages, `clean` transcripts): word times from its
+  CTC and boundary heads (task 7), then its encoder on the Neural Engine, as Parakeet's; the
+  portable flash kernel for heads over 64 dims (other GPUs than Apple's). [Plan](plans/20261208-cohere.md)
 - **Fast kernels beyond Apple.** The GEMM on F16 16×16 cooperative matrices runs on NVIDIA
   (#28, [plan](plans/completed/20261011-nvidia-fast.md)): 10–40% faster on an RTX 4060, Parakeet ahead of
   transcribe.cpp; flash attention on them and a portable one (#36) put Whisper ahead too, and the
