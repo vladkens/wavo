@@ -13,6 +13,7 @@
 //! and `Manifest.json` from `modelpackage/src/ModelPackage.cpp`; op names and their inputs from
 //! the iOS 15–18 opsets in `coremltools/converters/mil/mil/ops/defs/`.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -78,6 +79,9 @@ pub struct Program {
   names: usize,
   /// The name of the next op's output, set by `name_next`.
   next: Option<String>,
+  /// The `const` ops by their serialized value: an equal constant reuses one, as Core ML's load
+  /// time grows with the program's lines.
+  consts: HashMap<Vec<u8>, Var>,
 }
 
 impl Program {
@@ -93,6 +97,7 @@ impl Program {
       error: None,
       names: 0,
       next: None,
+      consts: HashMap::new(),
     };
     p.write(&[0; 64]); // the header, completed by `finish`
     Ok(p)
@@ -157,18 +162,23 @@ impl Program {
     out
   }
 
-  /// A `const` op holding `val`, an immediate value or a blob.
+  /// A `const` op holding `val`, an immediate value or a blob; the one before of an equal value.
   fn constant(&mut self, dtype: Dtype, shape: &[usize], val: impl FnOnce(&mut Msg)) -> Var {
+    let mut value = Msg::default();
+    value.msg(2, |t| value_type(t, dtype, shape));
+    val(&mut value);
+    if let Some(v) = self.consts.get(&value.0) {
+      return v.clone();
+    }
+
     let out = Var { name: self.name("const"), dtype, shape: shape.to_vec() };
     self.ops.msg(3, |op| {
       op.str(1, "const");
       op.msg(3, |o| named(o, &out));
-      op.entry(5, "val", |v| {
-        v.msg(2, |t| value_type(t, dtype, shape));
-        val(v);
-      });
+      op.entry(5, "val", |v| v.0.extend_from_slice(&value.0));
       name_attribute(op, &out.name);
     });
+    self.consts.insert(value.0, out.clone());
     out
   }
 
@@ -366,6 +376,18 @@ mod tests {
         assert!((*q as i8 as f32 * s.to_f32() - x).abs() <= s.to_f32() / 2.0 + 1e-6, "{x} {q} {s}");
       }
     }
+  }
+
+  #[test]
+  fn equal_constants_share_one_op() {
+    let dir = std::env::temp_dir().join(format!("wavo-mil-consts-{}", std::process::id()));
+    let mut p = Program::new(&dir.join("weight.bin")).unwrap();
+    let (a, b, c) = (p.scalar(0.5), p.scalar(0.5), p.scalar(0.25));
+    let (l, i) = (p.list(&[-1]), p.int(-1));
+    assert_eq!(a.name, b.name);
+    assert_ne!(a.name, c.name);
+    assert_ne!(l.name, i.name, "a list and a scalar of one value differ in shape");
+    fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]

@@ -47,7 +47,7 @@ use crate::{Api, Device, DeviceKind, Error, Kernels, PrepareStep, Result};
 /// audio is split at pauses into pieces of up to this.
 pub const WINDOW: usize = 15 * 16000;
 /// Bumped whenever a program changes, so models compiled by an older wavo are rebuilt.
-const GRAPH: u32 = 3;
+const GRAPH: u32 = 4;
 
 /// Writes a family's encoder into the program and returns its outputs.
 pub type Build = fn(&Gguf, &mut Program) -> Result<Vec<Var>>;

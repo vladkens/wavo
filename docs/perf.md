@@ -873,6 +873,13 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-09, every program, on the M2: equal constants (axes, flags, scalars such as an epsilon) as
+  one `const` op instead of one per use. Core ML reads the program's text at each load, and the load
+  grows with its lines: Cohere nano's compiled `model.mil` 6,652 → 3,957 lines (3,156 → 457
+  constants). Load in fresh processes on a 5 s clip, A/B/A in blocks of 6, medians: GigaAM v3 52.7 →
+  45.5 ms, Parakeet V3 69.2 → 59.7, Cohere nano (#139) 120.0 → 99.3; the first call unchanged. The
+  same text before and after on each of the 392 pieces of an hour of English, for all three. Kept,
+  with `GRAPH` 4.
 - 2026-12-09, Cohere Transcribe 2's encoder on the ANE (`src/cohere/ane.rs`, the decoder on the
   GPU), M5 (MacBook Air). FluidAudio's notes (`Documentation/ASR/Cohere.md`) warn of channels near
   7000 next to O(1) ones, so the RMS norm can't square the row in F16 as it is. As `x / s` (`s` the
@@ -899,7 +906,6 @@ for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#resu
   it to 99). First call on 5 / 15 / 30 s 99 / 171 / 342 against 103 / 216 / 403 ms, warm 79 / 149 /
   322 against 90 / 202 / 389. Kept in `Auto` (the person's call): the hour and its energy against
   ~40 ms more on a 5 s phrase. Not tried: the decoder's load in parallel with Core ML's.
-
 - 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
   to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a
   slow path: their joint 540 µs with three of five bound, 284 with all). wavo binds none of its one
