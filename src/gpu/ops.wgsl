@@ -270,7 +270,7 @@ fn relu(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
-// The index of the largest of x[0..p.t], the lowest one on a tie, as the bits of am_out[0]: the
+// The index of the largest of x[0..p.t], the lowest one on a tie, as the bits of am_out[p.ch]: the
 // maximum, then the largest −i where it occurs (exact in f32 below 2^24).
 
 @group(0) @binding(0) var<storage, read> am_x: array<f32>;
@@ -289,7 +289,7 @@ fn argmax(@builtin(local_invocation_index) lid: u32) {
   }
   first = reduce(first, lid, true);
   if (lid == 0u) {
-    am_out[0] = u32(-first);
+    am_out[p.ch] = u32(-first);
   }
 }
 

@@ -146,7 +146,9 @@ buffer over host memory, so it needs Metal interop.
 
 Cohere: the portable flash kernel for heads over 64 dims (96, 160): without Apple's 8×8 kernel
 the encoder runs scores, softmax and values, which took ~70 of the nano's 135 ms encoder on 32.5 s
-on the M5 before that kernel; the decoder step (nano ~1.37 vs the reference's ~1.30 ms per token).
+on the M5 before that kernel; the prompt's first 5 tokens run as 5 decoder steps in the first
+pass (~6 of its 47 ms on the M2's 5 s clip): as one step over 5 rows they would read the weights
+once; the first call (M2 5 s clip: ~14 ms over warm, the reference's ~6).
 
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
@@ -612,6 +614,14 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Whisper decoder
 
+- 2026-12-09, Cohere, four decoder steps in one GPU pass, each reading its token from the slot
+  where the step before left its argmax (`Pass::argmax` takes the slot); the steps after
+  `<|endoftext|>` are thrown away. On the M2 a nano step alone was 1.79 ms a pass and a second one
+  in the same pass 1.40 more: ~0.39 ms of recording (0.07), submit and readback per pass. Steps
+  per pass, M2 call medians on the 5 s / 15 s clips: 1: 96.0 / 225.4, 2: 92.8 / 212.7, 4: 90.7 /
+  206.4, 8: 96.3 / 209.9 ms (8 wastes more after the end). The hour of English (392 pieces of 2–15
+  s, `batch`, process wall) 1 / 4 / 1 / 4: 55.08 / 52.43 / 55.32 / 52.33 s, transcribe.cpp 0.6.0
+  52.5 (`scripts/speed.py`). M5 5 s 56.4 → 52.5 ms. Fixtures exact. Kept.
 - 2026-10-12, Whisper and Moonshine, the decoder's reductions on subgroups with the fast tier
   (Apple, NVIDIA: `subgroupAdd` for the gemv's 32-lane sums, subgroup sums and maxima across the 8
   subgroups of `attend`'s and the one-row LayerNorm's 256 threads; subgroup.wgsl's functions put
@@ -660,7 +670,7 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   CPU's threads (`cpu::par_each`), each computed as before: features bit-identical. M2 nano 5 s
   clip, frontend 1.35 ms one thread (transcribe.cpp 0.5), 15 s 4.19 (1.4). The hour of English
   (392 pieces, `batch`, process wall) A/B ×3: Parakeet V3 52.18 / 50.75, 51.37 / 50.92, 51.40 /
-  50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass, the next entry).
+  50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass: Whisper decoder).
   Kept.
 - 2026-10-10, all models, the own FFT with two radix-2 stages per pass (same butterflies, half
   the memory passes): 7945HX Parakeet jfk mel 4.24 / 4.22 / 4.28 / 4.16 ms, FFT 320 0.41 → 0.54

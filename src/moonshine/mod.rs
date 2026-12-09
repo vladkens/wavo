@@ -209,7 +209,7 @@ impl Moonshine {
     let run = |groups: &mut Groups, step: &dyn Fn(&mut Pass)| -> Result<usize> {
       let out = gpu.run(groups, next, read, 1, |p| {
         step(p);
-        p.argmax(&dec.logits, next, on.decoder.vocab);
+        p.argmax(&dec.logits, (next, 0), on.decoder.vocab);
       })?;
       Ok(out[0].to_bits() as usize)
     };

@@ -1737,9 +1737,9 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.kernels.relu, &[x], &[n as u32], [n.div_ceil(256), 1, 1]);
   }
 
-  /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[0]`.
-  pub fn argmax(&mut self, x: &Buffer, out: &Buffer, n: usize) {
-    self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32], [1, 1, 1]);
+  /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
+  pub fn argmax(&mut self, x: &Buffer, (out, i): (&Buffer, usize), n: usize) {
+    self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
   }
 
   /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
@@ -2595,10 +2595,10 @@ mod tests {
       assert_close(&run(gpu, &x, |p, xb| p.group_norm(xb, &c, t, ch, 1e-5)), &norm);
       assert_close(&run(gpu, h, |p, hb| p.swiglu(hb, 300)), &glu);
       let lb = up(gpu, &logits);
-      let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, out, 1000));
+      let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, (out, 0), 1000));
       assert_eq!(got[0].to_bits(), 300);
-      let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, out, 500));
-      assert_eq!(got[0].to_bits(), 300);
+      let got = run(gpu, &[0.0; 3], |p, out| p.argmax(&lb, (out, 2), 500));
+      assert_eq!((got[0], got[1], got[2].to_bits()), (0.0, 0.0, 300));
     }
   }
 }

@@ -29,6 +29,9 @@ use crate::transformer::{self, Decoder, Steps};
 use crate::{Token, Transcript};
 
 const ARCH: &str = "cohere_v2";
+/// Decoder steps in one GPU pass, each on the token the one before chose: the CPU waits for the
+/// GPU once per pass, and the steps after `<|endoftext|>` are thrown away.
+const AHEAD: usize = 4;
 
 pub struct Cohere {
   frontend: Frontend,
@@ -77,7 +80,8 @@ struct Arena {
   dec: Steps,
   /// The decoder's rotary table.
   rope: Buffer,
-  /// The prompt's tokens, then the next token, as the bits of floats.
+  /// The tokens of a pass, as the bits of floats: the first pass's prompt, else the token before
+  /// it, then the ones it chooses.
   ids: Buffer,
   read: Buffer,
   first: Groups,
@@ -316,34 +320,39 @@ impl Cohere {
         for (pos, &token) in prompt[..last].iter().enumerate() {
           on.decoder.step(&mut cache, token as usize, pos, table, false);
         }
-        self.greedy(prompt[last] as usize, last, |token, pos| {
-          Ok(argmax(&on.decoder.step(&mut cache, token, pos, table, true)))
+        self.greedy(prompt[last] as usize, last, |token, pos, _| {
+          Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, table, true))])
         })
       }
       Backend::Ane(_) => unreachable!("Cohere Transcribe has no Neural Engine program"),
     }
   }
 
-  /// As the reference's loop: `step(token, pos)` gives the token after `token` at `pos`, from the
-  /// prompt's last token at `pos`, until `<|endoftext|>` or the context is full.
+  /// As the reference's loop: `step(token, pos, room)` gives the token after `token` at `pos`, and
+  /// may go on with the ones after it, each from the one before, up to `room` in all (the steps
+  /// the context has room for); from the prompt's last token at `pos`, until `<|endoftext|>` or the
+  /// context is full.
   fn greedy(
     &self,
     last: usize,
     pos: usize,
-    mut step: impl FnMut(usize, usize) -> Result<usize>,
+    mut step: impl FnMut(usize, usize, usize) -> Result<Vec<usize>>,
   ) -> Result<Vec<usize>> {
-    let mut token = step(last, pos)?;
     let mut ids = Vec::new();
-    while token != self.eos {
-      ids.push(token);
-      if pos + 1 + ids.len() >= self.context {
-        break;
+    let mut token = last;
+    loop {
+      let at = pos + ids.len();
+      for next in step(token, at, self.context - 1 - at)? {
+        if next == self.eos {
+          return Ok(ids);
+        }
+        ids.push(next);
+        if pos + 1 + ids.len() >= self.context {
+          return Ok(ids);
+        }
       }
-
-      token = step(token, pos + ids.len())?;
+      token = ids[ids.len() - 1];
     }
-
-    Ok(ids)
   }
 
   fn on_gpu(
@@ -373,24 +382,28 @@ impl Cohere {
     let frames = [mel_frames, mel_frames - 1];
     let vocab = on.decoder.vocab;
     let last = prompt.len() - 1;
-    // The encoder, the cross K/V and the prompt in one pass; each step after reads its token from
-    // `ids`, where the step before left it.
-    self.greedy(prompt[last] as usize, last, |_, pos| {
+    // The encoder, the cross K/V, the prompt and its first steps in one pass, the steps after in
+    // passes of their own. A step reads its token from `ids` and leaves the next in the slot after.
+    self.greedy(prompt[last] as usize, last, |token, pos, room| {
+      let (n, at) = (AHEAD.min(room), if pos == last { last } else { 0 });
+      if pos != last {
+        gpu.write(ids, &[f32::from_bits(token as u32)]);
+      }
       let groups = if pos == last { &mut *first } else { &mut *steps };
-      let out = gpu.run(groups, ids, read, 1, |p| {
+      let got = gpu.run(groups, ids, read, at + n + 1, |p| {
         if pos == last {
           on.encoder.record(p, enc, mel, frames, t, out);
           on.decoder.record_cross(p, dec, out, &enc.qk, t);
           for i in 0..last {
             on.decoder.record_step(p, dec, (ids, i), i, t, Some(rope), false);
           }
-          on.decoder.record_step(p, dec, (ids, last), last, t, Some(rope), true);
-        } else {
-          on.decoder.record_step(p, dec, (ids, 0), pos, t, Some(rope), true);
         }
-        p.argmax(&dec.logits, ids, vocab);
+        for i in 0..n {
+          on.decoder.record_step(p, dec, (ids, at + i), pos + i, t, Some(rope), true);
+          p.argmax(&dec.logits, (ids, at + i + 1), vocab);
+        }
       })?;
-      Ok(out[0].to_bits() as usize)
+      Ok(got[at + 1..].iter().map(|x| x.to_bits() as usize).collect())
     })
   }
 
@@ -406,8 +419,8 @@ impl Cohere {
       out: gpu.buffer(frames * d),
       dec: on.decoder.steps(gpu, frames),
       rope,
-      ids: gpu.buffer(self.prefix.len() + 2),
-      read: gpu.readback(1),
+      ids: gpu.buffer(self.prefix.len() + 2 + AHEAD),
+      read: gpu.readback(self.prefix.len() + 2 + AHEAD),
       first: Vec::new(),
       steps: Vec::new(),
     }
