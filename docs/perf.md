@@ -146,8 +146,7 @@ buffer over host memory, so it needs Metal interop.
 
 Cohere: the portable flash kernel for heads over 64 dims (96, 160): without Apple's 8×8 kernel
 the encoder runs scores, softmax and values, which took ~70 of the nano's 135 ms encoder on 32.5 s
-on the M5 before that kernel; the decoder step (nano ~1.37 vs the reference's ~1.30 ms per token);
-the frontend, one thread in f64 (10 vs 2.8 ms on 32.5 s; Parakeet's too).
+on the M5 before that kernel; the decoder step (nano ~1.37 vs the reference's ~1.30 ms per token).
 
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
@@ -657,6 +656,12 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Frontend and FFT
 
+- 2026-12-09, Parakeet's frontend (Parakeet, Cohere, the diarizer), frames in blocks of 32 on the
+  CPU's threads (`cpu::par_each`), each computed as before: features bit-identical. M2 nano 5 s
+  clip, frontend 1.35 ms one thread (transcribe.cpp 0.5), 15 s 4.19 (1.4). The hour of English
+  (392 pieces, `batch`, process wall) A/B ×3: Parakeet V3 52.18 / 50.75, 51.37 / 50.92, 51.40 /
+  50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass, the next entry).
+  Kept.
 - 2026-10-10, all models, the own FFT with two radix-2 stages per pass (same butterflies, half
   the memory passes): 7945HX Parakeet jfk mel 4.24 / 4.22 / 4.28 / 4.16 ms, FFT 320 0.41 → 0.54
   µs. Rejected: no gain.

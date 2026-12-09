@@ -3,11 +3,12 @@
 //! pre-emphasis in f64 before 256 zeros of padding on each side, symmetric Hann(400) centred in an
 //! f64 FFT of 512, power cast to f32, Slaney filterbank, `ln(mel + 2⁻²⁴)`, then each mel bin
 //! normalized over all frames but the last, which is zero. The diarizer takes the log-mel without
-//! the normalization. The GGUF's dither is never applied.
+//! the normalization. The GGUF's dither is never applied. Frames are computed in blocks on threads.
 
 use std::f64::consts::PI;
 use std::ops::Range;
 
+use crate::cpu::par_each;
 use crate::error::Result;
 use crate::fft::Fft;
 use crate::gguf::Gguf;
@@ -20,6 +21,8 @@ pub const PRE_EMPHASIS: f32 = 0.97;
 pub const F_MAX: f32 = 8000.0;
 const BINS: usize = N_FFT / 2 + 1;
 const LOG_EPS: f32 = 1.0 / (1 << 24) as f32;
+/// Frames a thread takes at a time.
+const BLOCK: usize = 32;
 
 /// Checks that the GGUF's `stt.frontend.*` keys describe this frontend.
 pub fn check(g: &Gguf) -> Result<()> {
@@ -106,25 +109,30 @@ impl Frontend {
         _ => 0.0,
       })
       .collect();
-    let mut mel = Vec::with_capacity(frames.len() * MELS);
-    let (mut frame, mut buf) = ([0f64; N_FFT], [0f64; 4 * N_FFT]);
-    let mut power = [0f32; BINS];
-    for t in 0..frames.len() {
-      for ((x, s), w) in frame.iter_mut().zip(&padded[t * HOP..]).zip(&self.window) {
-        *x = s * w;
+    let mut mel = vec![0f32; frames.len() * MELS];
+    let scratch = || ([0f64; N_FFT], [0f64; 4 * N_FFT], [0f32; BINS]);
+    let blocks = mel.chunks_mut(BLOCK * MELS).enumerate();
+    par_each(blocks, scratch, |(frame, buf, power), (b, out)| {
+      for (i, row) in out.as_chunks_mut::<MELS>().0.iter_mut().enumerate() {
+        let t = b * BLOCK + i;
+        for ((x, s), w) in frame.iter_mut().zip(&padded[t * HOP..]).zip(&self.window) {
+          *x = s * w;
+        }
+        let (re, im) = self.fft.forward(frame, buf);
+        for ((p, re), im) in power.iter_mut().zip(re).zip(im) {
+          *p = (re * re + im * im) as f32;
+        }
+        // Each filter as a chain of f32 fused multiply-adds in bin order: bitwise equal to the
+        // reference's sgemm on Apple Silicon. The zero weights outside a span would add exact
+        // zeros.
+        let filters = self.filters.as_chunks::<BINS>().0.iter().zip(&self.spans);
+        for (m, (filter, span)) in row.iter_mut().zip(filters) {
+          let e = (filter[span.clone()].iter().zip(&power[span.clone()]))
+            .fold(0f32, |s, (w, p)| w.mul_add(*p, s));
+          *m = (e + LOG_EPS).ln();
+        }
       }
-      let (re, im) = self.fft.forward(&frame, &mut buf);
-      for ((p, re), im) in power.iter_mut().zip(re).zip(im) {
-        *p = (re * re + im * im) as f32;
-      }
-      // Each filter as a chain of f32 fused multiply-adds in bin order: bitwise equal to the
-      // reference's sgemm on Apple Silicon. The zero weights outside a span would add exact zeros.
-      for (filter, span) in self.filters.as_chunks::<BINS>().0.iter().zip(&self.spans) {
-        let e = (filter[span.clone()].iter().zip(&power[span.clone()]))
-          .fold(0f32, |s, (w, p)| w.mul_add(*p, s));
-        mel.push((e + LOG_EPS).ln());
-      }
-    }
+    });
 
     mel
   }
