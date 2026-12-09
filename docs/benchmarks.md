@@ -27,11 +27,12 @@ How fast each engine gives you the text. Every engine runs the same model on the
 
 | Engine | On | 5s phrase | Long audio | Energy |
 |---|---|---:|---:|---:|
-| wavo | GPU | 0.17s | 69× | 395J |
-| transcribe.cpp 0.6.0 | GPU | 0.17s | 68× | 490J |
+| wavo | ANE | 0.23s | 92× | 231J |
+| wavo | GPU | 0.17s | 69× | 385J |
+| transcribe.cpp 0.6.0 | GPU | 0.17s | 68× | 486J |
 | mlx-audio 0.6.10 | GPU | 0.45s | 63× | 478J |
 
-transcribe.cpp runs with `--timestamps segment`: by default it also times each word, which wavo doesn't do for Cohere yet. mlx-audio runs the model in 8-bit MLX. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
+transcribe.cpp runs with `--timestamps segment`: by default it also times each word, which wavo doesn't do for Cohere yet. mlx-audio runs the model in 8-bit MLX. wavo on the ANE runs the encoder there in int8 and the decoder on the GPU. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
 
 ## Other machines
 

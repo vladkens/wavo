@@ -236,17 +236,18 @@
 //!
 //! On an Apple Silicon Mac with macOS 15 or later, the encoders of Parakeet, GigaAM and Cohere
 //! Transcribe 2 nano also run on the Neural Engine (Cohere's decoder on the GPU): on an M1 a call
-//! over 11 s of audio takes 52–70 ms there against 170–250 ms on the GPU. The model needs preparing
-//! once, which writes its encoder as a Core ML program and has the system compile it (15–30 s, and
-//! as much disk as the GGUF): [`Hub::pull`][hub-pull] does it after the download, and
-//! [`Model::prepare`] does it for a file you manage. The system keeps its Neural Engine compile per
-//! program, so each program prepares for itself: in a program that prepared before, `prepare`
-//! returns at once; in another one, such as yours after `wavo pull`, it reuses the compiled model
-//! and loads it once for 10–30 s. A new build of the program or of macOS counts as a new program,
-//! and when the system drops its cache on its own, for example to free disk space, the next load
-//! takes that long once. [`Model::load`] then runs the model on the Neural Engine, and on the GPU
-//! in a program that hasn't prepared it; [`Model::load_with`] picks a [`Backend`], and
-//! [`Model::device`] tells which one runs.
+//! over 11 s of audio takes 52–70 ms there against 170–250 ms on the GPU. Cohere Transcribe 2 nano
+//! loads there in about twice the GPU's time (0.1 s on an M2) and transcribes an hour 1.3× faster
+//! with 40% less energy. The model needs preparing once, which writes its encoder as a Core ML
+//! program and has the system compile it (15–30 s, and as much disk as the GGUF):
+//! [`Hub::pull`][hub-pull] does it after the download, and [`Model::prepare`] does it for a file
+//! you manage. The system keeps its Neural Engine compile per program, so each program prepares for
+//! itself: in a program that prepared before, `prepare` returns at once; in another one, such as
+//! yours after `wavo pull`, it reuses the compiled model and loads it once for 10–30 s. A new build
+//! of the program or of macOS counts as a new program, and when the system drops its cache on its
+//! own, for example to free disk space, the next load takes that long once. [`Model::load`] then
+//! runs the model on the Neural Engine, and on the GPU in a program that hasn't prepared it;
+//! [`Model::load_with`] picks a [`Backend`], and [`Model::device`] tells which one runs.
 //!
 //! ```no_run
 //! # fn main() -> wavo::Result<()> {
@@ -588,8 +589,10 @@ pub enum Backend {
 }
 
 /// The families with a Neural Engine program, and the function that writes it. [`Backend::Auto`]
-/// takes the Neural Engine for them: on an M1 and M2 it runs their encoders 2–5× faster than the
-/// GPU (Whisper's and Moonshine's slower).
+/// takes the Neural Engine for them: on an M1 and M2 it runs Parakeet's and GigaAM's encoders 2–5×
+/// faster than the GPU (Whisper's and Moonshine's slower), and an hour through Cohere Transcribe 2
+/// nano 1.3× faster with 40% less energy, though nano loads slower (see [Neural
+/// Engine](crate#neural-engine)).
 const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
   ("parakeet", parakeet::ane::build),
   ("gigaam", gigaam::ane::build),

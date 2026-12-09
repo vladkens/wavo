@@ -893,6 +893,12 @@ for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#resu
   nano GPU 52–88 / 87–105 / 65, ANE 106–116 / 70–72 / 58–61; the 2B GPU 292 / 304 / 188, ANE
   267 / 240 / 171–183. The 2B's program is 1.8 GB, over the ~1 GiB the M2 takes: it stays on the
   GPU until it runs as two programs.
+- 2026-12-09, Cohere nano on the ANE against the GPU, M2, `scripts/speed.py` in one run: the hour
+  38.9 / 51.6 s (92× / 69×), 231 / 385 J; the 5 s phrase in a new process 0.23 / 0.17 s. Load 117 /
+  56 ms: Core ML's load is 97 ms of it, the GPU decoder's 17 (one `const` op per value, #140, takes
+  it to 99). First call on 5 / 15 / 30 s 99 / 171 / 342 against 103 / 216 / 403 ms, warm 79 / 149 /
+  322 against 90 / 202 / 389. Kept in `Auto` (the person's call): the hour and its energy against
+  ~40 ms more on a 5 s phrase. Not tried: the decoder's load in parallel with Core ML's.
 
 - 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
   to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a
