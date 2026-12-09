@@ -1,13 +1,15 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Cohere Transcribe 2: Parakeet's log-mel frontend on the CPU, a Conformer encoder (8× conv
 //! subsampling, RMS norms, SwiGLU FFNs, rotary attention over RMS-normed heads) and an
-//! autoregressive decoder, both on the GPU or the CPU, greedy as transcribe.cpp runs it
+//! autoregressive decoder, both on the GPU or the CPU, or the encoder on the Neural Engine and the
+//! decoder on the GPU; greedy as transcribe.cpp runs it
 //! (`src/arch/cohere_v2/model.cpp`): the prompt `▁ <|startofcontext|> <|startoftranscript|>
 //! <|pnc|>` with the style and the language, decoding stops at `<|endoftext|>` or when the sequence
 //! fills `generation.max_length`, with no repetition guard. Audio past 35 s is cut into pieces of
 //! up to 35 s at the quietest 100 ms of the last 5 s before each 35 s mark (`longform.cpp`). The
 //! text has no timestamps: the tokens of a piece start where it does.
 
+pub mod ane;
 mod cpu;
 mod encoder;
 
@@ -56,10 +58,13 @@ pub struct Cohere {
   enc_table: Vec<f32>,
   dec_table: Vec<f32>,
   backend: Backend<OnGpu, OnCpu>,
+  /// The encoder on the Neural Engine, the decoder on the GPU.
+  ane: Option<crate::ane::Model>,
 }
 
 struct OnGpu {
-  encoder: Encoder,
+  /// None with the encoder on the Neural Engine.
+  encoder: Option<Encoder>,
   decoder: Decoder,
   arena: Mutex<Option<Arena>>,
 }
@@ -73,10 +78,12 @@ struct OnCpu {
 struct Arena {
   /// Encoder frames the buffers hold.
   frames: usize,
-  enc: Buffers,
-  mel: Buffer,
+  /// The encoder's activations and its mel, on the GPU.
+  enc: Option<(Buffers, Buffer)>,
   /// The encoder's output in the decoder's width.
   out: Buffer,
+  /// The decoder's cross K/V before they go to their caches, `[frames][2·d]`.
+  cross: Buffer,
   dec: Steps,
   /// The decoder's rotary table.
   rope: Buffer,
@@ -139,20 +146,7 @@ impl Cohere {
     g.check(&key("frontend.log_zero_guard"), &[1.0 / (1 << 24) as f32])?;
     g.check("tokenizer.ggml.model", &["bpe"])?;
 
-    let eps = g.get::<f32>(&key("encoder.rms_norm_eps"))?;
-    let enc = conformer::Config {
-      layers: u("encoder.n_layers")?,
-      d: u("encoder.d_model")?,
-      heads: u("encoder.n_heads")?,
-      d_ff: u("encoder.d_ff")?,
-      kernel: u("encoder.conv_kernel")?,
-      conv_norm: ConvNorm::Affine,
-      attention: Attention::Normed,
-      bias: true,
-      rms: Some(eps),
-      gated: true,
-    };
-    enc.check()?;
+    let enc = encoder_config(g)?;
     let (d, heads) = (u("decoder.d_model")?, u("decoder.n_heads")?);
     let dec = transformer::Config {
       d,
@@ -230,8 +224,16 @@ impl Cohere {
     let enc_table = table(theta("encoder")?, enc.head_dim(), frames.next_multiple_of(64));
     let dec_table = table(theta("decoder")?, dec.head_dim(), context);
     let ch = u("encoder.subsampling_channels")?;
+    // On the Neural Engine the decoder runs on the GPU wavo picks.
+    let (target, ane) = match target {
+      Target::Ane(model) => (Target::Gpu(None), Some(model)),
+      target => (target, None),
+    };
     let gpu = |gpu: &Gpu| {
-      let encoder = Encoder::load(gpu, g, enc, ch, d)?;
+      let encoder = match ane {
+        Some(_) => None,
+        None => Some(Encoder::load(gpu, g, enc, ch, d)?),
+      };
       let decoder = Decoder::load(gpu, g, dec, vocab.len(), context)?;
       Ok(OnGpu { encoder, decoder, arena: Mutex::new(None) })
     };
@@ -255,11 +257,15 @@ impl Cohere {
       enc_table,
       dec_table,
       backend,
+      ane,
     })
   }
 
   pub fn device(&self) -> &crate::Device {
-    self.backend.device()
+    match self.ane {
+      Some(_) => crate::ane::device(),
+      None => self.backend.device(),
+    }
   }
 
   /// Transcribes `pcm` in `language` (one of `general.languages`), or in the one the model hears
@@ -311,7 +317,7 @@ impl Cohere {
     let valid = mel.len() / MELS - 1;
     let t = half(half(half(valid)));
     match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, t, prompt),
+      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, valid, t, prompt),
       Backend::Cpu(on) => {
         let enc = on.encoder.run(&mel, valid, t, &self.enc_table);
         let mut cache = on.decoder.cache(&enc, t);
@@ -324,7 +330,8 @@ impl Cohere {
           Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, table, true))])
         })
       }
-      Backend::Ane(_) => unreachable!("Cohere Transcribe has no Neural Engine program"),
+      // `load` keeps the Neural Engine's model next to the GPU's decoder.
+      Backend::Ane(_) => unreachable!("Cohere Transcribe's decoder runs on the GPU"),
     }
   }
 
@@ -360,9 +367,14 @@ impl Cohere {
     gpu: &Gpu,
     on: &OnGpu,
     mel: &[f32],
+    valid: usize,
     t: usize,
     prompt: &[u32],
   ) -> Result<Vec<usize>> {
+    let encoded = match &self.ane {
+      Some(model) => Some(ane::run(model, mel, valid, t)?),
+      None => None,
+    };
     let mel_frames = mel.len() / MELS;
     let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
     // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
@@ -374,12 +386,16 @@ impl Cohere {
         arena.insert(self.arena(gpu, on, all.next_multiple_of(64)))
       }
     };
-    gpu.write(&a.mel, mel);
+    match (&a.enc, &encoded) {
+      (Some((_, buffer)), _) => gpu.write(buffer, mel),
+      (None, Some(x)) => gpu.write(&a.out, x),
+      (None, None) => unreachable!("an encoder on neither the GPU nor the Neural Engine"),
+    }
     let bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
     gpu.write(&a.ids, &bits);
-    let Arena { enc, mel, out, dec, rope, ids, read, first, steps, .. } = a;
-    let (enc, mel, out, dec, rope, ids) = (&*enc, &*mel, &*out, &*dec, &*rope, &*ids);
-    let frames = [mel_frames, mel_frames - 1];
+    let Arena { enc, out, cross, dec, rope, ids, read, first, steps, .. } = a;
+    let (enc, out, cross, dec, rope, ids) = (&*enc, &*out, &*cross, &*dec, &*rope, &*ids);
+    let frames = [mel_frames, valid];
     let vocab = on.decoder.vocab;
     let last = prompt.len() - 1;
     // The encoder, the cross K/V, the prompt and its first steps in one pass, the steps after in
@@ -392,8 +408,10 @@ impl Cohere {
       let groups = if pos == last { &mut *first } else { &mut *steps };
       let got = gpu.run(groups, ids, read, at + n + 1, |p| {
         if pos == last {
-          on.encoder.record(p, enc, mel, frames, t, out);
-          on.decoder.record_cross(p, dec, out, &enc.qk, t);
+          if let (Some(encoder), Some((enc, mel))) = (&on.encoder, enc) {
+            encoder.record(p, enc, mel, frames, t, out);
+          }
+          on.decoder.record_cross(p, dec, out, cross, t);
           for i in 0..last {
             on.decoder.record_step(p, dec, (ids, i), i, t, Some(rope), false);
           }
@@ -412,11 +430,13 @@ impl Cohere {
     let d = on.decoder.cfg.d;
     let rope = gpu.buffer(self.dec_table.len());
     gpu.write(&rope, &self.dec_table);
+    let enc = (on.encoder.as_ref())
+      .map(|e| (e.buffers(gpu, frames, d, &self.enc_table), gpu.buffer(8 * frames * MELS)));
     Arena {
       frames,
-      enc: on.encoder.buffers(gpu, frames, d, &self.enc_table),
-      mel: gpu.buffer(8 * frames * MELS),
+      enc,
       out: gpu.buffer(frames * d),
+      cross: gpu.buffer(frames * 2 * d),
       dec: on.decoder.steps(gpu, frames),
       rope,
       ids: gpu.buffer(self.prefix.len() + 2 + AHEAD),
@@ -490,4 +510,29 @@ impl Chunks {
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
 fn argmax(logits: &[f32]) -> usize {
   (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
+}
+
+/// Whether the model has a Neural Engine program: the nano (768 wide), not yet the 2B, whose one
+/// program (1.8 GB with 8-bit weights) is over the ~1 GiB an M2's Neural Engine takes.
+pub fn neural_engine(g: &Gguf) -> bool {
+  g.get::<u32>(&format!("stt.{ARCH}.encoder.d_model")).is_ok_and(|d| d <= 768)
+}
+
+/// The encoder's shape from `stt.cohere_v2.encoder.*`.
+fn encoder_config(g: &Gguf) -> Result<conformer::Config> {
+  let u = |name: &str| g.get::<u32>(&format!("stt.{ARCH}.encoder.{name}")).map(|v| v as usize);
+  let cfg = conformer::Config {
+    layers: u("n_layers")?,
+    d: u("d_model")?,
+    heads: u("n_heads")?,
+    d_ff: u("d_ff")?,
+    kernel: u("conv_kernel")?,
+    conv_norm: ConvNorm::Affine,
+    attention: Attention::Normed,
+    bias: true,
+    rms: Some(g.get::<f32>(&format!("stt.{ARCH}.encoder.rms_norm_eps"))?),
+    gated: true,
+  };
+  cfg.check()?;
+  Ok(cfg)
 }

@@ -20,7 +20,7 @@
 - 📏 Audio of any length: long recordings are split at pauses and joined back
 - 🎧 Any common format: wav, mp3, m4a, flac, ogg (Vorbis), resampled for you
 - ⚡ Runs on the GPU: Metal on a Mac, Vulkan on Linux and Windows
-- 🧠 Runs on a Mac's Neural Engine too, for Parakeet and GigaAM
+- 🧠 Runs on a Mac's Neural Engine too, for Parakeet, GigaAM and Cohere Transcribe 2 nano
 - 💻 No GPU? Every model runs on the CPU, with the same text
 - 🦀 Pure Rust library: no CMake, C++ toolchain, Python or ONNX Runtime to install
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
@@ -136,7 +136,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `--diarize` tells up to 8 speakers apart with NVIDIA's Nemotron 3 Diarization (0.11GB).
 - `--device NAME` picks another GPU by part of its name or its number in `wavo devices`.
 - `--backend cpu` runs on the CPU; `--backend gpu` skips a Mac's Neural Engine.
-- On a Mac, `wavo pull` prepares Parakeet and GigaAM for the Neural Engine, once, in 15–30s.
+- On a Mac, `wavo pull` prepares Parakeet, GigaAM and `cohere-v2-nano` for the Neural Engine, once.
 - Models live in the Hugging Face cache, shared with `hf download`.
 
 Without a GPU, 30s of Russian take 5.4s with `gigaam-v3` (0.34GB of memory), 7.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.

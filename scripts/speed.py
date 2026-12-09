@@ -204,7 +204,11 @@ ENGINES = {
     },
     "wavo-ane": {
         "backend": "Neural Engine",
-        "precision": {"parakeet-v3": "int8 encoder", "gigaam-v3": "int8 encoder"},
+        "precision": {
+            "parakeet-v3": "int8 encoder",
+            "gigaam-v3": "int8 encoder",
+            "cohere-v2-nano": "int8 encoder, Q8_0 decoder on Metal",
+        },
         "notes": f"call: Model::transcribe; {ANE_MEMORY}",
     },
     "transcribe.cpp": {

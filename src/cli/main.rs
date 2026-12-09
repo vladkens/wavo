@@ -102,9 +102,9 @@ Options:
                                for meetings and recordings with long pauses
   -y, --yes                    download a missing model without asking
   --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes
-                               the Neural Engine for Parakeet and GigaAM once
-                               wavo pull prepared them on a Mac, the CPU without
-                               a hardware GPU, else the GPU
+                               the Neural Engine for Parakeet, GigaAM and
+                               cohere-v2-nano once wavo pull prepared them on a
+                               Mac, the CPU without a hardware GPU, else the GPU
   --device auto|N|NAME         the GPU to run on: its number in wavo devices or
                                part of its name, ignoring case (the first that
                                matches); auto: wavo's default GPU (0 in wavo

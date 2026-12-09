@@ -489,7 +489,9 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
     let pcm = read_sample(sample);
     let pieces: Vec<(String, Tokens, wavo::Transcript)> = if pcm.len() / 16 <= window as usize {
       let (text, want, _) = read_fixture(name, sample);
-      vec![(text, want.unwrap(), ane.transcribe(&pcm).unwrap())]
+      // Fixtures without token times (Cohere): the GPU's tokens, which match them.
+      let want = want.unwrap_or_else(|| tokens(&gpu.transcribe(&pcm).unwrap()));
+      vec![(text, want, ane.transcribe(&pcm).unwrap())]
     } else {
       // `transcribe_long`'s pieces stay within the window even when asked for longer ones.
       let mut options = wavo::Options::default();
@@ -954,6 +956,12 @@ fn cohere_transcribe_2_nano() {
 #[test]
 fn cohere_transcribe_2() {
   check("cohere-transcribe-2.0", COHERE);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cohere_transcribe_2_nano_ane() {
+  check_ane("cohere-transcribe-2.0-nano", 80, &["jfk", "dots", "jobs-silence"]);
 }
 
 // The blocks are wavo's own turns on the M5's GPU, not parakeet.cpp's: wavo chunks the audio as the

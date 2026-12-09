@@ -873,6 +873,27 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-09, Cohere Transcribe 2's encoder on the ANE (`src/cohere/ane.rs`, the decoder on the
+  GPU), M5 (MacBook Air). FluidAudio's notes (`Documentation/ASR/Cohere.md`) warn of channels near
+  7000 next to O(1) ones, so the RMS norm can't square the row in F16 as it is. As `x / s` (`s` the
+  row's largest magnitude), its squares' `reduce_mean` and `rsqrt`: nano within 15 s on FLEURS
+  5.34 / 5.33 over 14 sets, but Greek 7.98 / 7.68 with 103 of 586 clips differing in words, worse
+  on 47 and better on 20 (p 0.001), past the bound; the 2B in int8 +2.52 over 14 sets. The same
+  nano program on Core ML's GPU: Greek 7.71 / 7.68, 18 differing; with only its norms in fp32 (on
+  Core ML's CPU) as close: the ANE's `reduce_mean` and `rsqrt`. No change from Core ML's `silu`
+  instead of the tanh form (100 differing), the output as `x · (rsqrt / s)` instead of `(x / s) ·
+  rsqrt` (102), or F16 weights (+0.28). Kept: `layer_norm` over `[x·4/s, −x·4/s]` (mean 0,
+  variance `mean(x²)`), first half: Greek 7.71 / 7.68 with 16 differing; over 14 sets 5.35 / 5.33
+  in words, 10.64 / 10.63 as written, 116 of 7894 clips differing instead of 830; jfk's warm min
+  62.6 against 62.3 ms (the Air throttles, medians 67–85). `l2_norm` (over a `[t][d][1][1]` view,
+  this opset's has no `axes`) as close (17 differing) but 133 ms on jfk: not all on the ANE. The 2B
+  in int8 with it: 3.63 / 3.61 over 14 sets, 8.22 / 8.19 as written, 251 differing, within the
+  bounds (its int8 failure was the norm, not the weights as FluidAudio has it).
+- 2026-12-09, Cohere on the ANE against the GPU, M5, `wavo bench` jfk, load / first / warm ms:
+  nano GPU 52–88 / 87–105 / 65, ANE 106–116 / 70–72 / 58–61; the 2B GPU 292 / 304 / 188, ANE
+  267 / 240 / 171–183. The 2B's program is 1.8 GB, over the ~1 GiB the M2 takes: it stays on the
+  GPU until it runs as two programs.
+
 - 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
   to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a
   slow path: their joint 540 µs with three of five bound, 284 with all). wavo binds none of its one

@@ -17,8 +17,8 @@
 //! Transcribe, with the same text and timestamps as transcribe.cpp, and NVIDIA's Nemotron 3
 //! Diarization, which tells who speaks when ([below](#speakers)). The encoder runs on the GPU
 //! through wgpu (Metal on Apple Silicon, Vulkan on Linux and Windows, DX12 on Windows without a
-//! Vulkan driver) with wavo's own kernels, on the CPU with its own SIMD kernels, or for Parakeet
-//! and GigaAM on the Neural Engine of an Apple Silicon Mac through Core ML
+//! Vulkan driver) with wavo's own kernels, on the CPU with its own SIMD kernels, or for Parakeet,
+//! GigaAM and Cohere Transcribe 2 nano on the Neural Engine of an Apple Silicon Mac through Core ML
 //! ([below](#neural-engine)); the audio frontend runs on the CPU, and so does the decoder except
 //! Whisper's, Moonshine's and Cohere Transcribe's on the GPU. It builds with a plain `cargo build`:
 //! no C++ toolchain, Python or ONNX Runtime.
@@ -234,18 +234,19 @@
 //!
 //! # Neural Engine
 //!
-//! On an Apple Silicon Mac with macOS 15 or later, Parakeet's and GigaAM's encoders also run on the
-//! Neural Engine: on an M1 a call over 11 s of audio takes 52–70 ms there against 170–250 ms on the
-//! GPU. The model needs preparing once, which writes its encoder as a Core ML program and has the
-//! system compile it (15–30 s, and as much disk as the GGUF): [`Hub::pull`][hub-pull] does it after
-//! the download, and [`Model::prepare`] does it for a file you manage. The system keeps its Neural
-//! Engine compile per program, so each program prepares for itself: in a program that prepared
-//! before, `prepare` returns at once; in another one, such as yours after `wavo pull`, it reuses
-//! the compiled model and loads it once for 10–30 s. A new build of the program or of macOS counts
-//! as a new program, and when the system drops its cache on its own, for example to free disk
-//! space, the next load takes that long once. [`Model::load`] then runs the model on the Neural
-//! Engine, and on the GPU in a program that hasn't prepared it; [`Model::load_with`] picks a
-//! [`Backend`], and [`Model::device`] tells which one runs.
+//! On an Apple Silicon Mac with macOS 15 or later, the encoders of Parakeet, GigaAM and Cohere
+//! Transcribe 2 nano also run on the Neural Engine (Cohere's decoder on the GPU): on an M1 a call
+//! over 11 s of audio takes 52–70 ms there against 170–250 ms on the GPU. The model needs preparing
+//! once, which writes its encoder as a Core ML program and has the system compile it (15–30 s, and
+//! as much disk as the GGUF): [`Hub::pull`][hub-pull] does it after the download, and
+//! [`Model::prepare`] does it for a file you manage. The system keeps its Neural Engine compile per
+//! program, so each program prepares for itself: in a program that prepared before, `prepare`
+//! returns at once; in another one, such as yours after `wavo pull`, it reuses the compiled model
+//! and loads it once for 10–30 s. A new build of the program or of macOS counts as a new program,
+//! and when the system drops its cache on its own, for example to free disk space, the next load
+//! takes that long once. [`Model::load`] then runs the model on the Neural Engine, and on the GPU
+//! in a program that hasn't prepared it; [`Model::load_with`] picks a [`Backend`], and
+//! [`Model::device`] tells which one runs.
 //!
 //! ```no_run
 //! # fn main() -> wavo::Result<()> {
@@ -267,10 +268,12 @@
 //! run: where a model is torn between two words (a name, an ending, how a number is written), F16
 //! tips it either way, to the right word as often as to the wrong one. On FLEURS clips of up to
 //! 15 s it makes as many errors as the GPU, also with case and punctuation counted (Parakeet v3
-//! 5.09 wrong words per 100 on both over 9 languages, GigaAM v3 4.14 against 4.11 in Russian),
-//! though 5–6% of the clips differ in a word. Past 15 s its pieces cost up to one wrong word per
-//! 100 more than the GPU's longer windows (Parakeet v3 6.68 against 5.62 in English, GigaAM v3
-//! 6.06 against 5.81 in Russian). A few tokens start one or two encoder frames apart. The GPU stays
+//! 5.09 wrong words per 100 on both over 9 languages, GigaAM v3 4.14 against 4.11 in Russian,
+//! Cohere Transcribe 2 nano 5.35 against 5.33 over 14 languages), though up to 6% of the clips
+//! differ in a word. Past 15 s its pieces cost up to one wrong word per 100 more than the GPU's
+//! longer windows (Parakeet v3 6.68 against 5.62 in English, GigaAM v3 6.06 against 5.81 in
+//! Russian), up to two for Cohere Transcribe 2 nano, whose own pieces are 35 s (10.45 against 8.27
+//! in Vietnamese). A few tokens start one or two encoder frames apart. The GPU stays
 //! the exact path.
 //!
 //! # Left to the caller
@@ -324,7 +327,8 @@ pub use words::Word;
 /// Every GPU adapter wavo can run a model on, through Vulkan, Metal or DX12, starting with the
 /// one [`Model::load`] picks on the GPU (see [`Model::device`] for how), and last the Mac's
 /// Neural Engine when it has one that Core ML can use (Apple Silicon, macOS 15 or later, not in a
-/// virtual machine): Parakeet and GigaAM run there once [prepared](Model::prepare). The adapters'
+/// virtual machine): Parakeet, GigaAM and Cohere Transcribe 2 nano run there once
+/// [prepared](Model::prepare). The adapters'
 /// [`kernels`](Device::kernels) are those their features allow. [`Backend::GpuAt`] loads a model
 /// on the adapter at an index of this list.
 ///
@@ -541,8 +545,8 @@ const DETECT_WINDOWS: usize = 5;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Backend {
-  /// The faster one for the model's family on this machine: the Neural Engine for Parakeet and
-  /// GigaAM once [prepared](Model::prepare) in this program (see
+  /// The faster one for the model's family on this machine: the Neural Engine for Parakeet,
+  /// GigaAM and Cohere Transcribe 2 nano once [prepared](Model::prepare) in this program (see
   /// [Neural Engine](crate#neural-engine)), else the GPU; the [CPU](Self::Cpu) when the GPU wavo
   /// would pick is a software one, such as llvmpipe, or there is none.
   /// [`Model::load`] uses it.
@@ -571,10 +575,11 @@ pub enum Backend {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   GpuAt(usize),
-  /// Apple's Neural Engine through Core ML, on Apple Silicon with macOS 15 or later, for Parakeet
-  /// and GigaAM once [prepared](Model::prepare). It runs in F16 with 8-bit weights in a fixed
-  /// 15 s window: now and then a word, a comma or a capital letter differs from the GPU's, and some
-  /// tokens start one or two encoder frames apart (see [Neural Engine](crate#neural-engine)).
+  /// Apple's Neural Engine through Core ML, on Apple Silicon with macOS 15 or later, for Parakeet,
+  /// GigaAM and Cohere Transcribe 2 nano once [prepared](Model::prepare). It runs in F16 with 8-bit
+  /// weights in a fixed 15 s window: now and then a word, a comma or a capital letter differs from
+  /// the GPU's, and some tokens start one or two encoder frames apart (see [Neural
+  /// Engine](crate#neural-engine)).
   NeuralEngine,
   /// The CPU, with wavo's own kernels (AVX2 and FMA on x86_64, NEON on ARM) on as many threads
   /// as the process may use, for every family: for servers and machines without a GPU driver, where
@@ -585,8 +590,11 @@ pub enum Backend {
 /// The families with a Neural Engine program, and the function that writes it. [`Backend::Auto`]
 /// takes the Neural Engine for them: on an M1 and M2 it runs their encoders 2–5× faster than the
 /// GPU (Whisper's and Moonshine's slower).
-const NEURAL_ENGINE: &[(&str, ane::Build)] =
-  &[("parakeet", parakeet::ane::build), ("gigaam", gigaam::ane::build)];
+const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
+  ("parakeet", parakeet::ane::build),
+  ("gigaam", gigaam::ane::build),
+  ("cohere_v2", cohere::ane::build),
+];
 
 /// Whether the GPU wavo picks first is a hardware one.
 fn hardware_gpu() -> bool {
@@ -600,10 +608,11 @@ fn program(arch: &str) -> Option<ane::Build> {
 
 /// The Neural Engine program of a GGUF's model, if it has one: none for the diarization model,
 /// whose GGUF names its architecture `parakeet` too, nor for the voice activity detector
-/// (`gigaam`).
+/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]).
 fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
   let arch = g.get::<&str>("general.architecture")?;
-  Ok(program(arch).filter(|_| !diarization(g) && !detector(g)))
+  let cohere = arch != "cohere_v2" || cohere::neural_engine(g);
+  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere))
 }
 
 /// What [`Model::prepare`] is doing, passed to its callback when each step starts.
@@ -624,9 +633,10 @@ impl Model {
   /// Loads a model from its GGUF file on the faster backend for its family ([`Backend::Auto`]).
   ///
   /// The file is one of the Q8_0 GGUFs transcribe.cpp publishes (see the
-  /// [model table](crate#models)); the family comes from its `general.architecture`. Parakeet and
-  /// GigaAM load on the Neural Engine (in about 0.1 s) when this program has
-  /// [prepared](Model::prepare) the file on a Mac that has one, and on the GPU otherwise.
+  /// [model table](crate#models)); the family comes from its `general.architecture`. Parakeet,
+  /// GigaAM and Cohere Transcribe 2 nano load on the Neural Engine (in about 0.1 s) when this
+  /// program has [prepared](Model::prepare) the file on a Mac that has one, and on the GPU
+  /// otherwise.
   ///
   /// # Errors
   ///
@@ -683,11 +693,11 @@ impl Model {
     let target = match backend {
       Backend::Gpu => Target::Gpu(None),
       Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      Backend::NeuralEngine => Target::Ane(neural_engine(path, arch)?),
+      Backend::NeuralEngine => Target::Ane(neural_engine(path, &g)?),
       Backend::Cpu => Target::Cpu,
       // A file that isn't prepared in this program, or that Core ML fails to load, runs on the
       // GPU: a first load in this program would compile for the Neural Engine for 10–30 s.
-      Backend::Auto => match (program(arch).is_some() && ane::available())
+      Backend::Auto => match (program_of(&g)?.is_some() && ane::available())
         .then(|| ane::prepared(path))
         .flatten()
         .and_then(|compiled| ane::load_compiled(&compiled).ok())
@@ -1119,8 +1129,9 @@ impl Model {
 
   /// Prepares a model file for the Neural Engine, so that [`Model::load`] runs it there: writes
   /// its encoder as a Core ML program, has Core ML compile it, and loads it once. Returns `true`
-  /// when the file is prepared, `false` when there is nothing to do: a family that runs on the
-  /// GPU only (Whisper, Moonshine), the diarization model, or a machine without a Neural Engine
+  /// when the file is prepared, `false` when there is nothing to do: a model that runs on the GPU
+  /// only (Whisper, Moonshine, Cohere Transcribe 2's 2B), the diarization model, or a machine
+  /// without a Neural Engine
   /// (not macOS, macOS before 15, an Intel Mac, a virtual machine).
   ///
   /// It blocks for 15–40 s the first time, mostly while the system compiles the program for the
@@ -1328,9 +1339,10 @@ fn detector(g: &gguf::Gguf) -> bool {
   g.get::<&str>("stt.gigaam.head_kind").is_ok_and(|k| k == "vad")
 }
 
-fn neural_engine(path: &Path, arch: &str) -> Result<ane::Model> {
-  if program(arch).is_none() {
-    return Err(Error::NeuralEngine(format!("{arch} models have no Neural Engine program")));
+fn neural_engine(path: &Path, g: &gguf::Gguf) -> Result<ane::Model> {
+  if program_of(g)?.is_none() {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    return Err(Error::NeuralEngine(format!("{name} has no Neural Engine program")));
   }
 
   ane::load(path)

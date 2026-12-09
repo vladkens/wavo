@@ -17,15 +17,15 @@
 By default the main models on the main languages (`MODELS`, `LANGUAGES`); `all` takes every model
 and every language a model takes. `download` puts LibriSpeech test-clean and test-other (English)
 and the FLEURS test split of each language into `.cache/data/`, shared with scripts/speed.py. `run`
-sends each clip to `wavo serve --backend gpu` (or `ane`, Parakeet and GigaAM only), one model at a
-time, keeps the texts and times in `.cache/wer/texts/<backend>/` and continues where it stopped,
-then writes `results/wer-<machine>.json` and prints the table: the error rate and the speed, seconds
-of audio per second of a request, with the model loaded and warm. Every model runs on every language
-it takes that the sets have, multilingual Whisper and Cohere Transcribe told which; both sides pass
-one normalizer, the rate is all edits over all reference words (characters for languages without
-spaces). Russian also gets a row without the clips whose reference has digits, as FLEURS writes
-numbers as digits where models may spell them out. Saved texts aren't tied to a build: after
-changing wavo or a model, start over with `--clean`. `scores` writes `src/hub/scores.rs`, the
+sends each clip to `wavo serve --backend gpu` (or `ane`: Parakeet, GigaAM and `cohere-v2-nano`), one
+model at a time, keeps the texts and times in `.cache/wer/texts/<backend>/` and continues where it
+stopped, then writes `results/wer-<machine>.json` and prints the table: the error rate and the
+speed, seconds of audio per second of a request, with the model loaded and warm. Every model runs on
+every language it takes that the sets have, multilingual Whisper and Cohere Transcribe told which;
+both sides pass one normalizer, the rate is all edits over all reference words (characters for
+languages without spaces). Russian also gets a row without the clips whose reference has digits, as
+FLEURS writes numbers as digits where models may spell them out. Saved texts aren't tied to a build:
+after changing wavo or a model, start over with `--clean`. `scores` writes `src/hub/scores.rs`, the
 numbers `wavo::hub` gives apps, from `results/wer-*.json`.
 
 With `--backend ane` the Neural Engine is held to the GPU's texts of the same model (a run without
@@ -83,7 +83,9 @@ CLIP_BAR = {
 PORT = 8123
 # `ModelInfo::speed` compares models on one machine, relative to one model; its doc names both.
 SPEED_BASE = "whisper-turbo"
-ON_ANE = ("Parakeet", "GigaAM")
+ON_ANE = ("Parakeet", "GigaAM", "Cohere")
+# Of those, the models without a Neural Engine program, as `ModelInfo::neural_engine` has it.
+OFF_ANE = ("cohere-v2",)
 # The Neural Engine's window, in seconds: longer audio is cut at pauses into pieces that fit.
 ANE_WINDOW_S = 15
 # Its F16 tips a model's near-ties either way, so the GPU isn't the truth: both are held to the
@@ -603,7 +605,8 @@ def run(args):
     rows, failed, plan, past, cached = [], 0, {}, [], set()
     backend = args.backend
     if backend == "ane":
-        models_chosen = {k: v for k, v in models_chosen.items() if v["family"] in ON_ANE}
+        on = lambda k, v: v["family"] in ON_ANE and k not in OFF_ANE
+        models_chosen = {k: v for k, v in models_chosen.items() if on(k, v)}
 
     chosen = models_chosen.items()
     for model, info in chosen:

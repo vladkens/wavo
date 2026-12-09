@@ -157,10 +157,20 @@ impl ModelInfo {
     self.name == "gigaam-vad"
   }
 
-  /// Whether the model runs on the Neural Engine: Parakeet and GigaAM, but not GigaAM's voice
-  /// activity detector.
+  /// Whether the model runs on the Neural Engine: Parakeet, GigaAM and Cohere Transcribe 2 nano,
+  /// but not GigaAM's voice activity detector nor Cohere Transcribe 2's 2B (its program is too big
+  /// for an M2's Neural Engine).
   pub fn neural_engine(&self) -> bool {
-    !self.vad() && crate::program(&self.family.to_lowercase()).is_some()
+    !self.vad() && self.name != "cohere-v2" && crate::program(&self.arch()).is_some()
+  }
+
+  /// The `general.architecture` of its GGUF: the family's name lowercased, Cohere Transcribe 2's
+  /// `cohere_v2`.
+  fn arch(&self) -> String {
+    match self.family {
+      "Cohere" => "cohere_v2".into(),
+      family => family.to_lowercase(),
+    }
   }
 
   /// Word error rate in % on the FLEURS test set of a language, lower is better: wrong words per
@@ -432,12 +442,12 @@ impl Hub {
     Self { root: root.into(), from: None, prepare: true }
   }
 
-  /// Whether [`pull`](Self::pull) also [prepares](crate::Model::prepare) Parakeet and GigaAM for
-  /// the Neural Engine after the download (the default) or only downloads. Preparing compiles in
-  /// the calling process, with a peak of about the model's size and Core ML state that stays,
-  /// and warms the Neural Engine for this program only: an app that loads models in another
-  /// process (a helper, the same executable started again) downloads with `prepare(false)` and
-  /// calls `Model::prepare` there.
+  /// Whether [`pull`](Self::pull) also [prepares](crate::Model::prepare) the models that run on
+  /// the Neural Engine ([`neural_engine`](ModelInfo::neural_engine)) for it after the download (the
+  /// default) or only downloads. Preparing compiles in the calling process, with a peak of about
+  /// the model's size and Core ML state that stays, and warms the Neural Engine for this program
+  /// only: an app that loads models in another process (a helper, the same executable started
+  /// again) downloads with `prepare(false)` and calls `Model::prepare` there.
   ///
   /// ```no_run
   /// use std::ops::ControlFlow;
@@ -536,7 +546,7 @@ impl Hub {
   /// place once complete. A download that breaks off, or receives nothing for 30 s, is resumed up
   /// to [`RETRIES`] more times. There is no limit on the time a whole download takes.
   ///
-  /// Then, for Parakeet and GigaAM on a Mac with a Neural Engine, it
+  /// Then, for Parakeet, GigaAM and Cohere Transcribe on a Mac with a Neural Engine, it
   /// [prepares](crate::Model::prepare) the file for it, which takes the longest the first time.
   /// Elsewhere, for the other families and with [`prepare(false)`](Self::prepare), this step is
   /// skipped. When preparing fails, `pull` still returns the path: the file runs on the GPU,
@@ -724,13 +734,15 @@ mod tests {
       assert!(cache::hex(m.commit, &[40]) && cache::hex(m.sha256, &[64]), "{}", m.name);
     }
 
-    // `neural_engine` looks a program up by the family lowercased: a renamed family fails here.
+    // `neural_engine` looks a program up by `arch`: a renamed family fails here.
     for (arch, _) in crate::NEURAL_ENGINE {
-      assert!(MODELS.iter().any(|m| m.family.to_lowercase() == *arch), "{arch}");
+      assert!(MODELS.iter().any(|m| m.arch() == *arch), "{arch}");
     }
 
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
     assert!(lookup("gigaam-v4").unwrap().neural_engine());
+    assert!(lookup("cohere-v2-nano").unwrap().neural_engine());
+    assert!(!lookup("cohere-v2").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());
     assert!(!lookup("gigaam-vad").unwrap().neural_engine());
   }
