@@ -1,3 +1,24 @@
+## v0.9.0 – 2026-12-10
+
+### Features
+
+- Added Cohere Transcribe 2, `cohere-v2-nano` (0.53GB) and `cohere-v2` (2.35GB): 14 languages, cased and punctuated, with the fewest errors of all wavo's models in each of them; `hub::best_for` now picks `cohere-v2` for these languages (#139)
+- Added clean transcripts without fillers, repetitions and false starts for Cohere Transcribe 2: `wavo run --clean`, `wavo serve --clean`, the `clean` request field and `Options::clean` in the library (#139)
+- Added the Neural Engine for `cohere-v2-nano` on a Mac: an hour of audio 1.3× faster than on the GPU, with 40% less energy (#139)
+
+### Fixes
+
+- Fixed GigaAM's RNN-T models losing the first word when the audio starts right on the speech, as in dictation (#138)
+- Fixed a space inserted between the pieces of long Chinese and Japanese audio, with Whisper too (#139)
+
+### Improvements
+
+- Improved model loading on the Neural Engine: about 14% faster for GigaAM and Parakeet (#140)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.8.0...v0.9.0
+
+---
+
 ## v0.8.0 – 2026-12-07
 
 ### Breaking Changes
