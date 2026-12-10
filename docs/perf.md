@@ -137,7 +137,18 @@ wait on a thread); starting the device while the GGUF header is read (≤ 3 ms l
 (RTX 4060) the Vulkan instance takes ~110 ms of Parakeet V3's ~296 ms load and the device ~35:
 reading the weights into memory meanwhile would hide part of it, at the cost of a copy and the
 weights' size in RAM. Whisper's and Moonshine's first call still compiles the decoder pipelines
-(first − warm: whisper-tiny ~5, moonshine-tiny ~12 ms on the RTX 4060).
+(first − warm: whisper-tiny ~5, moonshine-tiny ~12 ms on the RTX 4060). transcribe.cpp 0.6.0 maps
+the GGUF and wraps it as Metal buffers without a copy, so its load skips the upload and its peak
+footprint leaves the weights out: on the Cohere 2B (2.35 GB, M5) wavo's load + first call on `jfk`
+is ~393 vs ~339 ms (the upload ~115 ms on 48 threads, the first pass ~33 ms over warm, likely the
+GPU's first touch of the weights), footprint 2279 vs 186 MiB (2419 with `--no-mmap`). wgpu has no
+buffer over host memory, so it needs Metal interop.
+
+Cohere: the portable flash kernel for heads over 64 dims (96, 160): without Apple's 8×8 kernel
+the encoder runs scores, softmax and values, which took ~70 of the nano's 135 ms encoder on 32.5 s
+on the M5 before that kernel; the prompt's first 5 tokens run as 5 decoder steps in the first
+pass (~6 of its 47 ms on the M2's 5 s clip): as one step over 5 rows they would read the weights
+once; the first call (M2 5 s clip: ~14 ms over warm, the reference's ~6).
 
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
@@ -339,6 +350,15 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
+  A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
+  (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
+  which took ~70 of the nano's 135 ms encoder on 32.5 s. A/B/A nano `jfk` 81.6 / 73.9 / 83.2,
+  `dots` 356.1 / 299.3 / 363.7; 2B `jfk` 282.2 / 254.2 / 291.3, `dots` 1093.7 / 893.6 / 1181.2 ms
+  (the reference 83.5 / 306, 220.8 / 796 when cool, with its word alignment). Fixtures exact.
+  Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
+  pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
+  vs 197, `dots` 669 vs 689 ms.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
@@ -594,6 +614,14 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Whisper decoder
 
+- 2026-12-09, Cohere, four decoder steps in one GPU pass, each reading its token from the slot
+  where the step before left its argmax (`Pass::argmax` takes the slot); the steps after
+  `<|endoftext|>` are thrown away. On the M2 a nano step alone was 1.79 ms a pass and a second one
+  in the same pass 1.40 more: ~0.39 ms of recording (0.07), submit and readback per pass. Steps
+  per pass, M2 call medians on the 5 s / 15 s clips: 1: 96.0 / 225.4, 2: 92.8 / 212.7, 4: 90.7 /
+  206.4, 8: 96.3 / 209.9 ms (8 wastes more after the end). The hour of English (392 pieces of 2–15
+  s, `batch`, process wall) 1 / 4 / 1 / 4: 55.08 / 52.43 / 55.32 / 52.33 s, transcribe.cpp 0.6.0
+  52.5 (`scripts/speed.py`). M5 5 s 56.4 → 52.5 ms. Fixtures exact. Kept.
 - 2026-10-12, Whisper and Moonshine, the decoder's reductions on subgroups with the fast tier
   (Apple, NVIDIA: `subgroupAdd` for the gemv's 32-lane sums, subgroup sums and maxima across the 8
   subgroups of `attend`'s and the one-row LayerNorm's 256 threads; subgroup.wgsl's functions put
@@ -638,6 +666,12 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Frontend and FFT
 
+- 2026-12-09, Parakeet's frontend (Parakeet, Cohere, the diarizer), frames in blocks of 32 on the
+  CPU's threads (`cpu::par_each`), each computed as before: features bit-identical. M2 nano 5 s
+  clip, frontend 1.35 ms one thread (transcribe.cpp 0.5), 15 s 4.19 (1.4). The hour of English
+  (392 pieces, `batch`, process wall) A/B ×3: Parakeet V3 52.18 / 50.75, 51.37 / 50.92, 51.40 /
+  50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass: Whisper decoder).
+  Kept.
 - 2026-10-10, all models, the own FFT with two radix-2 stages per pass (same butterflies, half
   the memory passes): 7945HX Parakeet jfk mel 4.24 / 4.22 / 4.28 / 4.16 ms, FFT 320 0.41 → 0.54
   µs. Rejected: no gain.
@@ -838,6 +872,33 @@ Numbers are in the plans' "## Result" sections.
 
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
+
+- 2026-12-09, Cohere Transcribe 2's encoder on the ANE (`src/cohere/ane.rs`, the decoder on the
+  GPU), M5 (MacBook Air). FluidAudio's notes (`Documentation/ASR/Cohere.md`) warn of channels near
+  7000 next to O(1) ones, so the RMS norm can't square the row in F16 as it is. As `x / s` (`s` the
+  row's largest magnitude), its squares' `reduce_mean` and `rsqrt`: nano within 15 s on FLEURS
+  5.34 / 5.33 over 14 sets, but Greek 7.98 / 7.68 with 103 of 586 clips differing in words, worse
+  on 47 and better on 20 (p 0.001), past the bound; the 2B in int8 +2.52 over 14 sets. The same
+  nano program on Core ML's GPU: Greek 7.71 / 7.68, 18 differing; with only its norms in fp32 (on
+  Core ML's CPU) as close: the ANE's `reduce_mean` and `rsqrt`. No change from Core ML's `silu`
+  instead of the tanh form (100 differing), the output as `x · (rsqrt / s)` instead of `(x / s) ·
+  rsqrt` (102), or F16 weights (+0.28). Kept: `layer_norm` over `[x·4/s, −x·4/s]` (mean 0,
+  variance `mean(x²)`), first half: Greek 7.71 / 7.68 with 16 differing; over 14 sets 5.35 / 5.33
+  in words, 10.64 / 10.63 as written, 116 of 7894 clips differing instead of 830; jfk's warm min
+  62.6 against 62.3 ms (the Air throttles, medians 67–85). `l2_norm` (over a `[t][d][1][1]` view,
+  this opset's has no `axes`) as close (17 differing) but 133 ms on jfk: not all on the ANE. The 2B
+  in int8 with it: 3.63 / 3.61 over 14 sets, 8.22 / 8.19 as written, 251 differing, within the
+  bounds (its int8 failure was the norm, not the weights as FluidAudio has it).
+- 2026-12-09, Cohere on the ANE against the GPU, M5, `wavo bench` jfk, load / first / warm ms:
+  nano GPU 52–88 / 87–105 / 65, ANE 106–116 / 70–72 / 58–61; the 2B GPU 292 / 304 / 188, ANE
+  267 / 240 / 171–183. The 2B's program is 1.8 GB, over the ~1 GiB the M2 takes: it stays on the
+  GPU until it runs as two programs.
+- 2026-12-09, Cohere nano on the ANE against the GPU, M2, `scripts/speed.py` in one run: the hour
+  38.9 / 51.6 s (92× / 69×), 231 / 385 J; the 5 s phrase in a new process 0.23 / 0.17 s. Load 117 /
+  56 ms: Core ML's load is 97 ms of it, the GPU decoder's 17 (one `const` op per value, #140, takes
+  it to 99). First call on 5 / 15 / 30 s 99 / 171 / 342 against 103 / 216 / 403 ms, warm 79 / 149 /
+  322 against 90 / 202 / 389. Kept in `Auto` (the person's call): the hour and its energy against
+  ~40 ms more on a 5 s phrase. Not tried: the decoder's load in parallel with Core ML's.
 
 - 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
   to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a

@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! The Neural Engine backend (macOS): a family's encoder written from its GGUF as a Core ML
 //! program with one fixed 15 s window, compiled once by `prepare` and run through Core ML. The
-//! frontend and the decoder stay on the CPU.
+//! frontend stays on the CPU, and so does the decoder but Cohere Transcribe's, on the GPU.
 //!
 //! Compiled models live in `~/Library/Caches/wavo/`, outside the Hugging Face cache:
 //!

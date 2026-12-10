@@ -8,8 +8,9 @@
 //! on the command line or loaded from the cache on first use. With `--unload-after`, a model idle
 //! that long is freed, and its next request loads it again from the cache. Every model runs on the
 //! device `--backend` and `--device` chose at start. `--hotwords` go to every request that sends
-//! no `hotwords` field of its own. With `--vad`, every request's audio is cut by the voice
-//! activity detector, loaded at start and freed with the models.
+//! no `hotwords` field of its own, and so does `--clean` without a `clean` field. With `--vad`,
+//! every request's audio is cut by the voice activity detector, loaded at start and freed with the
+//! models.
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,7 +30,7 @@ use crate::output::{self, quote};
 use crate::{Download, audio, lid, models, split, subtitles};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
-                     [--hotwords TERMS|@FILE] [--vad] [-y]";
+                     [--hotwords TERMS|@FILE] [--clean] [--vad] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.
@@ -139,6 +140,8 @@ struct Server {
   device: wavo::Device,
   /// `--hotwords`: those of a request without its own.
   hotwords: Vec<String>,
+  /// `--clean`: for a request without a `clean` field.
+  clean: bool,
   key: Option<String>,
   /// Open connections.
   open: AtomicUsize,
@@ -154,7 +157,7 @@ struct Reply {
 pub fn serve(args: &[&str]) -> Result<()> {
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
-  let (mut names, mut hotwords, mut vad) = (Vec::new(), Vec::new(), false);
+  let (mut names, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
 
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
@@ -171,6 +174,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
       }
       "-y" | "--yes" => download = Download::Yes,
       "--vad" => vad = true,
+      "--clean" => clean = true,
       _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
       _ => names.push(crate::named(arg)?),
     }
@@ -224,7 +228,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
     (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
   let (open, detector) = (AtomicUsize::new(0), detector.map(|d| Mutex::new(Some(d))));
   let server =
-    Server { models, extra, speakers, detector, backend: on, device, hotwords, key, open };
+    Server { models, extra, speakers, detector, backend: on, device, hotwords, clean, key, open };
 
   std::thread::scope(|s| {
     if let Some(after) = unload {
@@ -431,7 +435,8 @@ impl Server {
   }
 
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
-  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`. The rest is ignored,
+  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, and `clean`, `true` or
+  /// `false`, which replaces `--clean`. The rest is ignored,
   /// `prompt` too: free text for Whisper, split into terms it would boost arbitrary words.
   fn transcribe(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
     let body = http::body(r, w, head, MAX_BODY)?;
@@ -457,12 +462,18 @@ impl Server {
       }
       None => self.hotwords.clone(),
     };
+    options.clean = match field("clean")?.as_deref() {
+      Some("true") => true,
+      Some("false") => false,
+      None | Some("") => self.clean,
+      Some(v) => return Err(fail(400, format!("clean {v:?} is not true or false"))),
+    };
 
     let name = field("model")?.unwrap_or_default();
     // Before a model loads: Moonshine's tokens have no times to give words their speakers.
     let info = wanted(&name).unwrap_or(self.models[0].0);
     let diarize = format == "diarized_json";
-    if diarize && info.family == "Moonshine" {
+    if diarize && matches!(info.family, "Moonshine" | "Cohere") {
       let name = info.name;
       let e = format!("diarized_json needs the time of each word, which {name} doesn't give");
       return Err(fail(400, e + ": use Parakeet, GigaAM or Whisper"));
@@ -505,6 +516,7 @@ impl Server {
     let mut options = wavo::Options::default();
     options.language = query("language").map(str::to_string);
     options.hotwords.clone_from(&self.hotwords);
+    options.clean = self.clean;
     let _detector = self.vad(&mut options)?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;

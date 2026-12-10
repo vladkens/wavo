@@ -129,6 +129,53 @@ pub fn layer_norm(
   );
 }
 
+/// RMS norm of the rows of `x` into `y`, both `[rows][w.len()]`: `x · w / √(mean(x²) + eps)`.
+pub fn rms_norm(x: &[f32], w: &[f32], y: &mut [f32], eps: f32) {
+  let cols = w.len();
+  let rows = chunk(x.len() / cols);
+  par_each(
+    x.chunks(rows * cols).zip(y.chunks_mut(rows * cols)),
+    || (),
+    |_, (x, y)| {
+      for (x, y) in x.chunks_exact(cols).zip(y.chunks_exact_mut(cols)) {
+        let r = 1.0 / (sum(x.iter().map(|v| v * v)) / cols as f32 + eps).sqrt();
+        for ((y, x), w) in y.iter_mut().zip(x).zip(w) {
+          *y = x * r * w;
+        }
+      }
+    },
+  );
+}
+
+/// The RMS norm of each attention head in place, as the GPU's `head_norm`: in each row of `x`
+/// (`stride` floats apart), `heads` heads of `w.len()` from float `first`, `x · w / √(mean(x²) +
+/// eps)`. With `table` (a row per row of `x`: head_dim / 2 cosines, then as many sines) then the
+/// pairs (i, i + head_dim / 2) rotate.
+pub fn head_norm(
+  x: &mut [f32],
+  [stride, first, heads]: [usize; 3],
+  w: &[f32],
+  eps: f32,
+  table: Option<&[f32]>,
+) {
+  let (hd, half) = (w.len(), w.len() / 2);
+  for (j, row) in x.chunks_exact_mut(stride).enumerate() {
+    for head in row[first..][..heads * hd].chunks_exact_mut(hd) {
+      let r = 1.0 / (sum(head.iter().map(|v| v * v)) / hd as f32 + eps).sqrt();
+      head.iter_mut().zip(w).for_each(|(x, w)| *x *= r * w);
+      if let Some(table) = table {
+        let (cos, sin) = table[j * hd..][..hd].split_at(half);
+        let (a, b) = head.split_at_mut(half);
+        for i in 0..half {
+          let (x0, x1) = (a[i], b[i]);
+          a[i] = x0 * cos[i] - x1 * sin[i];
+          b[i] = x1 * cos[i] + x0 * sin[i];
+        }
+      }
+    }
+  }
+}
+
 /// Columns for a conv1d with `[kernel, stride, pad]` over `x` `[t][ch]`: rows of `ch · kernel`,
 /// `col[i][c · kernel + k] = x[stride · i + k − pad][c]` (a ggml conv weight `[kernel, ch, out]`).
 pub fn im2col(x: &[f32], t: usize, ch: usize, [kernel, stride, pad]: [usize; 3]) -> Vec<f32> {
@@ -318,13 +365,20 @@ fn gather(outs: &[Vec<f32>], o: &mut [f32], hd: usize, hp: usize) {
 }
 
 /// One query per head, `q` `[heads][head_dim]` rounded to f16 as the GPU's `attend` rounds it,
-/// over the first `n` positions of a cache `kv` (K, then V, each `[heads][cols][head_dim]`), into
-/// `o` `[heads][head_dim]`; scores scaled by 1/√head_dim. Heads go to threads when the cache is
-/// long.
-pub fn attend(q: &[f32], kv: &[f32], cols: usize, n: usize, o: &mut [f32], heads: usize) {
+/// over the first `n` positions of a cache `kv` (K, then V, each `[heads / group][cols][head_dim]`:
+/// query head h reads K/V head h / group), into `o` `[heads][head_dim]`; scores scaled by
+/// 1/√head_dim. Heads go to threads when the cache is long.
+pub fn attend(
+  q: &[f32],
+  kv: &[f32],
+  [cols, n]: [usize; 2],
+  o: &mut [f32],
+  heads: usize,
+  group: usize,
+) {
   let hd = q.len() / heads;
   let scale = 1.0 / (hd as f32).sqrt();
-  let (k, v) = kv.split_at(heads * cols * hd);
+  let (k, v) = kv.split_at(heads / group * cols * hd);
   // Jobs of at least 2^16 multiply-adds.
   let per = heads.div_ceil(((heads * n * hd) >> 16).clamp(1, heads));
   par_each(
@@ -337,7 +391,8 @@ pub fn attend(q: &[f32], kv: &[f32], cols: usize, n: usize, o: &mut [f32], heads
           *qh = f16::from_f32(*q).to_f32();
         }
 
-        let (k, v) = (&k[h * cols * hd..][..n * hd], &v[h * cols * hd..][..n * hd]);
+        let at = h / group * cols * hd;
+        let (k, v) = (&k[at..][..n * hd], &v[at..][..n * hd]);
         for (s, k) in s.iter_mut().zip(k.chunks_exact(hd)) {
           *s = dot(qh, k) * scale;
         }

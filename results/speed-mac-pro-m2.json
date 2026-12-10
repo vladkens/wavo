@@ -1,0 +1,456 @@
+{
+  "machine": "mac-pro-m2",
+  "chip": "Apple M2",
+  "macos": "27.2.1",
+  "date": "2026-12-09",
+  "rows": [
+    {
+      "engine": "wavo-gpu",
+      "model": "cohere-v2-nano",
+      "language": "en",
+      "version": "0.8.0 db1c263",
+      "backend": "Metal",
+      "precision": "Q8_0",
+      "notes": "call: Model::transcribe",
+      "latency": {
+        "5s": {
+          "load_ms": 56.9,
+          "first_ms": 102.6,
+          "warm_ms": 89.6,
+          "calls": [
+            102.6,
+            89.6,
+            89.2,
+            89.3,
+            90.1,
+            89.8
+          ]
+        },
+        "15s": {
+          "load_ms": 56.1,
+          "first_ms": 215.9,
+          "warm_ms": 202.1,
+          "calls": [
+            215.9,
+            202.1,
+            201.1,
+            201.8,
+            202.4,
+            202.1
+          ]
+        },
+        "30s": {
+          "load_ms": 56.5,
+          "first_ms": 403.2,
+          "warm_ms": 389.3,
+          "calls": [
+            403.2,
+            389.3,
+            389.2,
+            389.3,
+            388.7,
+            390.1
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 51.63,
+            "realtime": 69.48,
+            "peak_mb": 528,
+            "words": 9666,
+            "cpu_j": 22.3,
+            "gpu_j": 360.6,
+            "ane_j": 0.0,
+            "sys_j": 756.9,
+            "j_per_hour": 384.2,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 51.58,
+            "realtime": 69.55,
+            "peak_mb": 529,
+            "words": 9666,
+            "cpu_j": 23.0,
+            "gpu_j": 360.6,
+            "ane_j": 0.0,
+            "sys_j": 755.8,
+            "j_per_hour": 384.9,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 51.62,
+            "realtime": 69.5,
+            "peak_mb": 531,
+            "words": 9666,
+            "cpu_j": 22.2,
+            "gpu_j": 361.6,
+            "ane_j": 0.0,
+            "sys_j": 768.4,
+            "j_per_hour": 385.1,
+            "idle_w": 0.02
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 51.62,
+        "realtime": 69.5,
+        "peak_mb": 529,
+        "words": 9666,
+        "cpu_j": 22.3,
+        "gpu_j": 360.6,
+        "ane_j": 0.0,
+        "sys_j": 756.9,
+        "j_per_hour": 384.9,
+        "idle_w": 0.02
+      },
+      "cold": {
+        "runs": [
+          0.17,
+          0.17,
+          0.17,
+          0.17,
+          0.17
+        ],
+        "wall_s": 0.17
+      }
+    },
+    {
+      "engine": "transcribe.cpp",
+      "model": "cohere-v2-nano",
+      "language": "en",
+      "version": "v0.6.0",
+      "backend": "Metal",
+      "precision": "Q8_0",
+      "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time; Cohere with --timestamps segment",
+      "latency": {
+        "5s": {
+          "load_ms": 59.3,
+          "first_ms": 93.2,
+          "warm_ms": 86.8,
+          "calls": [
+            93.2,
+            87.2,
+            86.7,
+            86.8,
+            86.9,
+            86.2
+          ]
+        },
+        "15s": {
+          "load_ms": 60.1,
+          "first_ms": 230.4,
+          "warm_ms": 222.0,
+          "calls": [
+            230.4,
+            220.6,
+            222.1,
+            221.9,
+            222.0,
+            222.2
+          ]
+        },
+        "30s": {
+          "load_ms": 59.1,
+          "first_ms": 450.1,
+          "warm_ms": 444.1,
+          "calls": [
+            450.1,
+            444.1,
+            444.5,
+            443.5,
+            444.1,
+            442.2
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 52.56,
+            "realtime": 68.25,
+            "peak_mb": 117,
+            "words": 9666,
+            "cpu_j": 40.4,
+            "gpu_j": 441.9,
+            "ane_j": 0.0,
+            "sys_j": 872.8,
+            "j_per_hour": 484.0,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 52.56,
+            "realtime": 68.25,
+            "peak_mb": 118,
+            "words": 9666,
+            "cpu_j": 41.4,
+            "gpu_j": 443.1,
+            "ane_j": 0.0,
+            "sys_j": 878.5,
+            "j_per_hour": 486.2,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 52.45,
+            "realtime": 68.4,
+            "peak_mb": 117,
+            "words": 9666,
+            "cpu_j": 43.5,
+            "gpu_j": 443.7,
+            "ane_j": 0.0,
+            "sys_j": 892.9,
+            "j_per_hour": 488.9,
+            "idle_w": 0.01
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 52.56,
+        "realtime": 68.25,
+        "peak_mb": 117,
+        "words": 9666,
+        "cpu_j": 41.4,
+        "gpu_j": 443.1,
+        "ane_j": 0.0,
+        "sys_j": 878.5,
+        "j_per_hour": 486.2,
+        "idle_w": 0.02
+      },
+      "cold": {
+        "runs": [
+          0.17,
+          0.17,
+          0.17,
+          0.17,
+          0.17
+        ],
+        "wall_s": 0.17
+      }
+    },
+    {
+      "engine": "mlx-audio",
+      "model": "cohere-v2-nano",
+      "language": "en",
+      "version": "0.6.10 602f00a mlx 0.32.5",
+      "backend": "Metal (MLX)",
+      "precision": "8-bit",
+      "notes": "call: generate on the samples; load has the imports; wall and peak leave out uv",
+      "latency": {
+        "5s": {
+          "load_ms": 206.5,
+          "first_ms": 116.5,
+          "warm_ms": 96.3,
+          "calls": [
+            116.5,
+            96.3,
+            96.3,
+            96.3,
+            96.0,
+            95.9
+          ]
+        },
+        "15s": {
+          "load_ms": 207.8,
+          "first_ms": 370.2,
+          "warm_ms": 226.2,
+          "calls": [
+            370.2,
+            226.7,
+            226.0,
+            226.5,
+            226.0,
+            226.2
+          ]
+        },
+        "30s": {
+          "load_ms": 207.8,
+          "first_ms": 438.7,
+          "warm_ms": 420.7,
+          "calls": [
+            438.7,
+            421.4,
+            420.9,
+            420.7,
+            420.3,
+            420.2
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 56.61,
+            "realtime": 63.37,
+            "peak_mb": 6622,
+            "words": 9666,
+            "cpu_j": 77.9,
+            "gpu_j": 389.8,
+            "ane_j": 0.0,
+            "sys_j": 856.2,
+            "j_per_hour": 469.3,
+            "idle_w": 0.04
+          },
+          {
+            "wall_s": 56.36,
+            "realtime": 63.65,
+            "peak_mb": 6625,
+            "words": 9666,
+            "cpu_j": 104.2,
+            "gpu_j": 398.4,
+            "ane_j": 0.0,
+            "sys_j": 911.9,
+            "j_per_hour": 504.4,
+            "idle_w": 0.04
+          },
+          {
+            "wall_s": 56.54,
+            "realtime": 63.45,
+            "peak_mb": 6622,
+            "words": 9666,
+            "cpu_j": 76.9,
+            "gpu_j": 399.9,
+            "ane_j": 0.0,
+            "sys_j": 901.4,
+            "j_per_hour": 478.5,
+            "idle_w": 0.03
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 56.54,
+        "realtime": 63.45,
+        "peak_mb": 6622,
+        "words": 9666,
+        "cpu_j": 77.9,
+        "gpu_j": 398.4,
+        "ane_j": 0.0,
+        "sys_j": 901.4,
+        "j_per_hour": 478.5,
+        "idle_w": 0.04
+      },
+      "cold": {
+        "runs": [
+          0.44,
+          0.45,
+          0.44,
+          0.45,
+          0.45
+        ],
+        "wall_s": 0.45
+      }
+    },
+    {
+      "engine": "wavo-ane",
+      "model": "cohere-v2-nano",
+      "language": "en",
+      "version": "0.8.0 db1c263",
+      "backend": "Neural Engine",
+      "precision": "int8 encoder, Q8_0 decoder on Metal",
+      "notes": "call: Model::transcribe; the weights live in the system's Neural Engine service, outside the peak memory",
+      "latency": {
+        "5s": {
+          "load_ms": 117.2,
+          "first_ms": 99.0,
+          "warm_ms": 79.4,
+          "calls": [
+            99.0,
+            80.3,
+            79.6,
+            79.4,
+            79.3,
+            79.0
+          ]
+        },
+        "15s": {
+          "load_ms": 116.6,
+          "first_ms": 170.9,
+          "warm_ms": 149.2,
+          "calls": [
+            170.9,
+            149.2,
+            148.0,
+            150.5,
+            149.6,
+            148.4
+          ]
+        },
+        "30s": {
+          "load_ms": 116.5,
+          "first_ms": 341.9,
+          "warm_ms": 321.5,
+          "calls": [
+            341.9,
+            321.2,
+            324.5,
+            324.2,
+            321.5,
+            320.0
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 38.85,
+            "realtime": 92.34,
+            "peak_mb": 134,
+            "words": 9665,
+            "cpu_j": 21.9,
+            "gpu_j": 117.6,
+            "ane_j": 90.8,
+            "sys_j": 419.5,
+            "j_per_hour": 231.1,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 38.9,
+            "realtime": 92.22,
+            "peak_mb": 134,
+            "words": 9665,
+            "cpu_j": 21.6,
+            "gpu_j": 118.2,
+            "ane_j": 90.6,
+            "sys_j": 427.9,
+            "j_per_hour": 231.2,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 38.77,
+            "realtime": 92.53,
+            "peak_mb": 134,
+            "words": 9665,
+            "cpu_j": 21.2,
+            "gpu_j": 118.4,
+            "ane_j": 90.5,
+            "sys_j": 426.5,
+            "j_per_hour": 230.9,
+            "idle_w": 0.02
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 38.85,
+        "realtime": 92.34,
+        "peak_mb": 134,
+        "words": 9665,
+        "cpu_j": 21.6,
+        "gpu_j": 118.2,
+        "ane_j": 90.6,
+        "sys_j": 426.5,
+        "j_per_hour": 231.1,
+        "idle_w": 0.02
+      },
+      "cold": {
+        "runs": [
+          0.23,
+          0.23,
+          0.23,
+          0.24,
+          0.23
+        ],
+        "wall_s": 0.23
+      }
+    }
+  ]
+}

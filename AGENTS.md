@@ -1,6 +1,6 @@
 # wavo
 
-Speech-to-text in pure Rust: a library and an ollama-like CLI that run transcribe.cpp's GGUF models with the encoder on the GPU, or on a Mac's Neural Engine for Parakeet and GigaAM. It must be among the fastest engines, above all on GigaAM v3 e2e-rnnt, the primary model; dictation loads a model per recording, so load time and the first call matter as much as warm speed.
+Speech-to-text in pure Rust: a library and an ollama-like CLI that run transcribe.cpp's GGUF models with the encoder on the GPU, or on a Mac's Neural Engine for Parakeet, GigaAM and Cohere Transcribe 2 nano. It must be among the fastest engines, above all on GigaAM v3 e2e-rnnt, the primary model; dictation loads a model per recording, so load time and the first call matter as much as warm speed.
 
 Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, the models `hub::MODELS`, features and dependencies `Cargo.toml`, checks and CI the `Makefile` and `.github/workflows/main.yml`, speed work [docs/perf.md](docs/perf.md), the plan [docs/roadmap.md](docs/roadmap.md) and `docs/plans/`.
 

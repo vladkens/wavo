@@ -51,7 +51,7 @@ ALL_MODELS := $(shell sed -n 's/.*full_name: "\([^"]*\)".*/\1/p' src/hub/mod.rs)
 # keep it on one line.
 MODELS := gigaam-v3-e2e-rnnt parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v2 whisper-tiny moonshine-tiny Nemotron-3-Diarization gigaam-vad
 SMOKE_TESTS := gigaam_v3_e2e_rnnt gigaam_v3_e2e_rnnt_cpu parakeet_tdt_v3 parakeet_tdt_v2 whisper_tiny moonshine_tiny nemotron_diarization nemotron_diarization_cpu gigaam_vad gigaam_vad_cpu
-REFERENCE_REV := af4ea6d44ebf23ab6b70b6d698b8bb50d2ec3982
+REFERENCE_REV := fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 # Whisper has segment timestamps only: TIMESTAMPS=segment; Moonshine none: TIMESTAMPS=none.
 TIMESTAMPS := token
 

@@ -77,6 +77,8 @@ impl Sortformer {
       rot: d / heads,
       neox: true,
       gated: false,
+      kv_heads: heads,
+      rms: None,
     };
     // Kernels keep a row of up to 1024 channels in shared memory, and heads in steps of 4.
     if d > 1024 || !d.is_multiple_of(heads) || !cfg.head_dim().is_multiple_of(4) {

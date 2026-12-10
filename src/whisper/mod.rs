@@ -113,6 +113,8 @@ impl Whisper {
         rot: 0,
         neox: false,
         gated: false,
+        kv_heads: key("n_heads")?,
+        rms: None,
       })
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);
@@ -283,7 +285,7 @@ impl Whisper {
       Run::Cpu(on, cache) => {
         let enc = on.encoder.run(mel);
         let c = cache.insert(on.decoder.cache(&enc, FRAMES));
-        return Ok(on.decoder.step(c, self.sot, 0, None));
+        return Ok(on.decoder.step(c, self.sot, 0, None, true));
       }
     };
     let Arena { enc, dec, ids, read, window, .. } = a;
@@ -293,7 +295,7 @@ impl Whisper {
     gpu.run(window, &dec.logits, read, on.decoder.vocab, |p| {
       on.encoder.record(p, enc, FRAMES);
       on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, FRAMES);
-      on.decoder.record_step(p, dec, (ids, 0), 0, FRAMES, None);
+      on.decoder.record_step(p, dec, (ids, 0), 0, FRAMES, None, true);
     })
   }
 
@@ -308,7 +310,7 @@ impl Whisper {
         let c = cache.as_mut().expect("a window before its steps");
         let mut logits = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
-          logits = on.decoder.step(c, token, pos + i, None);
+          logits = on.decoder.step(c, token, pos + i, None, true);
         }
 
         return Ok(logits);
@@ -318,7 +320,7 @@ impl Whisper {
     let record = |steps: &mut Groups, pos: usize, n: usize| {
       gpu.record(steps, &dec.logits, read, on.decoder.vocab, |p| {
         for i in 0..n {
-          on.decoder.record_step(p, dec, (ids, i), pos + i, FRAMES, None);
+          on.decoder.record_step(p, dec, (ids, i), pos + i, FRAMES, None, true);
         }
       })
     };

@@ -2,54 +2,54 @@
 
 ## Which model for your language
 
-Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. The last column is for models trained for one language or a few. For Chinese, Japanese and Thai it's wrong characters per 100. `whisper-large-v3` gives 4.1 on Russian and 4.2 on English, at half the speed of `whisper-turbo`. `gigaam-multilingual` spells numbers out, which FLEURS writes as digits: on the Russian clips without digits it gives 3.0, against 3.3 for `gigaam-v3`. `whisper-turbo` is measured on all 82 of its languages in FLEURS, which the library has; on some, such as Amharic, Hausa or Sindhi, it makes more errors than there are words.
+Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. The last column is for models trained for one language or a few. For Chinese, Japanese and Thai it's wrong characters per 100. Multilingual Whisper and Cohere Transcribe are told the language; the others find it themselves. `whisper-large-v3` gives 4.1 on Russian and 4.2 on English, at half the speed of `whisper-turbo`. `gigaam-multilingual` spells numbers out, which FLEURS writes as digits: on the Russian clips without digits it gives 3.0, against 3.3 for `gigaam-v3`. `whisper-turbo` is measured on all 82 of its languages in FLEURS, which the library has; on some, such as Amharic, Hausa or Sindhi, it makes more errors than there are words.
 
-| Language | `parakeet-ultra` | `whisper-turbo` | `gigaam-multilingual-v2` | One language |
-|---|---:|---:|---:|---|
-| Arabic | – | **15.5** | – | – |
-| Armenian | – | 46.5 | **4.5** | – |
-| Azerbaijani | – | 22.5 | **6.6** | – |
-| Belarusian | – | 51.6 | **4.5** | – |
-| Bulgarian | **11.1** | 13.6 | – | – |
-| Chinese | – | 8.4 | – | `breeze-asr-25` **8.1** |
-| Croatian | **11.3** | 12.4 | – | – |
-| Czech | **11.1** | 11.7 | – | – |
-| Danish | 15.9 | **13.8** | – | – |
-| Dutch | 6.7 | 5.9 | **4.6** | – |
-| English | **4.1** | 4.4 | 4.5 | `parakeet-v2` **4.1**<br>`whisper-medium.en` 4.7<br>`gigaam-v4` 4.9 |
-| Estonian | **14.5** | 18.6 | – | – |
-| Finnish | 11.2 | **8.6** | – | – |
-| French | 4.6 | 5.5 | **4.3** | – |
-| Georgian | – | >100 | **6.5** | – |
-| German | 4.5 | 5.7 | **3.9** | – |
-| Greek | 32.2 | **13.2** | – | – |
-| Hebrew | – | 29.5 | – | `whisper-turbo-he` **18.4**<br>`parakeet-he` 23.1 |
-| Hindi | – | **32.9** | – | – |
-| Hungarian | **13.2** | 14.8 | – | – |
-| Indonesian | – | **7.5** | – | – |
-| Italian | 2.3 | 2.7 | **2.1** | – |
-| Japanese | – | **4.9** | – | – |
-| Kazakh | – | 20.3 | **4.7** | `gigaam-multilingual` 9.3 |
-| Korean | – | **14.4** | – | – |
-| Kyrgyz | – | – | **5.8** | `gigaam-multilingual` 10.3 |
-| Latvian | **17.9** | 19.2 | – | – |
-| Lithuanian | **17.1** | 25.0 | – | – |
-| Maltese | **17.0** | 72.8 | – | – |
-| Persian | – | **31.0** | – | – |
-| Polish | 6.2 | 5.8 | **4.6** | – |
-| Portuguese | **4.1** | 4.2 | 4.5 | – |
-| Romanian | 10.1 | 10.8 | **4.2** | – |
-| Russian | 4.7 | 4.5 | **3.0** | `gigaam-v4` 3.5<br>`gigaam-v3` 4.5<br>`gigaam-v3-e2e-ctc` 4.7 |
-| Slovak | **7.8** | 10.3 | – | – |
-| Slovenian | **18.9** | 20.9 | – | – |
-| Spanish | **3.0** | 3.2 | **3.0** | – |
-| Swedish | 12.8 | **8.8** | – | – |
-| Tajik | – | >100 | **8.3** | – |
-| Thai | – | **13.7** | – | – |
-| Turkish | – | **9.0** | – | – |
-| Ukrainian | **5.6** | 7.3 | – | `parakeet-uk` 5.7 |
-| Uzbek | – | >100 | **6.6** | `gigaam-multilingual` 11.9 |
-| Vietnamese | – | **9.4** | – | – |
+| Language | `parakeet-ultra` | `whisper-turbo` | `gigaam-multilingual-v2` | `cohere-v2-nano` | `cohere-v2` | One language |
+|---|---:|---:|---:|---:|---:|---|
+| Arabic | – | 15.5 | – | 10.7 | **9.5** | – |
+| Armenian | – | 46.5 | **4.5** | – | – | – |
+| Azerbaijani | – | 22.5 | **6.6** | – | – | – |
+| Belarusian | – | 51.6 | **4.5** | – | – | – |
+| Bulgarian | **11.1** | 13.6 | – | – | – | – |
+| Chinese | – | 8.4 | – | 8.8 | **6.8** | `breeze-asr-25` 8.1 |
+| Croatian | **11.3** | 12.4 | – | – | – | – |
+| Czech | **11.1** | 11.7 | – | – | – | – |
+| Danish | 15.9 | **13.8** | – | – | – | – |
+| Dutch | 6.7 | 5.9 | 4.6 | 5.1 | **3.5** | – |
+| English | 4.1 | 4.4 | 4.5 | 4.1 | **3.3** | `parakeet-v2` 4.1<br>`whisper-medium.en` 4.7<br>`gigaam-v4` 4.9 |
+| Estonian | **14.5** | 18.6 | – | – | – | – |
+| Finnish | 11.2 | **8.6** | – | – | – | – |
+| French | 4.6 | 5.5 | 4.3 | 4.7 | **3.1** | – |
+| Georgian | – | >100 | **6.5** | – | – | – |
+| German | 4.5 | 5.7 | 3.9 | 4.0 | **2.7** | – |
+| Greek | 32.2 | 13.2 | – | 7.7 | **4.4** | – |
+| Hebrew | – | 29.5 | – | – | – | `whisper-turbo-he` **18.4**<br>`parakeet-he` 23.1 |
+| Hindi | – | **32.9** | – | – | – | – |
+| Hungarian | **13.2** | 14.8 | – | – | – | – |
+| Indonesian | – | **7.5** | – | – | – | – |
+| Italian | 2.3 | 2.7 | 2.1 | 1.9 | **1.4** | – |
+| Japanese | – | 4.9 | – | 4.2 | **2.3** | – |
+| Kazakh | – | 20.3 | **4.7** | – | – | `gigaam-multilingual` 9.3 |
+| Korean | – | 14.4 | – | 10.7 | **8.9** | – |
+| Kyrgyz | – | – | **5.8** | – | – | `gigaam-multilingual` 10.3 |
+| Latvian | **17.9** | 19.2 | – | – | – | – |
+| Lithuanian | **17.1** | 25.0 | – | – | – | – |
+| Maltese | **17.0** | 72.8 | – | – | – | – |
+| Persian | – | **31.0** | – | – | – | – |
+| Polish | 6.2 | 5.8 | 4.6 | 5.8 | **2.8** | – |
+| Portuguese | 4.1 | 4.2 | 4.5 | 3.7 | **2.9** | – |
+| Romanian | 10.1 | 10.8 | **4.2** | – | – | – |
+| Russian | 4.7 | 4.5 | **3.0** | – | – | `gigaam-v4` 3.5<br>`gigaam-v3` 4.5<br>`gigaam-v3-e2e-ctc` 4.7 |
+| Slovak | **7.8** | 10.3 | – | – | – | – |
+| Slovenian | **18.9** | 20.9 | – | – | – | – |
+| Spanish | 3.0 | 3.2 | 3.0 | 2.9 | **2.2** | – |
+| Swedish | 12.8 | **8.8** | – | – | – | – |
+| Tajik | – | >100 | **8.3** | – | – | – |
+| Thai | – | **13.7** | – | – | – | – |
+| Turkish | – | **9.0** | – | – | – | – |
+| Ukrainian | **5.6** | 7.3 | – | – | – | `parakeet-uk` 5.7 |
+| Uzbek | – | >100 | **6.6** | – | – | `gigaam-multilingual` 11.9 |
+| Vietnamese | – | 9.4 | – | 6.4 | **3.7** | – |
 
 ## All models
 
@@ -83,12 +83,14 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `breeze-asr-25` | 1.67GB | Taiwanese Mandarin and English | cased, punctuated | 0.5× |
 | `moonshine-tiny` | 0.04GB | English | cased, punctuated | 15.2× |
 | `moonshine-base` | 0.08GB | English | cased, punctuated | 10.2× |
+| `cohere-v2-nano` | 0.53GB | 14 languages | cased, punctuated | 6.2× |
+| `cohere-v2` | 2.35GB | 14 languages | cased, punctuated | 2.1× |
 | `gigaam-vad` | 2.9MB | any language | speech segments | – |
 | `nemotron-diarization` | 0.11GB | any language | speaker turns | – |
 
 Speed is how many times faster than `whisper-turbo`, on the same clips of the same machine, or through a model of about the same speed run next to it on another machine. Trust the order, not the digits.
 
-`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
+`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine gives no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
 ## Credits
 
@@ -110,6 +112,7 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - Whisper © OpenAI, MIT for [large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) and Apache-2.0 for the other sizes (such as [large-v3](https://huggingface.co/openai/whisper-large-v3)), as their model cards state
 - Moonshine ([tiny](https://huggingface.co/UsefulSensors/moonshine-tiny), [base](https://huggingface.co/UsefulSensors/moonshine-base)) © Useful Sensors, MIT
 - [Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25) © MediaTek Research, Apache-2.0
+- Cohere Transcribe 2 ([nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), [2B](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)) © Cohere, Apache-2.0
 - [ivrit-ai/whisper-large-v3-turbo](https://huggingface.co/ivrit-ai/whisper-large-v3-turbo) © ivrit.ai, Apache-2.0
 - [parakeet-tdt-0.6b-v3-he](https://huggingface.co/thewh1teagle/parakeet-tdt-0.6b-v3-he) © Yakov Kolani, CC-BY-4.0
 - [parakeet-tdt-0.6b-v3-uk](https://huggingface.co/ihnatov-yuri/parakeet-tdt-0.6b-v3-uk) © Yurii Ihnatov, CC-BY-4.0

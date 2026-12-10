@@ -13,8 +13,10 @@ struct Params {
   scale: f32,
   // The cache's positions.
   cols: u32,
-  // pack: the position of the first row, and the first source float and floats per source row.
+  // pack: the position of the first row; attend: query heads per K/V head (grouped-query
+  // attention), 0 or 1 for one each.
   col: u32,
+  // pack: the first source float and floats per source row.
   src: u32,
   stride: u32,
 }
@@ -53,10 +55,10 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
   return r;
 }
 
-// Workgroup (c, h): head h's query against its keys c·KEYS.. (up to n): the scores' maximum m,
-// the sum l of exp(score − m) and the sum of exp(score − m)·V, as part [h][c][head_dim + 2]:
-// the sums of V, then m and l. `combine` merges the parts of each head. The query is rounded to
-// f16, as the reference's flash attention stores it.
+// Workgroup (c, h): head h's query against its keys c·KEYS.. (up to n), those of K/V head
+// h / group: the scores' maximum m, the sum l of exp(score − m) and the sum of exp(score − m)·V,
+// as part [h][c][head_dim + 2]: the sums of V, then m and l. `combine` merges the parts of each
+// head. The query is rounded to f16, as the reference's flash attention stores it.
 @compute @workgroup_size(256)
 fn attend(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -66,9 +68,11 @@ fn attend(
   let hd = p.dim;
   let pairs = hd / 2u;
   let h = wg.y;
-  let k0 = h * pairs * p.cols;
-  let v_stride = num_workgroups.y * pairs;
-  let v0 = v_stride * p.cols + h * pairs;
+  let group = max(p.col, 1u);
+  let kv = h / group;
+  let k0 = kv * pairs * p.cols;
+  let v_stride = num_workgroups.y / group * pairs;
+  let v0 = v_stride * p.cols + kv * pairs;
   for (var i = lid; i < hd; i += 256u) {
     q[i] = to_half(at_q[h * hd + i]);
   }

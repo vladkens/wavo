@@ -17,9 +17,10 @@ measures, keeps each result in `results/speed-<machine>.json` as it comes and co
 stopped. A row whose engine changed version starts over; `--clean` starts the chosen rows over. An
 engine that fails stays in its row with the reason, and the others go on.
 
-Parakeet TDT v3 runs on English, GigaAM v3 e2e-rnnt on Russian. Every engine is one process, one
-model load and a list of WAV files, printing JSON lines shaped like `transcribe-cli --batch
---batch-jsonl`. Engines differ in quantization: each row says its version, backend and precision.
+Parakeet TDT v3 and Cohere Transcribe 2 nano run on English, GigaAM v3 e2e-rnnt on Russian. Every
+engine is one process, one model load and a list of WAV files, printing JSON lines shaped like
+`transcribe-cli --batch --batch-jsonl`. Engines differ in quantization: each row says its version,
+backend and precision.
 
 - `latency`: each clip listed 6 times in a process of its own: load time, the first call and the
   median of the other 5.
@@ -90,11 +91,13 @@ HOUR = {
         "sha256": "e5e76fba9a24b776c4ae1286c6b76e6c3fb011066a511d665d67f5d4a8f47536",
     },
 }
-LANGUAGE = {"parakeet-v3": "en", "gigaam-v3": "ru"}
+LANGUAGE = {"parakeet-v3": "en", "gigaam-v3": "ru", "cohere-v2-nano": "en"}
 
-TRANSCRIBE_TAG = "v0.4.1"
+TRANSCRIBE_TAG = "v0.6.0"
 TRANSCRIBE_URL = "https://github.com/handy-computer/transcribe.cpp"
-TRANSCRIBE_CLI = ENGINES_DIR / "transcribe.cpp" / "build" / "bin" / "transcribe-cli"
+# A folder per tag: a new tag builds anew.
+TRANSCRIBE_DIR = f"transcribe.cpp-{TRANSCRIBE_TAG}"
+TRANSCRIBE_CLI = ENGINES_DIR / TRANSCRIBE_DIR / "build" / "bin" / "transcribe-cli"
 
 PARAKEET_TAG = "v0.6.1"
 PARAKEET_URL = "https://github.com/mudler/parakeet.cpp"
@@ -120,8 +123,15 @@ SHERPA = {
 }
 
 MLX_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
+MLX_AUDIO_MODEL = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+# mlx-audio's Cohere Transcribe 2 isn't on PyPI yet: its merge commit's main.
+MLX_AUDIO_REV = "602f00a469c025b8f48d6d95565f593aa49e12b6"
 # Python engines: this file again, through uv, with the package on top of the header's.
-PACKAGES = {"parakeet-mlx": "parakeet-mlx>=0.5.3", "sherpa-onnx": "sherpa-onnx>=1.13.8"}
+PACKAGES = {
+    "parakeet-mlx": "parakeet-mlx>=0.5.3",
+    "sherpa-onnx": "sherpa-onnx>=1.13.8",
+    "mlx-audio": f"mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@{MLX_AUDIO_REV}",
+}
 
 FLUID_TAG = "v0.17.7"
 FLUID_DIR = (
@@ -189,18 +199,23 @@ ANE_MEMORY = "the weights live in the system's Neural Engine service, outside th
 ENGINES = {
     "wavo-gpu": {
         "backend": "Metal",
-        "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0"},
+        "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0", "cohere-v2-nano": "Q8_0"},
         "notes": "call: Model::transcribe",
     },
     "wavo-ane": {
         "backend": "Neural Engine",
-        "precision": {"parakeet-v3": "int8 encoder", "gigaam-v3": "int8 encoder"},
+        "precision": {
+            "parakeet-v3": "int8 encoder",
+            "gigaam-v3": "int8 encoder",
+            "cohere-v2-nano": "int8 encoder, Q8_0 decoder on Metal",
+        },
         "notes": f"call: Model::transcribe; {ANE_MEMORY}",
     },
     "transcribe.cpp": {
         "backend": "Metal",
-        "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0"},
-        "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time",
+        "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0", "cohere-v2-nano": "Q8_0"},
+        "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time; "
+        "Cohere with --timestamps segment",
     },
     "fluidaudio": {
         "backend": "Neural Engine",
@@ -211,6 +226,11 @@ ENGINES = {
         "backend": "Metal (MLX)",
         "precision": {"parakeet-v3": "bf16"},
         "notes": "call: logmel + generate; load has the imports; wall and peak leave out uv",
+    },
+    "mlx-audio": {
+        "backend": "Metal (MLX)",
+        "precision": {"cohere-v2-nano": "8-bit"},
+        "notes": "call: generate on the samples; load has the imports; wall and peak leave out uv",
     },
     "sherpa-onnx": {
         "backend": "CPU",
@@ -481,7 +501,7 @@ def setup(row: dict, label: str) -> str:
         if not TRANSCRIBE_CLI.exists():
             flags = ["-DTRANSCRIBE_BUILD_TESTS=OFF"]
             args = (TRANSCRIBE_URL, TRANSCRIBE_TAG, "transcribe-cli", flags)
-            cmake_build(label, "transcribe.cpp", *args)
+            cmake_build(label, TRANSCRIBE_DIR, *args)
 
         gguf(model)
         return TRANSCRIBE_TAG
@@ -509,6 +529,9 @@ def command(row: dict, listed: Path, offline: bool) -> list[str]:
 
     if engine == "transcribe.cpp":
         cmd = [str(TRANSCRIBE_CLI), "-m", gguf(model), "--backend", "metal", "-q"]
+        # wavo times Cohere's pieces, not its words: the reference would also run its aligner.
+        if model.startswith("cohere"):
+            cmd += ["--timestamps", "segment"]
         return [TIME, "-l", *cmd, "--batch", str(listed), "--batch-jsonl"]
 
     if engine == "fluidaudio":
@@ -587,6 +610,19 @@ def load_mlx(model: str) -> tuple:
     return call, f"{package_version('parakeet-mlx')} mlx {package_version('mlx')}"
 
 
+def load_mlx_audio(model: str) -> tuple:
+    from mlx_audio.stt import load
+
+    m = load(MLX_AUDIO_MODEL)
+
+    def call(file: str, pcm: np.ndarray) -> str:
+        # Told nothing, as the other engines: it detects the language itself.
+        return m.generate(pcm, language="auto").text
+
+    rev = MLX_AUDIO_REV[:7]
+    return call, f"{package_version('mlx-audio')} {rev} mlx {package_version('mlx')}"
+
+
 def load_sherpa(model: str) -> tuple:
     import sherpa_onnx
 
@@ -651,7 +687,12 @@ def worker(args):
         cmd = [sys.executable, str(SELF), "worker", "--timed", args.engine, args.model, args.list]
         os.execv(TIME, [TIME, "-l", *cmd])
 
-    loaders = {"parakeet-mlx": load_mlx, "sherpa-onnx": load_sherpa, "parakeet.cpp": load_parakeet}
+    loaders = {
+        "parakeet-mlx": load_mlx,
+        "mlx-audio": load_mlx_audio,
+        "sherpa-onnx": load_sherpa,
+        "parakeet.cpp": load_parakeet,
+    }
     start = time.perf_counter()
     call, version = loaders[args.engine](args.model)
     load_ms = (time.perf_counter() - start) * 1e3

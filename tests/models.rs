@@ -5,7 +5,7 @@
 //! languages `hub::MODELS` gives its model. Missing models or samples fail the test. A sample
 //! `<clip>+lang=<code>` is `<clip>` transcribed with `Options::language` set to `<code>`, and
 //! `<clip>+hotwords=<list>` with `Options::hotwords` from `tests/fixtures/hotwords/<list>.txt`, a
-//! term per line. On macOS
+//! term per line, and `<clip>+clean` with `Options::clean`. On macOS
 //! the Neural Engine runs the Parakeet and GigaAM models too, in agreement with the fixtures rather
 //! than exactly (`check_ane`).
 //!
@@ -90,16 +90,18 @@ fn check_languages(name: &str, model: &wavo::Model) {
   let takes = model.transcribe_with(&[], &options).is_ok();
   assert_eq!(model.takes_language(), takes, "{name}: takes_language");
   // `detect_language`: a ranking for multilingual Whisper, the sole language of a model of one,
-  // nothing for Parakeet v3; the transcript names the same language.
+  // nothing for Parakeet v3 and Cohere Transcribe, which can be told one but never name the one
+  // they hear; the transcript names the same language.
   let ranked = model.detect_language(&[]).unwrap();
   let language = model.transcribe(&[]).unwrap().language;
+  let cohere = wavo::hub::lookup(name).unwrap().family == "Cohere";
   match codes {
     [only] => {
       assert_eq!(ranked.len(), 1, "{name}: detect_language");
       assert_eq!((ranked[0].code.as_str(), ranked[0].probability), (only.as_str(), 1.0));
       assert_eq!(language.as_deref(), Some(only.as_str()), "{name}: language");
     }
-    _ if model.takes_language() => {
+    _ if model.takes_language() && !cohere => {
       let sum: f32 = ranked.iter().map(|l| l.probability).sum();
       assert!(ranked.len() == codes.len() && (sum - 1.0).abs() < 1e-3, "{name}: sum {sum}");
     }
@@ -122,7 +124,8 @@ fn detect(name: &str, expected: &[(&str, &str)]) {
   }
 }
 
-/// The clip of a sample and its options: `<clip>+lang=<code>` or `<clip>+hotwords=<list>`.
+/// The clip of a sample and its options: `<clip>+lang=<code>`, `<clip>+hotwords=<list>` or
+/// `<clip>+clean`.
 fn options(sample: &str) -> (&str, wavo::Options) {
   let mut options = wavo::Options::default();
   let Some((clip, option)) = sample.split_once('+') else { return (sample, options) };
@@ -134,7 +137,8 @@ fn options(sample: &str) -> (&str, wavo::Options) {
       let terms = terms.lines().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
       options.hotwords = terms.collect();
     }
-    _ => panic!("{sample}: an option other than lang= and hotwords="),
+    None if option == "clean" => options.clean = true,
+    _ => panic!("{sample}: an option other than lang=, hotwords= and clean"),
   }
 
   (clip, options)
@@ -485,7 +489,9 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
     let pcm = read_sample(sample);
     let pieces: Vec<(String, Tokens, wavo::Transcript)> = if pcm.len() / 16 <= window as usize {
       let (text, want, _) = read_fixture(name, sample);
-      vec![(text, want.unwrap(), ane.transcribe(&pcm).unwrap())]
+      // Fixtures without token times (Cohere): the GPU's tokens, which match them.
+      let want = want.unwrap_or_else(|| tokens(&gpu.transcribe(&pcm).unwrap()));
+      vec![(text, want, ane.transcribe(&pcm).unwrap())]
     } else {
       // `transcribe_long`'s pieces stay within the window even when asked for longer ones.
       let mut options = wavo::Options::default();
@@ -932,6 +938,32 @@ fn moonshine_base() {
   too_long("moonshine-base", "dots");
 }
 
+// English, a clip past 35 s cut in two, Chinese told, silence.
+const COHERE: &[&str] = &[
+  "jfk",
+  "dots",
+  "zh-short+lang=zh",
+  "jobs-silence",
+  "turn-uncertain-en",
+  "turn-uncertain-en+clean",
+];
+
+#[test]
+fn cohere_transcribe_2_nano() {
+  check("cohere-transcribe-2.0-nano", COHERE);
+}
+
+#[test]
+fn cohere_transcribe_2() {
+  check("cohere-transcribe-2.0", COHERE);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cohere_transcribe_2_nano_ane() {
+  check_ane("cohere-transcribe-2.0-nano", 80, &["jfk", "dots", "jobs-silence"]);
+}
+
 // The blocks are wavo's own turns on the M5's GPU, not parakeet.cpp's: wavo chunks the audio as the
 // model card's offline config does (30.4 s ahead), parakeet.cpp as the GGUF does (21.12 s, nothing
 // ahead), which lowers AMI's DER and puts dots-full 214 to 218 of its 21585 speech frames from
@@ -1024,6 +1056,16 @@ fn moonshine_tiny_cpu() {
 #[test]
 fn moonshine_base_cpu() {
   check_on("moonshine-base", wavo::Backend::Cpu, ENGLISH);
+}
+
+#[test]
+fn cohere_transcribe_2_nano_cpu() {
+  check_on("cohere-transcribe-2.0-nano", wavo::Backend::Cpu, COHERE);
+}
+
+#[test]
+fn cohere_transcribe_2_cpu() {
+  check_on("cohere-transcribe-2.0", wavo::Backend::Cpu, COHERE);
 }
 
 // Speech in silence, noise, a clip past the limit and minutes of talk.

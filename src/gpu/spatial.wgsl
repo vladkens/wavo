@@ -12,6 +12,8 @@ struct Params {
   ch: u32,
   // The chunk's first output row of depthwise.
   t0: u32,
+  // first_depthwise: the first conv's activation, 0 ReLU, 1 SiLU.
+  silu: u32,
 }
 
 var<immediate> p: Params;
@@ -24,7 +26,7 @@ fn half(n: u32) -> u32 {
 @group(0) @binding(1) var<storage, read> w: array<f32>;
 @group(0) @binding(2) var<storage, read> b: array<f32>;
 @group(0) @binding(3) var<storage, read_write> y: array<f32>;
-// The first conv: one input channel to ch, then ReLU.
+// The first conv: one input channel to ch, then ReLU or SiLU.
 @group(0) @binding(4) var<storage, read> w0: array<f32>;
 @group(0) @binding(5) var<storage, read> b0: array<f32>;
 
@@ -47,11 +49,11 @@ fn depthwise(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   }
 }
 
-// The first conv + ReLU over a one-channel image x [t][f], then the depthwise conv + bias over its
-// output, which is computed per tap and never stored, into row wg.y of a chunk buffer y (output
-// row 2·t0 − 1 + wg.y; −1 comes out as the bias, rows from ⌈t/4⌉ on as zero, as if masked). The
-// 7×7 input pixels it reads go to shared memory first, zero outside the image (zero taps add exact
-// zeros).
+// The first conv + ReLU or SiLU over a one-channel image x [t][f], then the depthwise conv + bias
+// over its output, which is computed per tap and never stored, into row wg.y of a chunk buffer y
+// (output row 2·t0 − 1 + wg.y; −1 comes out as the bias, rows from ⌈t/4⌉ on as zero, as if
+// masked). The 7×7 input pixels it reads go to shared memory first, zero outside the image (zero
+// taps add exact zeros).
 var<workgroup> x7: array<f32, 49>;
 
 @compute @workgroup_size(256)
@@ -98,7 +100,7 @@ fn first_depthwise(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
           v += a6 * x7[o + 14u];
           v += a7 * x7[o + 15u];
           v += a8 * x7[o + 16u];
-          acc += w[(i * 3u + j) * p.ch + c] * max(v, 0.0);
+          acc += w[(i * 3u + j) * p.ch + c] * select(max(v, 0.0), v / (1.0 + exp(-v)), p.silu == 1u);
         }
       }
     }

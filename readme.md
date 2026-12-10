@@ -20,7 +20,7 @@
 - 📏 Audio of any length: long recordings are split at pauses and joined back
 - 🎧 Any common format: wav, mp3, m4a, flac, ogg (Vorbis), resampled for you
 - ⚡ Runs on the GPU: Metal on a Mac, Vulkan on Linux and Windows
-- 🧠 Runs on a Mac's Neural Engine too, for Parakeet and GigaAM
+- 🧠 Runs on a Mac's Neural Engine too, for Parakeet, GigaAM and Cohere Transcribe 2 nano
 - 💻 No GPU? Every model runs on the CPU, with the same text
 - 🦀 Pure Rust library: no CMake, C++ toolchain, Python or ONNX Runtime to install
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
@@ -136,7 +136,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `--diarize` tells up to 8 speakers apart with NVIDIA's Nemotron 3 Diarization (0.11GB).
 - `--device NAME` picks another GPU by part of its name or its number in `wavo devices`.
 - `--backend cpu` runs on the CPU; `--backend gpu` skips a Mac's Neural Engine.
-- On a Mac, `wavo pull` prepares Parakeet and GigaAM for the Neural Engine, once, in 15–30s.
+- On a Mac, `wavo pull` prepares Parakeet, GigaAM and `cohere-v2-nano` for the Neural Engine, once.
 - Models live in the Hugging Face cache, shared with `hf download`.
 
 Without a GPU, 30s of Russian take 5.4s with `gigaam-v3` (0.34GB of memory), 7.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.
@@ -206,6 +206,8 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
 | `gigaam-v4` | Russian, English | 0.26GB | 2.0 | 3.5 | 12s |
 | `gigaam-multilingual-v2` | 21 | 0.83GB | 1.9 | 3.0 | 28s |
 | `parakeet-v2` | English | 0.73GB | 1.7 | – | 36s |
+| `cohere-v2-nano` | 14 | 0.53GB | 1.6 | – | 35s |
+| `cohere-v2` | 14 | 2.35GB | 1.4 | – | 1.7m |
 | `whisper-turbo` | 100 | 0.89GB | 2.0 | 4.5 | 4.5m |
 | `moonshine-base` | English | 0.08GB | 3.3 | – | 22s |
 
@@ -227,7 +229,7 @@ How fast each engine gives you the text. Every engine runs the same model (Parak
 
 *5s phrase* is the whole cycle of a short recording: start the program, load the model, transcribe, exit. *Long audio* is how many times faster than real time an hour-long recording goes. *Energy* is what that hour costs on the CPU, GPU and Neural Engine, measured with [macmon](https://github.com/vladkens/macmon). ANE is Apple's Neural Engine. Measured on a MacBook Pro with an Apple M5.
 
-GigaAM, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
+GigaAM, Cohere Transcribe, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## 📚 Library usage
 
