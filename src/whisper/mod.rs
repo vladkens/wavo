@@ -6,7 +6,7 @@
 
 mod cpu;
 mod encoder;
-mod frontend;
+pub(crate) mod frontend;
 mod search;
 pub(crate) mod tokenizer;
 
@@ -155,7 +155,7 @@ impl Whisper {
     }
 
     let mels = u("encoder.num_mel_bins")?;
-    let frontend = Frontend::new(g, mels)?;
+    let frontend = Frontend::new(g, mels, SAMPLES)?;
     let cfg = || encoder::Config { mels, frames: FRAMES };
     let gpu = |gpu: &Gpu| {
       let encoder = Encoder::load(gpu, g, cfg(), config("encoder")?)?;

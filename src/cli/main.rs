@@ -60,8 +60,8 @@ const HOTWORDS: &str = "--hotwords";
 const HOTWORDS_HELP: &str =
   "  --hotwords TERMS|@FILE       nudge the decoder toward TERMS (comma-separated)
                                or FILE's lines: names, jargon; repeatable.
-                               Parakeet and GigaAM's RNN-T models take them, the
-                               others ignore them";
+                               Parakeet, GigaAM's RNN-T models and Qwen3-ASR
+                               take them, the others ignore them";
 /// `--clean`'s lines in the help of `run`.
 const CLEAN_HELP: &str =
   "  --clean                      a clean transcript, without fillers (um, uh),
@@ -87,15 +87,16 @@ Options:
                                pass, up to 37.5 s for GigaAM and 45 s for
                                Moonshine; at most 15 on the Neural Engine)
   --language CODE              the language of the speech (en, he, ...) for
-                               multilingual Whisper and Cohere models, instead
-                               of detecting it
+                               multilingual Whisper, Cohere and Qwen3-ASR
+                               models, instead of detecting it
 {hotwords}
 {clean}
   --diarize                    tell who speaks with nemotron-diarization
                                (downloaded as MODEL is): Speaker 1: ... lines,
                                the utterances in --json, cues split where the
-                               speaker changes in --srt; not with Moonshine or
-                               Cohere, which don't time their words
+                               speaker changes in --srt; not with Moonshine,
+                               Cohere or Qwen3-ASR, which don't time their
+                               words
   --vad                        transcribe only the speech gigaam-vad finds
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
@@ -519,7 +520,8 @@ fn run(args: &[&str]) -> Result<()> {
   }
 
   ensure!(
-    !diarize || !matches!(arch.as_deref(), Some("moonshine" | "cohere" | "cohere_v2")),
+    !diarize
+      || !matches!(arch.as_deref(), Some("moonshine" | "cohere" | "cohere_v2" | "qwen3_asr")),
     "--diarize needs the time of each word, which {model} doesn't give: use Parakeet, GigaAM or \
      Whisper"
   );

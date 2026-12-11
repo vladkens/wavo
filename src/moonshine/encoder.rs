@@ -56,7 +56,7 @@ impl Encoder {
       eps,
       conv1: conv(1, d, 2 * d)?,
       conv2: conv(2, 2 * d, d)?,
-      blocks: Blocks::load(gpu, g, blocks)?,
+      blocks: Blocks::load(gpu, g, blocks, "enc.final_norm")?,
     })
   }
 

@@ -176,6 +176,52 @@ pub fn head_norm(
   }
 }
 
+/// Columns of a 3×3 conv over `x` `[t][f][ch]` with stride `s` in both axes, `pt` zero frames
+/// before and `pb` after in time and `pf` bands on both sides: rows `[t'][f']` of `ch · 9`, column
+/// `c · 9 + 3a + b` (a PyTorch Conv2d weight `[out][ch][3][3]` flattened, a over t and b over f),
+/// or with `transposed` `c · 9 + 3b + a` (the weight of a conv over `[f][t]` images), as the GPU's
+/// `im2col2d`.
+pub fn im2col2d(
+  x: &[f32],
+  [t, f, ch]: [usize; 3],
+  s: usize,
+  [pt, pb, pf]: [usize; 3],
+  transposed: bool,
+) -> (Vec<f32>, usize, usize) {
+  let to = (t + pt + pb - 3) / s + 1;
+  let fo = (f + 2 * pf - 3) / s + 1;
+  let mut col = vec![0.0; to * fo * ch * 9];
+  let width = ch * 9;
+  let taps = |a: usize, b: usize| if transposed { 3 * b + a } else { 3 * a + b };
+  par_each(
+    col.chunks_mut(fo * width).enumerate(),
+    || (),
+    |_, (i, rows)| {
+      for (j, row) in rows.chunks_exact_mut(width).enumerate() {
+        for a in 0..3 {
+          let ti = s * i + a;
+          if ti < pt || ti - pt >= t {
+            continue;
+          }
+
+          for b in 0..3 {
+            let fi = s * j + b;
+            if fi < pf || fi - pf >= f {
+              continue;
+            }
+
+            let src = &x[((ti - pt) * f + fi - pf) * ch..][..ch];
+            for (c, v) in src.iter().enumerate() {
+              row[c * 9 + taps(a, b)] = *v;
+            }
+          }
+        }
+      }
+    },
+  );
+  (col, to, fo)
+}
+
 /// Columns for a conv1d with `[kernel, stride, pad]` over `x` `[t][ch]`: rows of `ch · kernel`,
 /// `col[i][c · kernel + k] = x[stride · i + k − pad][c]` (a ggml conv weight `[kernel, ch, out]`).
 pub fn im2col(x: &[f32], t: usize, ch: usize, [kernel, stride, pad]: [usize; 3]) -> Vec<f32> {

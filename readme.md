@@ -26,7 +26,7 @@
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
 - 📝 Plain text, JSON with a start time for every token, or SRT subtitles
 - 🗣️ Who speaks when: `--diarize` puts a speaker on every line, up to 8 speakers
-- 🔤 Hotwords: names and jargon written as you spell them, with Parakeet and GigaAM
+- 🔤 Hotwords: names and jargon written as you spell them, with Parakeet, GigaAM and Qwen3-ASR
 - 🔌 `wavo serve`: a local server for apps built on OpenAI's transcription API
 - 🎬 Subtitles for your films and series as [Bazarr](https://www.bazarr.media)'s Whisper provider
 

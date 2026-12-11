@@ -70,6 +70,16 @@ caches, and the `<s>` step. The decoder is Whisper's step on the GPU with SwiGLU
 k, ending in an argmax, so a token reads back 4 bytes; EOS, the 194-position cap and the
 repetition guard run on the CPU.
 
+**Qwen3-ASR.** Whisper's CPU log-mel over the audio's own length; one submission (one per layer
+on the portable path) holds the encoder (per group of 4 chunks of 100 frames the three convs as
+im2col with PyTorch's transposed taps and GEMM with GELU, flattened onto the chunk's positions,
+then the shared pre-LN blocks with flash attention over all rows and the projection to the LM's
+width straight into the LM's rows), the prompt after its prefix as one causal pass of
+`audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
+cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
+tied head, argmax). The prefix's K/V stay in the cache across calls until hotwords change it. The
+repetition guard and the budget run on the CPU.
+
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
 Q8_0 linear weights re-quantized to int8 with an F16 scale per output row
@@ -149,6 +159,15 @@ the encoder runs scores, softmax and values, which took ~70 of the nano's 135 ms
 on the M5 before that kernel; the prompt's first 5 tokens run as 5 decoder steps in the first
 pass (~6 of its 47 ms on the M2's 5 s clip): as one step over 5 rows they would read the weights
 once; the first call (M2 5 s clip: ~14 ms over warm, the reference's ~6).
+
+Qwen3-ASR (M5, against transcribe.cpp 0.6.0, 2026-12-11): the prompt's rows run through the
+tensor GEMM, whose grid at small M is n/64 workgroups (FFN down 16 on the 0.6B, 32 on the 1.7B):
+a pass of the 9-row prefix took 40 ms on the 1.7B against 16–20 for a gemv step over the same
+weights, and the 158 rows of `jfk` 92 ms; this is the gap left on `jfk` (1.7B 665 vs 623 ms).
+Split-K or a 16-row tile at small M would help every model's short clips. The prompt's attention
+(a workgroup per row, head and 256 keys) took ~70 of the 0.6B's ~165 ms prompt on `dots`: a
+flash kernel over a tile of rows would read each key once per tile. A step is ~6.7 ms on the 0.6B
+against ~4 to read its 0.63 GB of weights at 153 GB/s; 12 dispatches per layer.
 
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
@@ -806,6 +825,14 @@ plus first call.
 ### Benchmarks and profiles
 
 Numbers are in the plans' "## Result" sections.
+
+- 2026-12-11, Qwen3-ASR on the M5 (a MacBook Air: A/B/A after it cooled), warm medians wavo vs
+  transcribe.cpp 0.6.0: 0.6B `jobs-silence` 67 vs 74, `jfk` 300 vs 287, `dots` 1180 vs 1137 ms;
+  1.7B `jobs-silence` 136 vs 135, `jfk` 665 vs 623, `dots` 2652–2960 vs 3144 ms. Load 0.6B
+  ~100–125 vs 87–124, 1.7B ~265 vs ~149 ms (the upload, as for Cohere's 2B). Kept: the prefix's
+  K/V cached across calls (its 9 rows cost a whole pass of the weights through the tensor GEMM):
+  1.7B `jobs-silence` 226–276 → 136, `jfk` 776 → 665 ms. Kept: the prompt's attention in row
+  groups whose scratch fits 64 MB, `dots-full` (306 s) in one pass peak 3.7 → 2.7 GB.
 
 - 2026-10-12, Whisper turbo decoder on the RTX 4060, `ru-long` (117 steps), after the decoder
   entries of that day (GPU timestamps, each dispatch in its own pass): per token the gemvs 0.74

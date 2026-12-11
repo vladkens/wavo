@@ -21,12 +21,12 @@ sends each clip to `wavo serve --backend gpu` (or `ane`: Parakeet, GigaAM and `c
 model at a time, keeps the texts and times in `.cache/wer/texts/<backend>/` and continues where it
 stopped, then writes `results/wer-<machine>.json` and prints the table: the error rate and the
 speed, seconds of audio per second of a request, with the model loaded and warm. Every model runs on
-every language it takes that the sets have, multilingual Whisper and Cohere Transcribe told which;
-both sides pass one normalizer, the rate is all edits over all reference words (characters for
-languages without spaces). Russian also gets a row without the clips whose reference has digits, as
-FLEURS writes numbers as digits where models may spell them out. Saved texts aren't tied to a build:
-after changing wavo or a model, start over with `--clean`. `scores` writes `src/hub/scores.rs`, the
-numbers `wavo::hub` gives apps, from `results/wer-*.json`.
+every language it takes that the sets have, multilingual Whisper, Cohere Transcribe and Qwen3-ASR
+told which; both sides pass one normalizer, the rate is all edits over all reference words
+(characters for languages without spaces). Russian also gets a row without the clips whose reference
+has digits, as FLEURS writes numbers as digits where models may spell them out. Saved texts aren't
+tied to a build: after changing wavo or a model, start over with `--clean`. `scores` writes
+`src/hub/scores.rs`, the numbers `wavo::hub` gives apps, from `results/wer-*.json`.
 
 With `--backend ane` the Neural Engine is held to the GPU's texts of the same model (a run without
 `--backend` first), both against the reference, as AGENTS.md asks. On the clips that fit the Neural
@@ -154,7 +154,7 @@ def models() -> dict[str, dict]:
         name: re.findall(r'"([^"]+)"', body)
         for name, body in re.findall(r"static (\w+): &\[&str\] =\s*&\[(.*?)\];", source, re.S)
     }
-    found = re.findall(r'ModelInfo \{ name: "([^"]+)".*?langs: (\w+),.*?family: "(\w+)"', source)
+    found = re.findall(r'ModelInfo \{ name: "([^"]+)".*?langs: (\w+),.*?family: "([^"]+)"', source)
     return {name: {"langs": lists[langs], "family": family} for name, langs, family in found}
 
 
@@ -376,7 +376,8 @@ def transcribe(
     file = texts_of(backend, model, dataset + variant)
     file.parent.mkdir(parents=True, exist_ok=True)
     done = {json.loads(x)["id"] for x in file.read_text().splitlines()} if file.exists() else set()
-    takes_language = info["family"] in ("Whisper", "Cohere") and not model.endswith(".en")
+    told = info["family"] in ("Whisper", "Cohere", "Qwen3-ASR")
+    takes_language = told and not model.endswith(".en")
     failed = 0
     with open(file, "a", encoding="utf-8") as out:
         todo = [x for x in clips(dataset) if x[0] not in done]
