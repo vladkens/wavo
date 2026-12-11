@@ -7,7 +7,7 @@
 //! the model writes itself, naming the language it hears. Decoding stops at `<|im_end|>`, at the
 //! budget of max(256, 12 tokens per second of audio), or when the text repeats a block
 //! (`transcribe-repetition-guard.h`). The audio goes in one pass, up to the context of 65 536
-//! tokens; the text has no timestamps.
+//! tokens (83 minutes); the text has no timestamps.
 
 mod cpu;
 mod encoder;
@@ -268,11 +268,14 @@ impl Qwen3 {
     self.backend.device()
   }
 
-  /// The longest audio that leaves the budget's floor in the context, in ms
-  /// (`qwen3_max_audio_ms`).
-  pub fn max_ms(&self) -> u32 {
-    let rows = self.context.saturating_sub(self.prefix.len() + self.suffix.len() + RESERVE);
-    (rows * ROW_MS).min(u32::MAX as usize) as u32
+  /// The longest audio, in ms, whose rows leave the budget's floor in the context after a suffix
+  /// of `suffix` tokens: whole chunks of 13 rows, then a last one of 8 frames a row
+  /// (`qwen3_max_audio_ms` counts 80 ms a row, past it).
+  fn max_ms(&self, suffix: usize) -> u32 {
+    let rows = self.context.saturating_sub(self.prefix.len() + suffix + RESERVE);
+    let per = encoder::Config::rows(self.enc.chunk);
+    let frames = rows / per * self.enc.chunk + rows % per * 8;
+    (frames * HOP / 16).min(u32::MAX as usize) as u32
   }
 
   /// Transcribes `pcm` in `language` (one of `general.languages`), or in the one the model hears
@@ -304,7 +307,7 @@ impl Qwen3 {
     let mut prompt = Prompt { prefix: self.prefix.clone(), audio, suffix };
     if prompt.len() + RESERVE > self.context {
       let ms = (pcm.len() as u64).div_ceil(16);
-      return Err(Error::AudioTooLong { ms, max_ms: self.max_ms() });
+      return Err(Error::AudioTooLong { ms, max_ms: self.max_ms(prompt.suffix.len()) });
     }
     // The first terms that fit (`fit_terms_and_context`), after `<|im_start|>system\n`: the
     // prefix's first 3 tokens.

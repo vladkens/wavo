@@ -125,7 +125,7 @@
 //! Whisper and Moonshine, 35 s for Cohere Transcribe. Past that, `transcribe` loses accuracy, and
 //! GigaAM and Moonshine return [`Error::AudioTooLong`] past 1.5 times it; Whisper runs its own
 //! 30 s windows, Cohere Transcribe cuts its own 35 s pieces at their quietest 100 ms, Parakeet
-//! takes any length in one pass and Qwen3-ASR up to 87 minutes; on the Neural Engine, `transcribe`
+//! takes any length in one pass and Qwen3-ASR up to 83 minutes; on the Neural Engine, `transcribe`
 //! splits audio past its fixed 15 s window at pauses itself. [`Model::transcribe_long`] takes audio
 //! of any length: it cuts it at its quietest moments with [`split`] into pieces of up to the
 //! model's window (60 s for Parakeet and Qwen3-ASR, or [`Options::window_ms`]), transcribes each,
@@ -749,7 +749,7 @@ impl Model {
   /// - [`Error::AudioTooLong`]: GigaAM or Moonshine on the GPU, and the audio is longer than 1.5
   ///   times [`max_audio_ms`](Self::max_audio_ms) (37.5 s for GigaAM, 45 s for Moonshine);
   ///   Qwen3-ASR, and the audio leaves less than 256 tokens of its 65 536-token context to the text
-  ///   (past 87 minutes).
+  ///   (past 83 minutes).
   /// - The GPU failed: [`Error::Gpu`], [`Error::Poll`], [`Error::Readback`] or [`Error::Map`]; or
   ///   Core ML did: [`Error::NeuralEngine`].
   ///
