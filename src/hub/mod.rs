@@ -42,6 +42,7 @@ mod scores;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use self::cache::Pin;
 use crate::{Error, PrepareStep, Result};
@@ -397,6 +398,9 @@ pub struct Progress<'a> {
   /// [`preparing`](Self::preparing), the error preparing failed with, on one last call: the file
   /// stays and runs on the GPU, and the next pull prepares again. `None` on every other call.
   pub retrying: Option<&'a Error>,
+  /// While [`Hub::pull`] waits to retry, the time left, on calls about every second, so that
+  /// [`ControlFlow::Break`] cancels the wait; `None` on every other call.
+  pub waiting: Option<Duration>,
   /// The step of [preparing](crate::Model::prepare) the downloaded model for the Neural Engine,
   /// once per step after the download (`done` equals `total` then), and the failed one again when
   /// preparing fails; `None` while downloading.
@@ -556,7 +560,8 @@ impl Hub {
   /// `progress` gets the error ([`Progress::retrying`]), and the next pull prepares again.
   ///
   /// `progress` is called when the download starts, after every chunk it receives (often: throttle
-  /// your own UI updates), before every retry, and as each step of preparing starts
+  /// your own UI updates), before every retry and about every second while it waits for one
+  /// ([`Progress::waiting`]), and as each step of preparing starts
   /// ([`Progress::preparing`]). Return [`ControlFlow::Break`] to cancel: a partial file stays for
   /// the next pull to resume. While preparing, `Break` cancels before the next step starts; a
   /// step that has started (the system's compile in `Load` takes the longest) runs to its end.
@@ -603,13 +608,14 @@ impl Hub {
     let (size, mut last) = (std::fs::metadata(&path)?.len(), PrepareStep::Build);
     let prepared = crate::Model::prepare(&path, |step| {
       last = step;
-      progress(Progress { done: size, total: size, retrying: None, preparing: Some(step) })
+      let (retrying, waiting) = (None, None);
+      progress(Progress { done: size, total: size, retrying, waiting, preparing: Some(step) })
     });
     match prepared {
       Err(Error::Cancelled) => Err(Error::Cancelled),
       Err(e) => {
-        let _ =
-          progress(Progress { done: size, total: size, retrying: Some(&e), preparing: Some(last) });
+        let (retrying, waiting, preparing) = (Some(&e), None, Some(last));
+        let _ = progress(Progress { done: size, total: size, retrying, waiting, preparing });
         Ok(path)
       }
       Ok(_) => Ok(path),

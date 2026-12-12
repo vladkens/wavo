@@ -22,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Hub, Progress, RETRIES};
 use crate::{Error, Result};
@@ -100,38 +100,19 @@ impl Hub {
   }
 
   /// Links the pinned file into its commit's snapshot, downloading `resolve/<commit>/<file>` first
-  /// unless its blob is cached, as huggingface_hub does for a commit. A try that fails on the
-  /// network, or a dropped or stalled download, goes again up to `RETRIES` more times, after 1, 2
-  /// and 4 s, or after the wait a 429 asks for. Returns the repository lock still held, so that
-  /// `remove` can't delete the file before the caller is done with it.
+  /// unless its blob is cached, as huggingface_hub does for a commit, from `$HF_ENDPOINT` with
+  /// `$HF_TOKEN`. Returns the repository lock still held, so that `remove` can't delete the file
+  /// before the caller is done with it.
   pub(super) fn pull_file(
     &self,
     pin: &Pin,
     mut progress: impl FnMut(Progress<'_>) -> ControlFlow<()>,
   ) -> Result<(PathBuf, File)> {
     self.install(pin, |part| {
-      let agent = agent(IDLE);
       let endpoint = std::env::var("HF_ENDPOINT");
       let endpoint = endpoint.as_deref().unwrap_or("https://huggingface.co");
       let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
-      let mut retry = 0;
-      loop {
-        let tried = head(&agent, endpoint, token.as_deref(), pin)
-          .and_then(|(url, size)| download(&agent, &url, part, size, &mut progress).map(|()| size));
-        match tried {
-          Err(Failed(e, wait)) if retry < RETRIES && transient(&e) => {
-            let done = fs::metadata(part).map_or(0, |m| m.len());
-            if progress(Progress { done, total: pin.size, retrying: Some(&e), preparing: None })
-              .is_break()
-            {
-              return Err(Error::Cancelled);
-            }
-            std::thread::sleep(wait.unwrap_or(Duration::from_secs(1 << retry)));
-            retry += 1;
-          }
-          tried => return tried.map_err(|f| f.0),
-        }
-      }
+      fetch(endpoint, token.as_deref(), pin, part, &mut progress)
     })
   }
 
@@ -373,6 +354,46 @@ fn check(
   Err(Failed(e, wait.map(Duration::from_secs)))
 }
 
+/// Downloads the pinned file from the Hub at `endpoint` into `part`, and returns its size. A try
+/// that fails on the network, or a dropped or stalled download, goes again up to `RETRIES` more
+/// times, after 1, 2 and 4 s, or after the wait a 429 asks for; `progress` hears about every
+/// second of a wait, so that a cancel lands during it.
+fn fetch(
+  endpoint: &str,
+  token: Option<&str>,
+  pin: &Pin,
+  part: &Path,
+  progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
+) -> Result<u64> {
+  let agent = agent(IDLE);
+  let mut retry = 0;
+  loop {
+    let tried = head(&agent, endpoint, token, pin)
+      .and_then(|(url, size)| download(&agent, &url, part, size, &mut *progress).map(|()| size));
+    let (e, wait) = match tried {
+      Err(Failed(e, wait)) if retry < RETRIES && transient(&e) => (e, wait),
+      tried => return tried.map_err(|f| f.0),
+    };
+
+    let done = fs::metadata(part).map_or(0, |m| m.len());
+    let at = Progress { done, total: pin.size, retrying: Some(&e), waiting: None, preparing: None };
+    if progress(at).is_break() {
+      return Err(Error::Cancelled);
+    }
+
+    let (wait, start) = (wait.unwrap_or(Duration::from_secs(1 << retry)), Instant::now());
+    while let Some(left) = wait.checked_sub(start.elapsed()) {
+      std::thread::sleep(left.min(Duration::from_secs(1)));
+      let waiting = Some(wait.saturating_sub(start.elapsed()));
+      if progress(Progress { retrying: None, waiting, ..at }).is_break() {
+        return Err(Error::Cancelled);
+      }
+    }
+
+    retry += 1;
+  }
+}
+
 /// Where to download the pinned file from, and its size: a HEAD of `resolve/<commit>/<file>` at
 /// the Hub's `endpoint`, whose commit and etag must be the pinned ones. The user's `token` goes
 /// only here, to the Hub, not to the CDN it redirects to: an account's rate limit is higher than
@@ -450,7 +471,8 @@ fn copy(
   let mut buf = vec![0; 1 << 16];
   let broke = |message| Error::Http { url: url.into(), status: None, message };
   loop {
-    if progress(Progress { done, total: size, retrying: None, preparing: None }).is_break() {
+    let at = Progress { done, total: size, retrying: None, waiting: None, preparing: None };
+    if progress(at).is_break() {
       return Err(Error::Cancelled);
     }
     let n = match body.read(&mut buf) {
@@ -915,6 +937,26 @@ mod tests {
     assert!(matches!(e, Error::Http { status: Some(429), .. }) && transient(&e), "{e}");
     assert!(e.to_string().ends_with("http status: 429, rate limited for 121 s"), "{e}");
     assert_eq!(wait, Some(Duration::from_secs(121)));
+  }
+
+  #[test]
+  fn a_cancel_lands_during_the_wait() {
+    let p = pin("org/m", "m.gguf", 'a', '1');
+    let limit = "RateLimit: \"resolvers\";r=0;t=60\r\n".into();
+    let (endpoint, _request) = hub_once("429 Too Many Requests", limit);
+    let part = std::env::temp_dir().join(format!("wavo-{}-wait.incomplete", std::process::id()));
+    let (start, mut calls) = (Instant::now(), Vec::new());
+    let got = fetch(&endpoint, None, &p, &part, &mut |p: Progress<'_>| {
+      calls.push((p.retrying.map(|e| e.to_string()), p.waiting, p.total));
+      if calls.len() < 2 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    });
+    assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    let (retrying, waiting, total) = &calls[0];
+    assert!(retrying.as_ref().unwrap().ends_with("rate limited for 61 s"));
+    assert_eq!((waiting, total), (&None, &5));
+    let left = calls[1].1.unwrap();
+    assert!(calls[1].0.is_none() && left < Duration::from_secs(61) && left > Duration::ZERO);
   }
 
   #[test]

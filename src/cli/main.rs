@@ -689,6 +689,10 @@ fn pull_one(hub: &Hub, m: &hub::ModelInfo, bars: &MultiProgress) -> Result<PathB
       return ControlFlow::Continue(());
     }
 
+    if p.waiting.is_some() {
+      return ControlFlow::Continue(()); // the retry's line said how long
+    }
+
     if let Some(e) = p.retrying {
       retries += 1;
       bar = None; // dropping a bar clears it
