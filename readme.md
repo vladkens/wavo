@@ -138,6 +138,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `--backend cpu` runs on the CPU; `--backend gpu` skips a Mac's Neural Engine.
 - On a Mac, `wavo pull` prepares Parakeet, GigaAM and `cohere-v2-nano` for the Neural Engine, once.
 - Models live in the Hugging Face cache, shared with `hf download`.
+- With `HF_TOKEN` set, downloads get an account's higher rate limit on the Hub.
 
 Without a GPU, 30s of Russian take 5.4s with `gigaam-v3` (0.34GB of memory), 7.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.
 
