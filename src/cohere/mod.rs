@@ -27,7 +27,7 @@ use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, half};
 use crate::parakeet::frontend::{self, Frontend, HOP, MELS};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::split::chinese_or_japanese;
-use crate::transformer::{self, Decoder, Steps};
+use crate::transformer::{self, Decoder, Steps, rope_table};
 use crate::{Token, Transcript};
 
 const ARCH: &str = "cohere_v2";
@@ -221,8 +221,8 @@ impl Cohere {
     let theta = |part: &str| g.get::<f32>(&key(&format!("{part}.rope_theta")));
     // Encoder frames of the longest piece, as `on_gpu` rounds them.
     let frames = half(half(half(chunks.size / HOP + 1)));
-    let enc_table = table(theta("encoder")?, enc.head_dim(), frames.next_multiple_of(64));
-    let dec_table = table(theta("decoder")?, dec.head_dim(), context);
+    let enc_table = rope_table(theta("encoder")?, enc.head_dim(), frames.next_multiple_of(64));
+    let dec_table = rope_table(theta("decoder")?, dec.head_dim(), context);
     let ch = u("encoder.subsampling_channels")?;
     // On the Neural Engine the decoder runs on the GPU wavo picks.
     let (target, ane) = match target {
@@ -445,21 +445,6 @@ impl Cohere {
       steps: Vec::new(),
     }
   }
-}
-
-/// The rotary table of `positions` from 0 for heads of `hd`, as transcribe.cpp's `rope_tables`
-/// computes it: per position the hd / 2 cosines of `pos · θ^(−2i/hd)`, then as many sines, the
-/// frequencies and the angles in f32, cos and sin in f64.
-fn table(theta: f32, hd: usize, positions: usize) -> Vec<f32> {
-  let inv: Vec<f32> = (0..hd / 2)
-    .map(|i| 1.0 / (theta as f64).powf((2 * i) as f32 as f64 / hd as f32 as f64) as f32)
-    .collect();
-  let mut out = Vec::with_capacity(positions * hd);
-  for pos in 0..positions {
-    let angles = inv.iter().map(|f| (pos as f32 * f) as f64);
-    out.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
-  }
-  out
 }
 
 impl Chunks {

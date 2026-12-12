@@ -25,8 +25,8 @@ fn n(n: &Norm) -> (&[f32], &[f32]) {
   (&n.0, &n.1)
 }
 
-/// `{prefix}.{name}` for `names` stacked, `[d] → [width]` each; with `bias`, each has its bias
-/// but k (zeros).
+/// `{prefix}.{name}` for `names` stacked, `[d] → [width]` each; with `bias`, each has its bias,
+/// zeros for a k without one (Whisper's).
 fn stacked(
   g: &Gguf,
   prefix: &str,
@@ -38,7 +38,8 @@ fn stacked(
   let w = names.iter().map(|&(n, w)| tensor(n, "weight", &[d, w])).collect::<Result<Vec<_>>>()?;
   let mut b = Vec::new();
   for &(n, w) in names.iter().filter(|_| bias) {
-    b.extend(if n == "k" { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
+    let none = n == "k" && g.dims(&format!("{prefix}.k.bias")).is_err();
+    b.extend(if none { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
   }
 
   Linear::new(&w, b)
@@ -51,6 +52,19 @@ pub fn linear(g: &Gguf, name: &str, dims: &[usize], bias: bool) -> Result<Linear
     false => Vec::new(),
   };
   Linear::new(&[g.tensor(&format!("{name}.weight"), dims)?], b)
+}
+
+/// Rows `[k | v]` of `kv`, each `d` wide, into `cache` (of `cols` positions, K's heads then V's,
+/// each `[cols][hd]`) at positions `col..`, rounded to f16 as the GPU's cache keeps them.
+pub fn pack(kv: &[f32], cache: &mut [f32], [cols, col]: [usize; 2], d: usize, hd: usize) {
+  for (j, row) in kv.chunks_exact(2 * d).enumerate() {
+    for (h, x) in row.chunks_exact(hd).enumerate() {
+      let at = (h * cols + col + j) * hd;
+      for (c, x) in cache[at..][..hd].iter_mut().zip(x) {
+        *c = f16::from_f32(*x).to_f32();
+      }
+    }
+  }
 }
 
 /// `load(i)` for each of `n` layers on its own thread.
@@ -79,7 +93,8 @@ pub struct Block {
 }
 
 impl Encoder {
-  pub fn load(g: &Gguf, cfg: Config) -> Result<Self> {
+  /// The blocks `enc.blocks.{i}` and the final LayerNorm `last` (`enc.final_norm`).
+  pub fn load(g: &Gguf, cfg: Config, last: &str) -> Result<Self> {
     let (d, f, bias) = (cfg.d, cfg.d_ff, cfg.bias);
     let blocks = parallel(cfg.layers, |i| {
       let p = |n: &str| format!("enc.blocks.{i}.{n}");
@@ -92,7 +107,7 @@ impl Encoder {
         fc2: linear(g, &p("ffn.fc2"), &[f, d], true)?,
       })
     })?;
-    Ok(Self { blocks, norm: norm(g, "enc.final_norm", d, bias)?, cfg })
+    Ok(Self { blocks, norm: norm(g, last, d, bias)?, cfg })
   }
 
   /// The blocks over `x` `[t][d]`, then the final LayerNorm. With rotary dims, `rope` is the table
@@ -230,26 +245,12 @@ impl Decoder {
           head_norm(&mut kv, [2 * d, 0, c.heads], &w[3], eps, None);
         }
         let mut cache = vec![0.0; t * 2 * d];
-        self.pack(&kv, &mut cache, [t, 0], d, hd);
+        pack(&kv, &mut cache, [t, 0], d, hd);
         cache
       })
       .collect();
     let own = (0..c.layers).map(|_| vec![0.0; self.context * 2 * c.kv_dim()]).collect();
     Cache { own, cross, frames: t }
-  }
-
-  /// Rows `[k | v]` of `kv`, each `d` wide, into `cache` (of `cols` positions) at positions
-  /// `col..`, rounded to f16.
-  fn pack(&self, kv: &[f32], cache: &mut [f32], [cols, col]: [usize; 2], d: usize, hd: usize) {
-    for (j, row) in kv.chunks_exact(2 * d).enumerate() {
-      for (h, x) in row.chunks_exact(hd).enumerate() {
-        // K's heads, then V's.
-        let at = (h * cols + col + j) * hd;
-        for (c, x) in cache[at..][..hd].iter_mut().zip(x) {
-          *c = f16::from_f32(*x).to_f32();
-        }
-      }
-    }
   }
 
   /// The decoder on `token` at position `pos`; returns the logits, or nothing without `logits`.
@@ -291,7 +292,7 @@ impl Decoder {
         (None, None) => {}
       }
 
-      self.pack(&qkv[d..], own, [self.context, pos], kv, hd);
+      pack(&qkv[d..], own, [self.context, pos], kv, hd);
       let group = heads / cfg.kv_heads;
       attend(&qkv[..d], own, [self.context, pos + 1], &mut att, heads, group);
       gemv(&att, &l.self_out, &mut x, Epilogue::Residual(1.0));

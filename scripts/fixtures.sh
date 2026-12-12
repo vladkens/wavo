@@ -12,7 +12,8 @@
 # A SAMPLE `CLIP+lang=CODE` runs CLIP.wav with the language set (`-l CODE`): the transcript of
 # `Options::language`. `CLIP+hotwords=LIST` runs it with the terms of
 # tests/fixtures/hotwords/LIST.txt, one per line (`--vocabulary-file`): `Options::hotwords`. The
-# reference boosts Parakeet only and ignores the terms elsewhere, so GigaAM's such blocks are wavo's.
+# reference boosts Parakeet, prompts Qwen3-ASR with them and ignores them elsewhere, so GigaAM's
+# such blocks are wavo's.
 # `CLIP+clean` runs it with `--style clean`: `Options::clean`, Cohere Transcribe's clean transcript.
 #
 # The clips come from transcribe.cpp's samples/, or 3rd/samples/ for the ones it lacks

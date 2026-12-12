@@ -54,8 +54,8 @@ pub fn norm(gpu: &Gpu, g: &Gguf, name: &str, d: usize, bias: bool) -> Result<Cha
   gpu.channels(&t("weight")?, &if bias { t("bias")? } else { vec![0.0; d] })
 }
 
-/// `{prefix}.{name}` for `names` stacked, each `d` to its width; with `bias`, each has its bias
-/// but k (zeros).
+/// `{prefix}.{name}` for `names` stacked, each `d` to its width; with `bias`, each has its bias,
+/// zeros for a k without one (Whisper's).
 fn stacked(
   gpu: &Gpu,
   g: &Gguf,
@@ -68,9 +68,25 @@ fn stacked(
   let w = names.iter().map(|&(n, w)| tensor(n, "weight", &[d, w])).collect::<Result<Vec<_>>>()?;
   let mut b = Vec::new();
   for &(n, w) in names.iter().filter(|_| bias) {
-    b.extend(if n == "k" { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
+    let none = n == "k" && g.dims(&format!("{prefix}.k.bias")).is_err();
+    b.extend(if none { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
   }
   gpu.linear(&w, &b)
+}
+
+/// The rotary table of `positions` from 0 for heads of `hd`, as transcribe.cpp's `rope_tables`
+/// computes it: per position the hd / 2 cosines of `pos · θ^(−2i/hd)`, then as many sines, the
+/// frequencies and the angles in f32, cos and sin in f64.
+pub fn rope_table(theta: f32, hd: usize, positions: usize) -> Vec<f32> {
+  let inv: Vec<f32> = (0..hd / 2)
+    .map(|i| 1.0 / (theta as f64).powf((2 * i) as f32 as f64 / hd as f32 as f64) as f32)
+    .collect();
+  let mut out = Vec::with_capacity(positions * hd);
+  for pos in 0..positions {
+    let angles = inv.iter().map(|f| (pos as f32 * f) as f64);
+    out.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
+  }
+  out
 }
 
 /// Loads `load(i)` for each of `n` layers on its own thread: repacking and uploading dominate load
@@ -115,7 +131,8 @@ pub struct Block {
 }
 
 impl Encoder {
-  pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config) -> Result<Self> {
+  /// The blocks `enc.blocks.{i}` and the final LayerNorm `last` (`enc.final_norm`).
+  pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, last: &str) -> Result<Self> {
     let (d, f, bias) = (cfg.d, cfg.d_ff, cfg.bias);
     let blocks = parallel(cfg.layers, |i| {
       let p = |n: &str| format!("enc.blocks.{i}.{n}");
@@ -129,7 +146,7 @@ impl Encoder {
         fc2: linear("ffn.fc2", &[f, d], true)?,
       })
     })?;
-    Ok(Self { blocks, norm: norm(gpu, g, "enc.final_norm", d, bias)?, cfg })
+    Ok(Self { blocks, norm: norm(gpu, g, last, d, bias)?, cfg })
   }
 
   /// Records the blocks over `t` rows of `b.x`, then the final LayerNorm into `b.y`. With rotary

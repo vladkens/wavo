@@ -473,7 +473,7 @@ impl Server {
     // Before a model loads: Moonshine's tokens have no times to give words their speakers.
     let info = wanted(&name).unwrap_or(self.models[0].0);
     let diarize = format == "diarized_json";
-    if diarize && matches!(info.family, "Moonshine" | "Cohere") {
+    if diarize && matches!(info.family, "Moonshine" | "Cohere" | "Qwen3-ASR") {
       let name = info.name;
       let e = format!("diarized_json needs the time of each word, which {name} doesn't give");
       return Err(fail(400, e + ": use Parakeet, GigaAM or Whisper"));

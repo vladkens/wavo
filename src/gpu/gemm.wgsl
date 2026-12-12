@@ -15,7 +15,7 @@ override ROWS: u32 = 64u;
 
 struct Params {
   m: u32,
-  // Output columns per row of c (before the dual ones).
+  // Output columns per row of c (before the dual ones); embed: c's first output.
   n: u32,
   k: u32,
   // With v = a·Wᵀ + bias, c = v, 1: SiLU(v), 2: ReLU(v), 3: c + alpha·v, 4: GELU(v), 5: c + GELU(v),
@@ -320,20 +320,20 @@ fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 @group(0) @binding(5) var<storage, read> ids: array<u32>;
 
-// c = W[ids[m]] + a[offset..] + bias for k values: a row of an embedding table in its GGUF type,
-// plus a position's row.
+// Row r of c from float n on = W[ids[m + r]] + a[offset..] + bias for k values: a row of an
+// embedding table in its GGUF type, plus a position's row. Grid: (k / 256, rows).
 @compute @workgroup_size(256)
 fn embed(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = id.x;
   if (i >= p.k) {
     return;
   }
-  let x = ids[p.m] * p.k + i;
+  let x = ids[p.m + id.y] * p.k + i;
   var v: f32;
   switch WTYPE {
     case 0u: { v = bitcast<f32>(w[x]); }
     case 1u: { v = unpack2x16float(w[x / 2u])[x % 2u]; }
     default: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
   }
-  c[i] = v + a[p.offset + i] + bias[i];
+  c[p.n + id.y * p.k + i] = v + a[p.offset + i] + bias[i];
 }

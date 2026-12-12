@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use half::f16;
 
 use crate::cpu::gemm::{Linear, gemm};
-use crate::cpu::{ops, par_each};
+use crate::cpu::ops;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{self, Epilogue, half};
@@ -277,48 +277,6 @@ fn rms_norm(x: &[f32], w: &[f32], y: &mut [f32]) {
   }
 }
 
-/// Columns of a 3×3 conv over `x` `[t][f][ch]` with stride `s` in both axes, `pt` zero frames
-/// before and `pb` after in time and `pf` bands on both sides: rows `[t'][f']` of
-/// `ch · 9`, column `c · 9 + 3a + b` (a PyTorch Conv2d weight `[out][ch][3][3]` flattened).
-fn im2col2d(
-  x: &[f32],
-  [t, f, ch]: [usize; 3],
-  s: usize,
-  [pt, pb, pf]: [usize; 3],
-) -> (Vec<f32>, usize, usize) {
-  let to = (t + pt + pb - 3) / s + 1;
-  let fo = (f + 2 * pf - 3) / s + 1;
-  let mut col = vec![0.0; to * fo * ch * 9];
-  let width = ch * 9;
-  par_each(
-    col.chunks_mut(fo * width).enumerate(),
-    || (),
-    |_, (i, rows)| {
-      for (j, row) in rows.chunks_exact_mut(width).enumerate() {
-        for a in 0..3 {
-          let ti = s * i + a;
-          if ti < pt || ti - pt >= t {
-            continue;
-          }
-
-          for b in 0..3 {
-            let fi = s * j + b;
-            if fi < pf || fi - pf >= f {
-              continue;
-            }
-
-            let src = &x[((ti - pt) * f + fi - pf) * ch..][..ch];
-            for (c, v) in src.iter().enumerate() {
-              row[c * 9 + 3 * a + b] = *v;
-            }
-          }
-        }
-      }
-    },
-  );
-  (col, to, fo)
-}
-
 fn linear(g: &Gguf, name: &str, k: usize, n: usize, bias: bool) -> Result<Linear> {
   let w = g.tensor(&format!("{name}.weight"), &[k, n])?;
   let b = if bias { g.tensor(&format!("{name}.bias"), &[n])?.to_f32()? } else { Vec::new() };
@@ -326,7 +284,7 @@ fn linear(g: &Gguf, name: &str, k: usize, n: usize, bias: bool) -> Result<Linear
 }
 
 /// A 2D conv weight `[out][ch][3][3]` (ggml dims `[3, 3, ch, out]`) as a linear layer over
-/// `im2col2d`'s columns.
+/// `ops::im2col2d`'s columns.
 fn conv2d(g: &Gguf, name: &str, ch: usize, out: usize) -> Result<Linear> {
   let w = g.tensor(&format!("{name}.weight"), &[3, 3, ch, out])?;
   let bias = g.tensor(&format!("{name}.bias"), &[out])?.to_f32()?;
@@ -573,13 +531,13 @@ impl Encoder {
     let [c1, c2, c3] = c.channels;
     let fr = &self.front;
     let act = c.act;
-    let (col, t1, f1) = im2col2d(mel, [t0, f0, 1], 1, [2, 0, 1]);
+    let (col, t1, f1) = ops::im2col2d(mel, [t0, f0, 1], 1, [2, 0, 1], false);
     let mut x = vec![0.0; t1 * f1 * c1];
     gemm(&col, &fr.conv[0], &mut x, t1 * f1, act.epilogue());
-    let (col, t2, f2) = im2col2d(&x, [t1, f1, c1], 2, [1, 1, 0]);
+    let (col, t2, f2) = ops::im2col2d(&x, [t1, f1, c1], 2, [1, 1, 0], false);
     let mut x = vec![0.0; t2 * f2 * c2];
     gemm(&col, &fr.conv[1], &mut x, t2 * f2, act.epilogue());
-    let (col, t, f) = im2col2d(&x, [t2, f2, c2], 2, [1, 1, 0]);
+    let (col, t, f) = ops::im2col2d(&x, [t2, f2, c2], 2, [1, 1, 0], false);
     let mut x = vec![0.0; t * f * c3];
     gemm(&col, &fr.conv[2], &mut x, t * f, act.epilogue());
 
@@ -891,17 +849,20 @@ impl Gpu {
     let fr = &self.front;
     let [c1, c2, c3] = c.channels;
     let act = c.act.epilogue();
-    let [t1, f1] = p.im2col2d(&a.mel, &a.big, [mel_frames, c.mels, 1, 1], 1, [2, 0, 1]);
+    let [t1, f1] =
+      p.im2col2d(&a.mel, &a.big, [mel_frames, c.mels, 1, 1], 1, [2, 0, 1], [0, 1], false);
     p.gemm(&a.big, &fr.conv[0], &a.fa, t1 * f1, act);
     // The first conv's rows are padded to the GEMM's 64 outputs.
-    let [t2, f2] = p.im2col2d(&a.fa, &a.big, [t1, f1, c1, fr.conv[0].width()], 2, [1, 1, 0]);
+    let [t2, f2] =
+      p.im2col2d(&a.fa, &a.big, [t1, f1, c1, fr.conv[0].width()], 2, [1, 1, 0], [0, 1], false);
     p.gemm(&a.big, &fr.conv[1], &a.fb, t2 * f2, act);
-    let [t, f] = p.im2col2d(&a.fb, &a.big, [t2, f2, c2, fr.conv[1].width()], 2, [1, 1, 0]);
+    let [t, f] =
+      p.im2col2d(&a.fb, &a.big, [t2, f2, c2, fr.conv[1].width()], 2, [1, 1, 0], [0, 1], false);
     p.gemm(&a.big, &fr.conv[2], &a.fa, t * f, act);
     p.dw2d(&a.fa, &fr.dw, &a.fb, [t, f, c3]);
     p.gemm(&a.fb, &fr.pw1, &a.big, t * f, c.act.convnext().epilogue());
     p.gemm(&a.big, &fr.pw2, &a.fa, t * f, Epilogue::Residual(1.0));
-    p.flatten(&a.fa, &a.fb, t, f, c3);
+    p.flatten(&a.fa, (&a.fb, 0), t, f, c3);
     let d = c.d;
     p.gemm(&a.fb, &fr.out, &a.x, t, Epilogue::Bias);
     let tp = t.next_multiple_of(c.ds_max());

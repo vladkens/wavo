@@ -39,7 +39,7 @@ impl Encoder {
       conv0: conv("enc.conv.0", cfg.mels)?,
       conv1: conv("enc.conv.1", d)?,
       positions: g.tensor("enc.pos_emb.weight", &[d, cfg.frames])?.to_f32()?,
-      blocks: Blocks::load(gpu, g, blocks)?,
+      blocks: Blocks::load(gpu, g, blocks, "enc.final_norm")?,
       cfg,
     })
   }
