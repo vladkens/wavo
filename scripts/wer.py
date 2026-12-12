@@ -116,6 +116,7 @@ FOLDERS = (
     "tg_tj th_th tr_tr uk_ua ur_pk uz_uz vi_vn yo_ng "
 )
 FLEURS_DIR = {x.split("_")[0]: x for x in FOLDERS.split()} | {
+    "fil": "fil_ph",
     "jw": "jv_id",
     "no": "nb_no",
     "yue": "yue_hant_hk",

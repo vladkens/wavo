@@ -169,6 +169,14 @@ Split-K or a 16-row tile at small M would help every model's short clips. The pr
 flash kernel over a tile of rows would read each key once per tile. A step is ~6.7 ms on the 0.6B
 against ~4 to read its 0.63 GB of weights at 153 GB/s; 12 dispatches per layer.
 
+On the M2 (`matrix8`, 2026-12-12) the gap is wider: `scripts/speed.py`'s 5 s clip warm 1.7B 832
+vs 692 ms, 0.6B 366 vs 325; its hour 1.7B 430 vs 392 s, 0.6B 194 vs 186. Per pass on a 5 s clip
+with 70 rows of prompt: encoder 52 ms against the reference's 60 (0.6B 38 vs 49); the prompt's
+rows 156 ms (0.6B 58), 197 GFLOP at 1.3 TFLOP/s, where the reference's whole decode (631 ms, 27
+tokens) leaves it ~80 ms; a step 22.3 ms (0.6B 9.6) against 18.3 to read the 1.7B's 1.83 GB at
+100 GB/s (0.6B 6.3) and the reference's ~20.5. The prompt's GEMMs at M = 70 are the first thing
+to profile (tile rows past M wasted), then the 0.6B's step: ~340 dispatches, a few µs each.
+
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
 batch GigaAM keeps the arena of the longest input so far (452 vs 421 MiB).

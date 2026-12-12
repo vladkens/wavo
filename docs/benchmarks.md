@@ -34,6 +34,22 @@ How fast each engine gives you the text. Every engine runs the same model on the
 
 transcribe.cpp runs with `--timestamps segment`: by default it also times each word, which wavo doesn't do for Cohere yet. mlx-audio runs the model in 8-bit MLX. wavo on the ANE runs the encoder there in int8 and the decoder on the GPU. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
 
+## Qwen3-ASR 0.6B, English
+
+| Engine | On | 5s phrase | Long audio | Energy |
+|---|---|---:|---:|---:|
+| transcribe.cpp 0.6.0 | GPU | 0.49s | 19× | 2137J |
+| wavo | GPU | 0.54s | 19× | 1536J |
+
+## Qwen3-ASR 1.7B, English
+
+| Engine | On | 5s phrase | Long audio | Energy |
+|---|---|---:|---:|---:|
+| transcribe.cpp 0.6.0 | GPU | 0.89s | 9× | 4699J |
+| wavo | GPU | 1.20s | 8× | 3701J |
+
+Neither is told the language. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
+
 ## Other machines
 
 wavo on an NVIDIA RTX 4060 under Windows 11: Parakeet v3 runs at 124×, GigaAM v3 at 291×.

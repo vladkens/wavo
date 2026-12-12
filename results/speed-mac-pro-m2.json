@@ -2,7 +2,7 @@
   "machine": "mac-pro-m2",
   "chip": "Apple M2",
   "macos": "27.2.1",
-  "date": "2026-12-09",
+  "date": "2026-12-11",
   "rows": [
     {
       "engine": "wavo-gpu",
@@ -450,6 +450,454 @@
           0.23
         ],
         "wall_s": 0.23
+      }
+    },
+    {
+      "engine": "wavo-gpu",
+      "model": "qwen3-asr-0.6b",
+      "language": "en",
+      "version": "0.9.0 d6d7ff3",
+      "backend": "Metal",
+      "precision": "Q8_0",
+      "notes": "call: Model::transcribe",
+      "latency": {
+        "5s": {
+          "load_ms": 107.7,
+          "first_ms": 416.6,
+          "warm_ms": 365.7,
+          "calls": [
+            416.6,
+            367.2,
+            365.5,
+            365.7,
+            365.7,
+            365.8
+          ]
+        },
+        "15s": {
+          "load_ms": 106.2,
+          "first_ms": 878.3,
+          "warm_ms": 821.7,
+          "calls": [
+            878.3,
+            823.3,
+            820.7,
+            822.3,
+            821.7,
+            820.4
+          ]
+        },
+        "30s": {
+          "load_ms": 106.7,
+          "first_ms": 1591.8,
+          "warm_ms": 1531.1,
+          "calls": [
+            1591.8,
+            1531.5,
+            1531.6,
+            1531.1,
+            1530.1,
+            1530.3
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 193.83,
+            "realtime": 18.51,
+            "peak_mb": 1101,
+            "words": 9678,
+            "cpu_j": 109.6,
+            "gpu_j": 1442.8,
+            "ane_j": 0.0,
+            "sys_j": 3401.6,
+            "j_per_hour": 1557.8,
+            "idle_w": 0.01
+          },
+          {
+            "wall_s": 193.8,
+            "realtime": 18.51,
+            "peak_mb": 1102,
+            "words": 9678,
+            "cpu_j": 80.0,
+            "gpu_j": 1450.2,
+            "ane_j": 0.0,
+            "sys_j": 3334.5,
+            "j_per_hour": 1535.6,
+            "idle_w": 0.03
+          },
+          {
+            "wall_s": 192.98,
+            "realtime": 18.59,
+            "peak_mb": 1103,
+            "words": 9678,
+            "cpu_j": 55.3,
+            "gpu_j": 1446.6,
+            "ane_j": 0.0,
+            "sys_j": 3336.0,
+            "j_per_hour": 1507.2,
+            "idle_w": 0.01
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 193.8,
+        "realtime": 18.51,
+        "peak_mb": 1102,
+        "words": 9678,
+        "cpu_j": 80.0,
+        "gpu_j": 1446.6,
+        "ane_j": 0.0,
+        "sys_j": 3336.0,
+        "j_per_hour": 1535.6,
+        "idle_w": 0.01
+      },
+      "cold": {
+        "runs": [
+          0.56,
+          0.56,
+          0.54,
+          0.54,
+          0.54
+        ],
+        "wall_s": 0.54
+      }
+    },
+    {
+      "engine": "transcribe.cpp",
+      "model": "qwen3-asr-0.6b",
+      "language": "en",
+      "version": "v0.6.0",
+      "backend": "Metal",
+      "precision": "Q8_0",
+      "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time; Cohere with --timestamps segment",
+      "latency": {
+        "5s": {
+          "load_ms": 95.9,
+          "first_ms": 345.1,
+          "warm_ms": 325.4,
+          "calls": [
+            345.1,
+            325.6,
+            325.4,
+            325.1,
+            325.8,
+            325.0
+          ]
+        },
+        "15s": {
+          "load_ms": 93.8,
+          "first_ms": 803.3,
+          "warm_ms": 795.6,
+          "calls": [
+            803.3,
+            796.8,
+            795.6,
+            796.2,
+            795.6,
+            792.9
+          ]
+        },
+        "30s": {
+          "load_ms": 94.8,
+          "first_ms": 1497.8,
+          "warm_ms": 1485.1,
+          "calls": [
+            1497.8,
+            1487.7,
+            1485.1,
+            1483.4,
+            1484.5,
+            1486.4
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 185.8,
+            "realtime": 19.31,
+            "peak_mb": 350,
+            "words": 9678,
+            "cpu_j": 149.2,
+            "gpu_j": 1980.3,
+            "ane_j": 0.0,
+            "sys_j": 3945.6,
+            "j_per_hour": 2137.0,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 186.0,
+            "realtime": 19.29,
+            "peak_mb": 352,
+            "words": 9678,
+            "cpu_j": 112.9,
+            "gpu_j": 1979.1,
+            "ane_j": 0.0,
+            "sys_j": 3903.3,
+            "j_per_hour": 2099.3,
+            "idle_w": 0.01
+          },
+          {
+            "wall_s": 185.81,
+            "realtime": 19.31,
+            "peak_mb": 351,
+            "words": 9678,
+            "cpu_j": 151.9,
+            "gpu_j": 1980.7,
+            "ane_j": 0.0,
+            "sys_j": 3960.5,
+            "j_per_hour": 2140.1,
+            "idle_w": 0.03
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 185.81,
+        "realtime": 19.31,
+        "peak_mb": 351,
+        "words": 9678,
+        "cpu_j": 149.2,
+        "gpu_j": 1980.3,
+        "ane_j": 0.0,
+        "sys_j": 3945.6,
+        "j_per_hour": 2137.0,
+        "idle_w": 0.02
+      },
+      "cold": {
+        "runs": [
+          0.49,
+          0.49,
+          0.49,
+          0.49,
+          0.5
+        ],
+        "wall_s": 0.49
+      }
+    },
+    {
+      "engine": "wavo-gpu",
+      "model": "qwen3-asr-1.7b",
+      "language": "en",
+      "version": "0.9.0 d6d7ff3",
+      "backend": "Metal",
+      "precision": "Q8_0",
+      "notes": "call: Model::transcribe",
+      "latency": {
+        "5s": {
+          "load_ms": 222.3,
+          "first_ms": 956.4,
+          "warm_ms": 832.0,
+          "calls": [
+            956.4,
+            837.9,
+            832.1,
+            831.1,
+            831.0,
+            832.0
+          ]
+        },
+        "15s": {
+          "load_ms": 206.0,
+          "first_ms": 2034.7,
+          "warm_ms": 1936.0,
+          "calls": [
+            2034.7,
+            1936.1,
+            1934.6,
+            1936.2,
+            1934.0,
+            1936.0
+          ]
+        },
+        "30s": {
+          "load_ms": 212.1,
+          "first_ms": 3438.4,
+          "warm_ms": 3336.4,
+          "calls": [
+            3438.4,
+            3336.4,
+            3336.8,
+            3335.5,
+            3338.2,
+            3335.3
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 429.46,
+            "realtime": 8.35,
+            "peak_mb": 2452,
+            "words": 9663,
+            "cpu_j": 70.8,
+            "gpu_j": 3602.9,
+            "ane_j": 0.0,
+            "sys_j": 8323.2,
+            "j_per_hour": 3686.6,
+            "idle_w": 0.01
+          },
+          {
+            "wall_s": 429.9,
+            "realtime": 8.34,
+            "peak_mb": 2450,
+            "words": 9663,
+            "cpu_j": 72.0,
+            "gpu_j": 3626.3,
+            "ane_j": 0.0,
+            "sys_j": 8377.1,
+            "j_per_hour": 3711.2,
+            "idle_w": 0.01
+          },
+          {
+            "wall_s": 430.85,
+            "realtime": 8.33,
+            "peak_mb": 2454,
+            "words": 9663,
+            "cpu_j": 90.5,
+            "gpu_j": 3597.9,
+            "ane_j": 0.0,
+            "sys_j": 8303.2,
+            "j_per_hour": 3701.3,
+            "idle_w": 0.02
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 429.9,
+        "realtime": 8.34,
+        "peak_mb": 2452,
+        "words": 9663,
+        "cpu_j": 72.0,
+        "gpu_j": 3602.9,
+        "ane_j": 0.0,
+        "sys_j": 8323.2,
+        "j_per_hour": 3701.3,
+        "idle_w": 0.01
+      },
+      "cold": {
+        "runs": [
+          1.22,
+          1.2,
+          1.19,
+          1.2,
+          1.19
+        ],
+        "wall_s": 1.2
+      }
+    },
+    {
+      "engine": "transcribe.cpp",
+      "model": "qwen3-asr-1.7b",
+      "language": "en",
+      "version": "v0.6.0",
+      "backend": "Metal",
+      "precision": "Q8_0",
+      "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time; Cohere with --timestamps segment",
+      "latency": {
+        "5s": {
+          "load_ms": 134.8,
+          "first_ms": 709.0,
+          "warm_ms": 692.0,
+          "calls": [
+            709.0,
+            692.0,
+            692.4,
+            691.7,
+            691.0,
+            693.0
+          ]
+        },
+        "15s": {
+          "load_ms": 118.7,
+          "first_ms": 1733.8,
+          "warm_ms": 1713.2,
+          "calls": [
+            1733.8,
+            1710.9,
+            1714.6,
+            1712.2,
+            1714.4,
+            1713.2
+          ]
+        },
+        "30s": {
+          "load_ms": 132.1,
+          "first_ms": 3081.9,
+          "warm_ms": 3069.4,
+          "calls": [
+            3081.9,
+            3078.8,
+            3077.7,
+            3068.6,
+            3069.4,
+            3067.6
+          ]
+        }
+      },
+      "hour": {
+        "runs": [
+          {
+            "wall_s": 392.18,
+            "realtime": 9.15,
+            "peak_mb": 356,
+            "words": 9663,
+            "cpu_j": 139.8,
+            "gpu_j": 4542.8,
+            "ane_j": 0.0,
+            "sys_j": 9235.8,
+            "j_per_hour": 4699.0,
+            "idle_w": 0.02
+          },
+          {
+            "wall_s": 391.71,
+            "realtime": 9.16,
+            "peak_mb": 355,
+            "words": 9663,
+            "cpu_j": 131.5,
+            "gpu_j": 4513.1,
+            "ane_j": 0.0,
+            "sys_j": 9117.2,
+            "j_per_hour": 4660.9,
+            "idle_w": 0.01
+          },
+          {
+            "wall_s": 393.65,
+            "realtime": 9.11,
+            "peak_mb": 354,
+            "words": 9663,
+            "cpu_j": 274.7,
+            "gpu_j": 4513.6,
+            "ane_j": 0.0,
+            "sys_j": 9340.4,
+            "j_per_hour": 4805.1,
+            "idle_w": 0.02
+          }
+        ],
+        "audio_s": 3587.4,
+        "pieces": 392,
+        "wall_s": 392.18,
+        "realtime": 9.15,
+        "peak_mb": 355,
+        "words": 9663,
+        "cpu_j": 139.8,
+        "gpu_j": 4513.6,
+        "ane_j": 0.0,
+        "sys_j": 9235.8,
+        "j_per_hour": 4699.0,
+        "idle_w": 0.02
+      },
+      "cold": {
+        "runs": [
+          0.89,
+          0.89,
+          0.89,
+          0.89,
+          0.89
+        ],
+        "wall_s": 0.89
       }
     }
   ]
