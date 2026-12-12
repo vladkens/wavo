@@ -42,12 +42,13 @@ mod scores;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use self::cache::Pin;
 use crate::{Error, PrepareStep, Result};
 
-/// How many more times [`Hub::pull`] resumes a download that failed on the network, after 1, 2
-/// and 4 s.
+/// How many more times [`Hub::pull`] tries again after failing on the network, after 1, 2 and
+/// 4 s, or on the Hub's rate limit (HTTP 429), after the wait the Hub asks for.
 pub const RETRIES: u32 = 3;
 
 /// A model wavo can download by name: one entry of [`MODELS`].
@@ -222,7 +223,7 @@ impl ModelInfo {
   /// The file a [`Hub`] downloads and finds: [`file`](Self::file) at the pinned commit.
   fn pin(&self) -> Pin {
     let (commit, sha256) = (self.commit.into(), self.sha256.into());
-    Pin { repo: self.repo(), file: self.file(), commit, sha256 }
+    Pin { repo: self.repo(), file: self.file(), commit, sha256, size: self.size }
   }
 }
 
@@ -397,6 +398,9 @@ pub struct Progress<'a> {
   /// [`preparing`](Self::preparing), the error preparing failed with, on one last call: the file
   /// stays and runs on the GPU, and the next pull prepares again. `None` on every other call.
   pub retrying: Option<&'a Error>,
+  /// While [`Hub::pull`] waits to retry, the time left, on calls about every second, so that
+  /// [`ControlFlow::Break`] cancels the wait; `None` on every other call.
+  pub waiting: Option<Duration>,
   /// The step of [preparing](crate::Model::prepare) the downloaded model for the Neural Engine,
   /// once per step after the download (`done` equals `total` then), and the failed one again when
   /// preparing fails; `None` while downloading.
@@ -543,8 +547,11 @@ impl Hub {
   /// It blocks until the file is complete: run it on a thread of your own. One HEAD request of
   /// `resolve/<commit>/<file>` checks that the Hub serves the pinned file, which then downloads
   /// into `blobs/<sha256>.incomplete`, resuming a part an earlier pull left there, and moves into
-  /// place once complete. A download that breaks off, or receives nothing for 30 s, is resumed up
-  /// to [`RETRIES`] more times. There is no limit on the time a whole download takes.
+  /// place once complete. The HEAD carries `$HF_TOKEN` when it is set: the Hub's rate limit for
+  /// an account is higher than for an IP. A try that fails on the network or with a 5xx, or a
+  /// download that breaks off or receives nothing for 30 s, goes again up to [`RETRIES`] more
+  /// times, and so does one the Hub rate-limits (HTTP 429), once the wait it asks for has passed:
+  /// up to 5 minutes, its window. There is no limit on the time a whole download takes.
   ///
   /// Then, for Parakeet, GigaAM and Cohere Transcribe on a Mac with a Neural Engine, it
   /// [prepares](crate::Model::prepare) the file for it, which takes the longest the first time.
@@ -553,7 +560,8 @@ impl Hub {
   /// `progress` gets the error ([`Progress::retrying`]), and the next pull prepares again.
   ///
   /// `progress` is called when the download starts, after every chunk it receives (often: throttle
-  /// your own UI updates), before every retry, and as each step of preparing starts
+  /// your own UI updates), before every retry and about every second while it waits for one
+  /// ([`Progress::waiting`]), and as each step of preparing starts
   /// ([`Progress::preparing`]). Return [`ControlFlow::Break`] to cancel: a partial file stays for
   /// the next pull to resume. While preparing, `Break` cancels before the next step starts; a
   /// step that has started (the system's compile in `Load` takes the longest) runs to its end.
@@ -600,13 +608,14 @@ impl Hub {
     let (size, mut last) = (std::fs::metadata(&path)?.len(), PrepareStep::Build);
     let prepared = crate::Model::prepare(&path, |step| {
       last = step;
-      progress(Progress { done: size, total: size, retrying: None, preparing: Some(step) })
+      let (retrying, waiting) = (None, None);
+      progress(Progress { done: size, total: size, retrying, waiting, preparing: Some(step) })
     });
     match prepared {
       Err(Error::Cancelled) => Err(Error::Cancelled),
       Err(e) => {
-        let _ =
-          progress(Progress { done: size, total: size, retrying: Some(&e), preparing: Some(last) });
+        let (retrying, waiting, preparing) = (Some(&e), None, Some(last));
+        let _ = progress(Progress { done: size, total: size, retrying, waiting, preparing });
         Ok(path)
       }
       Ok(_) => Ok(path),

@@ -50,7 +50,7 @@ Quick start:
 
 Models live in the Hugging Face cache (HF_HUB_CACHE or HF_HOME), shared with the
 hf CLI. Only pull downloads, and run and serve a missing model after asking (or
-with -y).
+with -y). With HF_TOKEN set, downloads get an account's higher rate limit.
 
 More: https://github.com/vladkens/wavo";
 
@@ -687,6 +687,10 @@ fn pull_one(hub: &Hub, m: &hub::ModelInfo, bars: &MultiProgress) -> Result<PathB
       }
 
       return ControlFlow::Continue(());
+    }
+
+    if p.waiting.is_some() {
+      return ControlFlow::Continue(()); // the retry's line said how long
     }
 
     if let Some(e) = p.retrying {

@@ -22,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Hub, Progress, RETRIES};
 use crate::{Error, Result};
@@ -32,13 +32,32 @@ const CONNECT: Duration = Duration::from_secs(15);
 /// How long a response may go without a byte, headers or body, before it counts as broken off.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// The file wavo takes: `file` of `repo` at `commit`, whose content has the SHA-256 `sha256` (its
+/// The file wavo takes: `file` of `repo` at `commit`, `size` bytes whose SHA-256 is `sha256` (its
 /// LFS oid, the etag the Hub sends for it and its blob's name).
 pub(super) struct Pin {
   pub(super) repo: String,
   pub(super) file: String,
   pub(super) commit: String,
   pub(super) sha256: String,
+  pub(super) size: u64,
+}
+
+/// A failed try, with how long the Hub asked to wait before the next one.
+#[derive(Debug)]
+struct Failed(Error, Option<Duration>);
+
+type Try<T> = std::result::Result<T, Failed>;
+
+impl From<Error> for Failed {
+  fn from(e: Error) -> Self {
+    Self(e, None)
+  }
+}
+
+impl From<io::Error> for Failed {
+  fn from(e: io::Error) -> Self {
+    Self(e.into(), None)
+  }
 }
 
 impl Hub {
@@ -81,34 +100,19 @@ impl Hub {
   }
 
   /// Links the pinned file into its commit's snapshot, downloading `resolve/<commit>/<file>` first
-  /// unless its blob is cached, as huggingface_hub does for a commit. A dropped or stalled
-  /// download resumes up to `RETRIES` more times, after 1, 2 and 4 s. Returns the repository lock
-  /// still held, so that `remove` can't delete the file before the caller is done with it.
+  /// unless its blob is cached, as huggingface_hub does for a commit, from `$HF_ENDPOINT` with
+  /// `$HF_TOKEN`. Returns the repository lock still held, so that `remove` can't delete the file
+  /// before the caller is done with it.
   pub(super) fn pull_file(
     &self,
     pin: &Pin,
     mut progress: impl FnMut(Progress<'_>) -> ControlFlow<()>,
   ) -> Result<(PathBuf, File)> {
     self.install(pin, |part| {
-      let agent = agent(IDLE);
       let endpoint = std::env::var("HF_ENDPOINT");
-      let (url, size) = head(&agent, endpoint.as_deref().unwrap_or("https://huggingface.co"), pin)?;
-      let mut retry = 0;
-      loop {
-        match download(&agent, &url, part, size, &mut progress) {
-          Err(e) if retry < RETRIES && transient(&e) => {
-            let done = fs::metadata(part).map_or(0, |m| m.len());
-            if progress(Progress { done, total: size, retrying: Some(&e), preparing: None })
-              .is_break()
-            {
-              return Err(Error::Cancelled);
-            }
-            std::thread::sleep(Duration::from_secs(1 << retry));
-            retry += 1;
-          }
-          result => return result.map(|()| size),
-        }
-      }
+      let endpoint = endpoint.as_deref().unwrap_or("https://huggingface.co");
+      let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
+      fetch(endpoint, token.as_deref(), pin, part, &mut progress)
     })
   }
 
@@ -311,24 +315,99 @@ fn http(url: &str, e: ureq::Error) -> Error {
 /// An agent whose requests fail instead of hanging: on a connection that takes over [`CONNECT`],
 /// and on a response that sends nothing for `idle`. `timeout_per_read` restarts on every read,
 /// unlike `timeout_recv_body`, a budget for the whole body that a large file outlasts on a slow
-/// line, so a download as a whole has no time limit.
+/// line, so a download as a whole has no time limit. Error statuses come back as responses, for
+/// `check` to read a 429's headers.
 fn agent(idle: Duration) -> ureq::Agent {
   ureq::Agent::config_builder()
     .timeout_connect(Some(CONNECT))
     .timeout_recv_response(Some(idle))
     .timeout_per_read(Some(idle))
+    .http_status_as_error(false)
     .build()
     .into()
 }
 
+/// The response, or an `Http` error for an error status. A 429 brings the wait the Hub asks for:
+/// `t`, the seconds until its window resets, in `RateLimit: "resolvers";r=0;t=120`, plus 1 against
+/// rounding as huggingface_hub adds, else `Retry-After` in seconds.
+fn check(
+  url: &str,
+  resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Try<ureq::http::Response<ureq::Body>> {
+  let resp = resp.map_err(|e| http(url, e))?;
+  let status = resp.status().as_u16();
+  if status < 400 {
+    return Ok(resp);
+  }
+
+  let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
+  let reset = header("ratelimit")
+    .and_then(|v| v.split(';').find_map(|p| p.trim().strip_prefix("t=")?.parse::<u64>().ok()));
+  let wait = reset.map(|t| t + 1).or_else(|| header("retry-after")?.trim().parse().ok());
+  let wait = wait.filter(|_| status == 429);
+  let mut message = format!("http status: {status}");
+  if let Some(s) = wait {
+    message += &format!(", rate limited for {s} s");
+  }
+
+  let e = Error::Http { url: url.into(), status: Some(status), message };
+  Err(Failed(e, wait.map(Duration::from_secs)))
+}
+
+/// Downloads the pinned file from the Hub at `endpoint` into `part`, and returns its size. A try
+/// that fails on the network, or a dropped or stalled download, goes again up to `RETRIES` more
+/// times, after 1, 2 and 4 s, or after the wait a 429 asks for; `progress` hears about every
+/// second of a wait, so that a cancel lands during it.
+fn fetch(
+  endpoint: &str,
+  token: Option<&str>,
+  pin: &Pin,
+  part: &Path,
+  progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
+) -> Result<u64> {
+  let agent = agent(IDLE);
+  let mut retry = 0;
+  loop {
+    let tried = head(&agent, endpoint, token, pin)
+      .and_then(|(url, size)| download(&agent, &url, part, size, &mut *progress).map(|()| size));
+    let (e, wait) = match tried {
+      Err(Failed(e, wait)) if retry < RETRIES && transient(&e) => (e, wait),
+      tried => return tried.map_err(|f| f.0),
+    };
+
+    let done = fs::metadata(part).map_or(0, |m| m.len());
+    let at = Progress { done, total: pin.size, retrying: Some(&e), waiting: None, preparing: None };
+    if progress(at).is_break() {
+      return Err(Error::Cancelled);
+    }
+
+    let (wait, start) = (wait.unwrap_or(Duration::from_secs(1 << retry)), Instant::now());
+    while let Some(left) = wait.checked_sub(start.elapsed()) {
+      std::thread::sleep(left.min(Duration::from_secs(1)));
+      let waiting = Some(wait.saturating_sub(start.elapsed()));
+      if progress(Progress { retrying: None, waiting, ..at }).is_break() {
+        return Err(Error::Cancelled);
+      }
+    }
+
+    retry += 1;
+  }
+}
+
 /// Where to download the pinned file from, and its size: a HEAD of `resolve/<commit>/<file>` at
-/// the Hub's `endpoint`, whose commit and etag must be the pinned ones.
-fn head(agent: &ureq::Agent, endpoint: &str, pin: &Pin) -> Result<(String, u64)> {
-  let Pin { repo, file, commit: pinned, sha256 } = pin;
+/// the Hub's `endpoint`, whose commit and etag must be the pinned ones. The user's `token` goes
+/// only here, to the Hub, not to the CDN it redirects to: an account's rate limit is higher than
+/// an IP's.
+fn head(agent: &ureq::Agent, endpoint: &str, token: Option<&str>, pin: &Pin) -> Try<(String, u64)> {
+  let Pin { repo, file, commit: pinned, sha256, .. } = pin;
   let url = format!("{}/{repo}/resolve/{pinned}/{file}", endpoint.trim_end_matches('/'));
   let req = agent.head(&url).config().max_redirects(0).build();
-  let resp = req.header("Accept-Encoding", "identity").call();
-  let resp = resp.map_err(|e| http(&url, e))?;
+  let req = req.header("Accept-Encoding", "identity");
+  let req = match token {
+    Some(t) => req.header("Authorization", format!("Bearer {t}")),
+    None => req,
+  };
+  let resp = check(&url, req.call())?;
   let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
   let missing = |what: &str| Error::Hub(format!("{url}: no {what}"));
   // A redirect's Content-Length is its own body's; X-Linked-Size is the file's.
@@ -339,9 +418,12 @@ fn head(agent: &ureq::Agent, endpoint: &str, pin: &Pin) -> Result<(String, u64)>
   let etag = etag.trim_start_matches("W/").trim_matches('"');
   let commit = header("x-repo-commit").ok_or_else(|| missing("X-Repo-Commit"))?;
   if commit != pinned || etag != sha256 {
-    return Err(Error::Hub(format!(
-      "{url}: commit {commit} with ETag {etag}, not the pinned {pinned} with {sha256}"
-    )));
+    return Err(
+      Error::Hub(format!(
+        "{url}: commit {commit} with ETag {etag}, not the pinned {pinned} with {sha256}"
+      ))
+      .into(),
+    );
   }
 
   Ok((header("location").filter(|l| l.starts_with("http")).unwrap_or(&url).into(), size))
@@ -354,20 +436,20 @@ fn download(
   part: &Path,
   size: u64,
   progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
-) -> Result<()> {
+) -> Try<()> {
   // Write access, not append: on Windows an append-only handle can't be truncated.
   let mut out = OpenOptions::new().create(true).truncate(false).write(true).open(part)?;
   let have = out.metadata()?.len();
   let Some(mut done) = resume_at(have, size) else { return Ok(()) };
   let resp = agent.get(url).header("Range", format!("bytes={done}-")).call();
-  let resp = resp.map_err(|e| http(url, e))?;
+  let resp = check(url, resp)?;
   // A server that ignores Range answers 200 with the whole file.
   if resp.status() != 206 || done != have {
     out.set_len(0)?;
     done = 0;
   }
   out.seek(SeekFrom::Start(done))?;
-  copy(resp.into_body().into_reader(), &mut out, done, size, url, progress)
+  Ok(copy(resp.into_body().into_reader(), &mut out, done, size, url, progress)?)
 }
 
 /// Where a download continues a part of `have` bytes: `None` when it is complete (cancelled after
@@ -389,7 +471,8 @@ fn copy(
   let mut buf = vec![0; 1 << 16];
   let broke = |message| Error::Http { url: url.into(), status: None, message };
   loop {
-    if progress(Progress { done, total: size, retrying: None, preparing: None }).is_break() {
+    let at = Progress { done, total: size, retrying: None, waiting: None, preparing: None };
+    if progress(at).is_break() {
       return Err(Error::Cancelled);
     }
     let n = match body.read(&mut buf) {
@@ -406,12 +489,12 @@ fn copy(
   }
 }
 
-/// Whether a failed download may get further on another try: not after an HTTP 4xx or a disk
-/// error.
+/// Whether a failed download may get further on another try: not after an HTTP 4xx other than
+/// 429 (rate limited) or a disk error.
 fn transient(e: &Error) -> bool {
   use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
   match e {
-    Error::Http { status, .. } => status.is_none_or(|code| code >= 500),
+    Error::Http { status, .. } => status.is_none_or(|code| code == 429 || code >= 500),
     Error::Io(e) => !matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem | StorageFull),
     _ => false,
   }
@@ -442,7 +525,7 @@ mod tests {
   /// `file` of `repo` pinned to the commit of 40 `commit`s, its content's SHA-256 64 `sha256`s.
   fn pin(repo: &str, file: &str, commit: char, sha256: char) -> Pin {
     let (commit, sha256) = (commit.to_string().repeat(40), sha256.to_string().repeat(64));
-    Pin { repo: repo.into(), file: file.into(), commit, sha256 }
+    Pin { repo: repo.into(), file: file.into(), commit, sha256, size: 5 }
   }
 
   /// A download of `text`, complete.
@@ -481,7 +564,7 @@ mod tests {
   #[test]
   fn retries_only_what_may_pass() {
     let status = |code| http("u", ureq::Error::StatusCode(code));
-    assert!(transient(&status(503)) && !transient(&status(404)));
+    assert!(transient(&status(503)) && transient(&status(429)) && !transient(&status(404)));
     assert!(transient(&http("u", ureq::Error::Io(io::ErrorKind::ConnectionReset.into()))));
     assert!(transient(&http("u", ureq::Error::Timeout(ureq::Timeout::Connect))));
     let broke = Error::Http { url: "u".into(), status: None, message: "interrupted".into() };
@@ -803,19 +886,22 @@ mod tests {
     url
   }
 
-  /// Answers one request with a redirect carrying `headers`, as the Hub answers a HEAD of a file
-  /// in a repository: the Hub's endpoint, and the path the request asked for.
-  fn hub_once(headers: String) -> (String, std::sync::mpsc::Receiver<String>) {
+  /// Answers one request with `status` and `headers`, as the Hub answers a HEAD of a file in a
+  /// repository (302 to its CDN): the Hub's endpoint, and the request's lines.
+  fn hub_once(
+    status: &'static str,
+    headers: String,
+  ) -> (String, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead, BufReader};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (endpoint, (tx, rx)) =
       (format!("http://{}", listener.local_addr().unwrap()), std::sync::mpsc::channel());
     std::thread::spawn(move || {
       let (mut stream, _) = listener.accept().unwrap();
-      let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map(|l| l.unwrap());
-      tx.send(lines.next().unwrap().split(' ').nth(1).unwrap().to_owned()).unwrap();
-      lines.find(|l| l.is_empty());
-      let reply = format!("HTTP/1.1 302 Found\r\n{headers}Content-Length: 0\r\n\r\n");
+      let lines = BufReader::new(stream.try_clone().unwrap()).lines().map(|l| l.unwrap());
+      let request: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+      tx.send(request.join("\n")).unwrap();
+      let reply = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\r\n");
       stream.write_all(reply.as_bytes()).unwrap();
     });
     (endpoint, rx)
@@ -826,14 +912,75 @@ mod tests {
     let p = pin("org/m", "m.gguf", 'a', '1');
     let head = |commit: &str, etag: &str| {
       let headers = format!("X-Repo-Commit: {commit}\r\nX-Linked-Etag: \"{etag}\"\r\n");
-      let (endpoint, path) = hub_once(headers + "X-Linked-Size: 5\r\nLocation: https://cdn/b\r\n");
-      let got = head(&agent(Duration::from_secs(5)), &endpoint, &p);
-      assert_eq!(path.recv().unwrap(), format!("/org/m/resolve/{}/m.gguf", p.commit));
+      let headers = headers + "X-Linked-Size: 5\r\nLocation: https://cdn/b\r\n";
+      let (endpoint, request) = hub_once("302 Found", headers);
+      let got = head(&agent(Duration::from_secs(5)), &endpoint, None, &p);
+      let request = request.recv().unwrap().to_lowercase();
+      assert!(request.starts_with(&format!("head /org/m/resolve/{}/m.gguf ", p.commit)));
+      assert!(!request.contains("authorization"), "no token, no header");
       got
     };
     assert_eq!(head(&p.commit, &p.sha256).unwrap(), ("https://cdn/b".into(), 5));
-    assert!(matches!(head(&p.commit, &"2".repeat(64)), Err(Error::Hub(_))), "another content");
-    assert!(matches!(head(&"b".repeat(40), &p.sha256), Err(Error::Hub(_))), "another commit");
+    let hub = |got: Try<_>| matches!(got, Err(Failed(Error::Hub(_), None)));
+    assert!(hub(head(&p.commit, &"2".repeat(64))), "another content");
+    assert!(hub(head(&"b".repeat(40), &p.sha256)), "another commit");
+  }
+
+  #[test]
+  fn head_sends_the_token_and_waits_out_a_429() {
+    let p = pin("org/m", "m.gguf", 'a', '1');
+    let limit = "RateLimit: \"resolvers\";r=0;t=120\r\n".into();
+    let (endpoint, request) = hub_once("429 Too Many Requests", limit);
+    let got = head(&agent(Duration::from_secs(5)), &endpoint, Some("hf_x"), &p);
+    assert!(request.recv().unwrap().to_lowercase().contains("\nauthorization: bearer hf_x"));
+    let Err(Failed(e, wait)) = got else { panic!("a 429 passed") };
+    assert!(matches!(e, Error::Http { status: Some(429), .. }) && transient(&e), "{e}");
+    assert!(e.to_string().ends_with("http status: 429, rate limited for 121 s"), "{e}");
+    assert_eq!(wait, Some(Duration::from_secs(121)));
+  }
+
+  #[test]
+  fn a_cancel_lands_during_the_wait() {
+    let p = pin("org/m", "m.gguf", 'a', '1');
+    let limit = "RateLimit: \"resolvers\";r=0;t=60\r\n".into();
+    let (endpoint, _request) = hub_once("429 Too Many Requests", limit);
+    let part = std::env::temp_dir().join(format!("wavo-{}-wait.incomplete", std::process::id()));
+    let (start, mut calls) = (Instant::now(), Vec::new());
+    let got = fetch(&endpoint, None, &p, &part, &mut |p: Progress<'_>| {
+      calls.push((p.retrying.map(|e| e.to_string()), p.waiting, p.total));
+      if calls.len() < 2 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    });
+    assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    let (retrying, waiting, total) = &calls[0];
+    assert!(retrying.as_ref().unwrap().ends_with("rate limited for 61 s"));
+    assert_eq!((waiting, total), (&None, &5));
+    let left = calls[1].1.unwrap();
+    assert!(calls[1].0.is_none() && left < Duration::from_secs(61) && left > Duration::ZERO);
+  }
+
+  #[test]
+  fn waits_only_as_a_429_asks() {
+    let wait = |status: u16, header: Option<(&str, &str)>| {
+      let mut resp = ureq::http::Response::builder().status(status);
+      if let Some((k, v)) = header {
+        resp = resp.header(k, v);
+      }
+
+      match check("u", Ok(resp.body(ureq::Body::builder().data("")).unwrap())) {
+        Ok(_) => None,
+        Err(Failed(e, wait)) => Some((e.to_string(), wait.map(|w| w.as_secs()))),
+      }
+    };
+    let after = Some(("Retry-After", "30"));
+    assert_eq!(wait(302, after), None);
+    assert_eq!(
+      wait(429, after),
+      Some(("u: http status: 429, rate limited for 30 s".into(), Some(30)))
+    );
+    assert_eq!(wait(429, None), Some(("u: http status: 429".into(), None)), "the backoff then");
+    assert_eq!(wait(503, after), Some(("u: http status: 503".into(), None)));
+    assert_eq!(wait(404, None), Some(("u: http status: 404".into(), None)));
   }
 
   #[test]
@@ -857,7 +1004,7 @@ mod tests {
     // A body that stops coming fails after the idle time, and the retry continues from there.
     fs::write(&part, b"hello").unwrap();
     let start = std::time::Instant::now();
-    let stalled = get(true, Some(2)).unwrap_err();
+    let stalled = get(true, Some(2)).unwrap_err().0;
     assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
     assert!(transient(&stalled), "a stall is retried: {stalled}");
     assert_eq!(fs::read(&part).unwrap(), b"hello, ");
