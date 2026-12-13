@@ -111,8 +111,8 @@ impl Aligner {
   /// Times the tokens of `transcript`, a transcript of `pcm` by any model, by its
   /// [`words`](Self::words): a token starts where its first letter or digit is heard, the letters
   /// of a word spread evenly over its time, and a token without one (punctuation, a space) where
-  /// the word before it ends. Each token's [`start_ms`](Token::start_ms) changes, from the start
-  /// of `pcm`; [`Transcript::words`] then gives words timed as Parakeet's are, to 80 ms.
+  /// the letter or digit before it ends. Each token's [`start_ms`](Token::start_ms) changes, from
+  /// the start of `pcm`; [`Transcript::words`] then gives words timed as Parakeet's are, to 80 ms.
   ///
   /// # Errors
   ///
@@ -158,8 +158,8 @@ impl fmt::Debug for Aligner {
 
 /// Starts `tokens` by `words`, the aligner's words of their text: a token where its first kept
 /// character (a letter, digit or `'`) is, at its share of its word's time, and a token without
-/// one at the end of the word before it, or the start of the first. Tokens past the words' text
-/// keep the last time.
+/// one where the character before it ends (the `-` of `well-worn` mid-word, a `,` at its word's
+/// end), or at the start of the first word. Tokens past the words' text keep the last time.
 fn time(tokens: &mut [Token], words: &[Aligned]) {
   let Some(first) = words.first() else { return };
   // Each kept character's word and place in it.
@@ -169,20 +169,21 @@ fn time(tokens: &mut [Token], words: &[Aligned]) {
       (0..n).map(move |c| (w, c, n))
     })
     .collect();
-  let (mut next, mut at) = (0, first.start_ms);
+  // Where the `c`th of a word's `n` kept characters starts; `c = n` is the word's end.
+  let at = |&(w, c, n): &(usize, usize, usize)| {
+    let word = &words[w];
+    word.start_ms + ((word.end_ms - word.start_ms) as usize * c / n) as u32
+  };
+  let (mut next, mut end) = (0, first.start_ms);
   for t in tokens {
     let kept = t.piece.chars().filter(|&c| c == '\'' || is_letter(c) || c.is_numeric()).count();
-    match chars.get(next) {
-      Some(&(w, c, n)) if kept > 0 => {
-        let word = &words[w];
-        let span = (word.end_ms - word.start_ms) as usize;
-        t.start_ms = word.start_ms + (span * c / n) as u32;
-      }
-      _ => t.start_ms = at,
-    }
+    t.start_ms = match chars.get(next) {
+      Some(char) if kept > 0 => at(char),
+      _ => end,
+    };
     next += kept;
-    if let Some(&(w, ..)) = next.checked_sub(1).and_then(|i| chars.get(i)) {
-      at = words[w].end_ms;
+    if let Some(&(w, c, n)) = next.checked_sub(1).and_then(|i| chars.get(i)) {
+      end = at(&(w, c + 1, n));
     }
   }
 }
@@ -202,5 +203,15 @@ mod tests {
     time(&mut tokens, &words);
     let got: Vec<u32> = tokens.iter().map(|t| t.start_ms).collect();
     assert_eq!(got, [100, 400, 600, 800, 1000, 1200, 1200, 1360, 1360]);
+
+    // A hyphen mid-word starts where the letter before it ends, not at the word's end.
+    let words = [word("wellworn", 0, 2400)];
+    let mut tokens: Vec<Token> = ["well", "-", "worn"]
+      .iter()
+      .map(|&piece| Token { piece: piece.into(), ..Default::default() })
+      .collect();
+    time(&mut tokens, &words);
+    let got: Vec<u32> = tokens.iter().map(|t| t.start_ms).collect();
+    assert_eq!(got, [0, 1200, 1200]);
   }
 }
