@@ -16,8 +16,8 @@ Open:
   rows through the GEMM at small M (1.7B `jfk` 665 against transcribe.cpp's 623 ms on the M5,
   a 5 s clip 832 against 692 on the M2, where 70 rows take 156 ms against its ~80;
   `docs/perf.md`), a decode step over the time to read its weights, the 1.7B's load (265
-  against 149 ms), word times from Qwen3-ForcedAligner, the Neural Engine.
-  [Plan](plans/completed/20261211-qwen3-asr.md)
+  against 149 ms), word times from Qwen3-ForcedAligner, the Neural Engine, Linux and Windows.
+  [Plan](plans/20261213-qwen3-asr-more.md), [first plan](plans/completed/20261211-qwen3-asr.md)
 - **Fast kernels beyond Apple.** The GEMM on F16 16×16 cooperative matrices runs on NVIDIA
   (#28, [plan](plans/completed/20261011-nvidia-fast.md)): 10–40% faster on an RTX 4060, Parakeet ahead of
   transcribe.cpp; flash attention on them and a portable one (#36) put Whisper ahead too, and the
