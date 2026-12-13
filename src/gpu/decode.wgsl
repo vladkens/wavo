@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Decoder kernels for one token: attention of one query per head over an F16 K/V cache, split over
-// workgroups of keys, and F32 rows packed into such a cache. A cache of `cols` positions with d
+// Decoder kernels: attention of one query per head (or of a row of queries per head, each to the
+// keys up to its own position) over an F16 K/V cache, split over workgroups of keys, and F32 rows
+// packed into such a cache. A cache of `cols` positions with d
 // dims (all heads) holds f16 pairs: K transposed, word i·cols + j for pair i of position j, then
 // V by position, word (d/2)·cols + j·d/2 + i. With K transposed, the threads of `attend` (one key
 // each) read consecutive words.
@@ -16,7 +17,8 @@ struct Params {
   // pack: the position of the first row; attend: query heads per K/V head (grouped-query
   // attention), 0 or 1 for one each.
   col: u32,
-  // pack: the first source float and floats per source row.
+  // pack: the first source float; attend: the first query row. Then floats per source (query)
+  // row.
   src: u32,
   stride: u32,
 }
@@ -55,10 +57,11 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
   return r;
 }
 
-// Workgroup (c, h): head h's query against its keys c·KEYS.. (up to n), those of K/V head
-// h / group: the scores' maximum m, the sum l of exp(score − m) and the sum of exp(score − m)·V,
-// as part [h][c][head_dim + 2]: the sums of V, then m and l. `combine` merges the parts of each
-// head. The query is rounded to f16, as the reference's flash attention stores it.
+// Workgroup (c, h, r): head h's query of row src + r (`stride` floats apart; R rows) against its
+// keys c·KEYS.. up to n − R + 1 + r (causal: the last row reads n), those of K/V head h / group: the
+// scores' maximum m, the sum l of exp(score − m) and the sum of exp(score − m)·V, as part
+// [r][h][c][head_dim + 2]: the sums of V, then m and l. `combine` merges the parts of each head of
+// each row. The query is rounded to f16, as the reference's flash attention stores it.
 @compute @workgroup_size(256)
 fn attend(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -68,17 +71,22 @@ fn attend(
   let hd = p.dim;
   let pairs = hd / 2u;
   let h = wg.y;
+  let r = wg.z;
   let group = max(p.col, 1u);
   let kv = h / group;
   let k0 = kv * pairs * p.cols;
   let v_stride = num_workgroups.y / group * pairs;
   let v0 = v_stride * p.cols + kv * pairs;
   for (var i = lid; i < hd; i += 256u) {
-    q[i] = to_half(at_q[h * hd + i]);
+    q[i] = to_half(at_q[(p.src + r) * p.stride + h * hd + i]);
   }
   workgroupBarrier();
   let j0 = wg.x * KEYS;
-  let n = min(p.n - j0, KEYS);
+  let keys = p.n + r + 1u - num_workgroups.z;
+  var n = 0u;
+  if (keys > j0) {
+    n = min(keys - j0, KEYS);
+  }
   var x = -3.0e38;
   if (lid < n) {
     var acc = 0.0;
@@ -107,7 +115,7 @@ fn attend(
   }
   rv[lid] = o;
   workgroupBarrier();
-  let part = (h * ((p.n + KEYS - 1u) / KEYS) + wg.x) * (hd + 2u);
+  let part = ((r * num_workgroups.y + h) * ((p.n + KEYS - 1u) / KEYS) + wg.x) * (hd + 2u);
   if (lid < pairs) {
     var t = vec2(0.0);
     for (var k = 0u; k < groups; k++) {
@@ -125,12 +133,18 @@ fn attend(
 @group(0) @binding(0) var<storage, read> cb_part: array<f32>;
 @group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;
 
-// One workgroup per head: attend's parts rescaled to their common maximum, summed and normalized.
+// One workgroup per head and row: attend's parts rescaled to their common maximum, summed and
+// normalized into o [rows][heads · head_dim] from row src on.
 @compute @workgroup_size(64)
-fn combine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn combine(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(num_workgroups) num_workgroups: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
+) {
   let hd = p.dim;
   let parts = (p.n + KEYS - 1u) / KEYS;
-  let base = wg.x * parts * (hd + 2u);
+  let head = wg.y * num_workgroups.x + wg.x;
+  let base = head * parts * (hd + 2u);
   var m = -3.0e38;
   for (var c = 0u; c < parts; c++) {
     m = max(m, cb_part[base + c * (hd + 2u) + hd]);
@@ -146,7 +160,7 @@ fn combine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       let at = base + c * (hd + 2u);
       o += exp(cb_part[at + hd] - m) * cb_part[at + i];
     }
-    cb_o[wg.x * hd + i] = o / l;
+    cb_o[(p.src * num_workgroups.x + head) * hd + i] = o / l;
   }
 }
 

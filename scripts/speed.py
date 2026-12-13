@@ -17,10 +17,10 @@ measures, keeps each result in `results/speed-<machine>.json` as it comes and co
 stopped. A row whose engine changed version starts over; `--clean` starts the chosen rows over. An
 engine that fails stays in its row with the reason, and the others go on.
 
-Parakeet TDT v3 and Cohere Transcribe 2 nano run on English, GigaAM v3 e2e-rnnt on Russian. Every
-engine is one process, one model load and a list of WAV files, printing JSON lines shaped like
-`transcribe-cli --batch --batch-jsonl`. Engines differ in quantization: each row says its version,
-backend and precision.
+Parakeet TDT v3, Cohere Transcribe 2 nano and Qwen3-ASR run on English, GigaAM v3 e2e-rnnt on
+Russian, none told the language. Every engine is one process, one model load and a list of WAV
+files, printing JSON lines shaped like `transcribe-cli --batch --batch-jsonl`. Engines differ in
+quantization: each row says its version, backend and precision.
 
 - `latency`: each clip listed 6 times in a process of its own: load time, the first call and the
   median of the other 5.
@@ -91,7 +91,14 @@ HOUR = {
         "sha256": "e5e76fba9a24b776c4ae1286c6b76e6c3fb011066a511d665d67f5d4a8f47536",
     },
 }
-LANGUAGE = {"parakeet-v3": "en", "gigaam-v3": "ru", "cohere-v2-nano": "en"}
+LANGUAGE = {
+    "parakeet-v3": "en",
+    "gigaam-v3": "ru",
+    "cohere-v2-nano": "en",
+    "qwen3-asr-0.6b": "en",
+    "qwen3-asr-1.7b": "en",
+}
+Q8_0 = ("parakeet-v3", "gigaam-v3", "cohere-v2-nano", "qwen3-asr-0.6b", "qwen3-asr-1.7b")
 
 TRANSCRIBE_TAG = "v0.6.0"
 TRANSCRIBE_URL = "https://github.com/handy-computer/transcribe.cpp"
@@ -199,7 +206,7 @@ ANE_MEMORY = "the weights live in the system's Neural Engine service, outside th
 ENGINES = {
     "wavo-gpu": {
         "backend": "Metal",
-        "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0", "cohere-v2-nano": "Q8_0"},
+        "precision": dict.fromkeys(Q8_0, "Q8_0"),
         "notes": "call: Model::transcribe",
     },
     "wavo-ane": {
@@ -213,7 +220,7 @@ ENGINES = {
     },
     "transcribe.cpp": {
         "backend": "Metal",
-        "precision": {"parakeet-v3": "Q8_0", "gigaam-v3": "Q8_0", "cohere-v2-nano": "Q8_0"},
+        "precision": dict.fromkeys(Q8_0, "Q8_0"),
         "notes": "call: mel_ms + encode_ms + decode_ms, a few ms below the call's wall time; "
         "Cohere with --timestamps segment",
     },

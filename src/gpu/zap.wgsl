@@ -63,17 +63,23 @@ fn act(mode: u32, v: f32) -> f32 {
   return silu(v);
 }
 
-// Columns of a 3×3 conv over x [t][f][ch] (pixels cs floats apart), stride s in both axes, pt
-// zero frames before and zeros past frame t, pf bands on both sides: output row (i, j) is column
-// c·9 + 3a + b, the row padded with zeros to `width` (a multiple of 32). a: t, b: f, c: ch,
-// d: stride, e: pt | pf << 16, f: cs, g: output bands, h: width. Grid: (bands · width / 256,
-// output frames).
+// Columns of a 3×3 conv over images x [t][f][ch] (pixels cs floats apart), stride s in both
+// axes, pt zero frames before and zeros past frame t, pf bands on both sides: output row (i, j) is
+// column c·9 + 3a + b (c·9 + 3b + a with the taps transposed), the row padded with zeros to
+// `width` (a multiple of 32). Image wg.z reads image first + wg.z of x and writes its rows after
+// those of the images before it. a: t, b: f, c: ch, d: stride, e: pt | pf << 8 | transposed << 15
+// | first << 16, f: cs, g: output bands, h: width. Grid: (bands · width / 256, output frames,
+// images).
 
 @group(0) @binding(0) var<storage, read> ic_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> ic_col: array<f32>;
 
 @compute @workgroup_size(256)
-fn im2col2d(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn im2col2d(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(num_workgroups) groups: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
+) {
   let e = wg.x * 256u + lid;
   if (e >= p.g * p.h) {
     return;
@@ -84,16 +90,20 @@ fn im2col2d(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   var v = 0.0;
   if (col < p.c * 9u) {
     let ch = col / 9u;
-    let r = col % 9u;
-    let pt = p.e & 0xffffu;
-    let pf = p.e >> 16u;
+    var r = col % 9u;
+    if (((p.e >> 15u) & 1u) == 1u) {
+      r = r % 3u * 3u + r / 3u;
+    }
+    let pt = p.e & 0xffu;
+    let pf = (p.e >> 8u) & 0x7fu;
     let ti = p.d * i + r / 3u;
     let fi = p.d * j + r % 3u;
     if (ti >= pt && ti - pt < p.a && fi >= pf && fi - pf < p.b) {
-      v = ic_x[((ti - pt) * p.b + fi - pf) * p.f + ch];
+      let image = ((p.e >> 16u) + wg.z) * p.a * p.b;
+      v = ic_x[(image + (ti - pt) * p.b + fi - pf) * p.f + ch];
     }
   }
-  ic_col[(i * p.g + j) * p.h + col] = v;
+  ic_col[((wg.z * groups.y + i) * p.g + j) * p.h + col] = v;
 }
 
 // The ConvNeXt block's depthwise 3×3 conv, causal in time (2 frames before), 1 band each side,

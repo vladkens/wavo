@@ -1,9 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Log-mel features as transcribe.cpp computes them for Whisper (`src/transcribe-mel.cpp`): audio
-//! up to 30 s zero-padded to 30 s, reflect padding of 200, periodic Hann window and Slaney
-//! filterbank from the GGUF, an f32 mixed-radix FFT of 400, power, f64 mel sums, `log10(max(·,
-//! 1e-10))`, the last frame dropped, then clamped to the global maximum − 8 and scaled as `(x + 4)
-//! / 4`.
+//! Log-mel features as transcribe.cpp computes them for Whisper and Qwen3-ASR
+//! (`src/transcribe-mel.cpp`): Whisper's audio up to 30 s zero-padded to 30 s, reflect padding of
+//! 200, periodic Hann window and Slaney filterbank from the GGUF, an f32 mixed-radix FFT of 400,
+//! power, f64 mel sums, `log10(max(·, 1e-10))`, the last frame dropped, then clamped to the global
+//! maximum − 8 and scaled as `(x + 4) / 4`.
 
 use std::ops::Range;
 
@@ -19,6 +19,8 @@ pub const SAMPLES: usize = 480_000;
 
 pub struct Frontend {
   mels: usize,
+  /// Audio shorter than this many samples is zero-padded to it.
+  len: usize,
   window: Vec<f32>,
   /// `[mels][BINS]`
   filters: Vec<f32>,
@@ -28,7 +30,8 @@ pub struct Frontend {
 }
 
 impl Frontend {
-  pub fn new(g: &Gguf, mels: usize) -> Result<Self> {
+  /// `mels` filters; audio shorter than `len` samples is zero-padded to it (Whisper's window).
+  pub fn new(g: &Gguf, mels: usize, len: usize) -> Result<Self> {
     let window = g.tensor("frontend.window", &[N_FFT])?.to_f32()?;
     let filters = g.tensor("frontend.mel_filterbank", &[BINS, mels])?.to_f32()?;
     let groups = (filters.as_chunks::<BINS>().0.iter())
@@ -38,12 +41,15 @@ impl Frontend {
         lo..hi.clamp(lo, (BINS - 1) / 4)
       })
       .collect();
-    Ok(Self { mels, window, filters, groups, fft: Fft::new(N_FFT) })
+    Ok(Self { mels, len, window, filters, groups, fft: Fft::new(N_FFT) })
   }
 
-  /// Features `[frames][mels]`: 3000 frames for up to 30 s, else one per 160 samples.
+  /// Features `[frames][mels]`, one per 160 samples after the padding to `len`: none for less.
   pub fn compute(&self, pcm: &[f32]) -> Vec<f32> {
-    let len = pcm.len().max(SAMPLES);
+    let len = pcm.len().max(self.len);
+    if len < HOP {
+      return Vec::new();
+    }
     let pad = N_FFT / 2;
     let mut padded = vec![0f32; len + N_FFT];
     padded[pad..pad + pcm.len()].copy_from_slice(pcm);

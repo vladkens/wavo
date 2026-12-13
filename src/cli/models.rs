@@ -57,10 +57,13 @@ fn meta(path: &Path, key: &str) -> Option<String> {
   None
 }
 
-/// Whether the model times its tokens: not Whisper, which times segments, nor Moonshine and Cohere
-/// Transcribe, which time pieces.
+/// Whether the model times its tokens: not Whisper, which times segments, nor Moonshine, Cohere
+/// Transcribe and Qwen3-ASR, which time pieces.
 pub fn timed(path: &Path) -> bool {
-  !matches!(architecture(path).as_deref(), Some("whisper" | "moonshine" | "cohere_v2"))
+  !matches!(
+    architecture(path).as_deref(),
+    Some("whisper" | "moonshine" | "cohere_v2" | "qwen3_asr")
+  )
 }
 
 /// A little-endian unsigned integer of `N` bytes.

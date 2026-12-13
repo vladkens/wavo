@@ -1539,9 +1539,23 @@ impl<'a> Pass<'a> {
     (ids, i): (&Buffer, usize),
     offset: usize,
   ) {
-    let params = [i as u32, l.n as u32, l.k as u32, 0, 0, 0, offset as u32];
+    self.embed_rows(l, pos, (c, 0), (ids, i), 1, offset);
+  }
+
+  /// `embed` of `rows` tokens `ids[i..]`, each plus the same `pos[offset..]`, into rows `row..` of
+  /// `c`.
+  pub fn embed_rows(
+    &mut self,
+    l: &Linear,
+    pos: &Buffer,
+    (c, row): (&Buffer, usize),
+    (ids, i): (&Buffer, usize),
+    rows: usize,
+    offset: usize,
+  ) {
+    let params = [i, row * l.k, l.k, 0, 0, 0, offset].map(|v| v as u32);
     let buffers = [pos, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias), ids];
-    self.run(&self.gpu.decoder().embed[l.ty], &buffers, &params, [l.k.div_ceil(256), 1, 1]);
+    self.run(&self.gpu.decoder().embed[l.ty], &buffers, &params, [l.k.div_ceil(256), rows, 1]);
   }
 
   /// Attention of one query per head, `q` `[heads · head_dim]`, over keys 0..n of an F16 cache of
@@ -1561,11 +1575,48 @@ impl<'a> Pass<'a> {
     hd: usize,
     group: usize,
   ) {
+    self.attend_rows(
+      q,
+      kv,
+      (part, attend_len(n, heads, hd)),
+      o,
+      [n, cols],
+      [1, 0],
+      heads,
+      hd,
+      group,
+    );
+  }
+
+  /// `attend` of `rows` rows of queries, `stride` floats apart, each over the keys up to its own
+  /// position: the last over keys 0..n, the one before over 0..n − 1 and so on (causal). `o` gets
+  /// `[rows][heads · head_dim]`; n ≥ rows. The rows go in groups whose scratch fits `part`, of
+  /// `len` ≥ `attend_len(n, ..)` floats: all at once in `rows · attend_len(n, ..)`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn attend_rows(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    heads: usize,
+    hd: usize,
+    group: usize,
+  ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let params = [n as u32, hd as u32, scale, cols as u32, group as u32];
     let k = self.gpu.decoder();
-    self.run(&k.attend, &[q, kv, part], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
-    self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
+    let per = (len / attend_len(n, heads, hd)).max(1);
+    for first in (0..rows).step_by(per) {
+      let r = per.min(rows - first);
+      // The group's last row reads the keys up to its own position.
+      let keys = n + first + r - rows;
+      let [n, c, g, f, s] = [keys, cols, group, first, stride].map(|v| v as u32);
+      let params = [n, hd as u32, scale, c, g, f, s];
+      self.run(&k.attend, &[q, kv, part], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+    }
   }
 
   /// Packs `rows` rows of `x` from float `src` on, `stride` floats apart, each K then V of `d`
@@ -1744,8 +1795,12 @@ impl<'a> Pass<'a> {
 
   /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
   /// output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
-  /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b), padded with zeros to a multiple of 32 as
-  /// `Gpu::conv` pads W. Returns `[t', f']`.
+  /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b, a over t and b over f; c·9 + 3b + a with
+  /// `transposed`, a PyTorch weight over `[f][t]` images), padded with zeros to a multiple of 32 as
+  /// `Gpu::conv` pads W. `images` `[first, n]`: `x` holds images one after another and the n from
+  /// image `first` on are each padded on their own, their rows one after another. Returns `[t',
+  /// f']`.
+  #[allow(clippy::too_many_arguments)]
   pub fn im2col2d(
     &mut self,
     x: &Buffer,
@@ -1753,12 +1808,16 @@ impl<'a> Pass<'a> {
     [t, f, ch, cs]: [usize; 4],
     stride: usize,
     [pt, pb, pf]: [usize; 3],
+    [first, n]: [usize; 2],
+    transposed: bool,
   ) -> [usize; 2] {
     let to = (t + pt + pb - 3) / stride + 1;
     let fo = (f + 2 * pf - 3) / stride + 1;
     let width = (ch * 9).next_multiple_of(32);
-    let params = [t, f, ch, stride, pt | pf << 16, cs, fo, width].map(|v| v as u32);
-    self.run(&self.gpu.zap().im2col2d, &[x, col], &params, [(fo * width).div_ceil(256), to, 1]);
+    let e = pt | pf << 8 | (transposed as usize) << 15 | first << 16;
+    let params = [t, f, ch, stride, e, cs, fo, width].map(|v| v as u32);
+    let size = [(fo * width).div_ceil(256), to, n];
+    self.run(&self.gpu.zap().im2col2d, &[x, col], &params, size);
     [to, fo]
   }
 
@@ -1910,10 +1969,10 @@ impl<'a> Pass<'a> {
     self.run(k, &[h, y], &[ch as u32], [ch.div_ceil(256), rows, 1]);
   }
 
-  /// `x` `[t][f][ch]` to `y` `[t][ch · f]`, channel-major.
-  pub fn flatten(&mut self, x: &Buffer, y: &Buffer, t: usize, f: usize, ch: usize) {
+  /// `x` `[t][f][ch]` to `y` `[t][ch · f]` from row `row` on, channel-major.
+  pub fn flatten(&mut self, x: &Buffer, (y, row): (&Buffer, usize), t: usize, f: usize, ch: usize) {
     let k = &self.gpu.kernels.flatten;
-    self.run(k, &[x, y], &[t as u32, f as u32, ch as u32], [t, 1, 1]);
+    self.run(k, &[x, y], &[t, f, ch, row].map(|v| v as u32), [t, 1, 1]);
   }
 }
 
@@ -2303,6 +2362,15 @@ mod tests {
             &run(gpu, &vec![0.0; k], |p, out| p.embed(&l, &pb, out, (&ids, 1), k)),
             &want,
           );
+          // Rows 1 and 2 from ids[1..3], each plus the same position row; row 0 stays.
+          let ids = up(gpu, &[5, 7, 2].map(f32::from_bits));
+          let mut want = vec![0.5; k];
+          for id in [7, 2] {
+            want.extend((0..k).map(|i| w[id * k + i] + pos[k + i] + bias[i]));
+          }
+          let init = vec![0.5; 3 * k];
+          let got = run(gpu, &init, |p, out| p.embed_rows(&l, &pb, (out, 1), (&ids, 1), 2, k));
+          assert_close(&got, &want);
         }
       }
     }
@@ -2367,6 +2435,79 @@ mod tests {
         }
         let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, want, "pack {rows} rows");
+      }
+    }
+  }
+
+  #[test]
+  fn attend_rows_causally() {
+    let half = |x: f32| f16::from_f32(x).to_f32();
+    // 3 rows of 4 query heads of 64 over 2 K/V heads, 7 floats past each row's q; the last row
+    // attends to 530 keys of a cache of 600 positions, the ones before to one fewer each.
+    let (heads, group, hd, cols, n, rows) = (4, 2, 64, 600, 530, 3);
+    let (q, kv) = (heads * hd, heads / group * hd);
+    let stride = q + 7;
+    let x = random(n * 2 * kv, 40);
+    let qs = random(rows * stride, 41);
+    let mut want = vec![0.0; rows * q];
+    for r in 0..rows {
+      let keys = n - rows + 1 + r;
+      for h in 0..heads {
+        let at = |j: usize, c: usize| j * 2 * kv + h / group * hd + c;
+        let s: Vec<f32> = (0..keys)
+          .map(|j| (0..hd).map(|c| half(qs[r * stride + h * hd + c]) * half(x[at(j, c)])).sum())
+          .map(|v: f32| v / (hd as f32).sqrt())
+          .collect();
+        let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+        let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+        let sum: f32 = e.iter().sum();
+        for c in 0..hd {
+          want[r * q + h * hd + c] =
+            (0..keys).map(|j| e[j] * half(x[at(j, c) + kv])).sum::<f32>() / sum;
+        }
+      }
+    }
+    for gpu in gpus() {
+      let (qb, xb) = (up(gpu, &qs), up(gpu, &x));
+      let cache = gpu.buffer(cols * kv);
+      // All rows at once, then in groups of 2 and 1 (the scratch of 2 rows, short of 3).
+      for len in [rows, 2].map(|r| r * attend_len(n, heads, hd)) {
+        let part = gpu.buffer(len);
+        let got = run(gpu, &vec![0.0; rows * q], |p, o| {
+          p.pack(&xb, [0, 2 * kv], &cache, n, kv, [cols, 0]);
+          p.attend_rows(&qb, &cache, (&part, len), o, [n, cols], [rows, stride], heads, hd, group);
+        });
+        assert_close(&got, &want);
+      }
+    }
+  }
+
+  #[test]
+  fn im2col2d_images() {
+    // Three images [7][5] of 3 channels, pixels 4 floats apart; the columns of images 1 and 2, 1
+    // frame of padding before, 2 after and a band on each side, at stride 2, as the CPU's.
+    let (t, f, ch, cs) = (7, 5, 3, 4);
+    let x = random(3 * t * f * cs, 42);
+    let pads = [1, 2, 1];
+    for transposed in [false, true] {
+      let mut want = Vec::new();
+      for image in 1..3 {
+        let px: Vec<f32> =
+          (0..t * f * ch).map(|e| x[(image * t * f + e / ch) * cs + e % ch]).collect();
+        let (col, _, _) = crate::cpu::ops::im2col2d(&px, [t, f, ch], 2, pads, transposed);
+        for row in col.chunks_exact(ch * 9) {
+          want.extend(row);
+          want.extend([0.0; 5]);
+        }
+      }
+      for gpu in gpus() {
+        let xb = up(gpu, &x);
+        let mut shape = [0; 2];
+        let got = run(gpu, &vec![1.0; want.len()], |p, col| {
+          shape = p.im2col2d(&xb, col, [t, f, ch, cs], 2, pads, [1, 2], transposed);
+        });
+        assert_eq!(shape, [4, 3]);
+        assert_eq!(got, want, "transposed {transposed}");
       }
     }
   }
@@ -2531,9 +2672,15 @@ mod tests {
         assert_close(&got, &want);
       }
     }
-    for gpu in gpus() {
-      let xb = up(gpu, &x);
-      assert_close(&run(gpu, &vec![0.0; flat.len()], |p, y| p.flatten(&xb, y, t, f, ch)), &flat);
+    // From row 0, and from row 2 after two rows that stay.
+    for row in [0, 2] {
+      let mut want = vec![0.5; row * f * ch];
+      want.extend(&flat);
+      for gpu in gpus() {
+        let xb = up(gpu, &x);
+        let got = run(gpu, &vec![0.5; want.len()], |p, y| p.flatten(&xb, (y, row), t, f, ch));
+        assert_close(&got, &want);
+      }
     }
   }
 

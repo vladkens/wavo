@@ -41,7 +41,10 @@ fn read_sample(sample: &str) -> Vec<f32> {
 fn read_wav(path: &Path) -> Vec<f32> {
   let mut wav = hound::WavReader::open(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
   assert_eq!((wav.spec().channels, wav.spec().sample_rate), (1, 16000), "{path:?}");
-  wav.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect()
+  match wav.spec().sample_format {
+    hound::SampleFormat::Float => wav.samples::<f32>().map(Result::unwrap).collect(),
+    hound::SampleFormat::Int => wav.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect(),
+  }
 }
 
 /// Text and `(piece, start ms)` tokens from the block `## <sample>` of `tests/fixtures/<name>.txt`,
@@ -90,11 +93,11 @@ fn check_languages(name: &str, model: &wavo::Model) {
   let takes = model.transcribe_with(&[], &options).is_ok();
   assert_eq!(model.takes_language(), takes, "{name}: takes_language");
   // `detect_language`: a ranking for multilingual Whisper, the sole language of a model of one,
-  // nothing for Parakeet v3 and Cohere Transcribe, which can be told one but never name the one
-  // they hear; the transcript names the same language.
+  // nothing for Parakeet v3, Cohere Transcribe and Qwen3-ASR, which can be told one but don't rank
+  // the ones they hear (Qwen3-ASR names it with speech); the transcript of nothing names the same.
   let ranked = model.detect_language(&[]).unwrap();
   let language = model.transcribe(&[]).unwrap().language;
-  let cohere = wavo::hub::lookup(name).unwrap().family == "Cohere";
+  let cohere = matches!(wavo::hub::lookup(name).unwrap().family, "Cohere" | "Qwen3-ASR");
   match codes {
     [only] => {
       assert_eq!(ranked.len(), 1, "{name}: detect_language");
@@ -958,6 +961,40 @@ fn cohere_transcribe_2() {
   check("cohere-transcribe-2.0", COHERE);
 }
 
+// English, Chinese heard and told, Cantonese, a clip past 30 s, hotwords, then silence without
+// them: the prompt's prefix changes twice.
+const QWEN3_ASR: &[&str] = &[
+  "jfk",
+  "zh-short",
+  "zh-short+lang=zh",
+  "yue",
+  "dots",
+  "product-names+hotwords=product-names",
+  "jobs-silence",
+];
+
+#[test]
+fn qwen3_asr_0_6b() {
+  check("Qwen3-ASR-0.6B", QWEN3_ASR);
+  heard("Qwen3-ASR-0.6B", &[("jfk", "en"), ("zh-short", "zh"), ("yue", "yue")]);
+}
+
+#[test]
+fn qwen3_asr_1_7b() {
+  check("Qwen3-ASR-1.7B", QWEN3_ASR);
+  heard("Qwen3-ASR-1.7B", &[("jfk", "en"), ("zh-short", "zh"), ("yue", "yue")]);
+}
+
+/// The language the transcript of each sample names, untold, is the expected one.
+fn heard(name: &str, expected: &[(&str, &str)]) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
+  for &(sample, code) in expected {
+    let language = model.transcribe(&read_sample(sample)).unwrap().language;
+    assert_eq!(language.as_deref(), Some(code), "{name} {sample}");
+  }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn cohere_transcribe_2_nano_ane() {
@@ -1066,6 +1103,16 @@ fn cohere_transcribe_2_nano_cpu() {
 #[test]
 fn cohere_transcribe_2_cpu() {
   check_on("cohere-transcribe-2.0", wavo::Backend::Cpu, COHERE);
+}
+
+#[test]
+fn qwen3_asr_0_6b_cpu() {
+  check_on("Qwen3-ASR-0.6B", wavo::Backend::Cpu, QWEN3_ASR);
+}
+
+#[test]
+fn qwen3_asr_1_7b_cpu() {
+  check_on("Qwen3-ASR-1.7B", wavo::Backend::Cpu, QWEN3_ASR);
 }
 
 // Speech in silence, noise, a clip past the limit and minutes of talk.

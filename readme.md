@@ -26,7 +26,7 @@
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
 - 📝 Plain text, JSON with a start time for every token, or SRT subtitles
 - 🗣️ Who speaks when: `--diarize` puts a speaker on every line, up to 8 speakers
-- 🔤 Hotwords: names and jargon written as you spell them, with Parakeet and GigaAM
+- 🔤 Hotwords: names and jargon written as you spell them, with Parakeet, GigaAM and Qwen3-ASR
 - 🔌 `wavo serve`: a local server for apps built on OpenAI's transcription API
 - 🎬 Subtitles for your films and series as [Bazarr](https://www.bazarr.media)'s Whisper provider
 
@@ -230,7 +230,7 @@ How fast each engine gives you the text. Every engine runs the same model (Parak
 
 *5s phrase* is the whole cycle of a short recording: start the program, load the model, transcribe, exit. *Long audio* is how many times faster than real time an hour-long recording goes. *Energy* is what that hour costs on the CPU, GPU and Neural Engine, measured with [macmon](https://github.com/vladkens/macmon). ANE is Apple's Neural Engine. Measured on a MacBook Pro with an Apple M5.
 
-GigaAM, Cohere Transcribe, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
+GigaAM, Cohere Transcribe, Qwen3-ASR, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## 📚 Library usage
 
