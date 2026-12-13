@@ -78,8 +78,9 @@ then the shared pre-LN blocks with flash attention over all rows and the project
 width straight into the LM's rows), the prompt after its prefix as one causal pass of
 `audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
 cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
-tied head, argmax). The prefix's K/V stay in the cache across calls until hotwords change it. The
-repetition guard and the budget run on the CPU.
+tied head, argmax); each step after them is a pass of its own, recorded while the GPU runs the one
+before. The prefix's K/V stay in the cache across calls until hotwords change it. The repetition
+guard and the budget run on the CPU.
 
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
@@ -654,6 +655,20 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   two cores 20.0 → 17.6 s. Kept.
 
 ### Whisper decoder
+
+- 2026-12-13, Qwen3-ASR, after the first pass (encoder, prompt, 4 steps) a pass a step, recorded
+  while the GPU runs the one before as Whisper's, instead of passes of 4: on short clips the steps
+  past `<|im_end|>` cost more than a pass of its own. M2 warm medians, 4 / 1 steps a pass, A/B/A:
+  0.6B 1 s 137 / 113, 2 s 177 / 154, 5 s 286–291 / 291–293, 10 s 482–492 / 489–496; 1.7B 1 s 315
+  / 255–259, 2 s 403–407 / 346–348, 5 s 753–757 / 695–702, 10 s 1199–1208 / 1211–1217 ms (2 steps
+  a pass in between). M5: 0.6B 1 s 96 → 81–84, 1.7B 1 s 248–252 → 202–209, 5 s 490–511 → 459 ms.
+  Fixtures exact. Kept.
+- 2026-12-13, Qwen3-ASR, passes of one step two in flight, each reading its token from the slot
+  where the one before left its argmax, submitted before the CPU reads that one (a submit / wait
+  pair without the mark): the GPU never waits for the CPU, ~0.35 ms a pass on the M2, so first
+  calls on 5–10 s were 1–2% lower (1.7B 5 s 804–814 → 788–797 ms), but the step after the end,
+  which nothing waits for, delays the next call: warm 1.7B 1 s 256 → 276, 2 s 347 → 362 ms; the
+  M5 the same within noise. Rejected.
 
 - 2026-12-13, every decoder's gemv: a workgroup of 256 on 4 rows, its 8 subgroups splitting k,
   instead of a subgroup a row. M2, 4 Qwen3-ASR steps 0.6B 35.8 → 34.4–35.0, 1.7B 86.4 →
