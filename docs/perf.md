@@ -33,7 +33,8 @@ attention (its own kernel, `flash_f16.wgsl`, on f16 operands) are fast; without 
 matrices attention is the portable flash kernel. On Apple M5 and newer every GEMM runs on the
 Metal 4 tensor API instead, on the GPU's neural accelerators (`gemm_tensor.metal`, an MSL module
 passed through wgpu): a `cast` dispatch writes a as f16, the GEMM reads it from device memory with
-W staged as half and accumulates in F32, so it rounds as the 8×8 kernel does. The head's linear layer is the last GEMM: the joint's encoder
+W staged as half and accumulates in F32, so it rounds as the 8×8 kernel does; on M1–M4 the
+GEMM is `gemm_simd.metal`, simdgroup 8×8 matrices on f16 a and W in threadgroup memory. The head's linear layer is the last GEMM: the joint's encoder
 projection for RNN-T, the logits (rows padded to 64) for CTC. The RNN-T loop (LSTM, joint, argmax)
 runs on one CPU thread with NEON (AVX2 + FMA on x86) tiles that score two frames per pass over the
 joint weights; CTC is an argmax and collapse per frame.
@@ -239,6 +240,19 @@ Each entry sits under its topic, newest first: date, model, what was tried, the 
 two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
+
+- 2026-12-13, all models on Apple M1–M4 (the `matrix8` tier, no tensor API): the GEMM in MSL
+  passed through wgpu as the tensor one is (`gemm_simd.metal`, after ggml's `kernel_mul_mm`:
+  simdgroup 8×8 matrices on f16 a and W staged in threadgroup memory, 32 rows × 64 columns a
+  tile, K step 32, the epilogue through threadgroup memory) instead of the WGSL 8×8 GEMM. M2,
+  WGSL / MSL: Qwen3-ASR 5 s 0.6B 317.6 / 303.6, 1.7B 821.1 / 785.7; GigaAM `ru-5s` 43.5 / 37.6,
+  `ru-30s` 214.3 / 201.7; Parakeet V3 10 s 128.5 / 120.6, 30 s 362.2 / 347.1; whisper-turbo 10 s
+  1268.4 / 1216.4; Cohere 2B 5 s 240.3 / 219.8 ms. Fixtures exact on the M5 under
+  `WAVO_KERNELS=matrix8`. Kept.
+
+- 2026-12-13, Qwen3-ASR 1.7B on the M5, the tensor GEMM with a K step of 64: the prompt's GEMMs
+  ~6% less GPU time a dispatch (FFN up 361 → 340 µs), but k = 4320 (Cohere) needs a tail loop
+  for it; not measured a call. Rejected.
 
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
@@ -641,6 +655,17 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Whisper decoder
 
+- 2026-12-13, every decoder's gemv: a workgroup of 256 on 4 rows, its 8 subgroups splitting k,
+  instead of a subgroup a row. M2, 4 Qwen3-ASR steps 0.6B 35.8 → 34.4–35.0, 1.7B 86.4 →
+  83.4–84.4 ms; warm 5 s 0.6B 302.6 → 291.6–299.1, 1.7B 785.5 → 766.1–769.6; whisper-turbo 10 s
+  1217 → 1211, Cohere 2B 5 s 219.7 → 215.4 ms. Kept.
+
+- 2026-12-13, Qwen3-ASR, fewer and shorter dispatches a step: the argmax in one pass (each
+  thread the first of its largest over 4 loads at a time) instead of two; `attend` writes o
+  itself when one part holds all keys, without the combine; q's and k's head norms in one
+  dispatch (`qk_norm`); `attend`'s scores 8 K words ahead. Together ~1% on the M2 (1.7B 5 s
+  ~832 → 821 ms, not A/B/A). Kept.
+
 - 2026-12-09, Cohere, four decoder steps in one GPU pass, each reading its token from the slot
   where the step before left its argmax (`Pass::argmax` takes the slot); the steps after
   `<|endoftext|>` are thrown away. On the M2 a nano step alone was 1.79 ms a pass and a second one
@@ -833,6 +858,16 @@ plus first call.
 ### Benchmarks and profiles
 
 Numbers are in the plans' "## Result" sections.
+
+- 2026-12-13, Qwen3-ASR on the M2 after the 2026-12-13 entries, warm medians wavo vs
+  transcribe.cpp 0.6.0 (mel + encode + decode): 0.6B 1 s 139 vs 116, 2 s 180 vs 173, 5 s 286 vs
+  316, 10 s 497 vs 530; 1.7B 1 s 322 vs 245, 2 s 404 vs 367, 5 s 754 vs 693, 10 s 1203 vs 1216
+  ms. On 5 s the first pass (encoder, prompt, 4 steps) takes 113 / 254 ms and a pass of 4 steps
+  33.3 / 82.6 (0.6B / 1.7B). A step still has two RMS norms, the pack and the SwiGLU as
+  dispatches of their own (~2% if fused into the gemvs). Short clips lose most: to profile. On
+  the M5 (tensor tier, A/B, against `transcribe-bench`): 0.6B `jobs-silence` 63 vs 73, `jfk` 258
+  vs 267; 1.7B `jobs-silence` 131 vs 133–135, `jfk` 607 vs 612–615 ms; 1.7B load 153–188 vs
+  105–146 ms.
 
 - 2026-12-11, Qwen3-ASR on the M5 (a MacBook Air: A/B/A after it cooled), warm medians wavo vs
   transcribe.cpp 0.6.0: 0.6B `jobs-silence` 67 vs 74, `jfk` 300 vs 287, `dots` 1180 vs 1137 ms;

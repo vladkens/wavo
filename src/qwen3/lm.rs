@@ -180,8 +180,7 @@ impl Lm {
     p.layers(&self.layers.iter().zip(&b.cache).collect::<Vec<_>>(), |p, &(l, cache)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.qkv, &b.qkv, rows, Epilogue::Bias);
-      p.head_norm(&b.qkv, (&l.heads, 0), rows, [stride, 0, c.heads, c.hd], c.eps, rope);
-      p.head_norm(&b.qkv, (&l.heads, c.hd), rows, [stride, q, c.kv_heads, c.hd], c.eps, rope);
+      p.qk_norm(&b.qkv, &l.heads, rows, [stride, c.heads, c.kv_heads, c.hd], c.eps, rope);
       p.pack(&b.qkv, [q, stride], cache, rows, kv, [b.cols, pos]);
       let group = c.heads / c.kv_heads;
       let (n, at) = ([pos + rows, b.cols], [rows, stride]);
@@ -205,8 +204,7 @@ impl Lm {
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, 1, d, c.eps);
       p.gemv(&b.y, &l.qkv, &b.qkv, Epilogue::Bias, 0);
-      p.head_norm(&b.qkv, (&l.heads, 0), 1, [0, 0, c.heads, c.hd], c.eps, rope);
-      p.head_norm(&b.qkv, (&l.heads, c.hd), 1, [0, q, c.kv_heads, c.hd], c.eps, rope);
+      p.qk_norm(&b.qkv, &l.heads, 1, [0, c.heads, c.kv_heads, c.hd], c.eps, rope);
       p.pack(&b.qkv, [q, 0], cache, 1, kv, [b.cols, pos]);
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);

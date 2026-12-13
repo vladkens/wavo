@@ -33,7 +33,7 @@ Neural Engine. Follow `AGENTS.md`; read `docs/perf.md` before speed work.
 
 ## Tasks
 
-- [ ] 1. Linux: every model's tests on mele at main (`make test-all`).
+- [x] 1. Linux: every model's tests on mele at main (`make test-all`).
 - [ ] 2. Windows: the same on win, Vulkan and DX12.
 - [ ] 3. Profile a 5 s clip per pass on the M2 and the M5: the prompt's rows through the GEMM at
   small M, the decode step's dispatches, the 1.7B's load; close what the profile shows, each

@@ -405,6 +405,9 @@ struct Fast {
   relative: Option<Pipeline>,
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
   tensor: Option<TensorGemm>,
+  /// `gemm_simd.metal` per weight type, in place of the 8×8 one on Apple GPUs without the tensor
+  /// API.
+  simd: Option<Vec<Pipeline>>,
 }
 
 /// `gemm_tensor.metal`: `cast` and per weight type the GEMM.
@@ -514,7 +517,10 @@ impl Gpu {
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
     }
-    if tensor {
+    let simd = size == Some(8)
+      && !tensor
+      && adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
+    if tensor || simd {
       features |= wgpu::Features::PASSTHROUGH_SHADERS;
     }
     let supported = adapter.limits();
@@ -545,10 +551,13 @@ impl Gpu {
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
     // The fast kernels compile on a second thread meanwhile.
-    let (kernels, (compiled, tensor)) = std::thread::scope(|s| {
+    let (kernels, (compiled, tensor), simd) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
         let fast = size.and_then(|f| compile_fast(&device, f));
         (fast, if tensor { compile_tensor(&device) } else { None })
+      });
+      let simd = s.spawn(|| {
+        simd.then(|| compile_msl(&device, include_str!("gemm_simd.metal"), false)).flatten()
       });
       let tile = match (forced, size, cpu) {
         (Some(Forced::Portable(tile)), ..) => tile,
@@ -556,7 +565,7 @@ impl Gpu {
         (_, Some(16), _) => [128, 32],
         _ => [128, 64],
       };
-      (Portable::new(&device, tile), compiled.join().unwrap())
+      (Portable::new(&device, tile), compiled.join().unwrap(), simd.join().unwrap())
     });
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
@@ -591,8 +600,12 @@ impl Gpu {
       gpu.fast = gpu.probe(size, compiled);
     }
     gpu.fast.tensor = tensor;
-    if gpu.fast.tensor.is_some() && !gpu.probe_tensor() {
+    if gpu.fast.tensor.is_some() && !gpu.probe_msl() {
       gpu.fast.tensor = None;
+    }
+    gpu.fast.simd = simd.map(|(_, gemm)| gemm);
+    if gpu.fast.simd.is_some() && !gpu.probe_msl() {
+      gpu.fast.simd = None;
     }
 
     if let Some(forced) = forced.filter(|f| !f.kept(&gpu.fast)) {
@@ -614,9 +627,10 @@ impl Gpu {
     &self.info
   }
 
-  /// Whether the tensor GEMM computes a small product right, over two tiles of rows: c[r][j] =
-  /// j % 32 + r % 32, with a[r][x] = x + r % 32 and W[j][x] = 1 where x = j % 32, else 0.
-  fn probe_tensor(&self) -> bool {
+  /// Whether the Metal GEMM in use (tensor or simdgroup) computes a small product right, over
+  /// tiles of rows the last of them partial: c[r][j] = j % 32 + r % 32, with a[r][x] = x + r % 32
+  /// and W[j][x] = 1 where x = j % 32, else 0.
+  fn probe_msl(&self) -> bool {
     let (m, k, n) = (130, 32, 64);
     let a: Vec<f32> = (0..m * k).map(|i| (i % k + i / k % 32) as f32).collect();
     // W as F16 pairs: 1.0 is 0x3c00.
@@ -701,6 +715,7 @@ impl Gpu {
       attention,
       relative,
       tensor: None,
+      simd: None,
     }
   }
 
@@ -1270,16 +1285,33 @@ impl Forced {
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
 fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
+  let (cast, gemm) = compile_msl(device, include_str!("gemm_tensor.metal"), true)?;
+  Some(TensorGemm { cast: cast?, gemm })
+}
+
+/// Compiles `source`'s GEMMs per weight type (and `cast`, if `cast`); `None` if it fails.
+fn compile_msl(
+  device: &wgpu::Device,
+  source: &str,
+  cast: bool,
+) -> Option<(Option<Pipeline>, Vec<Pipeline>)> {
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
-  let names = ["cast", "gemm_f32", "gemm_f16", "gemm_q8"];
-  let entry_points = names.map(|n| wgpu::PassthroughShaderEntryPoint {
-    name: n.into(),
-    workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
-  });
+  let names = if cast {
+    &["cast", "gemm_f32", "gemm_f16", "gemm_q8"][..]
+  } else {
+    &["gemm_f32", "gemm_f16", "gemm_q8"][..]
+  };
+  let entry_points: Vec<_> = names
+    .iter()
+    .map(|&n| wgpu::PassthroughShaderEntryPoint {
+      name: n.into(),
+      workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
+    })
+    .collect();
   let desc = wgpu::ShaderModuleDescriptorPassthrough {
-    entry_points: entry_points.to_vec().into(),
-    msl: Some(include_str!("gemm_tensor.metal").into()),
+    entry_points: entry_points.into(),
+    msl: Some(source.into()),
     ..Default::default()
   };
   // SAFETY: the kernels index only inside the buffers `Pass::gemm` sizes for them, which sit in
@@ -1315,10 +1347,10 @@ fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
       cache: None,
     })
   };
-  let cast = pipeline("cast", 2, 1, 4);
-  let gemm = names[1..].iter().map(|n| pipeline(n, 5, 2, 24)).collect();
+  let first = cast.then(|| pipeline("cast", 2, 1, 4));
+  let gemm = names[cast as usize..].iter().map(|n| pipeline(n, 5, 2, 24)).collect();
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some(TensorGemm { cast, gemm })
+  (errors == 0).then_some((first, gemm))
 }
 
 fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
@@ -1469,6 +1501,9 @@ impl<'a> Pass<'a> {
       return self.run(&t.gemm[l.ty], &[&h, &l.bias, c, &l.weight, scales], &params, size);
     }
     let buffers = [a, &l.bias, c, &l.weight, scales];
+    if let Some(k) = &gpu.fast.simd {
+      return self.run(&k[l.ty], &buffers, &params, [m.div_ceil(32), l.n / 64, 1]);
+    }
     let f = gpu.fast.size;
     match (&gpu.fast.gemm, gpu.tile_rows(l.n, m)) {
       (Some(k), Some(rows)) => {
@@ -1526,7 +1561,7 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
     let buffers = [a, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias)];
-    self.run(&self.gpu.decoder().gemv[l.ty], &buffers, &params, [l.cols / 32, 1, 1]);
+    self.run(&self.gpu.decoder().gemv[l.ty], &buffers, &params, [l.cols / 4, 1, 1]);
   }
 
   /// `c` = row `ids[i]` of the table `l` + `pos[offset..]` + the table's bias, `l.k` values. `ids`
@@ -1614,8 +1649,11 @@ impl<'a> Pass<'a> {
       let keys = n + first + r - rows;
       let [n, c, g, f, s] = [keys, cols, group, first, stride].map(|v| v as u32);
       let params = [n, hd as u32, scale, c, g, f, s];
-      self.run(&k.attend, &[q, kv, part], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
-      self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+      self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      // With one part per head `attend` writes o.
+      if keys > ATTEND_KEYS {
+        self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+      }
     }
   }
 
@@ -1957,9 +1995,40 @@ impl<'a> Pass<'a> {
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
+    self.head_norms(x, (w, offset), rows, [stride, first, heads, hd], usize::MAX, eps, rope);
+  }
+
+  /// `head_norm` of q's `heads` heads from float 0 of each row with `w[..hd]`, and of k's
+  /// `kv_heads` right after them with `w[hd..]`, in one dispatch.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qk_norm(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    rows: usize,
+    [stride, heads, kv_heads, hd]: [usize; 4],
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+  ) {
+    self.head_norms(x, (w, 0), rows, [stride, 0, heads + kv_heads, hd], heads, eps, rope);
+  }
+
+  /// `head_norm` with the norm at `offset + hd` from head `split` on.
+  #[allow(clippy::too_many_arguments)]
+  fn head_norms(
+    &mut self,
+    x: &Buffer,
+    (w, offset): (&Buffer, usize),
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    split: usize,
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+  ) {
     let (table, pos) = rope.unwrap_or((w, 0));
-    let params = [stride, first, hd, eps.to_bits() as usize, offset, pos, rope.is_some() as usize]
-      .map(|v| v as u32);
+    let (rotate, eps) = (rope.is_some() as usize, eps.to_bits() as usize);
+    let params =
+      [stride, first, hd, eps, offset, pos, rotate, split.min(u32::MAX as usize)].map(|v| v as u32);
     self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }
 
@@ -2746,6 +2815,14 @@ mod tests {
       assert_eq!(got[0].to_bits(), 300);
       let got = run(gpu, &[0.0; 3], |p, out| p.argmax(&lb, (out, 2), 500));
       assert_eq!((got[0], got[1], got[2].to_bits()), (0.0, 0.0, 300));
+      // Ties inside a quad, then in the tail past the last quad.
+      let mut ties = random(1003, 36);
+      (ties[401], ties[402]) = (3.0, 3.0);
+      let got = run(gpu, &[0.0], |p, out| p.argmax(&up(gpu, &ties), (out, 0), 1003));
+      assert_eq!(got[0].to_bits(), 401);
+      (ties[1001], ties[1002]) = (4.0, 4.0);
+      let got = run(gpu, &[0.0], |p, out| p.argmax(&up(gpu, &ties), (out, 0), 1003));
+      assert_eq!(got[0].to_bits(), 1001);
     }
   }
 }

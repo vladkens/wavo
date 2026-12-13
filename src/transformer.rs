@@ -332,8 +332,7 @@ impl Decoder {
       match (&l.heads, rope) {
         (Some(w), rope) => {
           let rope = rope.map(|table| (table, pos));
-          p.head_norm(&b.qkv, (w, 0), 1, [0, 0, heads, hd], eps, rope);
-          p.head_norm(&b.qkv, (w, hd), 1, [0, d, c.kv_heads, hd], eps, rope);
+          p.qk_norm(&b.qkv, w, 1, [0, heads, c.kv_heads, hd], eps, rope);
         }
         (None, Some(table)) => p.rope(table, &b.qkv, 1, pos, [heads, hd, c.rot], c.neox),
         (None, None) => {}
