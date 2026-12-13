@@ -7,7 +7,7 @@ use crate::Transcript;
 
 /// The longest a word is taken to last, in milliseconds, when the next one starts later or there
 /// is none.
-const WORD_MS: u32 = 1000;
+pub(crate) const WORD_MS: u32 = 1000;
 /// How long a word is taken to last after its last token starts, in milliseconds: about a token,
 /// so that the pause after it doesn't count. On AMI's test meetings this gives 7% fewer words to
 /// the wrong speaker than spans that run until the next word.
