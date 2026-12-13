@@ -85,7 +85,8 @@ pub struct Buffers {
   pub cols: usize,
   /// `[rows][d]`, the residual stream.
   pub x: Buffer,
-  y: Buffer,
+  /// `[rows][d]`, scratch the layers fill from `x`.
+  pub y: Buffer,
   qkv: Buffer,
   att: Buffer,
   /// The FFN's `[up | gate]` rows, then (`f`) their SwiGLU.

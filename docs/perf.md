@@ -79,8 +79,9 @@ width straight into the LM's rows), the prompt after its prefix as one causal pa
 `audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
 cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
 tied head, argmax); each step after them is a pass of its own, recorded while the GPU runs the one
-before. The prefix's K/V stay in the cache across calls until hotwords change it. The repetition
-guard and the budget run on the CPU.
+before. The prefix's K/V stay in the cache across calls until hotwords change it; a call that
+lacks them runs the prefix's rows first in the prompt's pass. The repetition guard and the budget
+run on the CPU.
 
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
@@ -754,6 +755,15 @@ The reference's `load_ms` covers less than wavo's load: not its first GGUF parse
 runs before the timer) and no Metal pipelines, which ggml compiles in the first call. Compare load
 plus first call.
 
+- 2026-12-13, Qwen3-ASR, a call whose prefix the cache lacks (the first after load, or new
+  hotwords) runs the prefix's 9 rows in the prompt's pass, before the encoder's rows (written into
+  scratch and copied behind them), instead of in a pass of their own, which cost a whole pass of
+  the weights through the GEMM. First call on the M5, A/B/A: 0.6B 1 s 114–123 → 98–99, 5 s
+  214–215 → 198; 1.7B 1 s 259–321 → 228–231, 5 s 515–539 → 478–498 ms; warm unchanged. Fixtures
+  exact. Kept.
+- 2026-12-13, Qwen3-ASR 1.7B, M5: its encoder's weights (~33 ms of load) uploaded on a thread
+  beside the LM's (~140 ms, 28 threads and the embedding's): load 192–208 → 191–213 ms, A/B/A. The
+  upload is bound by memory, not threads. Rejected.
 - 2026-10-12, all models, Windows RTX 4060 (discrete, so weights go through wgpu staging
   buffers): the first call ran the staging copies of all weights, which wgpu defers to the next
   submission (~22 ms for Parakeet V3's ~650 MB; after 20–60 s of GPU idle main's first call on

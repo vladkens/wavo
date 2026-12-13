@@ -418,7 +418,7 @@ impl Qwen3 {
     budget: usize,
   ) -> Result<Vec<u32>> {
     let (p, t, s) = (prompt.prefix.len(), prompt.audio, prompt.suffix.len());
-    let rows = p.max(t + s - 1);
+    let rows = p + t + s - 1;
     let cols = prompt.len() + budget;
     let len = p + s + AHEAD;
     let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
@@ -480,12 +480,18 @@ impl Qwen3 {
         let n = AHEAD.min(room);
         let got = gpu.run(first, ids, read, last + n + 1, |pass| {
           if fresh {
+            // The prefix's rows go first, in the same pass of the weights: the encoder writes
+            // into `lm.y`, moved behind them.
+            on.encoder.record(pass, enc, chunks, t, &lm.y);
+            pass.flatten(&lm.y, (&lm.x, p), t, 1, on.lm.cfg.d);
             on.lm.record_embed(pass, lm, (ids, 0), p, 0);
-            on.lm.record_rows(pass, lm, p, 0);
+            on.lm.record_embed(pass, lm, (ids, p), s - 1, p + t);
+            on.lm.record_rows(pass, lm, p + t + s - 1, 0);
+          } else {
+            on.encoder.record(pass, enc, chunks, t, &lm.x);
+            on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
+            on.lm.record_rows(pass, lm, t + s - 1, p);
           }
-          on.encoder.record(pass, enc, chunks, t, &lm.x);
-          on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
-          on.lm.record_rows(pass, lm, t + s - 1, p);
           for i in 0..n {
             on.lm.record_step(pass, lm, (ids, last + i), pos + i);
             pass.argmax(&lm.logits, (ids, last + i + 1), vocab);
