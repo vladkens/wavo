@@ -18,6 +18,10 @@ pub fn about(m: &ModelInfo) -> String {
     return "speech or not, for --vad".into();
   }
 
+  if m.aligner() {
+    return format!("the time of each word, {}, for --align", m.languages);
+  }
+
   let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
   let ctc = if m.full_name.ends_with("-ctc") { ", CTC head" } else { "" };
   format!("{}{lower}{ctc}", m.languages)

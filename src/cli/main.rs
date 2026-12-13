@@ -94,13 +94,19 @@ Options:
   --diarize                    tell who speaks with nemotron-diarization
                                (downloaded as MODEL is): Speaker 1: ... lines,
                                the utterances in --json, cues split where the
-                               speaker changes in --srt; not with Moonshine,
-                               Cohere or Qwen3-ASR, which don't time their
-                               words
+                               speaker changes in --srt; with Moonshine, Cohere
+                               or Qwen3-ASR, which don't time their words, only
+                               with --align
   --vad                        transcribe only the speech gigaam-vad finds
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
                                for meetings and recordings with long pauses
+  --align                      time each word with qwen3-aligner (downloaded as
+                               MODEL is) for --json, --srt and --diarize: for
+                               Qwen3-ASR, Cohere, Moonshine and Whisper, which
+                               don't time each word, in Chinese, Cantonese,
+                               English, German, Spanish, French, Italian,
+                               Portuguese and Russian
   -y, --yes                    download a missing model without asking
   --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes
                                the Neural Engine for Parakeet, GigaAM and
@@ -434,14 +440,16 @@ fn devices() -> Result<()> {
 const DIARIZER: &str = "nemotron-diarization";
 /// The voice activity detector of `--vad`.
 const DETECTOR: &str = "gigaam-vad";
+/// The forced aligner of `--align`.
+const ALIGNER: &str = "qwen3-aligner";
 
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
-                       [--vad] [--backend B] [--device D] [-y]";
+                       [--vad] [--align] [--backend B] [--device D] [-y]";
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
-  let (mut diarize, mut vad) = (false, false);
+  let (mut diarize, mut vad, mut align) = (false, false, false);
   let mut options = wavo::Options::default();
   let (mut on, mut gpu) = (Backend::Auto, None);
 
@@ -469,6 +477,7 @@ fn run(args: &[&str]) -> Result<()> {
       "--clean" if !options.clean => options.clean = true,
       "--diarize" if !diarize => diarize = true,
       "--vad" if !vad => vad = true,
+      "--align" if !align => align = true,
       _ if arg.starts_with('-') => bail!("unknown or repeated option {arg}\n{USAGE}"),
       _ => rest.push(arg),
     }
@@ -508,22 +517,29 @@ fn run(args: &[&str]) -> Result<()> {
     Err(_) => (models::diarization(Path::new(model)), models::detector(Path::new(model))),
   };
   ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
+  let aligner =
+    hub::lookup(model).map_or(arch.as_deref() == Some("qwen3_forced_aligner"), |m| m.aligner());
+  ensure!(!aligner, "{model} is a forced aligner, used by --align: wavo run MODEL AUDIO --align");
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
-    let plain = !diarize && !vad && segment.is_none();
+    let plain = !diarize && !vad && !align && segment.is_none();
     ensure!(
       plain && options.language.is_none() && options.hotwords.is_empty(),
-      "--diarize, --vad, --segment, --language and {HOTWORDS} are for speech-to-text models; \
-       {model} only tells who speaks when"
+      "--diarize, --vad, --align, --segment, --language and {HOTWORDS} are for speech-to-text \
+       models; {model} only tells who speaks when"
     );
     ensure!(format != Some("--srt"), "{model} prints its turns as text or --json, not --srt");
   }
 
   ensure!(
     !diarize
-      || !matches!(arch.as_deref(), Some("moonshine" | "cohere" | "cohere_v2" | "qwen3_asr")),
-    "--diarize needs the time of each word, which {model} doesn't give: use Parakeet, GigaAM or \
-     Whisper"
+      || align
+      || !matches!(
+        arch.as_deref(),
+        Some("moonshine" | "cohere" | "cohere_v2" | "qwen3_asr" | "qwen3-asr")
+      ),
+    "--diarize needs the time of each word, which {model} doesn't give: add --align, or use \
+     Parakeet, GigaAM or Whisper"
   );
   ensure!(
     !vad || segment != Some(0),
@@ -536,6 +552,10 @@ fn run(args: &[&str]) -> Result<()> {
   };
   let detector = match vad {
     true => Some(model_path(DETECTOR, download, Backend::Gpu)?),
+    false => None,
+  };
+  let aligner = match align {
+    true => Some(model_path(ALIGNER, download, Backend::Gpu)?),
     false => None,
   };
   let bar = spinner(); // cleared on errors too
@@ -563,6 +583,14 @@ fn run(args: &[&str]) -> Result<()> {
     options.vad = Some(Arc::new(load_vad(&path, on)?));
   }
 
+  if let Some(path) = aligner {
+    bar.set_message("loading the aligner");
+    let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
+    let aligner =
+      wavo::Aligner::load_with(&path, on).with_context(|| format!("loading {}", path.display()))?;
+    options.aligner = Some(Arc::new(aligner));
+  }
+
   bar.set_message("transcribing");
   let each = |done: usize, n| bar.set_message(format!("transcribing {}/{n}", (done + 1).min(n)));
   let (transcript, starts) = split::transcribe(&model, &pcm, segment, &options, each)?;
@@ -583,7 +611,8 @@ fn run(args: &[&str]) -> Result<()> {
     None => None,
   };
 
-  let (tokens, ms, timed) = (&transcript.tokens, (pcm.len() / 16) as u32, models::timed(&path));
+  let timed = models::timed(&path) || options.aligner.is_some();
+  let (tokens, ms) = (&transcript.tokens, (pcm.len() / 16) as u32);
   if let Some(u) = utterances.as_mut().filter(|_| !timed) {
     output::stretch(u, ms);
   }
@@ -869,14 +898,20 @@ mod tests {
     assert_eq!(error("talk.wav --json --srt"), "--json and --srt: choose one");
 
     // Options that don't fit the model, before any download (Cargo.toml stands in for audio).
-    let only = "--diarize, --vad, --segment, --language and --hotwords are for speech-to-text \
-                models; nemotron-diarization only tells who speaks when";
+    let only = "--diarize, --vad, --align, --segment, --language and --hotwords are for \
+                speech-to-text models; nemotron-diarization only tells who speaks when";
     assert_eq!(error("run nemotron-diarization Cargo.toml --segment 10"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --diarize"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --hotwords wavo"), only);
     assert_eq!(error("run nemotron-diarization Cargo.toml --vad"), only);
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo run AUDIO --vad";
     assert_eq!(error("run gigaam-vad Cargo.toml"), vad);
+    let aligner =
+      "qwen3-aligner is a forced aligner, used by --align: wavo run MODEL AUDIO --align";
+    assert_eq!(error("run qwen3-aligner Cargo.toml"), aligner);
+    assert!(
+      error("run qwen3-asr-0.6b Cargo.toml --diarize").starts_with("--diarize needs the time")
+    );
     let one = "--segment 0 runs one pass, and --vad cuts the audio: drop one of them";
     assert_eq!(error("run gigaam-v3 Cargo.toml --vad --segment 0"), one);
     assert_eq!(error("help frob"), "no help for frob: try wavo help run, serve, bench or models");

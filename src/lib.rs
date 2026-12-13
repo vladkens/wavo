@@ -36,7 +36,8 @@
 //! # Models
 //!
 //! [`Model::load`] takes the Q8_0 GGUF file of one of these models, [`Vad::load`] that of
-//! `gigaam-vad`, a voice activity detector ([Long audio](#long-audio)). With the `hub` feature,
+//! `gigaam-vad`, a voice activity detector ([Long audio](#long-audio)), and [`Aligner::load`] that
+//! of `qwen3-aligner`, a forced aligner ([Word times](#word-times)). With the `hub` feature,
 //! [`hub::MODELS`][hub-models] lists them, and [`hub::Hub`][hub-hub] downloads them by short or
 //! full name.
 //!
@@ -75,14 +76,16 @@
 //! | `qwen3-asr-0.6b` | `Qwen3-ASR-0.6B` | 0.85 GB | 30 languages | cased, punctuated |
 //! | `qwen3-asr-1.7b` | `Qwen3-ASR-1.7B` | 2.19 GB | 30 languages | cased, punctuated |
 //! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
+//! | `qwen3-aligner` | `Qwen3-ForcedAligner-0.6B` | 0.99 GB | 9 languages | word times |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
 //!
 //! A model `<full name>` lives in the Hugging Face repository `<owner>/<full name>-gguf` as
 //! `<full name>-Q8_0.gguf`. The owner is `handy-computer`, transcribe.cpp's account, except for the
 //! Hebrew models, the Ukrainian Parakeet and GigaAM Multilingual: transcribe.cpp doesn't publish
 //! them, so their conversions are under `vladkens`; and for the diarization model, published by
-//! parakeet.cpp's author as `mudler/Nemotron-3-Diarization-GGUF` with a lowercase file name. The
-//! voice activity detector is F16, `vladkens/gigaam-vad-gguf`'s `gigaam-vad-F16.gguf`.
+//! parakeet.cpp's author as `mudler/Nemotron-3-Diarization-GGUF` with a lowercase file name, and
+//! the forced aligner, converted by `Adit2K`. The voice activity detector is F16,
+//! `vladkens/gigaam-vad-gguf`'s `gigaam-vad-F16.gguf`.
 //!
 //! # Transcribe
 //!
@@ -105,7 +108,7 @@
 //! ```
 //!
 //! [`Transcript::words`] cuts the text into words with their start and end times, as fine as the
-//! model's token times.
+//! model's token times: see [Word times](#word-times) for the models without them.
 //!
 //! [`Model::transcribe_with`] takes [`Options`] as well: the language of the speech, for Whisper,
 //! Cohere Transcribe and Qwen3-ASR to transcribe instead of detecting one, hotwords, names and
@@ -152,6 +155,31 @@
 //! activity detector; with it in [`Options::vad`], `transcribe_long` transcribes only the speech
 //! it finds ([`Vad::speech`]), as GigaAM cuts long audio. Short audio for dictation needs none:
 //! `transcribe` and `transcribe_with` don't use it.
+//!
+//! # Word times
+//!
+//! Parakeet and GigaAM time each token; Whisper times only its segments, and Qwen3-ASR, Cohere
+//! Transcribe and Moonshine nothing finer than their pieces. [`Aligner::load`] takes the GGUF of
+//! `qwen3-aligner`, Alibaba's Qwen3-ForcedAligner: with it in [`Options::aligner`], each
+//! transcript's tokens get the times where the aligner hears their words, to 80 ms, in Chinese,
+//! Cantonese, English, German, Spanish, French, Italian, Portuguese and Russian.
+//! [`Aligner::align`] does it to a transcript at hand, and [`Aligner::words`] times the words of
+//! any text.
+//!
+//! ```no_run
+//! # fn main() -> wavo::Result<()> {
+//! use std::sync::Arc;
+//!
+//! let model = wavo::Model::load("Qwen3-ASR-0.6B-Q8_0.gguf")?;
+//! let mut options = wavo::Options::default();
+//! options.aligner = Some(Arc::new(wavo::Aligner::load("Qwen3-ForcedAligner-0.6B-Q8_0.gguf")?));
+//! let pcm = vec![0.0f32; 16_000 * 5];
+//! for w in model.transcribe_with(&pcm, &options)?.words() {
+//!   println!("{:>6} to {:>6} ms  {}", w.start_ms, w.end_ms, w.text);
+//! }
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Speakers
 //!
@@ -291,6 +319,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+mod aligner;
 mod ane;
 mod cohere;
 mod conformer;
@@ -321,6 +350,7 @@ use std::ops::{ControlFlow, Range};
 use std::path::Path;
 use std::sync::Arc;
 
+pub use aligner::Aligner;
 use ane::Target;
 use error::bail;
 pub use error::{Error, Result};
@@ -520,6 +550,28 @@ pub struct Options {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub vad: Option<Arc<Vad>>,
+  /// A forced aligner to time the tokens with instead of the model: [`Aligner::align`] over each
+  /// transcript [`Model::transcribe_with`] gives, and each piece's in
+  /// [`Model::transcribe_long`]. For Qwen3-ASR, Cohere Transcribe and Moonshine, which have no
+  /// times of their own, and Whisper, which has its segments', it gives
+  /// [`Transcript::words`] times to 80 ms; the aligner hears 9 languages (see [`Aligner`]). A
+  /// piece of more than about 5 minutes fails with [`Error::AudioTooLong`]. `None`, the default,
+  /// keeps the model's times.
+  ///
+  /// It adds about 40% to Qwen3-ASR 0.6B's time: on an Apple M5 117 ms to its 301 ms on 11 s
+  /// of speech.
+  ///
+  /// ```no_run
+  /// use std::sync::Arc;
+  ///
+  /// let model = wavo::Model::load("Qwen3-ASR-0.6B-Q8_0.gguf")?;
+  /// let mut options = wavo::Options::default();
+  /// options.aligner = Some(Arc::new(wavo::Aligner::load("Qwen3-ForcedAligner-0.6B-Q8_0.gguf")?));
+  /// # let pcm = vec![0.0f32; 16_000];
+  /// let transcript = model.transcribe_with(&pcm, &options)?;
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub aligner: Option<Arc<Aligner>>,
 }
 
 /// One token of a [`Transcript`].
@@ -538,7 +590,8 @@ pub struct Token {
   /// Start time in milliseconds from the start of the audio: the encoder frame where the token
   /// was emitted times the frame length (40 ms for GigaAM, 80 ms for Parakeet); for Whisper the
   /// start of its segment, for Cohere Transcribe that of its piece of up to 35 s; 0 for Moonshine
-  /// and Qwen3-ASR, which have no timestamps.
+  /// and Qwen3-ASR, which have no timestamps. With [`Options::aligner`], where the aligner hears
+  /// it, for every model.
   pub start_ms: u32,
 }
 
@@ -703,6 +756,10 @@ impl Model {
       bail!("a voice activity detector: load it with wavo::Vad::load");
     }
 
+    if arch == qwen3::ALIGNER {
+      bail!("a forced aligner: load it with wavo::Aligner::load");
+    }
+
     let target = match backend {
       Backend::Gpu => Target::Gpu(None),
       Backend::GpuAt(i) => Target::Gpu(Some(i)),
@@ -847,6 +904,10 @@ impl Model {
 
     if let (None, [only]) = (&transcript.language, &self.languages[..]) {
       transcript.language = Some(only.clone());
+    }
+
+    if let Some(aligner) = &options.aligner {
+      aligner.align(pcm, &mut transcript)?;
     }
 
     Ok(transcript)

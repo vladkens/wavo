@@ -92,11 +92,12 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `qwen3-asr-0.6b` | 0.85GB | 30 languages | cased, punctuated | 1.4× |
 | `qwen3-asr-1.7b` | 2.19GB | 30 languages | cased, punctuated | 0.9× |
 | `gigaam-vad` | 2.9MB | any language | speech segments | – |
+| `qwen3-aligner` | 0.99GB | 9 languages | word times | – |
 | `nemotron-diarization` | 0.11GB | any language | speaker turns | – |
 
 Speed is how many times faster than `whisper-turbo`, on the same clips of the same machine, or through a model of about the same speed run next to it on another machine. Trust the order, not the digits.
 
-`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine and Qwen3-ASR give no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. Qwen3-ASR names the language it hears when it isn't given one. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
+`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine and Qwen3-ASR give no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. Qwen3-ASR names the language it hears when it isn't given one. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Nor does `qwen3-aligner`, Alibaba's Qwen3-ForcedAligner: with `--align` it times each word of Qwen3-ASR, Cohere Transcribe, Moonshine and Whisper, in Chinese, Cantonese, English, German, Spanish, French, Italian, Portuguese and Russian. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
 ## Credits
 

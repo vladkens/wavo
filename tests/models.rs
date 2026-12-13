@@ -165,6 +165,10 @@ fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
     return check_speech(name, backend, samples);
   }
 
+  if m.aligner() {
+    return check_words(name, backend, samples);
+  }
+
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
   let model = wavo::Model::load_with(model_path(name), backend).unwrap();
   check_languages(name, &model);
@@ -293,6 +297,51 @@ fn read_segments(name: &str, sample: &str) -> Vec<(u32, u32)> {
       let times = line.trim().strip_prefix('[').and_then(|l| l.strip_suffix(']')).unwrap();
       let (start, end) = times.split_once("->").unwrap();
       (ms(start), ms(end))
+    })
+    .collect();
+  assert_eq!(want.len(), count.parse::<usize>().unwrap(), "{path:?}: {sample}: count");
+  want
+}
+
+/// Each sample's words of its Qwen3-ASR-1.7B text have those of its block, each start and end
+/// within one step (80 ms): arithmetic tips the top class between neighbors. The blocks are
+/// Qwen's own `Qwen3ForcedAligner.align` (`qwen-asr` 0.0.6, torch on the CPU in float32), written
+/// by `scripts/fixtures-qwen3-aligner.py`: `language: NAME`, `words: N`, then lines
+/// `  [   0.120 ->    0.400] word` in seconds.
+fn check_words(name: &str, backend: wavo::Backend, samples: &[&str]) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let aligner = wavo::Aligner::load_with(model_path(name), backend).unwrap();
+  for sample in samples {
+    let (text, ..) = read_fixture("Qwen3-ASR-1.7B", sample);
+    let words = aligner.words(&read_sample(sample), &text).unwrap();
+    let got: Vec<(String, u32, u32)> =
+      words.into_iter().map(|w| (w.text, w.start_ms, w.end_ms)).collect();
+    let want = read_words(name, sample);
+    let close = |(a, b): (&(String, u32, u32), &(String, u32, u32))| {
+      a.0 == b.0 && a.1.abs_diff(b.1) <= START_SLACK_MS && a.2.abs_diff(b.2) <= START_SLACK_MS
+    };
+    let same = got.len() == want.len() && got.iter().zip(&want).all(close);
+    let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+    println!("{name} {sample}: {off} of {} words a step off", want.len());
+    assert!(same, "{name} {sample}: words\n got {got:?}\nwant {want:?}");
+  }
+}
+
+/// `(word, start ms, end ms)` of a block of words.
+fn read_words(name: &str, sample: &str) -> Vec<(String, u32, u32)> {
+  let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.txt"));
+  let fixture = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+  let header = format!("## {sample}");
+  let mut lines = fixture.lines().skip_while(|l| *l != header);
+  assert!(lines.next().is_some(), "{path:?}: no {header}");
+  let mut lines = lines.take_while(|l| !l.starts_with("## ")).filter(|l| !l.is_empty()).skip(1);
+  let count = lines.next().and_then(|l| l.strip_prefix("words: ")).expect("count");
+  let ms = |s: &str| (s.trim().parse::<f64>().unwrap() * 1000.0).round() as u32;
+  let want: Vec<(String, u32, u32)> = lines
+    .map(|line| {
+      let (times, word) = line.trim_start().strip_prefix('[').unwrap().split_once("] ").unwrap();
+      let (start, end) = times.split_once("->").unwrap();
+      (word.to_string(), ms(start), ms(end))
     })
     .collect();
   assert_eq!(want.len(), count.parse::<usize>().unwrap(), "{path:?}: {sample}: count");
@@ -1113,6 +1162,19 @@ fn qwen3_asr_0_6b_cpu() {
 #[test]
 fn qwen3_asr_1_7b_cpu() {
   check_on("Qwen3-ASR-1.7B", wavo::Backend::Cpu, QWEN3_ASR);
+}
+
+// English short and long, Chinese and Cantonese.
+const ALIGNER: &[&str] = &["dots", "jfk", "yue", "zh-short"];
+
+#[test]
+fn qwen3_aligner() {
+  check("Qwen3-ForcedAligner-0.6B", ALIGNER);
+}
+
+#[test]
+fn qwen3_aligner_cpu() {
+  check_on("Qwen3-ForcedAligner-0.6B", wavo::Backend::Cpu, ALIGNER);
 }
 
 // Speech in silence, noise, a clip past the limit and minutes of talk.

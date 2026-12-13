@@ -118,6 +118,7 @@ wavo run talk.wav --srt > talk.srt    # subtitles
 wavo run talk.wav --json              # text, its language and every token with its start time
 wavo run talk.wav --diarize           # Speaker 1: ... lines, also with --json and --srt
 wavo run meeting.m4a --vad            # only the speech, cut by a voice activity detector
+wavo run qwen3-asr-0.6b talk.wav --srt --align   # each word timed, for models without word times
 wavo talk.wav --hotwords @names.txt   # names and jargon as you spell them, one per line
 wavo pull gigaam-v3 whisper-turbo     # download models
 wavo list                             # downloaded models
@@ -134,6 +135,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `--hotwords QuirkQuid,Kubernetes` leans Parakeet and GigaAM toward these spellings.
 - Subtitles follow Netflix's style: two lines of up to 42 characters, 5/6s to 7s a cue.
 - `--diarize` tells up to 8 speakers apart with NVIDIA's Nemotron 3 Diarization (0.11GB).
+- `--align` times each word with Qwen3-ForcedAligner (0.99GB), for Qwen3-ASR, Cohere, Moonshine, Whisper.
 - `--device NAME` picks another GPU by part of its name or its number in `wavo devices`.
 - `--backend cpu` runs on the CPU; `--backend gpu` skips a Mac's Neural Engine.
 - On a Mac, `wavo pull` prepares Parakeet, GigaAM and `cohere-v2-nano` for the Neural Engine, once.

@@ -78,6 +78,8 @@ pub struct Lm {
   layers: Vec<Layer>,
   norm: Vec<f32>,
   embed: Linear,
+  /// The forced aligner's classifier, in place of the embedding as the output layer.
+  head: Option<Linear>,
 }
 
 /// `qkv` is `[q | k | v]`, `up` `[up | gate]`.
@@ -99,7 +101,8 @@ pub struct Cache {
 }
 
 impl Lm {
-  pub fn load(g: &Gguf, cfg: lm::Config, vocab: usize) -> Result<Self> {
+  /// The LM of `vocab` tokens, with the forced aligner's classifier of `classes` classes.
+  pub fn load(g: &Gguf, cfg: lm::Config, vocab: usize, classes: Option<usize>) -> Result<Self> {
     cfg.check()?;
     let (d, f) = (cfg.d, cfg.d_ff);
     let layer = |i: usize| {
@@ -124,7 +127,8 @@ impl Lm {
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
     let norm = g.tensor("dec.output_norm.weight", &[d])?.to_f32()?;
-    Ok(Self { cfg, vocab, layers, norm, embed })
+    let head = classes.map(|n| linear(g, "dec.classify_head", &[d, n], false)).transpose()?;
+    Ok(Self { cfg, vocab, layers, norm, embed, head })
   }
 
   pub fn cache(&self, cols: usize) -> Cache {
@@ -138,15 +142,8 @@ impl Lm {
 
   /// The layers over the rows of `x` `[rows][d]` at positions `pos..`, with `table` the rotary
   /// table from position 0: their K and V go to the cache, each row attending to the positions up
-  /// to its own. Returns the last row's logits when `logits`.
-  pub fn rows(
-    &self,
-    c: &mut Cache,
-    mut x: Vec<f32>,
-    pos: usize,
-    table: &[f32],
-    logits: bool,
-  ) -> Vec<f32> {
+  /// to its own. Returns the rows after the last layer.
+  pub fn rows(&self, c: &mut Cache, mut x: Vec<f32>, pos: usize, table: &[f32]) -> Vec<f32> {
     let cfg = &self.cfg;
     let (d, q, kv, hd, f) = (cfg.d, cfg.q(), cfg.kv(), cfg.hd, cfg.d_ff);
     let (stride, rows) = (cfg.qkv(), x.len() / d);
@@ -179,18 +176,21 @@ impl Lm {
       }
       mm(&g, &l.down, &mut x, Epilogue::Residual(1.0));
     }
-    if !logits {
-      return Vec::new();
-    }
-    let last = &x[(rows - 1) * d..];
-    rms_norm(last, &self.norm, &mut y[..d], cfg.eps);
-    let mut out = vec![0.0; self.vocab];
-    gemv(&y[..d], &self.embed, &mut out, Epilogue::Bias);
+    x
+  }
+
+  /// The logits of a row after the layers: over the vocabulary, or the aligner's classes.
+  pub fn logits(&self, x: &[f32]) -> Vec<f32> {
+    let mut y = vec![0.0; x.len()];
+    rms_norm(x, &self.norm, &mut y, self.cfg.eps);
+    let head = self.head.as_ref().unwrap_or(&self.embed);
+    let mut out = vec![0.0; self.head.as_ref().map_or(self.vocab, |h| h.n)];
+    gemv(&y, head, &mut out, Epilogue::Bias);
     out
   }
 
   /// The logits after `token` at position `pos`.
   pub fn step(&self, c: &mut Cache, token: u32, pos: usize, table: &[f32]) -> Vec<f32> {
-    self.rows(c, self.embed(&[token]), pos, table, true)
+    self.logits(&self.rows(c, self.embed(&[token]), pos, table))
   }
 }

@@ -184,6 +184,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
     bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
   }
 
+  if let Some(m) = names.iter().find(|m| m.aligner()) {
+    bail!("{} is a forced aligner, used by wavo run --align", m.name);
+  }
+
   // The diarization model given loads with the others, for `diarized_json`.
   let diarize = names.iter().any(|m| m.diarization());
   names.retain(|m| !m.diarization());
@@ -422,7 +426,8 @@ impl Server {
   /// The downloaded models in OpenAI's list format, the ones given on the command line first.
   fn list(&self) -> Reply {
     let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
-    let mut found: Vec<_> = found.filter(|m| !m.diarization() && !m.vad()).collect();
+    let mut found: Vec<_> =
+      found.filter(|m| !m.diarization() && !m.vad() && !m.aligner()).collect();
     let given = |m: &ModelInfo| self.models.iter().position(|x| x.0.name == m.name);
     found.sort_by_key(|m| given(m).unwrap_or(usize::MAX));
     let model = |m: &ModelInfo| {
@@ -673,10 +678,11 @@ fn duration(s: &str) -> Option<Duration> {
 }
 
 /// The wavo model a request's `model` names exactly, by its short or full name; `None` for the
-/// default: an empty or unknown name, such as OpenAI's `whisper-1`, or the diarization model's or
-/// the voice activity detector's.
+/// default: an empty or unknown name, such as OpenAI's `whisper-1`, or the diarization model's,
+/// the voice activity detector's or the forced aligner's.
 fn wanted(name: &str) -> Option<&'static ModelInfo> {
-  let mut speech_to_text = hub::MODELS.iter().filter(|m| !m.diarization() && !m.vad());
+  let mut speech_to_text =
+    hub::MODELS.iter().filter(|m| !m.diarization() && !m.vad() && !m.aligner());
   speech_to_text.find(|m| m.name == name || m.full_name == name)
 }
 

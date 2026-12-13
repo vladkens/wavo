@@ -3,8 +3,8 @@
 //!
 //! [`MODELS`] lists the models wavo knows by name: Q8_0 GGUF files in the Hugging Face repositories
 //! `<owner>/<full name>-gguf`, transcribe.cpp's own under `handy-computer` and a few more
-//! conversions under `vladkens`, and the F16 file of the voice activity detector. A [`Hub`] finds,
-//! downloads and removes them in a cache folder laid out as the
+//! conversions under `vladkens` and others, and the F16 file of the voice activity detector. A
+//! [`Hub`] finds, downloads and removes them in a cache folder laid out as the
 //! [Hub local cache spec](https://huggingface.co/docs/hub/local-cache) says, so `wavo`, the `hf`
 //! CLI, Python's `huggingface_hub` and your app all find what any of them downloaded.
 //!
@@ -58,7 +58,8 @@ pub struct ModelInfo {
   /// Short name, such as `parakeet-v3`.
   pub name: &'static str,
   /// The Hugging Face account that publishes its GGUF: `handy-computer` (transcribe.cpp) for most
-  /// models, `vladkens` for conversions transcribe.cpp doesn't publish.
+  /// models, `vladkens` for conversions transcribe.cpp doesn't publish, `Adit2K` for the [forced
+  /// aligner](Self::aligner).
   pub owner: &'static str,
   /// The name it is published under, such as `parakeet-tdt-0.6b-v3`; the same as `name` for most
   /// models. Every function that takes a name accepts this one too.
@@ -97,8 +98,8 @@ pub struct ModelInfo {
   /// ```
   pub langs: &'static [&'static str],
   /// Whether the text comes cased and punctuated; `false` is lowercase without punctuation, and
-  /// for the [diarization](Self::diarization) model and the [voice activity detector](Self::vad),
-  /// which write no text.
+  /// for the [diarization](Self::diarization) model, the [voice activity detector](Self::vad) and
+  /// the [forced aligner](Self::aligner), which write no text.
   pub punctuated: bool,
   /// The model family, as the crate docs name it: `Parakeet`, `GigaAM` (the voice activity
   /// detector too), `Whisper`, `Moonshine` or `Cohere` (Cohere Transcribe), or `Sortformer` for
@@ -156,6 +157,18 @@ impl ModelInfo {
   /// ```
   pub fn vad(&self) -> bool {
     self.name == "gigaam-vad"
+  }
+
+  /// Whether it is a forced aligner, for [`Aligner::load`](crate::Aligner::load) rather than
+  /// [`Model::load`](crate::Model::load): `qwen3-aligner`, which times the words of the languages
+  /// of its [`langs`](Self::langs).
+  ///
+  /// ```
+  /// let aligner = wavo::hub::MODELS.iter().filter(|m| m.aligner());
+  /// assert_eq!(aligner.map(|m| m.name).collect::<Vec<_>>(), ["qwen3-aligner"]);
+  /// ```
+  pub fn aligner(&self) -> bool {
+    self.name == "qwen3-aligner"
   }
 
   /// Whether the model runs on the Neural Engine: Parakeet, GigaAM and Cohere Transcribe 2 nano,
@@ -234,6 +247,8 @@ const HC: &str = "handy-computer";
 const VK: &str = "vladkens";
 /// parakeet.cpp's author's account, for the diarization model.
 const MU: &str = "mudler";
+/// The account of the forced aligner's conversion.
+const AD: &str = "Adit2K";
 
 static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
@@ -270,6 +285,8 @@ static QWEN3_ASR: &[&str] = &[
   "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja", "tr",
   "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk",
 ];
+/// Qwen3-ForcedAligner's, in its GGUF's order.
+static QWEN3_ALIGNER: &[&str] = &["zh", "yue", "en", "de", "es", "fr", "it", "pt", "ru"];
 /// [`WHISPER`] and Cantonese, which large-v3 added.
 static WHISPER_V3: &[&str] = &[
   "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
@@ -318,6 +335,7 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "qwen3-asr-0.6b", owner: HC, full_name: "Qwen3-ASR-0.6B", size: 850_423_456, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B", commit: "7e7c69a577fa2725dfedbe34b5e999336e30a19b", sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8" },
   ModelInfo { name: "qwen3-asr-1.7b", owner: HC, full_name: "Qwen3-ASR-1.7B", size: 2_185_030_624, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B", commit: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f", sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7" },
   ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00" },
+  ModelInfo { name: "qwen3-aligner", owner: AD, full_name: "Qwen3-ForcedAligner-0.6B", size: 994_515_296, languages: "9 languages", langs: QWEN3_ALIGNER, punctuated: false, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B", commit: "b2b125cc49d8d78e7f56254e14dc4ecf55dcddf5", sha256: "2ab90780c260d780ffbaca210e9c2658ce4407672ed96a09e7af99fbaf29d1dc" },
   ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9" },
 ];
 
@@ -834,6 +852,7 @@ mod tests {
     let read = |path: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
     let row = |m: &ModelInfo| {
       let output = match (m.diarization(), m.vad(), m.punctuated) {
+        _ if m.aligner() => "word times",
         (true, ..) => "speaker turns",
         (_, true, _) => "speech segments",
         (.., true) => "cased, punctuated",

@@ -45,7 +45,8 @@ impl Transcript {
   /// (their encoder frames, 80 ms and 40 ms); per segment for Whisper, whose tokens carry their
   /// segment's start, so a segment's words all span its first second; none for Moonshine, whose
   /// tokens all start at 0, or at their piece's start from
-  /// [`Model::transcribe_long`](crate::Model::transcribe_long).
+  /// [`Model::transcribe_long`](crate::Model::transcribe_long). An
+  /// [`Aligner`](crate::Aligner) times any model's words to 80 ms.
   ///
   /// # Examples
   ///

@@ -8,13 +8,17 @@
 //! budget of max(256, 12 tokens per second of audio), or when the text repeats a block
 //! (`transcribe-repetition-guard.h`). The audio goes in one pass, up to the context of 65 536
 //! tokens (83 minutes); the text has no timestamps.
+//!
+//! Qwen3-ForcedAligner is the same encoder and LM with a classifier for a head: `align.rs`.
 
+mod align;
 mod cpu;
 mod encoder;
 mod lm;
 
 use std::sync::{Mutex, PoisonError};
 
+pub use align::Aligned;
 use encoder::Encoder;
 use lm::Lm;
 
@@ -27,7 +31,8 @@ use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
 use crate::{Token, Transcript};
 
-const ARCH: &str = "qwen3_asr";
+/// The forced aligner's `general.architecture`; Qwen3-ASR's is `qwen3_asr`.
+pub const ALIGNER: &str = "qwen3_forced_aligner";
 /// Decoder steps in one GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
 /// The budget's floor, which the prompt must leave room for (`k_gen_reserve`).
@@ -80,6 +85,10 @@ pub struct Qwen3 {
   suffix: Vec<u32>,
   asr_text: u32,
   eos: u32,
+  /// The forced aligner's `<timestamp>`, whose rows the classifier reads, and its classes; `None`
+  /// and 0 for Qwen3-ASR.
+  timestamp: Option<u32>,
+  classes: usize,
   /// The longest sequence, the prompt included.
   context: usize,
   enc: encoder::Config,
@@ -94,6 +103,8 @@ struct OnGpu {
   encoder: Encoder,
   lm: Lm,
   arena: Mutex<Option<Arena>>,
+  /// The forced aligner's.
+  aligned: Mutex<Option<align::Arena>>,
 }
 
 struct OnCpu {
@@ -129,8 +140,11 @@ impl Prompt {
 }
 
 impl Qwen3 {
+  /// Qwen3-ASR, or the forced aligner by its `general.architecture`.
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
-    let key = |name: &str| format!("stt.{ARCH}.{name}");
+    let arch = g.get::<&str>("general.architecture")?;
+    let aligner = arch == ALIGNER;
+    let key = |name: &str| format!("stt.{arch}.{name}");
     let u = |name: &str| g.get::<u32>(&key(name)).map(|v| v as usize);
     for (name, want) in [
       ("stt.frontend.type", "mel"),
@@ -138,8 +152,8 @@ impl Qwen3 {
       ("stt.frontend.normalize", "per_utterance"),
       ("stt.frontend.pad_mode", "reflect"),
       ("stt.frontend.mel_norm", "slaney"),
-      ("stt.qwen3_asr.encoder.activation", "gelu"),
-      ("stt.qwen3_asr.decoder.hidden_act", "silu"),
+      (&key("encoder.activation"), "gelu"),
+      (&key("decoder.hidden_act"), "silu"),
     ] {
       g.check(name, &[want])?;
     }
@@ -151,7 +165,7 @@ impl Qwen3 {
     ] {
       g.check(name, &[want as u32])?;
     }
-    g.check(&key("decoder.tie_word_embeddings"), &[true])?;
+    g.check(&key("decoder.tie_word_embeddings"), &[!aligner])?;
     g.check("stt.frontend.center", &[true])?;
 
     let mels = u("encoder.num_mel_bins")?;
@@ -213,12 +227,23 @@ impl Qwen3 {
       ["<|im_start|>", "<|im_end|>", "\n", "system", "user", "assistant"].map(find);
     let (start, end, newline) = (start?, end?, newline?);
     let audio = |name: &str| u(&format!("{name}_token_id")).map(|v| v as u32);
-    let prefix =
-      vec![start, system?, newline, end, newline, start, user?, newline, audio("audio_start")?];
-    let suffix = vec![audio("audio_end")?, end, newline, start, assistant?, newline];
+    // The aligner's prompt is the audio alone, the text after it.
+    let (prefix, suffix) = match aligner {
+      true => (vec![audio("audio_start")?], vec![audio("audio_end")?]),
+      false => (
+        vec![start, system?, newline, end, newline, start, user?, newline, audio("audio_start")?],
+        vec![audio("audio_end")?, end, newline, start, assistant?, newline],
+      ),
+    };
     let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
     let asr_text = find("<asr_text>")?;
-    if prefix.iter().chain(&suffix).chain(&[eos]).any(|&id| id as usize >= vocab) {
+    let classes = aligner.then(|| u("classify_num")).transpose()?;
+    let timestamp = aligner.then(|| audio("timestamp")).transpose()?;
+    if aligner {
+      g.check(&key("timestamp_segment_time_ms"), &[ROW_MS as u32])?;
+    }
+    if prefix.iter().chain(&suffix).chain(&[eos]).chain(&timestamp).any(|&id| id as usize >= vocab)
+    {
       bail!("prompt tokens out of the vocabulary");
     }
     let listed = g.array::<&str>("general.languages")?;
@@ -231,12 +256,14 @@ impl Qwen3 {
     let gpu = |gpu: &Gpu| {
       Ok(OnGpu {
         encoder: Encoder::load(gpu, g, enc, blocks)?,
-        lm: Lm::load(gpu, g, lm, vocab)?,
+        lm: Lm::load(gpu, g, lm, vocab, classes)?,
         arena: Mutex::new(None),
+        aligned: Mutex::new(None),
       })
     };
     let cpu = || {
-      Ok(OnCpu { encoder: cpu::Encoder::load(g, enc, blocks)?, lm: cpu::Lm::load(g, lm, vocab)? })
+      let lm = cpu::Lm::load(g, lm, vocab, classes)?;
+      Ok(OnCpu { encoder: cpu::Encoder::load(g, enc, blocks)?, lm })
     };
     if let Target::Ane(_) = target {
       bail!("Qwen3-ASR has no Neural Engine program");
@@ -255,6 +282,8 @@ impl Qwen3 {
       suffix,
       asr_text,
       eos,
+      timestamp,
+      classes: classes.unwrap_or(0),
       context,
       enc,
       positions,
@@ -268,11 +297,12 @@ impl Qwen3 {
     self.backend.device()
   }
 
-  /// The longest audio, in ms, whose rows leave the budget's floor in the context after a suffix
-  /// of `suffix` tokens: whole chunks of 13 rows, then a last one of 8 frames a row
-  /// (`qwen3_max_audio_ms` counts 80 ms a row, past it).
+  /// The longest audio, in ms, whose rows leave the budget's floor (none for the aligner) in the
+  /// context after a suffix of `suffix` tokens: whole chunks of 13 rows, then a last one of 8
+  /// frames a row (`qwen3_max_audio_ms` counts 80 ms a row, past it).
   fn max_ms(&self, suffix: usize) -> u32 {
-    let rows = self.context.saturating_sub(self.prefix.len() + suffix + RESERVE);
+    let reserve = if self.timestamp.is_some() { 0 } else { RESERVE };
+    let rows = self.context.saturating_sub(self.prefix.len() + suffix + reserve);
     let per = encoder::Config::rows(self.enc.chunk);
     let frames = rows / per * self.enc.chunk + rows % per * 8;
     (frames * HOP / 16).min(u32::MAX as usize) as u32
@@ -295,15 +325,9 @@ impl Qwen3 {
       suffix.extend(self.merges.encode(&format!("language {name}")));
       suffix.push(self.asr_text);
     }
-    let mel = self.frontend.compute(pcm);
-    let c = &self.enc;
-    let frames = mel.len() / c.mels;
-    if frames == 0 {
+    let Some((mel, chunks, audio)) = self.mel(pcm) else {
       return Ok(Transcript { language: language.map(str::to_string), ..Default::default() });
-    }
-    let chunks = frames.div_ceil(c.chunk);
-    let last = frames - (chunks - 1) * c.chunk;
-    let audio = (chunks - 1) * encoder::Config::rows(c.chunk) + encoder::Config::rows(last);
+    };
     let mut prompt = Prompt { prefix: self.prefix.clone(), audio, suffix };
     if prompt.len() + RESERVE > self.context {
       let ms = (pcm.len() as u64).div_ceil(16);
@@ -325,8 +349,6 @@ impl Qwen3 {
     let seconds = (audio * ROW_MS) as f64 / 1000.0;
     let budget =
       ((seconds * PER_SECOND as f64) as usize).max(RESERVE).min(self.context - prompt.len());
-    let mut mel = mel;
-    mel.resize(chunks * c.chunk * c.mels, 0.0);
 
     let ids = match &self.backend {
       Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
@@ -335,11 +357,11 @@ impl Qwen3 {
         let table = rope_table(self.theta, self.hd, prompt.len() + budget);
         let mut cache = on.lm.cache(prompt.len() + budget);
         let p = prompt.prefix.len();
-        on.lm.rows(&mut cache, on.lm.embed(&prompt.prefix), 0, &table, false);
+        on.lm.rows(&mut cache, on.lm.embed(&prompt.prefix), 0, &table);
         let (rest, last) = prompt.suffix.split_at(prompt.suffix.len() - 1);
         let mut x = enc;
         x.extend(on.lm.embed(rest));
-        on.lm.rows(&mut cache, x, p, &table, false);
+        on.lm.rows(&mut cache, x, p, &table);
         self.greedy(last[0], prompt.len() - 1, budget, |token, pos, _| {
           Ok(vec![argmax(&on.lm.step(&mut cache, token, pos, &table))])
         })?
@@ -347,6 +369,22 @@ impl Qwen3 {
       Backend::Ane(_) => unreachable!("Qwen3-ASR has no Neural Engine program"),
     };
     Ok(self.text(&ids, language))
+  }
+
+  /// The mel frames of `pcm` in whole chunks, the last one zero-padded, the chunks, and the
+  /// encoder's rows of them; `None` for audio too short for a frame.
+  fn mel(&self, pcm: &[f32]) -> Option<(Vec<f32>, usize, usize)> {
+    let mut mel = self.frontend.compute(pcm);
+    let c = &self.enc;
+    let frames = mel.len() / c.mels;
+    if frames == 0 {
+      return None;
+    }
+    let chunks = frames.div_ceil(c.chunk);
+    let last = frames - (chunks - 1) * c.chunk;
+    let audio = (chunks - 1) * encoder::Config::rows(c.chunk) + encoder::Config::rows(last);
+    mel.resize(chunks * c.chunk * c.mels, 0.0);
+    Some((mel, chunks, audio))
   }
 
   /// As the reference's loop: `step(token, pos, room)` gives the token after `token` at `pos`, and

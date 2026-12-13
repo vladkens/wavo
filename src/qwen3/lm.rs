@@ -1,9 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! The Qwen3 LM on the GPU: pre-norm layers of RMS norm, grouped-query self-attention with an RMS
 //! norm on each head of q and k and NeoX rotary positions, then RMS norm and a SwiGLU FFN, all
-//! without biases; a final RMS norm and logits from the tied embedding. Rows of the prompt run
-//! together (`record_rows`), each attending causally over the F16 cache; generated tokens one
-//! per step (`record_step`).
+//! without biases; a final RMS norm and logits from the tied embedding, or the forced aligner's
+//! classifier (`record_head`). Rows of the prompt run together (`record_rows`), each attending
+//! causally over the F16 cache; generated tokens one per step (`record_step`).
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
@@ -63,8 +63,10 @@ pub struct Lm {
   pub vocab: usize,
   layers: Vec<Layer>,
   norm: Channels,
-  /// The token embedding, also the output layer.
+  /// The token embedding, also the output layer of Qwen3-ASR.
   embed: Linear,
+  /// The forced aligner's classifier, `[classes][d]`.
+  head: Option<Linear>,
 }
 
 /// `qkv` is `[q | k | v]`, `up` `[up | gate]`; `heads` holds q's head norm, then k's.
@@ -103,7 +105,14 @@ pub struct Buffers {
 }
 
 impl Lm {
-  pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize) -> Result<Self> {
+  /// The LM of `vocab` tokens, with the forced aligner's classifier of `classes` classes.
+  pub fn load(
+    gpu: &Gpu,
+    g: &Gguf,
+    cfg: Config,
+    vocab: usize,
+    classes: Option<usize>,
+  ) -> Result<Self> {
     cfg.check()?;
     let (d, f) = (cfg.d, cfg.d_ff);
     let channels = |name: &str| gpu.channels(&g.tensor(name, &[d])?.to_f32()?, &vec![0.0; d]);
@@ -128,7 +137,10 @@ impl Lm {
       let embed = gpu.linear(&[g.tensor("dec.token_embd.weight", &[d, vocab])?], &[]);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
-    Ok(Self { layers, norm: channels("dec.output_norm.weight")?, embed, vocab, cfg })
+    let head = classes
+      .map(|n| gpu.linear(&[g.tensor("dec.classify_head.weight", &[d, n])?], &[]))
+      .transpose()?;
+    Ok(Self { layers, norm: channels("dec.output_norm.weight")?, embed, head, vocab, cfg })
   }
 
   /// Buffers for prompts of up to `rows` rows at a time and `cols` positions, with `table` the
@@ -193,6 +205,18 @@ impl Lm {
       p.gemm(&b.f, &l.down, &b.x, rows, Epilogue::Residual(1.0));
       &b.x
     });
+  }
+
+  /// Records the classifier over the first `rows` rows of `b.x` into `out`, `[rows][head_width]`.
+  pub fn record_head(&self, p: &mut Pass, b: &Buffers, rows: usize, out: &Buffer) {
+    let c = &self.cfg;
+    p.rms_norm(&b.x, &self.norm, &b.y, None, rows, c.d, c.eps);
+    p.gemm(&b.y, self.head.as_ref().expect("the aligner's LM"), out, rows, Epilogue::Bias);
+  }
+
+  /// The width of a row of `record_head`'s output: the classes, padded.
+  pub fn head_width(&self) -> usize {
+    self.head.as_ref().map_or(0, Linear::width)
   }
 
   /// Records a step on the token `ids[i]` (u32 bits) at position `pos`, its logits into
