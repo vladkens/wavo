@@ -759,8 +759,9 @@ plus first call.
   hotwords) runs the prefix's 9 rows in the prompt's pass, before the encoder's rows (written into
   scratch and copied behind them), instead of in a pass of their own, which cost a whole pass of
   the weights through the GEMM. First call on the M5, A/B/A: 0.6B 1 s 114–123 → 98–99, 5 s
-  214–215 → 198; 1.7B 1 s 259–321 → 228–231, 5 s 515–539 → 478–498 ms; warm unchanged. Fixtures
-  exact. Kept.
+  214–215 → 198; 1.7B 1 s 259–321 → 228–231, 5 s 515–539 → 478–498 ms; on the M2, A/B twice: 0.6B
+  1 s 160–177 → 141–142, 5 s 338–343 → 325–326, 10 s 549 → 532; 1.7B 1 s 357–361 → 315, 5 s
+  806–808 → 762–764, 10 s 1334–1336 → 1282–1292 ms; warm the same within 2%. Fixtures exact. Kept.
 - 2026-12-13, Qwen3-ASR 1.7B, M5: its encoder's weights (~33 ms of load) uploaded on a thread
   beside the LM's (~140 ms, 28 threads and the embedding's): load 192–208 → 191–213 ms, A/B/A. The
   upload is bound by memory, not threads. Rejected.
@@ -883,6 +884,14 @@ plus first call.
 ### Benchmarks and profiles
 
 Numbers are in the plans' "## Result" sections.
+
+- 2026-12-14, Qwen3-ASR on the M2, `scripts/speed.py` after the 2026-12-13 entries, wavo vs
+  transcribe.cpp 0.6.0 (0.6B / 1.7B): the 5 s phrase (a process, load, call, exit) 0.47 vs 0.49
+  / 1.02 vs 0.89 s; load 110 vs 95 / 217 vs 132 ms; first call on 5 s 335 vs 345 / 780 vs 709,
+  warm 305 vs 325 / 698 vs 692, 30 s warm 1438 vs 1485 / 3099 vs 3069 ms; an hour 21.2 vs 19.3× /
+  9.3 vs 9.2×, 1572 vs 2137 / 3659 vs 4699 J. The 1.7B's gap is its load (the upload, bound by
+  memory, where transcribe.cpp maps the file) and its first call, 82 ms over its warm one against
+  transcribe.cpp's 17.
 
 - 2026-12-13, Qwen3-ASR on the M2 after the 2026-12-13 entries, warm medians wavo vs
   transcribe.cpp 0.6.0 (mel + encode + decode): 0.6B 1 s 139 vs 116, 2 s 180 vs 173, 5 s 286 vs

@@ -38,7 +38,7 @@ Neural Engine. Follow `AGENTS.md`; read `docs/perf.md` before speed work.
 - [ ] 3. Profile a 5 s clip per pass on the M2 and the M5: the prompt's rows through the GEMM at
   small M, the decode step's dispatches, the 1.7B's load; close what the profile shows, each
   kept with its gain and every model's tests on each kernel tier.
-- [ ] 4. `scripts/speed.py` again on the M2; `docs/benchmarks.md`, `docs/perf.md`.
+- [x] 4. `scripts/speed.py` again on the M2; `docs/benchmarks.md`, `docs/perf.md`.
 - [ ] 5. Fixtures from Qwen's aligner (`qwen_asr`, on m2) by a script, as GigaAM's VAD's:
   `jfk`, `zh-short`, `yue`, `dots`, word times per clip.
 - [ ] 6. The API for word times with Qwen3-ASR, agreed with the person before it is written.

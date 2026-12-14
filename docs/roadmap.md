@@ -12,11 +12,9 @@ Open:
 - **Cohere Transcribe 2** (nano and 2B, 14 languages, `clean` transcripts): word times from its
   CTC and boundary heads (task 7); the portable flash kernel for heads over 64 dims (other GPUs
   than Apple's). [Plan](plans/20261208-cohere.md)
-- **Qwen3-ASR** (0.6B and 1.7B, 30 languages, Chinese and Cantonese above all): the prompt's
-  rows through the GEMM at small M (1.7B `jfk` 665 against transcribe.cpp's 623 ms on the M5,
-  a 5 s clip 832 against 692 on the M2, where 70 rows take 156 ms against its ~80;
-  `docs/perf.md`), a decode step over the time to read its weights, the 1.7B's load (265
-  against 149 ms), word times from Qwen3-ForcedAligner, the Neural Engine, Linux and Windows.
+- **Qwen3-ASR** (0.6B and 1.7B, 30 languages, Chinese and Cantonese above all): the 1.7B's load
+  (217 against transcribe.cpp's 132 ms on the M2) and first call (780 against 709 ms on 5 s;
+  `docs/perf.md`), word times from Qwen3-ForcedAligner, the Neural Engine, Windows.
   [Plan](plans/20261213-qwen3-asr-more.md), [first plan](plans/completed/20261211-qwen3-asr.md)
 - **Fast kernels beyond Apple.** The GEMM on F16 16×16 cooperative matrices runs on NVIDIA
   (#28, [plan](plans/completed/20261011-nvidia-fast.md)): 10–40% faster on an RTX 4060, Parakeet ahead of
