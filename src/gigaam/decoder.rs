@@ -14,9 +14,16 @@ const MAX_SYMBOLS: usize = 10;
 /// Taken off blank's logit in the first [START_FRAMES] until the first token. Audio that starts
 /// right on the speech (a dictation opens the microphone as the person starts talking) splits the
 /// first word's weight over several tokens ("К", "Как", "О" at 0.30, 0.09, 0.05 against blank's
-/// 0.48), and greedy then drops the word, often the phrase up to the next clear one. Once a token
-/// is out, decoding is as before: on every frame the penalty writes letters twice ("смержилл").
+/// 0.48), and greedy then drops the word, often the phrase up to the next clear one. Past them,
+/// on every frame, it writes letters twice ("смержилл"): there v4 takes [BLANK_PENALTY] off.
 const START_BLANK_PENALTY: f32 = 2.0;
+/// Taken off blank's logit by v4 when it picks a frame's first token past [START_FRAMES] (not
+/// the tokens after it in the frame: that writes letters twice). v4 drops short words mid-phrase
+/// where blank wins by a hair, and the encoder hears them: on 1000 dictations of one person,
+/// against the vote of five models, it loses 1.26% of words, 0.43% with this, and writes 1.37%
+/// the vote lacks instead of 0.45%, mostly short words, and 5 doubled letters. FLEURS: WER ru
+/// 3.52 → 3.44%, en 4.94 → 4.94; with case and punctuation ru 9.44 → 9.00, en 13.15 → 12.38.
+pub const BLANK_PENALTY: f32 = 1.0;
 /// The frames [START_BLANK_PENALTY] covers, a multiple of [SPAN]: 160 ms. FLEURS clips cut at the
 /// speech lose their first word to v4 in 15 of 775 in Russian and 32 of 647 in English (25 and 52
 /// without the penalty, 13 and 30 with no limit). Past the speech it writes into silence: with no
@@ -44,6 +51,8 @@ pub struct Decoder {
   /// `[vocab][joint]`, rows padded to a multiple of 4.
   out_w: Vec<f32>,
   out_b: Vec<f32>,
+  /// Taken off blank's logit past [START_FRAMES] when a frame's first token is picked.
+  penalty: f32,
 }
 
 struct State {
@@ -52,12 +61,20 @@ struct State {
 }
 
 impl Decoder {
-  pub fn new(g: &Gguf, hidden: usize, joint: usize, vocab: usize, blank: usize) -> Result<Self> {
+  pub fn new(
+    g: &Gguf,
+    hidden: usize,
+    joint: usize,
+    vocab: usize,
+    blank: usize,
+    penalty: f32,
+  ) -> Result<Self> {
     let t = |name: &str, dims: &[usize]| g.tensor(name, dims).and_then(|t| t.to_f32());
     Ok(Self {
       hidden,
       joint,
       blank,
+      penalty,
       embed: t("pred.embed.weight", &[hidden, vocab])?,
       wx: t("pred.lstm.0.Wx", &[hidden, 4 * hidden])?,
       wh: t("pred.lstm.0.Wh", &[hidden, 4 * hidden])?,
@@ -82,7 +99,8 @@ impl Decoder {
     let (mut out, frames, mut t) = (Vec::new(), enc.len() / j, 0);
     while t < frames {
       // Until a token, `t` steps by `SPAN`: the span ends within `START_FRAMES` too.
-      let penalty = if out.is_empty() && t < START_FRAMES { START_BLANK_PENALTY } else { 0.0 };
+      let penalty =
+        if out.is_empty() && t < START_FRAMES { START_BLANK_PENALTY } else { self.penalty };
       let frames_at = &enc[t * j..(t + SPAN).min(frames) * j];
       let span = self.joint(frames_at, &pred, penalty, boost.map(|b| (b, at)));
       let Some(skip) = span.iter().position(|&token| token != self.blank) else {
