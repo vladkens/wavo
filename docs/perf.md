@@ -977,6 +977,16 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-14, Qwen3-ASR's encoder on the ANE (the LM on the GPU), M2, after the prefix fold: the
+  15 s window's chunks through the convs as a batch of images, Whisper's blocks with a key mask, and
+  `gelu` in its tanh form (Core ML's is 5% off on the ANE, and the 0.6B wrote "嗯。" on digital
+  silence). Against the GPU, `scripts/speed.py`, 0.6B / 1.7B: the 5 s phrase equal, 0.47 / 1.02 s;
+  the first call on 15 s 3–8% less; an hour 21.8 vs 21.2× / 9.4 vs 9.3×, 1444 vs 1572 / 3471 vs
+  3659 J, 5–8% less, as the LM, most of the work, stays on the GPU. FLEURS within 15 s equal (8.53
+  vs 8.51 / 4.79 vs 4.78), past it worse, as each window's text is written alone: 1.7B German 6.17
+  vs 3.66, English 5.68 vs 3.98, its whole sets 5.26 vs 4.84. Rejected (the person's call): nothing
+  on the 5 s phrase, 5–8% of the energy where Parakeet and GigaAM save half. The encoder's windows
+  on the ANE with one prompt over the whole audio would fix the text, not the energy.
 - 2026-12-09, every program, on the M2: equal constants (axes, flags, scalars such as an epsilon) as
   one `const` op instead of one per use. Core ML reads the program's text at each load, and the load
   grows with its lines: Cohere nano's compiled `model.mil` 6,652 → 3,957 lines (3,156 → 457
