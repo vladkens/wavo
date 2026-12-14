@@ -154,13 +154,15 @@ fn vocabulary(g: &Gguf, classes: usize) -> Result<(Tokenizer, usize)> {
   Ok((tok.spelling(&types, scores), blank))
 }
 
-/// The RNN-T head of `classes` outputs: its predictor and joint.
-fn rnnt(g: &Gguf, classes: usize, blank: usize) -> Result<Head> {
+/// The RNN-T head of `classes` outputs: its predictor and joint, blank's logit lowered by
+/// `penalty` past the start.
+fn rnnt(g: &Gguf, classes: usize, blank: usize, penalty: f32) -> Result<Head> {
   let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
   g.check("stt.gigaam.joint.activation", &["relu"])?;
   g.check("stt.gigaam.predictor.n_layers", &[1u32])?;
   g.check("stt.gigaam.predictor.vocab", &[classes as u32])?;
-  let decoder = Decoder::new(g, u("predictor.hidden")?, u("joint.hidden")?, classes, blank)?;
+  let (hidden, joint) = (u("predictor.hidden")?, u("joint.hidden")?);
+  let decoder = Decoder::new(g, hidden, joint, classes, blank, penalty)?;
   Ok(Head::Rnnt(Box::new(decoder)))
 }
 
@@ -189,7 +191,7 @@ impl Gigaam {
     let (tok, blank) = vocabulary(g, classes)?;
     let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
     let (letters, bonus) = (chars, if chars { BOOST_SHORT } else { BOOST });
-    let head = if cfg.rnnt { rnnt(g, classes, blank)? } else { Head::Ctc { blank } };
+    let head = if cfg.rnnt { rnnt(g, classes, blank, 0.0)? } else { Head::Ctc { blank } };
     let frontend = Frontend::new(g, cfg.mels)?;
     let backend = Backend::new(
       target,
@@ -219,8 +221,10 @@ impl Gigaam {
     let chars = !pieces.iter().any(|p| *p != "▁" && p.starts_with('▁'));
     // Multilingual-v2's 4k pieces are longer than v4's 1k.
     let bonus = if chars { BOOST } else { BOOST_SHORT };
+    // Measured on v4 only.
+    let penalty = if chars { 0.0 } else { decoder::BLANK_PENALTY };
 
-    let head = rnnt(g, classes, blank)?;
+    let head = rnnt(g, classes, blank, penalty)?;
     let frontend = Frontend::new(g, cfg.mels)?;
     let joint = g.get::<u32>("stt.gigaam.joint.hidden")? as usize;
     let backend = Backend::new(
