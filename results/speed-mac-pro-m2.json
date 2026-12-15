@@ -2,7 +2,7 @@
   "machine": "mac-pro-m2",
   "chip": "Apple M2",
   "macos": "27.2.1",
-  "date": "2026-12-11",
+  "date": "2026-12-14",
   "rows": [
     {
       "engine": "wavo-gpu",
@@ -456,112 +456,112 @@
       "engine": "wavo-gpu",
       "model": "qwen3-asr-0.6b",
       "language": "en",
-      "version": "0.9.0 d6d7ff3",
+      "version": "0.9.0",
       "backend": "Metal",
       "precision": "Q8_0",
       "notes": "call: Model::transcribe",
       "latency": {
         "5s": {
-          "load_ms": 107.7,
-          "first_ms": 416.6,
-          "warm_ms": 365.7,
+          "load_ms": 110.7,
+          "first_ms": 334.9,
+          "warm_ms": 305.3,
           "calls": [
-            416.6,
-            367.2,
-            365.5,
-            365.7,
-            365.7,
-            365.8
+            334.9,
+            307.7,
+            305.3,
+            305.7,
+            305.3,
+            301.5
           ]
         },
         "15s": {
-          "load_ms": 106.2,
-          "first_ms": 878.3,
-          "warm_ms": 821.7,
+          "load_ms": 110.4,
+          "first_ms": 779.7,
+          "warm_ms": 746.8,
           "calls": [
-            878.3,
-            823.3,
-            820.7,
-            822.3,
-            821.7,
-            820.4
+            779.7,
+            748.6,
+            747.0,
+            746.7,
+            746.8,
+            746.4
           ]
         },
         "30s": {
-          "load_ms": 106.7,
-          "first_ms": 1591.8,
-          "warm_ms": 1531.1,
+          "load_ms": 109.9,
+          "first_ms": 1491.9,
+          "warm_ms": 1438.3,
           "calls": [
-            1591.8,
-            1531.5,
-            1531.6,
-            1531.1,
-            1530.1,
-            1530.3
+            1491.9,
+            1449.5,
+            1447.3,
+            1438.3,
+            1434.7,
+            1435.1
           ]
         }
       },
       "hour": {
         "runs": [
           {
-            "wall_s": 193.83,
-            "realtime": 18.51,
+            "wall_s": 168.89,
+            "realtime": 21.24,
+            "peak_mb": 1100,
+            "words": 9678,
+            "cpu_j": 56.7,
+            "gpu_j": 1509.0,
+            "ane_j": 0.0,
+            "sys_j": 3226.0,
+            "j_per_hour": 1571.2,
+            "idle_w": 0.04
+          },
+          {
+            "wall_s": 168.98,
+            "realtime": 21.23,
             "peak_mb": 1101,
             "words": 9678,
-            "cpu_j": 109.6,
-            "gpu_j": 1442.8,
+            "cpu_j": 60.5,
+            "gpu_j": 1505.9,
             "ane_j": 0.0,
-            "sys_j": 3401.6,
-            "j_per_hour": 1557.8,
-            "idle_w": 0.01
+            "sys_j": 3279.0,
+            "j_per_hour": 1571.9,
+            "idle_w": 0.02
           },
           {
-            "wall_s": 193.8,
-            "realtime": 18.51,
-            "peak_mb": 1102,
+            "wall_s": 168.84,
+            "realtime": 21.25,
+            "peak_mb": 1100,
             "words": 9678,
-            "cpu_j": 80.0,
-            "gpu_j": 1450.2,
+            "cpu_j": 61.8,
+            "gpu_j": 1504.2,
             "ane_j": 0.0,
-            "sys_j": 3334.5,
-            "j_per_hour": 1535.6,
-            "idle_w": 0.03
-          },
-          {
-            "wall_s": 192.98,
-            "realtime": 18.59,
-            "peak_mb": 1103,
-            "words": 9678,
-            "cpu_j": 55.3,
-            "gpu_j": 1446.6,
-            "ane_j": 0.0,
-            "sys_j": 3336.0,
-            "j_per_hour": 1507.2,
+            "sys_j": 3286.9,
+            "j_per_hour": 1571.5,
             "idle_w": 0.01
           }
         ],
         "audio_s": 3587.4,
         "pieces": 392,
-        "wall_s": 193.8,
-        "realtime": 18.51,
-        "peak_mb": 1102,
+        "wall_s": 168.89,
+        "realtime": 21.24,
+        "peak_mb": 1100,
         "words": 9678,
-        "cpu_j": 80.0,
-        "gpu_j": 1446.6,
+        "cpu_j": 60.5,
+        "gpu_j": 1505.9,
         "ane_j": 0.0,
-        "sys_j": 3336.0,
-        "j_per_hour": 1535.6,
-        "idle_w": 0.01
+        "sys_j": 3279.0,
+        "j_per_hour": 1571.5,
+        "idle_w": 0.02
       },
       "cold": {
         "runs": [
-          0.56,
-          0.56,
-          0.54,
-          0.54,
-          0.54
+          0.47,
+          0.47,
+          0.47,
+          0.46,
+          0.46
         ],
-        "wall_s": 0.54
+        "wall_s": 0.47
       }
     },
     {
@@ -680,112 +680,112 @@
       "engine": "wavo-gpu",
       "model": "qwen3-asr-1.7b",
       "language": "en",
-      "version": "0.9.0 d6d7ff3",
+      "version": "0.9.0",
       "backend": "Metal",
       "precision": "Q8_0",
       "notes": "call: Model::transcribe",
       "latency": {
         "5s": {
-          "load_ms": 222.3,
-          "first_ms": 956.4,
-          "warm_ms": 832.0,
+          "load_ms": 226.8,
+          "first_ms": 779.5,
+          "warm_ms": 697.5,
           "calls": [
-            956.4,
-            837.9,
-            832.1,
-            831.1,
-            831.0,
-            832.0
+            779.5,
+            701.4,
+            697.5,
+            696.9,
+            697.1,
+            697.5
           ]
         },
         "15s": {
-          "load_ms": 206.0,
-          "first_ms": 2034.7,
-          "warm_ms": 1936.0,
+          "load_ms": 213.2,
+          "first_ms": 1785.4,
+          "warm_ms": 1707.0,
           "calls": [
-            2034.7,
-            1936.1,
-            1934.6,
-            1936.2,
-            1934.0,
-            1936.0
+            1785.4,
+            1711.7,
+            1704.1,
+            1710.8,
+            1707.0,
+            1706.1
           ]
         },
         "30s": {
-          "load_ms": 212.1,
-          "first_ms": 3438.4,
-          "warm_ms": 3336.4,
+          "load_ms": 216.9,
+          "first_ms": 3181.2,
+          "warm_ms": 3098.8,
           "calls": [
-            3438.4,
-            3336.4,
-            3336.8,
-            3335.5,
-            3338.2,
-            3335.3
+            3181.2,
+            3099.4,
+            3098.4,
+            3100.0,
+            3098.8,
+            3098.7
           ]
         }
       },
       "hour": {
         "runs": [
           {
-            "wall_s": 429.46,
-            "realtime": 8.35,
-            "peak_mb": 2452,
+            "wall_s": 386.95,
+            "realtime": 9.27,
+            "peak_mb": 2449,
             "words": 9663,
-            "cpu_j": 70.8,
-            "gpu_j": 3602.9,
+            "cpu_j": 85.8,
+            "gpu_j": 3562.0,
             "ane_j": 0.0,
-            "sys_j": 8323.2,
-            "j_per_hour": 3686.6,
-            "idle_w": 0.01
+            "sys_j": 8189.4,
+            "j_per_hour": 3660.6,
+            "idle_w": 0.02
           },
           {
-            "wall_s": 429.9,
-            "realtime": 8.34,
+            "wall_s": 386.57,
+            "realtime": 9.28,
             "peak_mb": 2450,
             "words": 9663,
-            "cpu_j": 72.0,
-            "gpu_j": 3626.3,
+            "cpu_j": 80.3,
+            "gpu_j": 3561.1,
             "ane_j": 0.0,
-            "sys_j": 8377.1,
-            "j_per_hour": 3711.2,
-            "idle_w": 0.01
+            "sys_j": 8155.2,
+            "j_per_hour": 3654.1,
+            "idle_w": 0.02
           },
           {
-            "wall_s": 430.85,
-            "realtime": 8.33,
-            "peak_mb": 2454,
+            "wall_s": 386.74,
+            "realtime": 9.28,
+            "peak_mb": 2450,
             "words": 9663,
-            "cpu_j": 90.5,
-            "gpu_j": 3597.9,
+            "cpu_j": 83.8,
+            "gpu_j": 3562.5,
             "ane_j": 0.0,
-            "sys_j": 8303.2,
-            "j_per_hour": 3701.3,
+            "sys_j": 8152.7,
+            "j_per_hour": 3659.1,
             "idle_w": 0.02
           }
         ],
         "audio_s": 3587.4,
         "pieces": 392,
-        "wall_s": 429.9,
-        "realtime": 8.34,
-        "peak_mb": 2452,
+        "wall_s": 386.74,
+        "realtime": 9.28,
+        "peak_mb": 2450,
         "words": 9663,
-        "cpu_j": 72.0,
-        "gpu_j": 3602.9,
+        "cpu_j": 83.8,
+        "gpu_j": 3562.0,
         "ane_j": 0.0,
-        "sys_j": 8323.2,
-        "j_per_hour": 3701.3,
-        "idle_w": 0.01
+        "sys_j": 8155.2,
+        "j_per_hour": 3659.1,
+        "idle_w": 0.02
       },
       "cold": {
         "runs": [
-          1.22,
-          1.2,
-          1.19,
-          1.2,
-          1.19
+          1.03,
+          1.03,
+          1.02,
+          1.01,
+          1.01
         ],
-        "wall_s": 1.2
+        "wall_s": 1.02
       }
     },
     {

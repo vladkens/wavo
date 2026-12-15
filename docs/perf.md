@@ -33,7 +33,8 @@ attention (its own kernel, `flash_f16.wgsl`, on f16 operands) are fast; without 
 matrices attention is the portable flash kernel. On Apple M5 and newer every GEMM runs on the
 Metal 4 tensor API instead, on the GPU's neural accelerators (`gemm_tensor.metal`, an MSL module
 passed through wgpu): a `cast` dispatch writes a as f16, the GEMM reads it from device memory with
-W staged as half and accumulates in F32, so it rounds as the 8×8 kernel does. The head's linear layer is the last GEMM: the joint's encoder
+W staged as half and accumulates in F32, so it rounds as the 8×8 kernel does; on M1–M4 the
+GEMM is `gemm_simd.metal`, simdgroup 8×8 matrices on f16 a and W in threadgroup memory. The head's linear layer is the last GEMM: the joint's encoder
 projection for RNN-T, the logits (rows padded to 64) for CTC. The RNN-T loop (LSTM, joint, argmax)
 runs on one CPU thread with NEON (AVX2 + FMA on x86) tiles that score two frames per pass over the
 joint weights; CTC is an argmax and collapse per frame.
@@ -77,8 +78,10 @@ then the shared pre-LN blocks with flash attention over all rows and the project
 width straight into the LM's rows), the prompt after its prefix as one causal pass of
 `audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
 cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
-tied head, argmax). The prefix's K/V stay in the cache across calls until hotwords change it. The
-repetition guard and the budget run on the CPU.
+tied head, argmax); each step after them is a pass of its own, recorded while the GPU runs the one
+before. The prefix's K/V stay in the cache across calls until hotwords change it; a call that
+lacks them runs the prefix's rows first in the prompt's pass. The repetition guard and the budget
+run on the CPU.
 
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
@@ -239,6 +242,19 @@ Each entry sits under its topic, newest first: date, model, what was tried, the 
 two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
+
+- 2026-12-13, all models on Apple M1–M4 (the `matrix8` tier, no tensor API): the GEMM in MSL
+  passed through wgpu as the tensor one is (`gemm_simd.metal`, after ggml's `kernel_mul_mm`:
+  simdgroup 8×8 matrices on f16 a and W staged in threadgroup memory, 32 rows × 64 columns a
+  tile, K step 32, the epilogue through threadgroup memory) instead of the WGSL 8×8 GEMM. M2,
+  WGSL / MSL: Qwen3-ASR 5 s 0.6B 317.6 / 303.6, 1.7B 821.1 / 785.7; GigaAM `ru-5s` 43.5 / 37.6,
+  `ru-30s` 214.3 / 201.7; Parakeet V3 10 s 128.5 / 120.6, 30 s 362.2 / 347.1; whisper-turbo 10 s
+  1268.4 / 1216.4; Cohere 2B 5 s 240.3 / 219.8 ms. Fixtures exact on the M5 under
+  `WAVO_KERNELS=matrix8`. Kept.
+
+- 2026-12-13, Qwen3-ASR 1.7B on the M5, the tensor GEMM with a K step of 64: the prompt's GEMMs
+  ~6% less GPU time a dispatch (FFN up 361 → 340 µs), but k = 4320 (Cohere) needs a tail loop
+  for it; not measured a call. Rejected.
 
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
@@ -641,6 +657,31 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Whisper decoder
 
+- 2026-12-13, Qwen3-ASR, after the first pass (encoder, prompt, 4 steps) a pass a step, recorded
+  while the GPU runs the one before as Whisper's, instead of passes of 4: on short clips the steps
+  past `<|im_end|>` cost more than a pass of its own. M2 warm medians, 4 / 1 steps a pass, A/B/A:
+  0.6B 1 s 137 / 113, 2 s 177 / 154, 5 s 286–291 / 291–293, 10 s 482–492 / 489–496; 1.7B 1 s 315
+  / 255–259, 2 s 403–407 / 346–348, 5 s 753–757 / 695–702, 10 s 1199–1208 / 1211–1217 ms (2 steps
+  a pass in between). M5: 0.6B 1 s 96 → 81–84, 1.7B 1 s 248–252 → 202–209, 5 s 490–511 → 459 ms.
+  Fixtures exact. Kept.
+- 2026-12-13, Qwen3-ASR, passes of one step two in flight, each reading its token from the slot
+  where the one before left its argmax, submitted before the CPU reads that one (a submit / wait
+  pair without the mark): the GPU never waits for the CPU, ~0.35 ms a pass on the M2, so first
+  calls on 5–10 s were 1–2% lower (1.7B 5 s 804–814 → 788–797 ms), but the step after the end,
+  which nothing waits for, delays the next call: warm 1.7B 1 s 256 → 276, 2 s 347 → 362 ms; the
+  M5 the same within noise. Rejected.
+
+- 2026-12-13, every decoder's gemv: a workgroup of 256 on 4 rows, its 8 subgroups splitting k,
+  instead of a subgroup a row. M2, 4 Qwen3-ASR steps 0.6B 35.8 → 34.4–35.0, 1.7B 86.4 →
+  83.4–84.4 ms; warm 5 s 0.6B 302.6 → 291.6–299.1, 1.7B 785.5 → 766.1–769.6; whisper-turbo 10 s
+  1217 → 1211, Cohere 2B 5 s 219.7 → 215.4 ms. Kept.
+
+- 2026-12-13, Qwen3-ASR, fewer and shorter dispatches a step: the argmax in one pass (each
+  thread the first of its largest over 4 loads at a time) instead of two; `attend` writes o
+  itself when one part holds all keys, without the combine; q's and k's head norms in one
+  dispatch (`qk_norm`); `attend`'s scores 8 K words ahead. Together ~1% on the M2 (1.7B 5 s
+  ~832 → 821 ms, not A/B/A). Kept.
+
 - 2026-12-09, Cohere, four decoder steps in one GPU pass, each reading its token from the slot
   where the step before left its argmax (`Pass::argmax` takes the slot); the steps after
   `<|endoftext|>` are thrown away. On the M2 a nano step alone was 1.79 ms a pass and a second one
@@ -714,6 +755,16 @@ The reference's `load_ms` covers less than wavo's load: not its first GGUF parse
 runs before the timer) and no Metal pipelines, which ggml compiles in the first call. Compare load
 plus first call.
 
+- 2026-12-13, Qwen3-ASR, a call whose prefix the cache lacks (the first after load, or new
+  hotwords) runs the prefix's 9 rows in the prompt's pass, before the encoder's rows (written into
+  scratch and copied behind them), instead of in a pass of their own, which cost a whole pass of
+  the weights through the GEMM. First call on the M5, A/B/A: 0.6B 1 s 114–123 → 98–99, 5 s
+  214–215 → 198; 1.7B 1 s 259–321 → 228–231, 5 s 515–539 → 478–498 ms; on the M2, A/B twice: 0.6B
+  1 s 160–177 → 141–142, 5 s 338–343 → 325–326, 10 s 549 → 532; 1.7B 1 s 357–361 → 315, 5 s
+  806–808 → 762–764, 10 s 1334–1336 → 1282–1292 ms; warm the same within 2%. Fixtures exact. Kept.
+- 2026-12-13, Qwen3-ASR 1.7B, M5: its encoder's weights (~33 ms of load) uploaded on a thread
+  beside the LM's (~140 ms, 28 threads and the embedding's): load 192–208 → 191–213 ms, A/B/A. The
+  upload is bound by memory, not threads. Rejected.
 - 2026-10-12, all models, Windows RTX 4060 (discrete, so weights go through wgpu staging
   buffers): the first call ran the staging copies of all weights, which wgpu defers to the next
   submission (~22 ms for Parakeet V3's ~650 MB; after 20–60 s of GPU idle main's first call on
@@ -834,6 +885,24 @@ plus first call.
 
 Numbers are in the plans' "## Result" sections.
 
+- 2026-12-14, Qwen3-ASR on the M2, `scripts/speed.py` after the 2026-12-13 entries, wavo vs
+  transcribe.cpp 0.6.0 (0.6B / 1.7B): the 5 s phrase (a process, load, call, exit) 0.47 vs 0.49
+  / 1.02 vs 0.89 s; load 110 vs 95 / 217 vs 132 ms; first call on 5 s 335 vs 345 / 780 vs 709,
+  warm 305 vs 325 / 698 vs 692, 30 s warm 1438 vs 1485 / 3099 vs 3069 ms; an hour 21.2 vs 19.3× /
+  9.3 vs 9.2×, 1572 vs 2137 / 3659 vs 4699 J. The 1.7B's gap is its load (the upload, bound by
+  memory, where transcribe.cpp maps the file) and its first call, 82 ms over its warm one against
+  transcribe.cpp's 17.
+
+- 2026-12-13, Qwen3-ASR on the M2 after the 2026-12-13 entries, warm medians wavo vs
+  transcribe.cpp 0.6.0 (mel + encode + decode): 0.6B 1 s 139 vs 116, 2 s 180 vs 173, 5 s 286 vs
+  316, 10 s 497 vs 530; 1.7B 1 s 322 vs 245, 2 s 404 vs 367, 5 s 754 vs 693, 10 s 1203 vs 1216
+  ms. On 5 s the first pass (encoder, prompt, 4 steps) takes 113 / 254 ms and a pass of 4 steps
+  33.3 / 82.6 (0.6B / 1.7B). A step still has two RMS norms, the pack and the SwiGLU as
+  dispatches of their own (~2% if fused into the gemvs). Short clips lose most: to profile. On
+  the M5 (tensor tier, A/B, against `transcribe-bench`): 0.6B `jobs-silence` 63 vs 73, `jfk` 258
+  vs 267; 1.7B `jobs-silence` 131 vs 133–135, `jfk` 607 vs 612–615 ms; 1.7B load 153–188 vs
+  105–146 ms.
+
 - 2026-12-11, Qwen3-ASR on the M5 (a MacBook Air: A/B/A after it cooled), warm medians wavo vs
   transcribe.cpp 0.6.0: 0.6B `jobs-silence` 67 vs 74, `jfk` 300 vs 287, `dots` 1180 vs 1137 ms;
   1.7B `jobs-silence` 136 vs 135, `jfk` 665 vs 623, `dots` 2652–2960 vs 3144 ms. Load 0.6B
@@ -908,6 +977,16 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-14, Qwen3-ASR's encoder on the ANE (the LM on the GPU), M2, after the prefix fold: the
+  15 s window's chunks through the convs as a batch of images, Whisper's blocks with a key mask, and
+  `gelu` in its tanh form (Core ML's is 5% off on the ANE, and the 0.6B wrote "嗯。" on digital
+  silence). Against the GPU, `scripts/speed.py`, 0.6B / 1.7B: the 5 s phrase equal, 0.47 / 1.02 s;
+  the first call on 15 s 3–8% less; an hour 21.8 vs 21.2× / 9.4 vs 9.3×, 1444 vs 1572 / 3471 vs
+  3659 J, 5–8% less, as the LM, most of the work, stays on the GPU. FLEURS within 15 s equal (8.53
+  vs 8.51 / 4.79 vs 4.78), past it worse, as each window's text is written alone: 1.7B German 6.17
+  vs 3.66, English 5.68 vs 3.98, its whole sets 5.26 vs 4.84. Rejected (the person's call): nothing
+  on the 5 s phrase, 5–8% of the energy where Parakeet and GigaAM save half. The encoder's windows
+  on the ANE with one prompt over the whole audio would fix the text, not the energy.
 - 2026-12-09, every program, on the M2: equal constants (axes, flags, scalars such as an epsilon) as
   one `const` op instead of one per use. Core ML reads the program's text at each load, and the load
   grows with its lines: Cohere nano's compiled `model.mil` 6,652 → 3,957 lines (3,156 → 457

@@ -319,8 +319,7 @@ impl Block {
         p.gemm(y, qkv, &b.qk, t, Epilogue::Bias);
         let eps = c.rms.unwrap_or(0.0);
         let rope = Some((&b.pos, 0));
-        p.head_norm(&b.qk, (norms, 0), t, [3 * d, 0, c.heads, hd], eps, rope);
-        p.head_norm(&b.qk, (norms, hd), t, [3 * d, d, c.heads, hd], eps, rope);
+        p.qk_norm(&b.qk, norms, t, [3 * d, c.heads, c.heads, hd], eps, rope);
         p.attention(&b.qk, None, None, &b.s, y, t, c.heads, hd);
       }
     }
