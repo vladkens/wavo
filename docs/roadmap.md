@@ -14,8 +14,8 @@ Open:
   than Apple's). [Plan](plans/20261208-cohere.md)
 - **Qwen3-ASR** (0.6B and 1.7B, 30 languages, Chinese and Cantonese above all): the 1.7B's load
   (217 against transcribe.cpp's 132 ms on the M2) and first call (780 against 709 ms on 5 s;
-  `docs/perf.md`), Windows.
-  [Plan](plans/20261213-qwen3-asr-more.md), [first plan](plans/completed/20261211-qwen3-asr.md)
+  `docs/perf.md`). [Plan](plans/completed/20261213-qwen3-asr-more.md),
+  [first plan](plans/completed/20261211-qwen3-asr.md)
 - **Fast kernels beyond Apple.** The GEMM on F16 16×16 cooperative matrices runs on NVIDIA
   (#28, [plan](plans/completed/20261011-nvidia-fast.md)): 10–40% faster on an RTX 4060, Parakeet ahead of
   transcribe.cpp; flash attention on them and a portable one (#36) put Whisper ahead too, and the

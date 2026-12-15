@@ -1,5 +1,7 @@
 # Qwen3-ASR, more
 
+Done: 2026-12-15, PR #147
+
 What #142 left, on the person's request: Linux and Windows, speed on short clips, word times, the
 Neural Engine. Follow `AGENTS.md`; read `docs/perf.md` before speed work.
 
@@ -34,8 +36,8 @@ Neural Engine. Follow `AGENTS.md`; read `docs/perf.md` before speed work.
 ## Tasks
 
 - [x] 1. Linux: every model's tests on mele at main (`make test-all`).
-- [ ] 2. Windows: the same on win, Vulkan and DX12.
-- [ ] 3. Profile a 5 s clip per pass on the M2 and the M5: the prompt's rows through the GEMM at
+- [x] 2. Windows: the same on win, Vulkan and DX12.
+- [x] 3. Profile a 5 s clip per pass on the M2 and the M5: the prompt's rows through the GEMM at
   small M, the decode step's dispatches, the 1.7B's load; close what the profile shows, each
   kept with its gain and every model's tests on each kernel tier.
 - [x] 4. `scripts/speed.py` again on the M2; `docs/benchmarks.md`, `docs/perf.md`.
@@ -46,4 +48,17 @@ Neural Engine. Follow `AGENTS.md`; read `docs/perf.md` before speed work.
   one pass, the head, the fix; GPU and CPU; the fixtures exact.
 - [ ] 8. The encoder on the Neural Engine, as Cohere nano's; `*_ane` tests and `scripts/wer.py
   --backend ane`; kept only with a measured gain on the 5 s phrase or its energy.
-- [ ] 9. `docs/models.md`, `docs/roadmap.md`.
+- [x] 9. `docs/models.md`, `docs/roadmap.md`.
+
+## Result
+
+- Every model's fixtures exact on each kernel tier: the M5, Linux on an Intel N100 (Vulkan's
+  portable tiers and the CPU), Windows on an RTX 4060 (Vulkan's tiers, DX12 with FXC, the CPU).
+- Against transcribe.cpp 0.6.0, 0.6B / 1.7B: the M2's 5 s phrase 0.54 / 1.20 → 0.47 / 1.02 s
+  against 0.49 / 0.89; the M5's warm `jfk` 300 / 665 → 258 / 607 ms against 267 / 612; an hour on
+  the M2 21× / 9× against 19× / 9×, 1572 / 3659 against 2137 / 4699 J. The GEMM on M1–M4 in MSL
+  made every model 4–14% faster on the M2. Left: the 1.7B's load (217 against 132 ms on the M2)
+  and first call (780 against 709 ms on 5 s).
+- Rejected by the person: word times from Qwen3-ForcedAligner (tasks 5–7, #145 closed), a
+  separate 1 GB model for them; the encoder on the Neural Engine (task 8), 5–8% less energy with
+  the LM on the GPU, no faster on the 5 s phrase and worse text past 15 s (`docs/perf.md`).
