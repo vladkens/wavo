@@ -4,7 +4,8 @@
 //! normalization on the CPU; per chunk of the audio, the transformer and the head on the GPU
 //! (`encoder`) or the CPU (`cpu`); the speaker cache that carries the speakers from chunk to chunk
 //! on the CPU (`stream`). The output is, per 10 ms frame, the probability that each speaker talks,
-//! speakers in order of their first words; a speaker's turns are the runs of at least 0.5.
+//! speakers in order of their first words; a speaker's turns are the runs of at least 0.5, as
+//! NeMo's `diarize()` gives them, once the voices with too little speech are gone (`drop_strays`).
 
 mod cpu;
 mod encoder;
@@ -22,6 +23,15 @@ use crate::{Device, Turn, transformer};
 
 /// Output frame length: the 10 ms hop.
 const FRAME_MS: u32 = 10;
+/// A voice with less speech than this, or than this share of the recording's speech when that is
+/// less, is a slip of a spare speaker slot, not a speaker. In wavo's turns of AMI's test meetings
+/// and of calls the slips have up to 3.5 s and the quietest real speaker 8.3 s; the share, the
+/// least that takes the slips of a 4-minute call (1.8% of its speech), keeps short clips' speakers.
+const MIN_SPEAKER_MS: u32 = 5000;
+const MIN_SPEAKER_SHARE: f32 = 0.02;
+/// The mean probability over a slip's run from which a remaining speaker takes it, rather than the
+/// speaker of the nearest turn: silent slots stay a few hundredths.
+const LIKELY: f32 = 0.1;
 /// The chunking of NeMo's `diarize()` for this model, in embedding frames of 80 ms: the model
 /// card's 30.4 s latency config (27.2 s chunks, 3.2 s ahead), as the GGUF doesn't carry it.
 /// parakeet.cpp's 21.12 s chunks with nothing ahead give a DER of 12.3% instead of 11.7% on AMI's
@@ -161,19 +171,28 @@ fn rope(frames: usize, hd: usize, theta: f32) -> Vec<f32> {
   table
 }
 
-/// Per speaker, each run of frames with probability of at least 0.5, sorted by start then speaker.
+/// Per speaker, each run of frames with probability of at least 0.5, sorted by start then speaker;
+/// speakers numbered from 0 in the order they first talk, after `drop_strays`.
 fn turns(probs: &[f32], speakers: usize) -> Vec<Turn> {
   let frames = probs.len() / speakers;
+  let mut active: Vec<bool> = probs.iter().map(|&p| p >= 0.5).collect();
+  drop_strays(probs, &mut active, speakers);
+
+  let mut order: Vec<(usize, usize)> = (0..speakers)
+    .filter_map(|s| (0..frames).find(|&t| active[t * speakers + s]).map(|t| (t, s)))
+    .collect();
+  order.sort();
+
   let mut out = Vec::new();
-  for speaker in 0..speakers {
+  for (number, &(_, speaker)) in order.iter().enumerate() {
     let mut run = None;
     for t in 0..=frames {
-      let on = t < frames && probs[t * speakers + speaker] >= 0.5;
+      let on = t < frames && active[t * speakers + speaker];
       match (on, run) {
         (true, None) => run = Some(t),
         (false, Some(first)) => {
           let [start_ms, end_ms] = [first, t].map(|f| f as u32 * FRAME_MS);
-          out.push(Turn { speaker: speaker as u32, start_ms, end_ms });
+          out.push(Turn { speaker: number as u32, start_ms, end_ms });
           run = None;
         }
         _ => {}
@@ -183,6 +202,66 @@ fn turns(probs: &[f32], speakers: usize) -> Vec<Turn> {
 
   out.sort_by_key(|t| (t.start_ms, t.speaker));
   out
+}
+
+/// Takes away the speakers with less speech than `MIN_SPEAKER_MS`, or than `MIN_SPEAKER_SHARE` of
+/// the frames where anyone talks when that is less. Each run of their frames where no one else
+/// talks goes to the remaining speaker most probable over it, from `LIKELY`, else to the speaker of
+/// the nearest turn. `active` is `[frames][speakers]`, as `probs`.
+fn drop_strays(probs: &[f32], active: &mut [bool], n: usize) {
+  let frames = active.len() / n;
+  let speech = active.chunks(n).filter(|row| row.contains(&true)).count();
+  let limit = ((MIN_SPEAKER_MS / FRAME_MS) as f32).min(MIN_SPEAKER_SHARE * speech as f32);
+  let total = |s: usize| active.iter().skip(s).step_by(n).filter(|&&on| on).count();
+  let keep: Vec<bool> = (0..n).map(|s| total(s) as f32 >= limit).collect();
+
+  let talks = |row: &[bool], kept: bool| row.iter().zip(&keep).any(|(&on, &k)| on && k == kept);
+  let lost: Vec<bool> =
+    active.chunks(n).map(|row| talks(row, false) && !talks(row, true)).collect();
+  for row in active.chunks_mut(n) {
+    row.iter_mut().zip(&keep).filter(|(_, k)| !**k).for_each(|(on, _)| *on = false);
+  }
+
+  let mut t = 0;
+  while t < frames {
+    if !lost[t] {
+      t += 1;
+      continue;
+    }
+
+    let start = t;
+    while t < frames && lost[t] {
+      t += 1;
+    }
+
+    let mean = |s: usize| (start..t).map(|f| probs[f * n + s]).sum::<f32>() / (t - start) as f32;
+    let likely =
+      (0..n).filter(|&s| keep[s]).map(|s| (mean(s), s)).max_by(|a, b| a.0.total_cmp(&b.0));
+    let speaker = match likely {
+      Some((p, s)) if p >= LIKELY => Some(s),
+      _ => nearest(probs, active, n, start..t),
+    };
+    if let Some(s) = speaker {
+      (start..t).for_each(|f| active[f * n + s] = true);
+    }
+  }
+}
+
+/// The speaker of the turn nearest to `run`, the one before on a tie; at a frame where several
+/// talk, the most probable.
+fn nearest(probs: &[f32], active: &[bool], n: usize, run: std::ops::Range<usize>) -> Option<usize> {
+  let frames = active.len() / n;
+  let talks = |&f: &usize| active[f * n..][..n].contains(&true);
+  let before = (0..run.start).rev().find(talks);
+  let after = (run.end..frames).find(talks);
+  let f = match (before, after) {
+    (Some(b), Some(a)) if a - run.end < run.start - 1 - b => a,
+    (Some(b), _) => b,
+    (None, a) => a?,
+  };
+  (0..n)
+    .filter(|&s| active[f * n + s])
+    .max_by(|&a, &b| probs[f * n + a].total_cmp(&probs[f * n + b]))
 }
 
 #[cfg(test)]
@@ -195,5 +274,39 @@ mod tests {
       super::turns(&probs, 2).iter().map(|t| (t.speaker, t.start_ms, t.end_ms)).collect();
     assert_eq!(turns, [(0, 0, 30), (1, 10, 20), (1, 30, 40)]);
     assert!(super::turns(&[], 4).is_empty());
+  }
+
+  #[test]
+  fn strays() {
+    // `(slot, first frame, end frame, probability)` of 10 ms frames, 0 elsewhere.
+    let turns = |frames: usize, spans: &[(usize, usize, usize, f32)]| {
+      let mut probs = vec![0.0; frames * 5];
+      for &(s, first, end, p) in spans {
+        (first..end).for_each(|t| probs[t * 5 + s] = p);
+      }
+      let turns = super::turns(&probs, 5);
+      turns.iter().map(|t| (t.speaker, t.start_ms, t.end_ms)).collect::<Vec<_>>()
+    };
+
+    // 304 s of speech: 5 s is the minimum. Slot 0's second goes to the nearest turn, slot 1's;
+    // slot 2's 4.5 s, half a second of it under slot 1, to slot 3, likely there; slot 4 keeps its
+    // 6 s. The rest are 0, 1, 2.
+    let spans = [
+      (0, 0, 100, 0.9),
+      (1, 300, 15000, 0.9),
+      (2, 14950, 15400, 0.8),
+      (3, 15000, 15400, 0.3),
+      (3, 15400, 30000, 0.9),
+      (4, 30000, 30600, 0.9),
+    ];
+    let want = [(0, 0, 1000), (0, 3000, 150000), (1, 150000, 300000), (2, 300000, 306000)];
+    assert_eq!(turns(30600, &spans), want);
+
+    // A 2 s clip of two speakers keeps both; in 10.1 s, 2% is 0.2 s and a 0.1 s voice goes.
+    assert_eq!(
+      turns(200, &[(0, 0, 100, 0.9), (1, 100, 200, 0.9)]),
+      [(0, 0, 1000), (1, 1000, 2000)]
+    );
+    assert_eq!(turns(1010, &[(0, 0, 1000, 0.9), (1, 1000, 1010, 0.9)]), [(0, 0, 10100)]);
   }
 }
