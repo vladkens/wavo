@@ -244,7 +244,9 @@ impl Language {
     let mut film = Vec::new();
     for l in g.array::<u32>("stt.gigaam.language.film_layers")? {
       let l = l as usize;
-      let w = layer_dims[l];
+      let Some(&w) = layer_dims.get(l) else {
+        bail!("stt.gigaam.language.film_layers has layer {l} of {}", layer_dims.len());
+      };
       let wt = g.tensor(&format!("lang.film.{l}.weight"), &[e, 2 * w])?.to_f32()?;
       let b = g.tensor(&format!("lang.film.{l}.bias"), &[2 * w])?.to_f32()?;
       let gb: Vec<f32> =

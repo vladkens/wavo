@@ -34,6 +34,10 @@ const ARCH: &str = "cohere_v2";
 /// Decoder steps in one GPU pass, each on the token the one before chose: the CPU waits for the
 /// GPU once per pass, and the steps after `<|endoftext|>` are thrown away.
 const AHEAD: usize = 4;
+/// The longest `generation.max_length` a file may set: the decoder's `max_position_embeddings`.
+const MAX_CONTEXT: usize = 4096;
+/// The longest piece a file may set, in seconds: the encoder's 5000 positions are 400 s.
+const MAX_CLIP: f32 = 120.0;
 
 pub struct Cohere {
   frontend: Frontend,
@@ -161,7 +165,8 @@ impl Cohere {
       rms: Some(g.get::<f32>(&key("decoder.rms_norm_eps"))?),
     };
     // `attend` keeps a head of up to 128; GQA shares each K/V head among as many q heads.
-    if u("encoder.head_dim")? != enc.head_dim()
+    if heads == 0
+      || u("encoder.head_dim")? != enc.head_dim()
       || u("decoder.head_dim")? != dec.head_dim()
       || dec.head_dim() * heads != d
       || dec.head_dim() > 128
@@ -199,7 +204,11 @@ impl Cohere {
       bail!("prompt languages {codes:?} differ from general.languages {listed:?}");
     }
     let auto = g.get::<u32>(&key("prompt.auto_language_token_id"))?;
+    // The decoder's rotary table and K/V caches are as long as the context.
     let context = u("generation.max_length")?;
+    if context > MAX_CONTEXT {
+      bail!("{}: {context} tokens, past {MAX_CONTEXT}", key("generation.max_length"));
+    }
     let mut tokens = prefix.iter().chain(&styles).chain(languages.iter().map(|l| &l.1));
     if tokens.any(|&t| t as usize >= vocab.len())
       || auto as usize >= vocab.len()
@@ -211,6 +220,10 @@ impl Cohere {
 
     let secs = |name: &str| g.get::<f32>(&key(&format!("chunk.{name}")));
     let (clip, overlap) = (secs("max_audio_clip_s")?, secs("overlap_s")?);
+    // The encoder attends over a whole piece, in memory square in its length.
+    if !(0.0 <= overlap && overlap < clip && clip <= MAX_CLIP) {
+      bail!("pieces of {clip} s overlapping by {overlap} s: up to {MAX_CLIP} s, overlapping less");
+    }
     let rate = |s: f32| (s as f64 * 16000.0).round() as usize;
     let chunks = Chunks {
       size: rate(clip).max(1),
