@@ -1319,9 +1319,11 @@ impl Diarizer {
 
   /// Who speaks when in 16 kHz mono PCM samples in [-1, 1], of any length: the [`Turn`]s of each
   /// speaker, sorted by start, then speaker. Speakers are numbered from 0 in the order they first
-  /// talk; past the model's 8, voices share numbers. Turns start and end on 10 ms frames, and
-  /// those of two speakers overlap where both talk. Silence, noise and audio of less than 10 ms
-  /// give none.
+  /// talk; past the model's 8, voices share numbers. A voice with less than 5 s of speech, or 2% of
+  /// the audio's speech when that is less, is no speaker: its speech goes to the other speaker the
+  /// model finds most likely there, else to the speaker of the nearest turn. Turns start and end on
+  /// 10 ms frames, and those of two speakers overlap where both talk. Silence, noise and audio of
+  /// less than 10 ms give none.
   ///
   /// The model runs over the audio in chunks of 27 s with a cache of each speaker's voice, so its
   /// time grows linearly with the audio and its memory beyond `pcm` stays that of one chunk.
