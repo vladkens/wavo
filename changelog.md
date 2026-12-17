@@ -1,3 +1,20 @@
+## v0.9.1 – 2026-12-17
+
+### Features
+
+- Added Qwen3-ASR, `qwen3-asr-0.6b` (0.85GB) and `qwen3-asr-1.7b` (2.19GB): 30 languages, Chinese and Cantonese above all, cased and punctuated, with hotwords and `--language`; it gives no word times, so no `--diarize` (#142)
+- Added `HF_TOKEN` for downloads, which gives an account's higher rate limit on the Hugging Face Hub (#143)
+
+### Fixes
+
+- Fixed made-up speakers in diarization: a voice with less than 5 s of speech (2% of the speech in short audio) was a slip of the model and now goes to the speakers around it, so all 16 of AMI's test meetings get the right number of speakers instead of 14 (#148)
+- Fixed `gigaam-v4` and `gigaam-v4-e2e-rnnt` dropping short words mid-phrase: a third as many words lost (#146)
+- Fixed a download failing on the Hub's rate limit: it now waits as long as the Hub asks and tries again (#143)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.9.0...v0.9.1
+
+---
+
 ## v0.9.0 – 2026-12-10
 
 ### Features
