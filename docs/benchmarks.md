@@ -72,10 +72,10 @@ Who speaks when in AMI's 16 test meetings: 9.1h of headset mix, 3–4 people eac
 
 | Engine | On | Model | Error, aligned | Error, manual | Wrong speaker | Speaker count | Speed |
 |---|---|---|---:|---:|---:|---:|---:|
-| wavo | GPU | Nemotron 3 Diarization | 9.2% | 26.0% | 0.7% | 14/16 | 581× |
+| wavo | GPU | Nemotron 3 Diarization | 9.2% | 26.0% | 0.7% | 16/16 | 615× |
 | FluidAudio 0.17.7 | ANE | Nemotron 3 Diarization | 9.5% | 26.3% | 0.7% | 14/16 | 499× |
 | FluidAudio 0.17.7 | ANE | pyannote community-1 | 38.5% | 24.2% | 3.0% | 15/16 | 255× |
-| wavo | CPU | Nemotron 3 Diarization | 9.2% | 26.0% | 0.7% | 14/16 | 38× |
+| wavo | CPU | Nemotron 3 Diarization | 9.2% | 26.0% | 0.7% | 16/16 | 48× |
 | pyannote.audio 4.0.7 | GPU | pyannote community-1 | 34.7% | 17.1% | 4.0% | 12/16 | 13× |
 
 - Error: the diarization error rate of pyannote.metrics with no collar and overlapping speech counted. It is the share of speech time with a speaker missed, made up or confused, all meetings together.
