@@ -24,13 +24,14 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Hub, Progress, RETRIES};
+use super::sha256::Sha256;
+use super::{Hub, Progress, RETRIES, link};
 use crate::{Error, Result};
 
 /// How long connecting, TLS handshake included, may take.
 const CONNECT: Duration = Duration::from_secs(15);
 /// How long a response may go without a byte, headers or body, before it counts as broken off.
-const IDLE: Duration = Duration::from_secs(30);
+pub(super) const IDLE: Duration = Duration::from_secs(30);
 
 /// The file wavo takes: `file` of `repo` at `commit`, `size` bytes whose SHA-256 is `sha256` (its
 /// LFS oid, the etag the Hub sends for it and its blob's name).
@@ -44,9 +45,9 @@ pub(super) struct Pin {
 
 /// A failed try, with how long the Hub asked to wait before the next one.
 #[derive(Debug)]
-struct Failed(Error, Option<Duration>);
+pub(super) struct Failed(pub(super) Error, Option<Duration>);
 
-type Try<T> = std::result::Result<T, Failed>;
+pub(super) type Try<T> = std::result::Result<T, Failed>;
 
 impl From<Error> for Failed {
   fn from(e: Error) -> Self {
@@ -80,7 +81,7 @@ impl Hub {
     self.root.join(format!("models--{}", repo.replace('/', "--")))
   }
 
-  fn snapshots(&self, repo: &str) -> impl Iterator<Item = PathBuf> {
+  pub(super) fn snapshots(&self, repo: &str) -> impl Iterator<Item = PathBuf> {
     let dirs = fs::read_dir(self.folder(repo).join("snapshots")).into_iter().flatten().flatten();
     dirs.map(|e| e.path()).filter(|p| p.is_dir())
   }
@@ -108,12 +109,7 @@ impl Hub {
     pin: &Pin,
     mut progress: impl FnMut(Progress<'_>) -> ControlFlow<()>,
   ) -> Result<(PathBuf, File)> {
-    self.install(pin, |part| {
-      let endpoint = std::env::var("HF_ENDPOINT");
-      let endpoint = endpoint.as_deref().unwrap_or("https://huggingface.co");
-      let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
-      fetch(endpoint, token.as_deref(), pin, part, &mut progress)
-    })
+    self.install(pin, |part| fetch(&endpoint(), token().as_deref(), pin, part, &mut progress))
   }
 
   /// Holds `<root>/.locks/<repo folder>/<name>.lock` until the file is dropped.
@@ -155,7 +151,7 @@ impl Hub {
       fs::rename(&part, &blob)?;
     }
 
-    link(&blob, &pointer, &pin.sha256)?;
+    link(&blob, &pointer, &pin.file, &pin.sha256)?;
     Ok((pointer, lock))
   }
 
@@ -292,6 +288,33 @@ impl Hub {
   }
 }
 
+#[cfg(test)]
+thread_local! {
+  /// The Hub a test's thread talks to instead of `$HF_ENDPOINT`, without a token: tests run on
+  /// threads of one process, which share the environment.
+  pub(super) static TEST_HUB: std::cell::RefCell<Option<String>> =
+    const { std::cell::RefCell::new(None) };
+}
+
+/// The Hub: `$HF_ENDPOINT`, else `https://huggingface.co`, as huggingface_hub reads it.
+pub(super) fn endpoint() -> String {
+  #[cfg(test)]
+  if let Some(hub) = TEST_HUB.with_borrow(Clone::clone) {
+    return hub;
+  }
+  let endpoint = std::env::var("HF_ENDPOINT").ok().filter(|e| !e.is_empty());
+  endpoint.unwrap_or("https://huggingface.co".into()).trim_end_matches('/').into()
+}
+
+/// `$HF_TOKEN`, for the Hub's requests only.
+pub(super) fn token() -> Option<String> {
+  #[cfg(test)]
+  if TEST_HUB.with_borrow(Option::is_some) {
+    return None;
+  }
+  std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
 /// Whether `s` is lowercase hex of one of the lengths.
 pub(super) fn hex(s: &str, lens: &[usize]) -> bool {
   lens.contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -307,7 +330,7 @@ fn linked(dir: &Path) -> Vec<OsString> {
   .collect()
 }
 
-fn http(url: &str, e: ureq::Error) -> Error {
+pub(super) fn http(url: &str, e: ureq::Error) -> Error {
   let status = if let ureq::Error::StatusCode(code) = e { Some(code) } else { None };
   Error::Http { url: url.into(), status, message: e.to_string() }
 }
@@ -317,7 +340,7 @@ fn http(url: &str, e: ureq::Error) -> Error {
 /// unlike `timeout_recv_body`, a budget for the whole body that a large file outlasts on a slow
 /// line, so a download as a whole has no time limit. Error statuses come back as responses, for
 /// `check` to read a 429's headers.
-fn agent(idle: Duration) -> ureq::Agent {
+pub(super) fn agent(idle: Duration) -> ureq::Agent {
   ureq::Agent::config_builder()
     .timeout_connect(Some(CONNECT))
     .timeout_recv_response(Some(idle))
@@ -330,7 +353,7 @@ fn agent(idle: Duration) -> ureq::Agent {
 /// The response, or an `Http` error for an error status. A 429 brings the wait the Hub asks for:
 /// `t`, the seconds until its window resets, in `RateLimit: "resolvers";r=0;t=120`, plus 1 against
 /// rounding as huggingface_hub adds, else `Retry-After` in seconds.
-fn check(
+pub(super) fn check(
   url: &str,
   resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Try<ureq::http::Response<ureq::Body>> {
@@ -368,8 +391,9 @@ fn fetch(
   let agent = agent(IDLE);
   let mut retry = 0;
   loop {
-    let tried = head(&agent, endpoint, token, pin)
-      .and_then(|(url, size)| download(&agent, &url, part, size, &mut *progress).map(|()| size));
+    let tried = head(&agent, endpoint, token, pin).and_then(|(url, size)| {
+      download(&agent, &url, part, size, &pin.sha256, &mut *progress).map(|()| size)
+    });
     let (e, wait) = match tried {
       Err(Failed(e, wait)) if retry < RETRIES && transient(&e) => (e, wait),
       tried => return tried.map_err(|f| f.0),
@@ -398,8 +422,14 @@ fn fetch(
 /// the Hub's `endpoint`, whose commit and etag must be the pinned ones. The user's `token` goes
 /// only here, to the Hub, not to the CDN it redirects to: an account's rate limit is higher than
 /// an IP's.
-fn head(agent: &ureq::Agent, endpoint: &str, token: Option<&str>, pin: &Pin) -> Try<(String, u64)> {
+pub(super) fn head(
+  agent: &ureq::Agent,
+  endpoint: &str,
+  token: Option<&str>,
+  pin: &Pin,
+) -> Try<(String, u64)> {
   let Pin { repo, file, commit: pinned, sha256, .. } = pin;
+  let file = link::encode(file);
   let url = format!("{}/{repo}/resolve/{pinned}/{file}", endpoint.trim_end_matches('/'));
   let req = agent.head(&url).config().max_redirects(0).build();
   let req = req.header("Accept-Encoding", "identity");
@@ -429,27 +459,57 @@ fn head(agent: &ureq::Agent, endpoint: &str, token: Option<&str>, pin: &Pin) -> 
   Ok((header("location").filter(|l| l.starts_with("http")).unwrap_or(&url).into(), size))
 }
 
-/// Continues `part` from where an interrupted pull stopped, calling `progress` before every chunk.
+/// Continues `part` from where an interrupted pull stopped, calling `progress` before every chunk,
+/// and checks that the whole has the SHA-256 `sha256`; a part that doesn't is emptied.
 fn download(
   agent: &ureq::Agent,
   url: &str,
   part: &Path,
   size: u64,
+  sha256: &str,
   progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
 ) -> Try<()> {
   // Write access, not append: on Windows an append-only handle can't be truncated.
-  let mut out = OpenOptions::new().create(true).truncate(false).write(true).open(part)?;
+  let mut out =
+    OpenOptions::new().create(true).truncate(false).read(true).write(true).open(part)?;
   let have = out.metadata()?.len();
-  let Some(mut done) = resume_at(have, size) else { return Ok(()) };
-  let resp = agent.get(url).header("Range", format!("bytes={done}-")).call();
-  let resp = check(url, resp)?;
-  // A server that ignores Range answers 200 with the whole file.
-  if resp.status() != 206 || done != have {
-    out.set_len(0)?;
-    done = 0;
+  let mut hash = Sha256::new();
+  if let Some(mut done) = resume_at(have, size) {
+    let resp = agent.get(url).header("Range", format!("bytes={done}-")).call();
+    let resp = check(url, resp)?;
+    // A server that ignores Range answers 200 with the whole file.
+    if resp.status() != 206 || done != have {
+      out.set_len(0)?;
+      done = 0;
+    }
+    hash_prefix(&mut out, done, &mut hash)?;
+    copy(resp.into_body().into_reader(), &mut out, done, size, url, progress, &mut hash)?;
+  } else {
+    hash_prefix(&mut out, size, &mut hash)?; // complete: a pull cancelled after its last chunk
   }
-  out.seek(SeekFrom::Start(done))?;
-  Ok(copy(resp.into_body().into_reader(), &mut out, done, size, url, progress)?)
+
+  let got = hash.hex();
+  if got != sha256 {
+    out.set_len(0)?;
+    let name = part.file_name().unwrap_or_default().to_string_lossy();
+    let e = format!("{name}: the download's SHA-256 is {got}, not the pinned {sha256}");
+    return Err(Error::Hub(e).into());
+  }
+  Ok(())
+}
+
+/// Feeds the first `n` bytes of `file` to `hash`, and leaves the file there.
+fn hash_prefix(file: &mut File, n: u64, hash: &mut Sha256) -> io::Result<()> {
+  file.seek(SeekFrom::Start(0))?;
+  let mut buf = vec![0; 1 << 20];
+  let mut left = n;
+  while left > 0 {
+    let piece = &mut buf[..left.min(1 << 20) as usize];
+    file.read_exact(piece)?;
+    hash.update(piece);
+    left -= piece.len() as u64;
+  }
+  Ok(())
 }
 
 /// Where a download continues a part of `have` bytes: `None` when it is complete (cancelled after
@@ -458,8 +518,8 @@ fn resume_at(have: u64, size: u64) -> Option<u64> {
   (have != size).then_some(if have < size { have } else { 0 })
 }
 
-/// Copies `body` to `out` behind `done` bytes already there, until `size`. A body that ends early
-/// is an `Http` error without a status, so the retry resumes it.
+/// Copies `body` to `out` behind `done` bytes already there, until `size`, through `hash`. A body
+/// that ends early is an `Http` error without a status, so the retry resumes it.
 fn copy(
   mut body: impl Read,
   out: &mut impl Write,
@@ -467,6 +527,7 @@ fn copy(
   size: u64,
   url: &str,
   progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
+  hash: &mut Sha256,
 ) -> Result<()> {
   let mut buf = vec![0; 1 << 16];
   let broke = |message| Error::Http { url: url.into(), status: None, message };
@@ -485,6 +546,7 @@ fn copy(
       Err(e) => return Err(broke(format!("download interrupted: {e}"))),
     };
     out.write_all(&buf[..n])?;
+    hash.update(&buf[..n]);
     done += n as u64;
   }
 }
@@ -500,11 +562,13 @@ fn transient(e: &Error) -> bool {
   }
 }
 
-/// The relative symlink the spec asks for. Where symlinks are unavailable (Windows without
-/// developer mode) the blob itself moves into the snapshot, as huggingface_hub does.
-fn link(blob: &Path, pointer: &Path, etag: &str) -> io::Result<()> {
+/// The relative symlink the spec asks for, `file` deep in its snapshot (`q8/m.gguf` one folder
+/// more). Where symlinks are unavailable (Windows without developer mode) the blob itself moves
+/// into the snapshot, as huggingface_hub does.
+fn link(blob: &Path, pointer: &Path, file: &str, etag: &str) -> io::Result<()> {
   let _ = fs::remove_file(pointer);
-  let target = Path::new("..").join("..").join("blobs").join(etag);
+  let up = 2 + file.matches('/').count();
+  let target = (0..up).fold(PathBuf::new(), |p, _| p.join("..")).join("blobs").join(etag);
   #[cfg(unix)]
   let linked = std::os::unix::fs::symlink(&target, pointer);
   #[cfg(windows)]
@@ -586,12 +650,13 @@ mod tests {
       seen.push(p.done);
       ControlFlow::Continue(())
     };
-    assert!(copy(&b"6789"[..], &mut out, 6, 10, "u", &mut progress).is_ok());
-    let early = copy(&b"67"[..], &mut out, 6, 10, "u", &mut progress).unwrap_err();
+    let mut hash = Sha256::new();
+    assert!(copy(&b"6789"[..], &mut out, 6, 10, "u", &mut progress, &mut hash).is_ok());
+    let early = copy(&b"67"[..], &mut out, 6, 10, "u", &mut progress, &mut hash).unwrap_err();
     assert!(transient(&early), "an early end is retried: {early}");
     assert_eq!((out, seen), (b"678967".to_vec(), vec![6, 10, 6, 8]));
     let mut stop = |_: Progress<'_>| ControlFlow::Break(());
-    let cancelled = copy(&b"6789"[..], &mut Vec::new(), 6, 10, "u", &mut stop);
+    let cancelled = copy(&b"6789"[..], &mut Vec::new(), 6, 10, "u", &mut stop, &mut hash);
     assert!(matches!(cancelled, Err(Error::Cancelled)));
   }
 
@@ -989,10 +1054,14 @@ mod tests {
     fs::create_dir_all(&hub.root).unwrap();
     let part = hub.root.join("f.incomplete");
     let body: &[u8] = b"hello, world";
+    let mut hash = Sha256::new();
+    hash.update(body);
+    let sha256 = hash.hex();
     let agent = agent(Duration::from_millis(300));
     let get = |range, stall| {
       let url = serve_once(body, range, stall);
-      download(&agent, &url, &part, body.len() as u64, &mut |_| ControlFlow::Continue(()))
+      let size = body.len() as u64;
+      download(&agent, &url, &part, size, &sha256, &mut |_| ControlFlow::Continue(()))
     };
     for range in [true, false] {
       fs::write(&part, b"hello").unwrap();
@@ -1010,6 +1079,16 @@ mod tests {
     assert_eq!(fs::read(&part).unwrap(), b"hello, ");
     get(true, None).unwrap();
     assert_eq!(fs::read(&part).unwrap(), body);
+
+    // Other bytes than the pin's: the part goes, and the pull fails without a retry.
+    fs::write(&part, b"HELLO").unwrap();
+    let wrong = get(true, None).unwrap_err().0;
+    assert!(!transient(&wrong) && wrong.to_string().contains("SHA-256"), "{wrong}");
+    assert_eq!(fs::read(&part).unwrap(), b"");
+    // A part complete before, as a pull cancelled after its last chunk leaves it, is checked too.
+    fs::write(&part, body).unwrap();
+    download(&agent, "http://unused", &part, 12, &sha256, &mut |_| ControlFlow::Continue(()))
+      .unwrap();
     fs::remove_dir_all(&hub.root).unwrap();
   }
 }

@@ -278,14 +278,14 @@ impl Gguf {
 
   /// The header of a file of `len` bytes from its first bytes, without the file: its tensors read
   /// as zeros. `Parse::Short` asks for more of the file.
-  #[allow(dead_code)]
+  #[cfg(feature = "hub")]
   pub fn from_head(head: &[u8], len: u64) -> std::result::Result<Self, Parse> {
     let p = parse(head, len)?;
     Ok(Self::new(None, head[..p.data.min(head.len())].to_vec(), p))
   }
 
   /// The header alone, its tensors read as zeros: `Model::load`'s checks without the data.
-  #[allow(dead_code)]
+  #[cfg(feature = "hub")]
   pub fn without_data(mut self) -> Self {
     self.path = None;
     self.head.truncate(self.data);
@@ -378,7 +378,7 @@ impl Gguf {
 
 /// The string value of `key` from a header's first bytes `head`, the file `len` bytes long, read
 /// as far as they go: the architecture before the rest of a large header arrives.
-#[allow(dead_code)]
+#[cfg(feature = "hub")]
 pub fn peek(head: &[u8], len: u64, key: &str) -> Option<String> {
   let mut r = Reader { bytes: head, pos: 0, len };
   (r.take(4).ok()? == b"GGUF" && r.u32().ok()? == 3).then_some(())?;
@@ -867,10 +867,8 @@ pub(crate) mod tests {
     assert!(g.tensor("w", &[2]).is_ok());
   }
 
-  /// `open` reads past its first MiB when the header is longer; `peek` finds a key in a part of
-  /// it, and a header alone reads its tensors as zeros.
-  #[test]
-  fn long_headers_and_headers_alone() {
+  /// A header of 3 MiB and a tensor of 2 floats, after the architecture.
+  fn long() -> Vec<u8> {
     let long = "x".repeat(3 << 20);
     let f = Builder::default().str("general.architecture", "gigaam").str("a", &long).raw(
       "w",
@@ -878,15 +876,27 @@ pub(crate) mod tests {
       0,
       [1.5f32, -2.0].iter().flat_map(|x| x.to_le_bytes()).collect(),
     );
-    let f = f.build();
+    f.build()
+  }
+
+  /// `open` reads past its first MiB when the header is longer.
+  #[test]
+  fn long_headers() {
     let path = std::env::temp_dir().join(format!("wavo-{}-long.gguf", std::process::id()));
-    std::fs::write(&path, &f).unwrap();
+    std::fs::write(&path, long()).unwrap();
     let g = Gguf::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(g.get::<&str>("a").unwrap().len(), 3 << 20);
     assert_eq!(g.tensor("w", &[2]).unwrap().to_f32().unwrap(), [1.5, -2.0]);
+    #[cfg(feature = "hub")]
     assert_eq!(g.without_data().tensor("w", &[2]).unwrap().to_f32().unwrap(), [0.0, 0.0]);
+  }
 
+  /// `peek` finds a key in a part of a header, and a header alone reads its tensors as zeros.
+  #[cfg(feature = "hub")]
+  #[test]
+  fn headers_alone() {
+    let f = long();
     let len = f.len() as u64;
     assert_eq!(peek(&f[..200], len, "general.architecture").as_deref(), Some("gigaam"));
     assert_eq!(peek(&f[..200], len, "a"), None);
