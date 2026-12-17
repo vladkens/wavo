@@ -1,5 +1,7 @@
 # Custom models
 
+Done: 2026-12-18, PR #N
+
 Any GGUF of a family wavo runs, from a Hugging Face link, for wavo 0.10.0, approved by the
 person. The motivating case is [alesha-pro/GigaAM-Dev-GGUF](https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF):
 GigaAM v4 e2e-rnnt fine-tuned on IT terms, two Q8_0 files of 255 MB with the same 69 keys and 348
@@ -52,5 +54,25 @@ serves and removes it.
 - [x] 5. CLI: `pull`, `run`, `list`, `rm` and `serve` with links and custom names; `--help`.
 - [x] 6. Docs: the crate and `hub` docs, `docs/models.md`, the readme's CLI section, AGENTS.md's
   network line and "Adding a model".
-- [ ] 7. End to end on `GigaAM-Dev-Q8_0.gguf` in a temporary `HF_HOME`: `wavo pull <link>`, `wavo
-  run -m <name>` on the samples against `gigaam-v4`.
+- [x] 7. End to end on `GigaAM-Dev-Q8_0.gguf` in a temporary `HF_HOME`: `wavo pull <link>`, `wavo
+  run <name>` on the samples against `gigaam-v4`.
+
+## Result
+
+- GigaAM-Dev on an Apple M5: `wavo pull` of the repository lists both files from their headers in
+  2.1 s, downloading nothing, and asks for one; the file's pull is 255 MB checked against its
+  SHA-256 and prepared for the Neural Engine. On the GPU it writes `gigaam-v4`'s text on `ru`,
+  `ru-short`, `ru-long`, `fleurs-ru` and `fleurs-en`, a comma elsewhere on `jfk`, and other
+  spellings of a dozen names on `product-names` ("Qwirk Qwidd Qwil" for "Quirk Quid Quill"). It
+  runs on the Neural Engine, with `--json` word times and `--hotwords`, by link, name or another
+  letter case, as `serve`'s startup model; `rm` frees it with its compiled model.
+- `check` on the header of every cached model: up to 47 ms and 185 MB; the facts match `MODELS`,
+  and LLM, forced-aligner, diarization and VAD files are refused.
+- Untrusted files: every metadata key of eight families' files set to edge values, a process per
+  key. The panics and huge allocations it found are load errors now: a thread per layer of a
+  crafted layer count, zero heads, Cohere's piece length and context, Qwen3-ASR's chunk and
+  width, GigaAM's FiLM layer index.
+- `tinyjson` builds in 0.57 s against `serde_json`'s 2.98 s (serial, with `serde_core`, `itoa`,
+  `memchr` and `zmij`), with no dependencies of its own.
+- Not run: Linux, Windows (where the cache may hold copies, not links), and a gated or private
+  repository with `HF_TOKEN`.
