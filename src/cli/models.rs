@@ -39,7 +39,8 @@ pub fn detector(path: &Path) -> bool {
 }
 
 /// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other
-/// values, until the key turns up.
+/// values, until the key turns up. A file from anywhere: keys and the value are read up to 64 KiB,
+/// other values skipped without reading them into memory, arrays of arrays refused.
 fn meta(path: &Path, key: &str) -> Option<String> {
   let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
   let mut magic = [0; 4];
@@ -52,7 +53,7 @@ fn meta(path: &Path, key: &str) -> Option<String> {
     if name == key.as_bytes() && ty == 8 {
       return String::from_utf8(string(&mut f)?).ok();
     }
-    skip(&mut f, ty)?;
+    skip(&mut f, ty, true)?;
   }
   None
 }
@@ -73,23 +74,29 @@ fn int<const N: usize>(f: &mut impl Read) -> Option<u64> {
   Some(u64::from_le_bytes(b))
 }
 
+/// A string of up to 64 KiB.
 fn string(f: &mut impl Read) -> Option<Vec<u8>> {
-  let mut s = vec![0; int::<8>(f)? as usize];
+  let n = int::<8>(f)?.try_into().ok().filter(|&n: &usize| n <= 64 << 10)?;
+  let mut s = vec![0; n];
   f.read_exact(&mut s).ok()?;
   Some(s)
 }
 
-/// Skips one GGUF value of type `ty`: scalars 0–7 and 10–12, a string 8, an array 9.
-fn skip(f: &mut impl Read, ty: u64) -> Option<()> {
+/// Skips one GGUF value of type `ty`: scalars 0–7 and 10–12, a string 8, an array 9 (at the `top`
+/// only).
+fn skip(f: &mut impl Read, ty: u64, top: bool) -> Option<()> {
   match ty {
     0 | 1 | 7 => int::<1>(f).map(drop),
     2 | 3 => int::<2>(f).map(drop),
     4..=6 => int::<4>(f).map(drop),
     10..=12 => int::<8>(f).map(drop),
-    8 => string(f).map(drop),
-    9 => {
+    8 => {
+      let n = int::<8>(f)?;
+      (std::io::copy(&mut f.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
+    }
+    9 if top => {
       let (ty, n) = (int::<4>(f)?, int::<8>(f)?);
-      (0..n).try_for_each(|_| skip(f, ty))
+      (0..n).try_for_each(|_| skip(f, ty, false))
     }
     _ => None,
   }
@@ -129,6 +136,19 @@ mod tests {
     std::fs::write(&path, &gguf).unwrap();
     assert_eq!(architecture(&path).as_deref(), Some("whisper"));
     std::fs::write(&path, b"GGUF").unwrap();
+    assert_eq!(architecture(&path), None);
+    // A crafted length: neither an allocation of it nor a panic.
+    let mut crafted = gguf[..24].to_vec();
+    crafted.extend(u64::MAX.to_le_bytes());
+    std::fs::write(&path, &crafted).unwrap();
+    assert_eq!(architecture(&path), None);
+    let mut nested = gguf[..24].to_vec();
+    nested.extend(1u64.to_le_bytes());
+    nested.push(b'a');
+    nested.extend(9u32.to_le_bytes());
+    nested.extend(9u32.to_le_bytes());
+    nested.extend(u64::MAX.to_le_bytes());
+    std::fs::write(&path, &nested).unwrap();
     assert_eq!(architecture(&path), None);
     std::fs::remove_file(path).unwrap();
   }
