@@ -23,6 +23,21 @@ pub fn about(m: &ModelInfo) -> String {
   format!("{}{lower}{ctc}", m.languages)
 }
 
+/// What a custom model is, for `wavo pull`: its family and base model or variant, languages,
+/// and what it does beyond text.
+pub fn custom(m: &ModelInfo) -> String {
+  let like = match m.base() {
+    Some(base) => format!("like {}", base.name),
+    None => format!("({})", m.variant()),
+  };
+  let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
+  let has = [(m.word_times(), "word times"), (m.hotwords(), "hotwords")];
+  let ane = [(m.neural_engine(), "Neural Engine")];
+  let has: Vec<&str> = has.iter().chain(&ane).filter(|x| x.0).map(|x| x.1).collect();
+  let has = if has.is_empty() { String::new() } else { format!("; {}", has.join(", ")) };
+  format!("{} {like}: {}{lower}{has}", m.family, m.languages)
+}
+
 /// The model file's `general.architecture` (`whisper`, `gigaam`, …).
 pub fn architecture(path: &Path) -> Option<String> {
   meta(path, "general.architecture")

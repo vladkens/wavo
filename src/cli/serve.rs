@@ -157,7 +157,7 @@ struct Reply {
 pub fn serve(args: &[&str]) -> Result<()> {
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
-  let (mut names, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
+  let (mut given, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
 
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
@@ -176,8 +176,16 @@ pub fn serve(args: &[&str]) -> Result<()> {
       "--vad" => vad = true,
       "--clean" => clean = true,
       _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
-      _ => names.push(crate::named(arg)?),
+      _ => given.push(arg),
     }
+  }
+
+  // A link not downloaded yet is read from the Hub when it may be downloaded.
+  let hub = Hub::new();
+  let read = download == Download::Yes || download == Download::Ask && crate::interactive();
+  let mut names = Vec::new();
+  for arg in given {
+    names.push(crate::named(arg, read.then_some(&hub))?);
   }
 
   if let Some(m) = names.iter().find(|m| m.vad()) {
@@ -672,12 +680,16 @@ fn duration(s: &str) -> Option<Duration> {
   n.parse::<u64>().ok()?.checked_mul(secs).map(Duration::from_secs)
 }
 
-/// The wavo model a request's `model` names exactly, by its short or full name; `None` for the
-/// default: an empty or unknown name, such as OpenAI's `whisper-1`, or the diarization model's or
-/// the voice activity detector's.
+/// The wavo model a request's `model` names exactly, by its short or full name, or a custom
+/// model's in the cache; `None` for the default: an empty or unknown name, such as OpenAI's
+/// `whisper-1`, or the diarization model's or the voice activity detector's.
 fn wanted(name: &str) -> Option<&'static ModelInfo> {
-  let mut speech_to_text = hub::MODELS.iter().filter(|m| !m.diarization() && !m.vad());
-  speech_to_text.find(|m| m.name == name || m.full_name == name)
+  let m = match hub::lookup(name) {
+    Ok(m) => m,
+    Err(_) if name.contains('/') => Hub::new().lookup(name).ok()?,
+    Err(_) => return None,
+  };
+  (!m.diarization() && !m.vad()).then_some(m)
 }
 
 /// The audio of the form field `name`: a file, or with `raw` 16 kHz mono 16-bit PCM. Takes the

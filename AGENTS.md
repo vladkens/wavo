@@ -9,7 +9,7 @@ Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, 
 - Keep the library pure Rust: no C/C++, ONNX, BLAS or Python in it or its build. The one exception is `ring` (under `ureq`'s rustls), only in the CLI and the `hub` feature.
 - Keep the build fast, also for crates that depend on wavo: prefer a small own routine to a generic dependency that compiles far more code than wavo uses (`cargo build --timings`), and add a heavy dependency only with the person's approval. Change dependencies only with `cargo add` / `cargo remove` / `cargo upgrade`, never by hand.
 - Change the public API (what the rustdoc documents) or the CLI (what `wavo --help` shows and its output formats: JSON and SRT fields, `serve` responses) only with the person's approval. Every public struct and enum is `#[non_exhaustive]`.
-- Only `wavo pull`, `wavo run`, `wavo serve` and `Hub::pull` use the network: `run` downloads a missing model only after a confirmation on a terminal or with `-y`, and `bench` never does; `serve` downloads only its startup models, as `run` does, never for a request; `pull` blocks, and the library starts no download threads.
+- Only `wavo pull`, `wavo run`, `wavo serve`, `Hub::pull`, `Hub::pull_model` and `Hub::inspect` use the network, and `inspect` reads only the Hub API's file list and GGUF headers: `run` downloads a missing model only after a confirmation on a terminal or with `-y`, and `bench` never does; `serve` downloads only its startup models, as `run` does, never for a request; `pull` blocks, and the library starts no download threads.
 - The library leaves resampling to the caller (the CLI does it) and has no streaming. Its one VAD, GigaAM's, cuts long audio in `transcribe_long` only when the caller passes it (`Options::vad`, `--vad`); `transcribe`, dictation's call, never uses one.
 
 ## Code
@@ -34,6 +34,8 @@ Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, 
 - The `research` branch is a read-only reference from an earlier, bloated attempt: read it with `git show research:<path>` and port ideas; never merge it.
 
 ## Adding a model
+
+A GGUF of a family wavo runs needs no code: it runs as a custom model from its link (`docs/models.md`); add it to `hub::MODELS` to give it a name, fixtures and tests.
 
 1. Add the variant from `3rd/transcribe.cpp/catalog/<variant>.json` to `hub::MODELS`, pinned to its repository's current commit, with the file's `lfs.oid` and `lfs.size` at it from `https://huggingface.co/api/models/<repo>/tree/<commit>` as `sha256` and `size`; add it to `docs/models.md` too; `make test-unit` then names every other list to update. Run `make models MODELS=<name>`.
 2. Read the reference's `scripts/convert-<family>.py`, `src/arch/<family>/` and `docs/models/<variant>.md`.

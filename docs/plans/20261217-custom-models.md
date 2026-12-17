@@ -24,7 +24,7 @@ serves and removes it.
 - Links: `https://huggingface.co/<owner>/<repo>` with or without `/tree/<rev>`,
   `/blob/<rev>/<file>.gguf`, `/resolve/<rev>/<file>.gguf`, `hf.co/...`, `<owner>/<repo>` and
   `<owner>/<repo>/<file>.gguf`. A custom model's name is `<owner>/<repo>/<file>`, the file's path on
-  the Hub; `<owner>/<repo>` stands for it while the repository has one GGUF.
+  the Hub; `<owner>/<repo>` stands for it while the cache has no other model of that repository.
 - Inspect: one `api/models/<repo>/revision/<rev>?blobs=true` pins the revision to a commit and
   lists the files with their LFS SHA-256 and size; each GGUF's header comes in Range requests of
   as many bytes as its metadata and tensor infos take (256 KiB first), its architecture checked
@@ -42,14 +42,15 @@ serves and removes it.
   tensor data inside the file, byte sizes from shape and type, a 64 MiB header limit, unsupported
   tensor types an error only when read; header-only `Gguf`; tests with truncated and corrupted
   headers; AGENTS.md's trusted-files line.
-- [ ] 2. `Model::load`'s checks on a header alone (`check`), with the facts `hub` tells:
+- [x] 2. `Model::load`'s checks on a header alone (`check`), with the facts `hub` tells:
   languages, punctuation, word times, hotwords, Neural Engine.
-- [ ] 3. Links, the Hub's API (hand-rolled JSON), Range header reads and `Hub::inspect`.
-- [ ] 4. Custom `ModelInfo`, `Hub::lookup`, `find`, `resolve`, `downloaded`, `remove`, `pull` and
+- [x] 3. Links, the Hub's API (its JSON read by `tinyjson`, approved by the person), Range
+  header reads and `Hub::inspect`.
+- [x] 4. Custom `ModelInfo`, `Hub::lookup`, `find`, `resolve`, `downloaded`, `remove`, `pull` and
   `pull_model`; the SHA-256 check; tests on a local server imitating the Hub (resolve, inspect,
   pull and resume, list and remove) and an ignored network test on alesha-pro/GigaAM-Dev-GGUF.
-- [ ] 5. CLI: `pull`, `run`, `list`, `rm` and `serve` with links and custom names; `--help`.
-- [ ] 6. Docs: the crate and `hub` docs, `docs/models.md`, the readme's CLI section, AGENTS.md's
-  network line.
+- [x] 5. CLI: `pull`, `run`, `list`, `rm` and `serve` with links and custom names; `--help`.
+- [x] 6. Docs: the crate and `hub` docs, `docs/models.md`, the readme's CLI section, AGENTS.md's
+  network line and "Adding a model".
 - [ ] 7. End to end on `GigaAM-Dev-Q8_0.gguf` in a temporary `HF_HOME`: `wavo pull <link>`, `wavo
   run -m <name>` on the samples against `gigaam-v4`.
