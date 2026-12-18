@@ -879,11 +879,15 @@ fn list() -> Result<()> {
 }
 
 fn rm(arg: &str) -> Result<()> {
-  let (m, _) = named(arg, None)?;
-  let freed = Hub::new().remove(m.name);
-  let freed = freed.with_context(|| format!("removing {}", m.name))?;
-  let freed = freed.with_context(|| format!("{} is not downloaded", m.name))?;
-  eprintln!("removed {} ({} freed)", m.name, models::gb(freed));
+  // A link of a branch or tag names no model in the cache, yet `remove` takes its file.
+  let name = match named(arg, None) {
+    Ok((m, _)) => m.name,
+    Err(e) if e.downcast_ref().is_some_and(missing) => arg,
+    Err(e) => return Err(e),
+  };
+  let freed = Hub::new().remove(name).with_context(|| format!("removing {name}"))?;
+  let freed = freed.with_context(|| format!("{name} is not downloaded"))?;
+  eprintln!("removed {name} ({} freed)", models::gb(freed));
   Ok(())
 }
 

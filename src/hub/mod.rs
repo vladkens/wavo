@@ -941,7 +941,7 @@ impl Hub {
   /// Deletes a model by any name [`lookup`](Self::lookup) takes from the cache, along with what
   /// [`Model::prepare`](crate::Model::prepare) made for it, and returns the bytes freed; `None`
   /// when it wasn't downloaded. Other files in the model's repository folder stay; every revision
-  /// of a custom model's file goes.
+  /// of a custom model's file goes, whichever revision its link names.
   ///
   /// Newer `hf` versions keep a file's bytes in a store shared across repositories,
   /// `<root>/blobs/`. As with `hf cache rm`, such a file is deleted only once no other repository
@@ -954,7 +954,14 @@ impl Hub {
   /// - [`Error::UnknownModel`], [`Error::Model`], [`Error::Hub`]: as [`lookup`](Self::lookup) says.
   /// - [`Error::Io`]: deleting failed.
   pub fn remove(&self, name: &str) -> Result<Option<u64>> {
-    let m = match self.lookup(name) {
+    // Every revision of a custom model's file goes, so a link's revision, which only the Hub may
+    // pin, picks none.
+    let name = match link::parse(name) {
+      Some(l) if l.rev.is_some() => [Some(l.repo), l.file].into_iter().flatten().collect(),
+      _ => vec![name.to_string()],
+    }
+    .join("/");
+    let m = match self.lookup(&name) {
       Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
       m => m?,
     };

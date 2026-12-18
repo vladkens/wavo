@@ -109,7 +109,7 @@ wavo run alesha-pro/GigaAM-Dev-GGUF clip.wav
 
 Before downloading, wavo asks the Hub for the files at the link's commit, with their sizes and SHA-256, and reads only the header of each GGUF: it says which family and model the file is like, its languages, and whether it writes punctuation, times words, takes hotwords and runs on the Neural Engine, or why wavo can't run it, and then downloads nothing. A repository with several models needs the FILE. The download is checked against the pinned SHA-256 and lands in the Hugging Face cache, like the models above.
 
-The cache is the list of custom models: `wavo list` shows them under their own heading, and a custom model is named `OWNER/REPO/FILE` in `run`, `serve` and `rm`, or `OWNER/REPO` while the cache holds no other model of that repository; a link works as a name too. Other GGUFs in the cache, such as language models, stay out of the list. `wavo run` with a model that isn't downloaded asks first, and `-y` downloads it without asking. `HF_TOKEN` opens private and gated repositories.
+The cache is the list of custom models: `wavo list` shows them under their own heading, and a custom model is named `OWNER/REPO/FILE` in `run`, `serve` and `rm`, or `OWNER/REPO` while the cache holds no other model of that repository; a link works as a name too, but one of a branch other than `main`, a tag or a short commit asks the Hub which commit it is, so `run` and `serve` take it only on a terminal or with `-y`. Other GGUFs in the cache, such as language models, stay out of the list. `wavo run` with a model that isn't downloaded asks first, and `-y` downloads it without asking. `HF_TOKEN` opens private and gated repositories.
 
 ## Credits
 

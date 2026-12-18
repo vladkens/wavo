@@ -739,7 +739,8 @@ pub(super) mod tests {
     let e = hub.pull("https://hf.co/org/two/blob/aaaaaaa/a.gguf", none).unwrap_err();
     assert!(e.to_string().contains("Invalid rev id: aaaaaaa"), "{e}");
 
-    assert!(hub.remove("org/two/a.gguf").unwrap().unwrap() > 0);
+    // A link of a tag the cache can't pin still names the file, every revision of which goes.
+    assert!(hub.remove(v1).unwrap().unwrap() > 0);
     assert_eq!(hub.remove("org/two/a.gguf").unwrap(), None);
     assert_eq!(names(&hub), ["Org/Two/q8/b.gguf"]);
     assert_eq!(hub.lookup("org/two").unwrap().name, "Org/Two/q8/b.gguf", "the one left");
