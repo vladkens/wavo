@@ -214,7 +214,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let hub = crate::hub_for(on);
   let paths = names.iter().map(|(m, key)| crate::model_file(&hub, m, key, download));
   let paths = paths.collect::<Result<Vec<_>>>()?;
-  let models = names.iter().zip(&paths).map(|((m, _), path)| load(m, path, on));
+  // As a request's name finds them: without symlinks the cache doesn't know the hash of a file
+  // read from the Hub.
+  let infos = names.iter().map(|(m, key)| hub.lookup(key).unwrap_or(m));
+  let models = infos.zip(&paths).map(|(m, path)| load(m, path, on));
   let models = models.collect::<Result<Vec<_>>>()?;
   let speakers = match diarize {
     true => Some(speakers(&crate::model_path(crate::DIARIZER, download, Backend::Gpu)?, on)?),

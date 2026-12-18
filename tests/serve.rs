@@ -158,6 +158,55 @@ fn serves_a_link_at_its_revision() {
   std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// A tag's file already in the cache as a copy, as where symlinks are off, beside a newer revision
+/// of it: its pull prints that file, which runs, and a server started from the tag loads it once
+/// for a request by its commit's link.
+#[test]
+fn pulls_and_serves_a_cached_tag() {
+  let cache = wavo::hub::Hub::new();
+  let path = cache.find("whisper-tiny").expect("whisper-tiny: run make models");
+  let blob = std::fs::canonicalize(&path).unwrap();
+  let sha = blob.file_name().unwrap().to_str().unwrap().to_string();
+  let (hub, _) = mock_hub(std::fs::read(&path).unwrap(), sha);
+  let home = std::env::temp_dir().join(format!("wavo-serve-copies-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&home);
+  let snapshots = home.join("hub/models--o--r/snapshots");
+  let newer = cache.find("moonshine-tiny").expect("moonshine-tiny: run make models");
+  for (commit, model) in [('1', &path), ('2', &newer)] {
+    let snapshot = snapshots.join(commit.to_string().repeat(40));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::thread::sleep(Duration::from_millis(20)); // the second is the newer
+    std::fs::copy(model, snapshot.join("a.gguf")).unwrap();
+  }
+
+  let wavo = || {
+    let mut command = Command::new(WAVO);
+    command.env("HF_HOME", &home).env("HF_ENDPOINT", &hub).env_remove("HF_HUB_CACHE");
+    command.env_remove("HF_TOKEN");
+    command
+  };
+  let tag = "https://huggingface.co/o/r/blob/v1/a.gguf";
+  let file = output(wavo().args(["pull", tag]));
+  let file = std::fs::canonicalize(file.trim_end()).unwrap();
+  let tagged = snapshots.join("1".repeat(40)).join("a.gguf");
+  assert_eq!(file, std::fs::canonicalize(&tagged).unwrap());
+  let jfk = sample("jfk");
+  let text = output(Command::new(WAVO).args(["run", "whisper-tiny", "--backend", "gpu"]).arg(&jfk));
+  let run = output(wavo().arg("run").arg(&file).args(["--backend", "gpu"]).arg(&jfk));
+  assert_eq!(run, text);
+
+  let (_server, url) = listen(wavo().args(["serve", "-y", tag, "--backend", "gpu"]));
+  let link = format!("https://huggingface.co/o/r/blob/{}/a.gguf", "1".repeat(40));
+  let mut curl = Command::new("curl");
+  let form = [format!("file=@{}", jfk.display()), format!("model={link}")];
+  curl.args(["-sS", "--fail-with-body", "-F", &form[0], "-F", &form[1]]);
+  let reply = output(curl.arg(format!("{url}/v1/audio/transcriptions")));
+  assert_eq!(reply, format!("{{\"text\": \"{}\"}}\n", text.trim_end()));
+  let health = output(Command::new("curl").args(["-sS", &format!("{url}/health")]));
+  assert_eq!(health.matches("\"o/r/a.gguf\"").count(), 1, "{health}");
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
 /// A custom model given as the link of a commit is served from that commit's file, loaded again
 /// from it after being freed, also for a request by the id it is listed under, and loaded from it
 /// when a request names it, while the cache holds a newer revision of the file: another model's
