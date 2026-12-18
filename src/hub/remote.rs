@@ -2,10 +2,9 @@
 //! What a repository on the Hub holds, read before anything downloads: its GGUF files at a
 //! commit from the Hub's API, and each file's header in Range requests.
 
-use std::collections::HashMap;
 use std::io::{self, Read};
 
-use tinyjson::JsonValue;
+use serde_json::Value;
 
 use super::cache::{self, Pin};
 use super::link;
@@ -62,37 +61,36 @@ impl Remote {
     };
     let status = resp.status().as_u16();
     let text = resp.into_body().with_config().limit(MAX_LISTING).read_to_string();
-    let json = text.ok().and_then(|t| t.parse::<JsonValue>().ok());
+    let json = text.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if status >= 400 {
-      let said = json.as_ref().and_then(|j| field(j, "error")?.get::<String>().cloned());
+      let said = json.as_ref().and_then(|j| Some(field(j, "error")?.as_str()?.to_owned()));
       return Err(Error::Hub(self.denied(repo, status, said)));
     }
 
     let bad = |what: &str| Error::Hub(format!("{url}: {what}"));
     let json = json.ok_or_else(|| bad("not JSON"))?;
-    let id = field(&json, "id").and_then(|s| s.get::<String>()).cloned();
+    let id = field(&json, "id").and_then(Value::as_str).map(str::to_owned);
     let repo = id.filter(|id| id.eq_ignore_ascii_case(repo)).unwrap_or(repo.into());
     let repo = repo.as_str();
-    let commit = field(&json, "sha").and_then(|s| s.get::<String>()).cloned();
+    let commit = field(&json, "sha").and_then(Value::as_str).map(str::to_owned);
     let commit = commit.filter(|c| cache::hex(c, &[40])).ok_or_else(|| bad("no commit"))?;
-    let siblings = field(&json, "siblings").and_then(|s| s.get::<Vec<JsonValue>>());
+    let siblings = field(&json, "siblings").and_then(Value::as_array);
     let mut files = Vec::new();
     for s in siblings.ok_or_else(|| bad("no file list"))? {
-      let name = field(s, "rfilename").and_then(|n| n.get::<String>());
+      let name = field(s, "rfilename").and_then(Value::as_str);
       let Some(file) = name.filter(|n| n.to_ascii_lowercase().ends_with(".gguf")) else { continue };
       // The path as a link names it, so that `link::parse` takes it back.
-      if link::parse(&format!("{repo}/{file}")).is_none_or(|l| l.file.as_ref() != Some(file)) {
+      if link::parse(&format!("{repo}/{file}")).is_none_or(|l| l.file.as_deref() != Some(file)) {
         continue;
       }
 
       let lfs = field(s, "lfs");
       let size = lfs.and_then(|l| field(l, "size")).or_else(|| field(s, "size"));
-      let size =
-        size.and_then(|n| n.get::<f64>().copied()).filter(|n| *n >= 0.0 && n.fract() == 0.0);
-      let sha256 = lfs.and_then(|l| field(l, "sha256")?.get::<String>().cloned());
+      let size = size.and_then(Value::as_u64);
+      let sha256 = lfs.and_then(|l| Some(field(l, "sha256")?.as_str()?.to_owned()));
       let sha256 = sha256.filter(|h| cache::hex(h, &[64]));
-      let size = size.ok_or_else(|| bad(&format!("no size of {file}")))? as u64;
-      files.push(Listed { file: file.clone(), size, sha256 });
+      let size = size.ok_or_else(|| bad(&format!("no size of {file}")))?;
+      files.push(Listed { file: file.to_owned(), size, sha256 });
     }
     files.sort_by(|a, b| a.file.cmp(&b.file));
     Ok((repo.into(), commit, files))
@@ -180,6 +178,6 @@ impl Remote {
 }
 
 /// The value of `key` in a JSON object.
-fn field<'a>(v: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-  v.get::<HashMap<String, JsonValue>>()?.get(key)
+fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+  v.get(key)
 }

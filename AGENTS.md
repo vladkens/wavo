@@ -19,7 +19,7 @@ Each fact has one source: the public API is the rustdoc, the CLI `wavo --help`, 
 - One module per model family, `src/<family>/`; a variant is config + head, not a copy. No generic graph runtime, plugin layers or disabled experiment code.
 - Validate GGUF metadata and tensor shapes once at load, with clear errors. Model files come from any link: the GGUF reader checks every count, length and offset against the file's size, so a crafted or truncated file is an error, never a panic, an out-of-bounds read or a huge allocation; no defensive checks in hot paths.
 - A new model's encoder records its layers through `Pass::layers` (drivers like i915 cancel GPU work over ~20 s).
-- The CLI hand-rolls argument parsing, JSON, SRT and HTTP (on `std::net` with `httparse`): no clap, serde, HTTP framework or async runtime.
+- The CLI hand-rolls argument parsing, JSON output, SRT and HTTP (on `std::net` with `httparse`); `hub` reads the Hub API's JSON with `serde_json`: no clap, serde derive, HTTP framework or async runtime.
 - Public items document their units and failure cases, with examples as doctests.
 - Start every `.rs`, `.wgsl` and `.metal` file with `// Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo`.
 - Helper scripts: `scripts/`, kebab-case, `sh` or Python with `uv run`.

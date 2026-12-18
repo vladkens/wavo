@@ -46,7 +46,7 @@ serves and removes it.
   headers; AGENTS.md's trusted-files line.
 - [x] 2. `Model::load`'s checks on a header alone (`check`), with the facts `hub` tells:
   languages, punctuation, word times, hotwords, Neural Engine.
-- [x] 3. Links, the Hub's API (its JSON read by `tinyjson`, approved by the person), Range
+- [x] 3. Links, the Hub's API (its JSON read by `serde_json`, the person's choice), Range
   header reads and `Hub::inspect`.
 - [x] 4. Custom `ModelInfo`, `Hub::lookup`, `find`, `resolve`, `downloaded`, `remove`, `pull` and
   `pull_model`; the SHA-256 check; tests on a local server imitating the Hub (resolve, inspect,
@@ -72,7 +72,7 @@ serves and removes it.
   key. The panics and huge allocations it found are load errors now: a thread per layer of a
   crafted layer count, zero heads, Cohere's piece length and context, Qwen3-ASR's chunk and
   width, GigaAM's FiLM layer index.
-- `tinyjson` builds in 0.57 s against `serde_json`'s 2.98 s (serial, with `serde_core`, `itoa`,
-  `memchr` and `zmij`), with no dependencies of its own.
+- `serde_json` (with `serde_core`, `itoa`, `memchr` and `zmij`) builds in 2.98 s serially; the
+  person chose it over `tinyjson`'s 0.57 s as the crate everyone uses.
 - Not run: Linux, Windows (where the cache may hold copies, not links), and a gated or private
   repository with `HF_TOKEN`.
