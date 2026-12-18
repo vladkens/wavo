@@ -225,7 +225,16 @@ impl Hub {
     let same = |r: &&String| r.eq_ignore_ascii_case(&l.repo);
     let repo = repos.iter().find(|r| **r == l.repo).or_else(|| repos.iter().find(same));
     let repo = repo.unwrap_or(&l.repo);
-    let commit = l.rev.as_deref().filter(|r| hex(r, &[40]));
+    let commit = match l.rev.as_deref() {
+      // The default branch, as a name without a revision gives it: the newest one cached.
+      None | Some("main") => None,
+      Some(r) if hex(r, &[40]) => Some(r),
+      // Another branch, a tag or a short commit: only the Hub knows its commit.
+      Some(r) => {
+        let why = format!("{name}: {r} is no commit, and only the Hub knows which one it is");
+        return Err(super::not_found(why));
+      }
+    };
     let files = self.cached(repo, commit);
     let missing = || Err(super::not_found(format!("{name} is not in {self}")));
     if let Some(file) = &l.file {
@@ -457,7 +466,9 @@ pub(super) mod tests {
           String::new(),
           br#"{"error":"Invalid username or password."}"#.into(),
         ),
-        Some(r) if rev.as_ref().is_some_and(|v| *v != "main" && *v != r.commit) => {
+        Some(r)
+          if rev.as_ref().is_some_and(|v| !["main", "v1", &r.commit].contains(&v.as_str())) =>
+        {
           let body = format!(r#"{{"error":"Invalid rev id: {}"}}"#, rev.unwrap());
           ("404 Not Found", String::new(), body.into_bytes())
         }
@@ -713,10 +724,20 @@ pub(super) mod tests {
     let e = hub.lookup("org/two").unwrap_err().to_string();
     assert!(e.starts_with("org/two has 2 models in"), "{e}");
 
-    // A pulled model is found without the network.
+    // A pulled model is found without the network, by name or a link of the default branch.
     let before = log.lock().unwrap().len();
     assert_eq!(hub.pull("org/two/a.gguf", none).unwrap(), a);
+    assert_eq!(hub.pull("https://hf.co/org/two/blob/main/a.gguf", none).unwrap(), a);
     assert_eq!(log.lock().unwrap().len(), before);
+    // A tag or short commit is the Hub's to resolve: v1 is the cached commit, `aaaaaaa` none.
+    let v1 = "https://hf.co/org/two/blob/v1/a.gguf";
+    assert!(hub.find(v1).is_none());
+    assert_eq!(hub.pull(v1, none).unwrap(), a);
+    let asked = log.lock().unwrap()[before..].to_vec();
+    assert!(asked[0].starts_with("GET /api/models/org/two/revision/v1"), "{asked:?}");
+    assert!(!asked.iter().any(|l| l.starts_with("GET /cdn/") && l.ends_with(" ")), "{asked:?}");
+    let e = hub.pull("https://hf.co/org/two/blob/aaaaaaa/a.gguf", none).unwrap_err();
+    assert!(e.to_string().contains("Invalid rev id: aaaaaaa"), "{e}");
 
     assert!(hub.remove("org/two/a.gguf").unwrap().unwrap() > 0);
     assert_eq!(hub.remove("org/two/a.gguf").unwrap(), None);

@@ -600,9 +600,12 @@ impl Hub {
 
   /// The model a name or link stands for: one of [`MODELS`] by short or full name, else a
   /// [custom model](Self::inspect) in this cache by `<owner>/<repo>/<file>` or its link, or by
-  /// `<owner>/<repo>` or its link while the cache has one model of that repository. A link to a
-  /// built-in model's repository is that model. Never uses the network: a custom model's header
-  /// is read from the cache, once per process.
+  /// `<owner>/<repo>` or its link while the cache has one model of that repository. A link of the
+  /// default branch (`main`) gives the newest revision in the cache, one of a commit that
+  /// commit's; a link of another branch, a tag or a short commit gives none, as only the Hub knows
+  /// its commit: [`pull`](Self::pull) asks it. A link to a built-in model's repository is that
+  /// model. Never uses the network: a custom model's header is read from the cache, once per
+  /// process.
   ///
   /// Unlike [`lookup`](fn@lookup), which knows [`MODELS`] only, it finds the custom models an app
   /// stored by name.
@@ -611,7 +614,8 @@ impl Hub {
   ///
   /// - [`Error::UnknownModel`]: neither a name of [`MODELS`] nor a link.
   /// - [`Error::Io`] of kind [`NotFound`](std::io::ErrorKind::NotFound): a custom model that isn't
-  ///   in the cache (`<name> is not in <root>`): [`pull`](Self::pull) it.
+  ///   in the cache (`<name> is not in <root>`), or a link of a revision only the Hub resolves:
+  ///   [`pull`](Self::pull) it.
   /// - [`Error::Model`]: the cache has the file, and it is not a model wavo runs.
   /// - [`Error::Hub`]: `<owner>/<repo>`, and the cache has several models of it.
   ///
