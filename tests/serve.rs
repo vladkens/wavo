@@ -158,9 +158,9 @@ fn serves_a_link_at_its_revision() {
   std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// A custom model given as the link of a commit is served from that commit's file, and loaded
-/// again from it after being freed, while the cache holds a newer revision of the file: one
-/// another model's file here.
+/// A custom model given as the link of a commit is served from that commit's file, loaded again
+/// from it after being freed, and loaded from it when a request names it, while the cache holds a
+/// newer revision of the file: another model's file here.
 #[cfg(unix)]
 #[test]
 fn serves_a_commit_of_a_custom_model() {
@@ -168,6 +168,9 @@ fn serves_a_commit_of_a_custom_model() {
   let blob = |name| std::fs::canonicalize(cache.find(name).expect("run make models")).unwrap();
   let home = std::env::temp_dir().join(format!("wavo-serve-commits-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&home);
+  let link = |commit: char| {
+    format!("https://huggingface.co/o/r/blob/{}/a.gguf", commit.to_string().repeat(40))
+  };
   for (commit, model) in [('1', "whisper-tiny"), ('2', "gigaam-v3-e2e-rnnt")] {
     let snapshot = home.join("hub/models--o--r/snapshots").join(commit.to_string().repeat(40));
     std::fs::create_dir_all(&snapshot).unwrap();
@@ -176,25 +179,24 @@ fn serves_a_commit_of_a_custom_model() {
   }
 
   // No Hub to reach, and no terminal to ask on: all from the cache.
-  let mut command = Command::new(WAVO);
-  command.env("HF_HOME", &home).env("HF_ENDPOINT", "http://127.0.0.1:9");
-  let link = format!("https://huggingface.co/o/r/blob/{}/a.gguf", "1".repeat(40));
-  let args = ["serve", &link, "--unload-after", "0", "--backend", "gpu"];
-  let (_server, url) = listen(command.env_remove("HF_HUB_CACHE").args(args));
+  let serve = |commit: char, args: &[&str]| {
+    let mut command = Command::new(WAVO);
+    command.env("HF_HOME", &home).env("HF_ENDPOINT", "http://127.0.0.1:9");
+    let link = link(commit);
+    let args = [&["serve", &link, "--backend", "gpu"], args].concat();
+    listen(command.env_remove("HF_HUB_CACHE").args(args))
+  };
   let jfk = sample("jfk");
   let text = output(Command::new(WAVO).args(["run", "whisper-tiny"]).arg(&jfk));
   let text = format!("{{\"text\": \"{}\"}}\n", text.trim_end());
   let file = format!("file=@{}", jfk.display());
-  let post = || {
+  let post = |url: &str, model: &str| {
     let mut curl = Command::new("curl");
-    output(curl.args([
-      "-sS",
-      "--fail-with-body",
-      "-F",
-      &file,
-      &format!("{url}/v1/audio/transcriptions"),
-    ]))
+    curl.args(["-sS", "--fail-with-body", "-F", &file, "-F", &format!("model={model}")]);
+    output(curl.arg(format!("{url}/v1/audio/transcriptions")))
   };
+
+  let (server, url) = serve('1', &["--unload-after", "0"]);
   let health = || output(Command::new("curl").args(["-sS", &format!("{url}/health")]));
   let freed = || {
     (0..50).any(|_| {
@@ -202,10 +204,14 @@ fn serves_a_commit_of_a_custom_model() {
       health().contains("\"models\": []")
     })
   };
-
-  assert_eq!(post(), text, "loaded at startup");
+  assert_eq!(post(&url, ""), text, "loaded at startup");
   assert!(freed(), "still loaded 5 s after the request: {}", health());
-  assert_eq!(post(), text, "loaded again");
+  assert_eq!(post(&url, ""), text, "loaded again");
+  drop(server);
+
+  // Asked for by a request, beside the newer revision given at startup.
+  let (_server, url) = serve('2', &[]);
+  assert_eq!(post(&url, &link('1')), text, "loaded on demand");
   std::fs::remove_dir_all(&home).unwrap();
 }
 

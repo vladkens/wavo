@@ -589,12 +589,13 @@ impl Server {
   /// one, else a downloaded one, loaded. 404 for a model not downloaded.
   fn pick(&self, name: &str) -> Res<Arc<Loaded>> {
     let Some(m) = wanted(name) else { return self.given(0) };
-    if let Some(i) = self.models.iter().position(|x| x.0.name == m.name) {
+    // The model itself, a custom one at its commit: a link may name another revision of a file.
+    if let Some(i) = self.models.iter().position(|x| x.0 == m) {
       return self.given(i);
     }
 
     let mut extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner);
-    let loaded = extra.get(|x| x.info.name == m.name, || self.fetch(m))?;
+    let loaded = extra.get(|x| x.info == m, || self.fetch(m, name))?;
     loaded.touch();
     Ok(loaded)
   }
@@ -653,10 +654,11 @@ impl Server {
     Ok(Some(d))
   }
 
-  /// Loads a downloaded model from the cache; 404 for one not downloaded.
-  fn fetch(&self, m: &'static ModelInfo) -> Res<Arc<Loaded>> {
-    let not_found = || fail(404, format!("{0} is not downloaded; run: wavo pull {0}", m.name));
-    let path = Hub::new().find(m.name).ok_or_else(not_found)?;
+  /// Loads a downloaded model from the cache by the `name` a request gave, which `Hub::find` takes
+  /// to the file of `m`, a link's at its commit; 404 for one not downloaded.
+  fn fetch(&self, m: &'static ModelInfo, name: &str) -> Res<Arc<Loaded>> {
+    let not_found = || fail(404, format!("{name} is not downloaded; run: wavo pull {name}"));
+    let path = Hub::new().find(name).ok_or_else(not_found)?;
     load(m, &path, self.backend).map_err(|e| fail(500, format!("{e:#}")))
   }
 }
