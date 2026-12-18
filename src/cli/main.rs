@@ -315,11 +315,14 @@ fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
   // from the Hub first.
   let m = match hub.lookup(arg) {
     Ok(m) => m,
-    Err(wavo::Error::Io(x)) if x.kind() == std::io::ErrorKind::NotFound => match download {
-      Download::Yes => found(&hub, arg)?,
-      Download::Ask if interactive() => found(&hub, arg)?,
-      _ => bail!("{e}; run: wavo pull {arg}"),
-    },
+    Err(wavo::Error::Io(x)) if x.kind() == std::io::ErrorKind::NotFound => {
+      ensure!(!local(arg), "{arg}: no such file");
+      match download {
+        Download::Yes => found(&hub, arg)?,
+        Download::Ask if interactive() => found(&hub, arg)?,
+        _ => bail!("{e}; run: wavo pull {arg}"),
+      }
+    }
     Err(_) => return Err(e.into()),
   };
   model_file(&hub, m, download)
@@ -348,6 +351,12 @@ fn model_file(hub: &Hub, m: &'static hub::ModelInfo, download: Download) -> Resu
   }
 
   bail!("{name} is not in {hub}; run: wavo pull {name} ({size})")
+}
+
+/// Whether `arg` is a path into a folder here, such as a mistyped `models/sub/x.gguf`, rather than
+/// a repository on the Hub.
+fn local(arg: &str) -> bool {
+  Path::new(arg.split(['/', '\\']).next().unwrap_or_default()).is_dir()
 }
 
 /// Whether stdin and stderr are terminals, where `ask` asks.
@@ -677,6 +686,7 @@ fn named(arg: &str, hub: Option<&Hub>) -> Result<&'static hub::ModelInfo> {
     |e: &wavo::Error| matches!(e, wavo::Error::Io(x) if x.kind() == std::io::ErrorKind::NotFound);
   let path = arg.ends_with(".gguf") || arg.contains(['/', '\\']);
   match (Hub::new().lookup(arg), hub) {
+    (Err(e), Some(_)) if missing(&e) && local(arg) => bail!("{arg}: no such file"),
     (Err(e), Some(hub)) if missing(&e) => found(hub, arg),
     (Err(wavo::Error::UnknownModel { .. }), _) if path => {
       bail!("expected a model name, not a path: {arg}")
@@ -992,6 +1002,10 @@ mod tests {
     assert_eq!(error("serve --unload-after -1"), unload);
     assert!(error("serve --jsn").starts_with("unknown option --jsn\nusage: wavo serve "));
     assert_eq!(error("serve dir/m.gguf"), "expected a model name, not a path: dir/m.gguf");
+    // A path into a folder here is a mistyped file, not `<owner>/<repo>/<file>` for the Hub.
+    let typo = "src/cli/nope.gguf: no such file";
+    assert_eq!(error("run src/cli/nope.gguf Cargo.toml"), typo);
+    assert_eq!(error("pull src/cli/nope.gguf"), typo);
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo serve --vad";
     assert_eq!(error("serve parakeet-v3 gigaam-vad"), vad);
     let ane = "--device picks a GPU, and --backend ane runs on the Neural Engine: drop one of them";
