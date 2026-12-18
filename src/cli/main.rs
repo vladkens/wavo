@@ -320,9 +320,9 @@ fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
       match download {
         Download::Yes => found(&hub, arg)?,
         Download::Ask if interactive() => found(&hub, arg)?,
-        // After a pull its name works, also for a link of a tag, which only the Hub pins.
-        Download::Ask => bail!("{e}; run: wavo pull {arg} and use the name it prints, or add -y"),
-        Download::Never => bail!("{e}; run: wavo pull {arg} and use the name it prints"),
+        // A pull prints the file of the commit it read, also for a tag, which only the Hub pins.
+        Download::Ask => bail!("{e}; run: wavo pull {arg} and use the file it prints, or add -y"),
+        Download::Never => bail!("{e}; run: wavo pull {arg} and use the file it prints"),
       }
     }
     Err(_) => return Err(e.into()),
@@ -1028,15 +1028,16 @@ mod tests {
     assert_eq!(error("run src/cli/nope.gguf Cargo.toml"), typo);
     assert_eq!(error("pull src/cli/nope.gguf"), typo);
     // A folder here named as the owner isn't enough: `src/nope` is no folder.
-    let pull = "; run: wavo pull src/nope/x.gguf and use the name it prints, or add -y";
+    let pull = "; run: wavo pull src/nope/x.gguf and use the file it prints, or add -y";
     assert!(error("run src/nope/x.gguf Cargo.toml").ends_with(pull));
-    // Which commit a tag is, only the Hub tells; its pull gives a name that works offline.
+    // Which commit a tag is, only the Hub tells; its pull gives the file of that commit.
     let tag = "https://huggingface.co/o/r/blob/v1/a.gguf";
     let e = error(&format!("run {tag} Cargo.toml"));
     let why =
       format!("{tag}: v1 is no commit, and only the Hub knows which one it is; run: wavo pull");
     assert!(e.starts_with(&why), "{e}");
-    let wav = std::env::temp_dir().join(format!("wavo-cli-{}-silence.wav", std::process::id()));
+    // A space in the path, as in a user's folder, is one argument.
+    let wav = std::env::temp_dir().join(format!("wavo-cli-{} silence.wav", std::process::id()));
     let spec = hound::WavSpec {
       channels: 1,
       sample_rate: 16000,
@@ -1046,9 +1047,9 @@ mod tests {
     let mut w = hound::WavWriter::create(&wav, spec).unwrap();
     (0..1600).for_each(|_| w.write_sample(0i16).unwrap());
     w.finalize().unwrap();
-    let e = error(&format!("bench {tag} {}", wav.display()));
+    let e = format!("{:#}", cli(&["bench", tag, wav.to_str().unwrap()]).unwrap_err());
     std::fs::remove_file(&wav).unwrap();
-    assert!(e.ends_with(&format!("run: wavo pull {tag} and use the name it prints")), "{e}");
+    assert!(e.ends_with(&format!("run: wavo pull {tag} and use the file it prints")), "{e}");
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo serve --vad";
     assert_eq!(error("serve parakeet-v3 gigaam-vad"), vad);
     let ane = "--device picks a GPU, and --backend ane runs on the Neural Engine: drop one of them";
