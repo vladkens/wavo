@@ -158,6 +158,57 @@ fn serves_a_link_at_its_revision() {
   std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// A custom model given as the link of a commit is served from that commit's file, and loaded
+/// again from it after being freed, while the cache holds a newer revision of the file: one
+/// another model's file here.
+#[cfg(unix)]
+#[test]
+fn serves_a_commit_of_a_custom_model() {
+  let cache = wavo::hub::Hub::new();
+  let blob = |name| std::fs::canonicalize(cache.find(name).expect("run make models")).unwrap();
+  let home = std::env::temp_dir().join(format!("wavo-serve-commits-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&home);
+  for (commit, model) in [('1', "whisper-tiny"), ('2', "gigaam-v3-e2e-rnnt")] {
+    let snapshot = home.join("hub/models--o--r/snapshots").join(commit.to_string().repeat(40));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::thread::sleep(Duration::from_millis(20)); // the second is the newer
+    std::os::unix::fs::symlink(blob(model), snapshot.join("a.gguf")).unwrap();
+  }
+
+  // No Hub to reach, and no terminal to ask on: all from the cache.
+  let mut command = Command::new(WAVO);
+  command.env("HF_HOME", &home).env("HF_ENDPOINT", "http://127.0.0.1:9");
+  let link = format!("https://huggingface.co/o/r/blob/{}/a.gguf", "1".repeat(40));
+  let args = ["serve", &link, "--unload-after", "0", "--backend", "gpu"];
+  let (_server, url) = listen(command.env_remove("HF_HUB_CACHE").args(args));
+  let jfk = sample("jfk");
+  let text = output(Command::new(WAVO).args(["run", "whisper-tiny"]).arg(&jfk));
+  let text = format!("{{\"text\": \"{}\"}}\n", text.trim_end());
+  let file = format!("file=@{}", jfk.display());
+  let post = || {
+    let mut curl = Command::new("curl");
+    output(curl.args([
+      "-sS",
+      "--fail-with-body",
+      "-F",
+      &file,
+      &format!("{url}/v1/audio/transcriptions"),
+    ]))
+  };
+  let health = || output(Command::new("curl").args(["-sS", &format!("{url}/health")]));
+  let freed = || {
+    (0..50).any(|_| {
+      std::thread::sleep(Duration::from_millis(100));
+      health().contains("\"models\": []")
+    })
+  };
+
+  assert_eq!(post(), text, "loaded at startup");
+  assert!(freed(), "still loaded 5 s after the request: {}", health());
+  assert_eq!(post(), text, "loaded again");
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn transcribes_like_run() {
   let jfk = sample("jfk");

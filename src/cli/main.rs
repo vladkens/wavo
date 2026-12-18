@@ -313,9 +313,9 @@ fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
 
   // A known name that `resolve` didn't find is not downloaded; a link, when it may be, is read
   // from the Hub first.
-  let m = match hub.lookup(arg) {
-    Ok(m) => m,
-    Err(wavo::Error::Io(x)) if x.kind() == std::io::ErrorKind::NotFound => {
+  let (m, key) = match hub.lookup(arg) {
+    Ok(m) => (m, arg.to_string()),
+    Err(x) if missing(&x) => {
       ensure!(!local(arg), "{arg}: no such file");
       match download {
         Download::Yes => found(&hub, arg)?,
@@ -325,7 +325,12 @@ fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
     }
     Err(_) => return Err(e.into()),
   };
-  model_file(&hub, m, download)
+  model_file(&hub, m, &key, download)
+}
+
+/// Whether `e` is that of a model not in the cache.
+fn missing(e: &wavo::Error) -> bool {
+  matches!(e, wavo::Error::Io(x) if x.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The cache, preparing for the Neural Engine after a download unless `--backend gpu` or `cpu` or
@@ -334,13 +339,16 @@ fn hub_for(on: Backend) -> Hub {
   Hub::new().prepare(!matches!(on, Backend::Gpu | Backend::GpuAt(_) | Backend::Cpu))
 }
 
-/// The file of `m` in the cache, else downloaded when `download` allows: a custom model's at the
-/// commit it was read at, not another revision of its file.
-fn model_file(hub: &Hub, m: &'static hub::ModelInfo, download: Download) -> Result<PathBuf> {
-  // The cache's model of that name is `m` itself, commit and all, when it has `m`'s file.
-  if hub.lookup(m.name).is_ok_and(|cached| cached == m)
-    && let Some(path) = hub.find(m.name)
-  {
+/// The file of `m` in the cache, found by the `key` `named` gives with it, else downloaded when
+/// `download` allows: a custom model read from the Hub at the commit read, not another revision
+/// of its file.
+fn model_file(
+  hub: &Hub,
+  m: &'static hub::ModelInfo,
+  key: &str,
+  download: Download,
+) -> Result<PathBuf> {
+  if let Some(path) = hub.find(key) {
     return Ok(path);
   }
 
@@ -350,7 +358,8 @@ fn model_file(hub: &Hub, m: &'static hub::ModelInfo, download: Download) -> Resu
     return pull_one(hub, m, &MultiProgress::new()).with_context(|| format!("pulling {name}"));
   }
 
-  bail!("{name} is not in {hub}; run: wavo pull {name} ({size})")
+  let pull = if m.custom() { key } else { name };
+  bail!("{name} is not in {hub}; run: wavo pull {pull} ({size})")
 }
 
 /// Whether `arg` is a path into a folder here, such as a mistyped `models/sub/x.gguf`, rather than
@@ -680,10 +689,9 @@ fn load_vad(path: &Path, on: Backend) -> Result<wavo::Vad> {
 }
 
 /// A model by name or link, for the commands that manage the cache: one of `MODELS`, a custom
-/// model in the cache, or with `hub`, one a link gives, from the Hub.
-fn named(arg: &str, hub: Option<&Hub>) -> Result<&'static hub::ModelInfo> {
-  let missing =
-    |e: &wavo::Error| matches!(e, wavo::Error::Io(x) if x.kind() == std::io::ErrorKind::NotFound);
+/// model in the cache, or with `hub`, one a link gives, from the Hub; with the key `Hub::find`
+/// takes for its file, `arg` or the link of the commit read.
+fn named(arg: &str, hub: Option<&Hub>) -> Result<(&'static hub::ModelInfo, String)> {
   let path = arg.ends_with(".gguf") || arg.contains(['/', '\\']);
   match (Hub::new().lookup(arg), hub) {
     (Err(e), Some(_)) if missing(&e) && local(arg) => bail!("{arg}: no such file"),
@@ -691,13 +699,14 @@ fn named(arg: &str, hub: Option<&Hub>) -> Result<&'static hub::ModelInfo> {
     (Err(wavo::Error::UnknownModel { .. }), _) if path => {
       bail!("expected a model name, not a path: {arg}")
     }
-    (m, _) => Ok(m?),
+    (m, _) => Ok((m?, arg.to_string())),
   }
 }
 
-/// The one model a link gives that wavo runs, read from the Hub: each GGUF it found goes to
-/// stderr, with what it is or why wavo doesn't run it.
-fn found(hub: &Hub, link: &str) -> Result<&'static hub::ModelInfo> {
+/// The one model a link gives that wavo runs, read from the Hub, with the link of the commit
+/// read for a custom one: each GGUF it found goes to stderr, with what it is or why wavo doesn't
+/// run it.
+fn found(hub: &Hub, link: &str) -> Result<(&'static hub::ModelInfo, String)> {
   let bar = spinner();
   bar.set_message(format!("reading {link} on Hugging Face"));
   let found = hub.inspect(link).with_context(|| format!("reading {link}"))?;
@@ -714,19 +723,23 @@ fn found(hub: &Hub, link: &str) -> Result<&'static hub::ModelInfo> {
     eprintln!("  {name}  {}{}", models::gb(f.size), wrap(&about, 4, 4));
   }
 
-  let runs: Vec<_> = found.iter().filter_map(|f| f.model.as_ref().ok()).collect();
+  let runs: Vec<_> = found.iter().filter_map(|f| Some((f, *f.model.as_ref().ok()?))).collect();
   match (&found[..], &runs[..]) {
-    (_, [m]) => Ok(m),
+    (_, [(f, m)]) if m.custom() => {
+      Ok((m, format!("https://huggingface.co/{}/blob/{}/{}", f.repo, f.commit, f.file)))
+    }
+    (_, [(_, m)]) => Ok((m, m.name.into())),
     ([f], []) => bail!("{}: {}", f.file, f.model.as_ref().unwrap_err()),
     (_, []) => bail!("{link} has no model wavo runs"),
-    (_, [m, ..]) => bail!("{link} has {} models: name one, such as {}", runs.len(), m.name),
+    (_, [(_, m), ..]) => bail!("{link} has {} models: name one, such as {}", runs.len(), m.name),
   }
 }
 
 /// One thread and progress bar per distinct model.
 fn pull(args: &[&str]) -> Result<()> {
   let hub = Hub::new();
-  let mut models = args.iter().map(|arg| named(arg, Some(&hub))).collect::<Result<Vec<_>>>()?;
+  let models = args.iter().map(|arg| Ok(named(arg, Some(&hub))?.0));
+  let mut models = models.collect::<Result<Vec<_>>>()?;
   let mut seen = std::collections::HashSet::new();
   models.retain(|m| seen.insert(m.name));
   let bars = MultiProgress::new();
@@ -866,7 +879,7 @@ fn list() -> Result<()> {
 }
 
 fn rm(arg: &str) -> Result<()> {
-  let m = named(arg, None)?;
+  let (m, _) = named(arg, None)?;
   let freed = Hub::new().remove(m.name);
   let freed = freed.with_context(|| format!("removing {}", m.name))?;
   let freed = freed.with_context(|| format!("{} is not downloaded", m.name))?;

@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -125,9 +125,13 @@ impl Idle for Detector {
   }
 }
 
+/// A model given on the command line, its file, which it loads from again after being freed, and
+/// the model, `None` while freed.
+type Given = (&'static ModelInfo, PathBuf, Mutex<Option<Arc<Loaded>>>);
+
 struct Server {
-  /// The models given on the command line, `None` while freed; the first is the default.
-  models: Vec<(&'static ModelInfo, Mutex<Option<Arc<Loaded>>>)>,
+  /// The models given on the command line; the first is the default.
+  models: Vec<Given>,
   /// The other models requests asked for; locked while one loads.
   extra: Mutex<Extra<Loaded>>,
   /// The diarization model, `None` until a request needs it and while freed.
@@ -188,27 +192,29 @@ pub fn serve(args: &[&str]) -> Result<()> {
     names.push(crate::named(arg, read.then_some(&hub))?);
   }
 
-  if let Some(m) = names.iter().find(|m| m.vad()) {
+  if let Some((m, _)) = names.iter().find(|(m, _)| m.vad()) {
     bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
   }
 
   // The diarization model given loads with the others, for `diarized_json`.
-  let diarize = names.iter().any(|m| m.diarization());
-  names.retain(|m| !m.diarization());
+  let diarize = names.iter().any(|(m, _)| m.diarization());
+  names.retain(|(m, _)| !m.diarization());
   let on = crate::target(on, gpu)?;
   let key = key.or_else(|| std::env::var("WAVO_API_KEY").ok()).filter(|k| !k.is_empty());
   if names.is_empty() {
-    names.push(hub::lookup(models::DEFAULT)?);
+    names.push((hub::lookup(models::DEFAULT)?, models::DEFAULT.into()));
   }
 
   let mut seen = HashSet::new();
-  names.retain(|m| seen.insert(m.name));
+  names.retain(|(m, _)| seen.insert(m.name));
   // Before the models load: a port in use fails at once.
   let listener =
     TcpListener::bind((host, port)).with_context(|| format!("listening on {host}:{port}"))?;
-  // By the model `named` gave: a link's custom model at the commit read, without reading it again.
+  // By the key `named` gave: a link's custom model at the commit read, without reading it again.
   let hub = crate::hub_for(on);
-  let models = names.iter().map(|m| load(m, &crate::model_file(&hub, m, download)?, on));
+  let paths = names.iter().map(|(m, key)| crate::model_file(&hub, m, key, download));
+  let paths = paths.collect::<Result<Vec<_>>>()?;
+  let models = names.iter().zip(&paths).map(|((m, _), path)| load(m, path, on));
   let models = models.collect::<Result<Vec<_>>>()?;
   let speakers = match diarize {
     true => Some(speakers(&crate::model_path(crate::DIARIZER, download, Backend::Gpu)?, on)?),
@@ -233,7 +239,8 @@ pub fn serve(args: &[&str]) -> Result<()> {
   names.extend(detector.as_ref().map(|d| d.name()));
   eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
 
-  let models = models.into_iter().map(|m| (m.info, Mutex::new(Some(m)))).collect();
+  let models = models.into_iter().zip(paths).map(|(m, path)| (m.info, path, Mutex::new(Some(m))));
+  let models = models.collect();
   let (extra, speakers) =
     (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
   let (open, detector) = (AtomicUsize::new(0), detector.map(|d| Mutex::new(Some(d))));
@@ -246,7 +253,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
       s.spawn(move || {
         loop {
           std::thread::sleep(Duration::from_secs(1));
-          for (_, m) in &server.models {
+          for (_, _, m) in &server.models {
             free(&mut m.lock().unwrap_or_else(PoisonError::into_inner), after);
           }
 
@@ -414,7 +421,7 @@ impl Server {
   /// The GPU, the loaded models (not one still loading) and any warning about the GPU.
   fn health(&self) -> Reply {
     let device = &self.device;
-    let given = self.models.iter().filter_map(|(_, m)| m.try_lock().ok()?.clone());
+    let given = self.models.iter().filter_map(|(_, _, m)| m.try_lock().ok()?.clone());
     let extra = self.extra.try_lock().map(|x| x.used.iter().filter_map(Weak::upgrade).collect());
     let extra: Vec<_> = extra.unwrap_or_default();
     let speakers = self.speakers.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.name()));
@@ -592,16 +599,21 @@ impl Server {
     Ok(loaded)
   }
 
-  /// The `i`th model given on the command line, loaded again when it was freed.
+  /// The `i`th model given on the command line, loaded again from its file when it was freed.
   fn given(&self, i: usize) -> Res<Arc<Loaded>> {
-    let (info, slot) = &self.models[i];
+    let (info, path, slot) = &self.models[i];
     let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(m) = &*slot {
       m.touch();
       return Ok(m.clone());
     }
 
-    Ok(slot.insert(self.fetch(info)?).clone())
+    let name = info.name;
+    if !path.is_file() {
+      return Err(fail(404, format!("{name} is not downloaded; run: wavo pull {name}")));
+    }
+    let loaded = load(info, path, self.backend).map_err(|e| fail(500, format!("{e:#}")))?;
+    Ok(slot.insert(loaded).clone())
   }
 
   /// The diarization model, loaded again from the cache when it isn't; 404 when it is not
