@@ -159,8 +159,9 @@ fn serves_a_link_at_its_revision() {
 }
 
 /// A custom model given as the link of a commit is served from that commit's file, loaded again
-/// from it after being freed, and loaded from it when a request names it, while the cache holds a
-/// newer revision of the file: another model's file here.
+/// from it after being freed, also for a request by the id it is listed under, and loaded from it
+/// when a request names it, while the cache holds a newer revision of the file: another model's
+/// file here.
 #[cfg(unix)]
 #[test]
 fn serves_a_commit_of_a_custom_model() {
@@ -207,6 +208,7 @@ fn serves_a_commit_of_a_custom_model() {
   assert_eq!(post(&url, ""), text, "loaded at startup");
   assert!(freed(), "still loaded 5 s after the request: {}", health());
   assert_eq!(post(&url, ""), text, "loaded again");
+  assert_eq!(post(&url, "o/r/a.gguf"), text, "by its id");
   drop(server);
 
   // Asked for by a request, beside the newer revision given at startup.

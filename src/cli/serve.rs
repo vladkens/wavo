@@ -589,8 +589,9 @@ impl Server {
   /// one, else a downloaded one, loaded. 404 for a model not downloaded.
   fn pick(&self, name: &str) -> Res<Arc<Loaded>> {
     let Some(m) = wanted(name) else { return self.given(0) };
-    // The model itself, a custom one at its commit: a link may name another revision of a file.
-    if let Some(i) = self.models.iter().position(|x| x.0 == m) {
+    // The model itself, a custom one at its commit as a link may name another revision of its
+    // file, or the one listed under that id.
+    if let Some(i) = self.models.iter().position(|x| x.0 == m || x.0.name == name) {
       return self.given(i);
     }
 
