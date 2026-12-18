@@ -362,10 +362,11 @@ fn model_file(
   bail!("{name} is not in {hub}; run: wavo pull {pull} ({size})")
 }
 
-/// Whether `arg` is a path into a folder here, such as a mistyped `models/sub/x.gguf`, rather than
-/// a repository on the Hub.
+/// Whether `arg` is a `.gguf` file in a folder here, such as a mistyped `models/sub/x.gguf`, rather
+/// than one in a repository on the Hub.
 fn local(arg: &str) -> bool {
-  Path::new(arg.split(['/', '\\']).next().unwrap_or_default()).is_dir()
+  let folder = Path::new(arg).parent().filter(|p| !p.as_os_str().is_empty());
+  arg.ends_with(".gguf") && folder.is_some_and(Path::is_dir)
 }
 
 /// Whether stdin and stderr are terminals, where `ask` asks.
@@ -1023,6 +1024,8 @@ mod tests {
     let typo = "src/cli/nope.gguf: no such file";
     assert_eq!(error("run src/cli/nope.gguf Cargo.toml"), typo);
     assert_eq!(error("pull src/cli/nope.gguf"), typo);
+    // A folder here named as the owner isn't enough: `src/nope` is no folder.
+    assert!(error("run src/nope/x.gguf Cargo.toml").ends_with("; run: wavo pull src/nope/x.gguf"));
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo serve --vad";
     assert_eq!(error("serve parakeet-v3 gigaam-vad"), vad);
     let ane = "--device picks a GPU, and --backend ane runs on the Neural Engine: drop one of them";
