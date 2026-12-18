@@ -4,11 +4,11 @@
 #![allow(rustdoc::redundant_explicit_links)]
 #![cfg_attr(
   feature = "hub",
-  doc = "[hub-mod]: crate::hub\n[hub-models]: crate::hub::MODELS\n[hub-hub]: crate::hub::Hub\n[hub-pull]: crate::hub::Hub::pull"
+  doc = "[hub-mod]: crate::hub\n[hub-models]: crate::hub::MODELS\n[hub-hub]: crate::hub::Hub\n[hub-pull]: crate::hub::Hub::pull\n[hub-inspect]: crate::hub::Hub::inspect"
 )]
 #![cfg_attr(
   not(feature = "hub"),
-  doc = "[hub-mod]: https://docs.rs/wavo/latest/wavo/hub/\n[hub-models]: https://docs.rs/wavo/latest/wavo/hub/static.MODELS.html\n[hub-hub]: https://docs.rs/wavo/latest/wavo/hub/struct.Hub.html\n[hub-pull]: https://docs.rs/wavo/latest/wavo/hub/struct.Hub.html#method.pull"
+  doc = "[hub-mod]: https://docs.rs/wavo/latest/wavo/hub/\n[hub-models]: https://docs.rs/wavo/latest/wavo/hub/static.MODELS.html\n[hub-hub]: https://docs.rs/wavo/latest/wavo/hub/struct.Hub.html\n[hub-pull]: https://docs.rs/wavo/latest/wavo/hub/struct.Hub.html#method.pull\n[hub-inspect]: https://docs.rs/wavo/latest/wavo/hub/struct.Hub.html#method.inspect"
 )]
 //! Speech-to-text on the GPU or a Mac's Neural Engine, in pure Rust.
 //!
@@ -83,6 +83,12 @@
 //! them, so their conversions are under `vladkens`; and for the diarization model, published by
 //! parakeet.cpp's author as `mudler/Nemotron-3-Diarization-GGUF` with a lowercase file name. The
 //! voice activity detector is F16, `vladkens/gigaam-vad-gguf`'s `gigaam-vad-F16.gguf`.
+//!
+//! `Model::load` takes any other GGUF of these families as well, such as a fine-tune or another
+//! quantization (F32, F16 or Q8_0 tensors), when its metadata and tensors are those the family's
+//! loader reads. With the `hub` feature, [`Hub::inspect`][hub-inspect] tells from a Hugging Face
+//! link whether a file is one, reading its header alone, and `Hub` downloads and manages it as a
+//! custom model, beside the built-in ones.
 //!
 //! # Transcribe
 //!
@@ -655,8 +661,9 @@ impl Model {
   /// - [`Error::Io`]: the file can't be read.
   /// - [`Error::Model`]: not a GGUF, an architecture other than `gigaam`, `parakeet`, `whisper`,
   ///   `moonshine`, `cohere_v2` and `qwen3_asr` (a diarization model is for [`Diarizer::load`], a
-  ///   voice activity detector for [`Vad::load`]), or a missing or mismatched tensor or metadata
-  ///   key.
+  ///   voice activity detector for [`Vad::load`]), a missing or mismatched tensor or metadata key,
+  ///   a tensor of a type other than F32, F16 and Q8_0, or a header that is corrupt or runs past
+  ///   the file: every count, length and offset in it is checked against the file's size.
   /// - [`Error::Adapter`], [`Error::Device`]: no GPU, or not one the model can run on.
   ///
   /// # Examples
@@ -692,17 +699,7 @@ impl Model {
   pub fn load_with(path: impl AsRef<Path>, backend: Backend) -> Result<Self> {
     let path = path.as_ref();
     let g = gguf::Gguf::open(path)?;
-    let languages = g.optional_array::<&str>("general.languages")?;
-    let languages = languages.into_iter().map(str::to_string).collect();
-    let arch = g.get::<&str>("general.architecture")?;
-    if diarization(&g) {
-      bail!("a speaker diarization model: load it with wavo::Diarizer::load");
-    }
-
-    if detector(&g) {
-      bail!("a voice activity detector: load it with wavo::Vad::load");
-    }
-
+    speech_to_text(&g)?;
     let target = match backend {
       Backend::Gpu => Target::Gpu(None),
       Backend::GpuAt(i) => Target::Gpu(Some(i)),
@@ -720,17 +717,20 @@ impl Model {
         None => Target::Gpu(None),
       },
     };
-    let family = match arch {
-      "gigaam" => Family::Gigaam(Box::new(gigaam::Gigaam::load(&g, target)?)),
-      "parakeet" => Family::Parakeet(Box::new(parakeet::Parakeet::load(&g, target)?)),
-      "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(&g, target)?)),
-      "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(&g, target)?)),
-      "cohere_v2" => Family::Cohere(Box::new(cohere::Cohere::load(&g, target)?)),
-      "qwen3_asr" => Family::Qwen3(Box::new(qwen3::Qwen3::load(&g, target)?)),
-      arch => bail!(
-        "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2 \
-         and qwen3_asr are supported"
-      ),
+    Self::from_gguf(&g, target)
+  }
+
+  /// The model of a GGUF `speech_to_text` passed, its encoder on `target`.
+  fn from_gguf(g: &gguf::Gguf, target: Target) -> Result<Self> {
+    let languages = g.optional_array::<&str>("general.languages")?;
+    let languages = languages.into_iter().map(str::to_string).collect();
+    let family = match speech_to_text(g)? {
+      "gigaam" => Family::Gigaam(Box::new(gigaam::Gigaam::load(g, target)?)),
+      "parakeet" => Family::Parakeet(Box::new(parakeet::Parakeet::load(g, target)?)),
+      "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(g, target)?)),
+      "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
+      "cohere_v2" => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
+      _ => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
     };
     Ok(Self { family, languages })
   }
@@ -1350,6 +1350,82 @@ impl Diarizer {
   pub fn device(&self) -> &Device {
     self.0.device()
   }
+}
+
+/// The `general.architecture` of each family [`Model::load`] takes.
+const ARCHS: &[&str] = &["gigaam", "parakeet", "whisper", "moonshine", "cohere_v2", "qwen3_asr"];
+
+/// The architecture of `g`, one of `ARCHS`; an error naming the loader of a diarization model or a
+/// voice activity detector, or the architectures wavo runs.
+fn speech_to_text(g: &gguf::Gguf) -> Result<&str> {
+  let arch = g.get::<&str>("general.architecture")?;
+  if diarization(g) {
+    bail!("a speaker diarization model: load it with wavo::Diarizer::load");
+  }
+
+  if detector(g) {
+    bail!("a voice activity detector: load it with wavo::Vad::load");
+  }
+
+  supported(arch)?;
+  Ok(arch)
+}
+
+/// Fails unless `arch` is one of `ARCHS`.
+pub(crate) fn supported(arch: &str) -> Result<()> {
+  if !ARCHS.contains(&arch) {
+    bail!(
+      "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2 and \
+       qwen3_asr are supported"
+    );
+  }
+  Ok(())
+}
+
+/// What a model's GGUF says about it, for [`hub`]'s models from a link.
+#[cfg(feature = "hub")]
+pub(crate) struct Facts {
+  /// `general.architecture`, one of `ARCHS`.
+  pub arch: String,
+  /// `stt.variant`, transcribe.cpp's name of the model it was converted from, such as
+  /// `gigaam-v4-e2e-rnnt` (Parakeet's lack the family: `tdt-0.6b-v3`).
+  pub variant: Option<String>,
+  /// `general.name`.
+  pub title: Option<String>,
+  pub languages: Vec<String>,
+  /// Whether its vocabulary writes capitals and punctuation.
+  pub punctuated: bool,
+  /// Whether [`Options::hotwords`] steers it.
+  pub hotwords: bool,
+  /// Whether its tokens carry their own times, which [`Transcript::words`] gives each word.
+  pub word_times: bool,
+  /// Whether it has a Neural Engine program ([`Model::prepare`]).
+  pub neural_engine: bool,
+}
+
+/// `Model::load`'s checks of every metadata key and tensor shape on `g`'s header alone, its
+/// tensors read as zeros on the CPU; the facts of a model that passes them.
+#[cfg(feature = "hub")]
+pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
+  let g = g.without_data();
+  let model = Model::from_gguf(&g, Target::Cpu)?;
+  let string = |key| Ok::<_, Error>(g.optional::<&str>(key)?.map(str::to_string));
+  let tokens = g.optional_array::<&str>("tokenizer.ggml.tokens")?;
+  let marks = |c: char| c.is_uppercase() || ".,?!。，？！".contains(c);
+  Ok(Facts {
+    arch: speech_to_text(&g)?.into(),
+    variant: string("stt.variant")?,
+    title: string("general.name")?,
+    punctuated: tokens.iter().any(|t| t.chars().any(marks)),
+    hotwords: match &model.family {
+      Family::Gigaam(m) => m.rnnt(),
+      Family::Parakeet(_) | Family::Qwen3(_) => true,
+      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) => false,
+    },
+    word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
+    neural_engine: program_of(&g)?.is_some(),
+    languages: model.languages,
+  })
 }
 
 /// Whether `g` is parakeet.cpp's GGUF of a diarization model, `parakeet.arch` `diarization`.

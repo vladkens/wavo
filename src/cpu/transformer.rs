@@ -67,14 +67,7 @@ pub fn pack(kv: &[f32], cache: &mut [f32], [cols, col]: [usize; 2], d: usize, hd
   }
 }
 
-/// `load(i)` for each of `n` layers on its own thread.
-pub fn parallel<T: Send>(n: usize, load: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-  std::thread::scope(|s| {
-    let load = &load;
-    let threads: Vec<_> = (0..n).map(|i| s.spawn(move || load(i))).collect();
-    threads.into_iter().map(|t| t.join().unwrap()).collect()
-  })
-}
+pub(crate) use crate::transformer::parallel;
 
 pub struct Encoder {
   pub cfg: Config,

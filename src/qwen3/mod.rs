@@ -30,6 +30,8 @@ use crate::{Token, Transcript};
 const ARCH: &str = "qwen3_asr";
 /// Decoder steps in one GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
+/// The longest encoder chunk a file may set, in mel frames (30 s); Qwen3-ASR's are 100.
+const MAX_CHUNK: usize = 3000;
 /// The budget's floor, which the prompt must leave room for (`k_gen_reserve`).
 const RESERVE: usize = 256;
 /// The budget's tokens per second of audio (`k_transcript_tokens_per_sec`).
@@ -177,15 +179,18 @@ impl Qwen3 {
     };
     // The flash kernels take heads of up to 64; the convs' outputs are as wide as their channels.
     let hd = d / heads.max(1);
-    if hd * heads != d
+    if d == 0
+      || hd * heads != d
       || hd > 64
       || !hd.is_multiple_of(8)
       || !enc.ch.is_multiple_of(32)
-      || enc.chunk < 2
       || u("encoder.output_dim")? != width
       || g.get::<u32>("stt.frontend.num_mels")? as usize != mels
     {
       bail!("unsupported encoder shape: d_model {d}, {heads} heads, {} channels", enc.ch);
+    }
+    if !(2..=MAX_CHUNK).contains(&enc.chunk) {
+      bail!("{}: {} mel frames a chunk, not 2 to {MAX_CHUNK}", key("encoder.n_window"), enc.chunk);
     }
     let lm = lm::Config {
       d: width,

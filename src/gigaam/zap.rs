@@ -234,7 +234,9 @@ impl Language {
     }
 
     let e = g.get::<u32>("stt.gigaam.language.embedding_dim")? as usize;
-    let slots = g.dims("lang.embed.weight")?[1];
+    let &[_, slots] = g.dims("lang.embed.weight")? else {
+      bail!("lang.embed.weight: shape {:?}, expected 2 dimensions", g.dims("lang.embed.weight")?);
+    };
     if slots <= codes.len() {
       bail!("lang.embed.weight has {slots} slots for auto and {} languages", codes.len());
     }
@@ -244,7 +246,9 @@ impl Language {
     let mut film = Vec::new();
     for l in g.array::<u32>("stt.gigaam.language.film_layers")? {
       let l = l as usize;
-      let w = layer_dims[l];
+      let Some(&w) = layer_dims.get(l) else {
+        bail!("stt.gigaam.language.film_layers has layer {l} of {}", layer_dims.len());
+      };
       let wt = g.tensor(&format!("lang.film.{l}.weight"), &[e, 2 * w])?.to_f32()?;
       let b = g.tensor(&format!("lang.film.{l}.bias"), &[2 * w])?.to_f32()?;
       let gb: Vec<f32> =
@@ -253,7 +257,9 @@ impl Language {
       film.push(Film { layer: l, scale, shift: gb[w..].to_vec() });
     }
 
-    let hidden = g.dims("lang.fusion.0.bias")?[0];
+    let &[hidden] = g.dims("lang.fusion.0.bias")? else {
+      bail!("lang.fusion.0.bias: shape {:?}, expected 1 dimension", g.dims("lang.fusion.0.bias")?);
+    };
     let we = g.tensor("lang.fusion.0.emb.weight", &[e, hidden])?.to_f32()?;
     let b0 = g.tensor("lang.fusion.0.bias", &[hidden])?.to_f32()?;
     let bias = (0..hidden).map(|o| b0[o] + crate::cpu::dot(&we[o * e..][..e], emb)).collect();
@@ -996,6 +1002,27 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
+  use crate::gguf::tests::{Builder, parse};
+
+  /// A language table of the wrong rank is an error, not an index past its dims.
+  #[test]
+  fn language_tables_of_another_shape() {
+    let language = |embed: &[usize], fusion: &[usize]| {
+      let g = Builder::default()
+        .strs("stt.gigaam.language.codes", &["ru", "en"])
+        .u32("stt.gigaam.language.embedding_dim", 4)
+        .u32s("stt.gigaam.language.film_layers", &[])
+        .tensor("lang.embed.weight", embed)
+        .tensor("lang.fusion.0.bias", fusion)
+        .tensor("lang.fusion.0.emb.weight", &[4, 8]);
+      super::Language::load(&parse(g.build()).unwrap(), &[]).err().unwrap().to_string()
+    };
+    let e = language(&[12], &[8]);
+    assert_eq!(e, "invalid model: lang.embed.weight: shape [12], expected 2 dimensions");
+    let e = language(&[4, 3], &[8, 1]);
+    assert_eq!(e, "invalid model: lang.fusion.0.bias: shape [8, 1], expected 1 dimension");
+  }
+
   /// Entries of `ai-sage/GigaAM-v4`'s F16 `rope_bank` table: f32 cosines give 0.5403023 at (1, 0).
   #[test]
   fn rope_as_the_checkpoint() {

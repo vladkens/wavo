@@ -12,9 +12,9 @@ pub enum Error {
   #[error(transparent)]
   Io(#[from] std::io::Error),
   /// The file is not a model wavo supports: not a GGUF, an architecture other than `gigaam`,
-  /// `parakeet`, `whisper` and `moonshine` (parakeet.cpp's diarization model for
-  /// [`Diarizer::load`](crate::Diarizer::load)), or a missing or mismatched tensor or metadata
-  /// key.
+  /// `parakeet`, `whisper`, `moonshine`, `cohere_v2` and `qwen3_asr` (parakeet.cpp's diarization
+  /// model for [`Diarizer::load`](crate::Diarizer::load)), a missing or mismatched tensor or
+  /// metadata key, a tensor type wavo doesn't read, or a corrupt or truncated header.
   #[error("invalid model: {0}")]
   Model(String),
   /// No GPU adapter (Metal, Vulkan, or DX12 on Windows) is available.
@@ -68,7 +68,8 @@ pub enum Error {
   /// resume.
   #[error("cancelled")]
   Cancelled,
-  /// A name that is neither a short nor a full name in [`hub::MODELS`](crate::hub::MODELS).
+  /// A name that is neither a short nor a full name in [`hub::MODELS`](crate::hub::MODELS), nor
+  /// a link or `<owner>/<repo>[/<file>]` of a custom model.
   #[cfg(feature = "hub")]
   #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
   #[error("unknown model {name:?}{} Known models: {}", crate::hub::hint(*suggestion), crate::hub::names())]
@@ -79,7 +80,8 @@ pub enum Error {
     suggestion: Option<&'static str>,
   },
   /// A request to the Hugging Face Hub failed, including a download that broke off midway.
-  /// [`Hub::pull`](crate::hub::Hub::pull) has already retried what may pass on another try.
+  /// [`Hub::pull`](crate::hub::Hub::pull) has already retried what may pass on another try;
+  /// [`Hub::inspect`](crate::hub::Hub::inspect) tries once.
   #[cfg(feature = "hub")]
   #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
   #[error("{url}: {message}")]
@@ -94,7 +96,10 @@ pub enum Error {
   },
   /// The Hub's answer is not as expected: a response without the commit, ETag or size headers,
   /// one naming another commit or content than the model is pinned to, or a download of the wrong
-  /// size.
+  /// size or SHA-256. For a link: a repository the Hub refuses (none of that name, or a private or
+  /// gated one without `$HF_TOKEN` of an account with access), no such revision or file, no
+  /// `.gguf` file, several models where one was asked for, or a file outside Git LFS. The message
+  /// says which.
   #[cfg(feature = "hub")]
   #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
   #[error("{0}")]

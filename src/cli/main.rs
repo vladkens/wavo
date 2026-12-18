@@ -34,7 +34,7 @@ Usage: wavo COMMAND ...
 
 Commands:
   run [MODEL] AUDIO [OPTIONS]  transcribe AUDIO with MODEL (parakeet-ultra)
-  pull MODEL...                download models
+  pull MODEL...                download models, by name or Hugging Face link
   list                         list downloaded models
   rm MODEL                     delete a downloaded model
   bench MODEL AUDIO [OPTIONS]  time loading MODEL and transcribing AUDIO
@@ -50,7 +50,8 @@ Quick start:
 
 Models live in the Hugging Face cache (HF_HUB_CACHE or HF_HOME), shared with the
 hf CLI. Only pull downloads, and run and serve a missing model after asking (or
-with -y). With HF_TOKEN set, downloads get an account's higher rate limit.
+with -y). With HF_TOKEN set, downloads get an account's higher rate limit. A
+link to a GGUF on Hugging Face adds a custom model: see wavo help pull.
 
 More: https://github.com/vladkens/wavo";
 
@@ -72,10 +73,11 @@ const RUN_HELP: &str = "\
 Usage: wavo run [MODEL] AUDIO [OPTIONS]
 
 Transcribes AUDIO with MODEL, parakeet-ultra by default: a name from wavo help
-models, its full name or a path to a .gguf file. AUDIO is wav, mp3, m4a, flac or
-ogg (Vorbis), downmixed to mono and resampled to 16 kHz. nemotron-diarization
-prints who speaks when instead (as text or --json), up to 8 speakers numbered
-from 1. wavo AUDIO is wavo run AUDIO.
+models, its full name, a custom model or its Hugging Face link (wavo help pull)
+or a path to a .gguf file. AUDIO is wav, mp3, m4a, flac or ogg (Vorbis),
+downmixed to mono and resampled to 16 kHz. nemotron-diarization prints who
+speaks when instead (as text or --json), up to 8 speakers numbered from 1. wavo
+AUDIO is wavo run AUDIO.
 
 Options:
   --json                       print the text, its language and its tokens with
@@ -116,7 +118,7 @@ Usage: wavo serve [MODEL...] [OPTIONS]
 
 Serves the models (parakeet-ultra by default) over OpenAI's transcription API;
 the first answers model names wavo doesn't know. MODEL is a name from wavo help
-models.
+models, or a custom model or its link (wavo help pull).
 
 Options:
   --host ADDR                  the address to listen on (127.0.0.1)
@@ -148,6 +150,19 @@ for diarized_json, unless listed (then it is downloaded as the others are). POST
 /asr, POST /detect-language and GET /status answer as whisper-asr-webservice
 does, for Bazarr's subtitles, with the first model, --hotwords and --clean.";
 
+const PULL_HELP: &str = "\
+Usage: wavo pull MODEL...
+
+Downloads models into the Hugging Face cache. MODEL is a name below, or a link
+to a GGUF of a family wavo runs on Hugging Face, a custom model, such as a
+fine-tune: https://huggingface.co/OWNER/REPO, with /tree/REV, /blob/REV/FILE or
+/resolve/REV/FILE; or OWNER/REPO and OWNER/REPO/FILE. wavo reads each file's
+header first, says what it is or why it can't run it, and downloads the one
+model of the link (name the FILE of a repository with several). A custom model
+is OWNER/REPO/FILE in run, serve, list and rm, or OWNER/REPO while the cache has
+no other model of that repository; HF_TOKEN opens private and gated ones.
+";
+
 const BENCH_HELP: &str = "\
 Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]
 
@@ -176,14 +191,14 @@ fn help(topic: Option<&str>) -> Result<String> {
     Some("serve") => hotwords(SERVE_HELP).replace("{field}", serve::HOTWORDS_FIELD),
     Some("bench") => BENCH_HELP.into(),
     Some("models") => models(),
-    Some("pull") => format!("Usage: wavo pull MODEL...\n\n{}", models()),
+    Some("pull") => format!("{PULL_HELP}\n{}", models()),
     Some(command @ ("list" | "ls" | "rm" | "devices" | "debug")) => {
       let command = if command == "ls" { "list" } else { command };
       let line = USAGE.lines().find(|l| l.trim_start().starts_with(command)).unwrap_or_default();
       let (usage, about) = line.trim().split_once("  ").unwrap_or_default();
       format!("Usage: wavo {usage}\n\n{}", about.trim())
     }
-    Some(topic) => bail!("no help for {topic}: try wavo help run, serve, bench or models"),
+    Some(topic) => bail!("no help for {topic}: try wavo help run, serve, pull, bench or models"),
   })
 }
 
@@ -288,31 +303,86 @@ enum Download {
   Yes,
 }
 
-/// A model by name, downloaded when `download` allows, or a `.gguf` path.
+/// A model by name or link, downloaded when `download` allows, or a `.gguf` path.
 fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
-  // `--backend gpu` or `cpu` and `--device` skip preparing for the Neural Engine after a download.
-  let hub = Hub::new().prepare(!matches!(on, Backend::Gpu | Backend::GpuAt(_) | Backend::Cpu));
+  let hub = hub_for(on);
   let e = match hub.resolve(arg) {
     Ok(path) => return Ok(path),
     Err(e) => e,
   };
 
-  // A known name that `resolve` didn't find is not downloaded.
-  let Ok(m) = hub::lookup(arg) else { return Err(e.into()) };
+  // A known name that `resolve` didn't find is not downloaded; a link, when it may be, is read
+  // from the Hub first.
+  let (m, key) = match hub.lookup(arg) {
+    Ok(m) => (m, arg.to_string()),
+    Err(x) if missing(&x) => {
+      ensure!(!local(arg), "{arg}: no such file");
+      match download {
+        Download::Yes => found(&hub, arg)?,
+        Download::Ask if interactive() => found(&hub, arg)?,
+        // A pull prints the file of the commit it read, also for a tag, which only the Hub pins.
+        Download::Ask => bail!("{e}; run: wavo pull {arg} and use the file it prints, or add -y"),
+        Download::Never => bail!("{e}; run: wavo pull {arg} and use the file it prints"),
+      }
+    }
+    Err(_) => return Err(e.into()),
+  };
+  model_file(&hub, m, &key, download)
+}
+
+/// Whether `e` is that of a model not in the cache.
+fn missing(e: &wavo::Error) -> bool {
+  matches!(e, wavo::Error::Io(x) if x.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The cache, preparing for the Neural Engine after a download unless `--backend gpu` or `cpu` or
+/// `--device` rule it out.
+fn hub_for(on: Backend) -> Hub {
+  Hub::new().prepare(!matches!(on, Backend::Gpu | Backend::GpuAt(_) | Backend::Cpu))
+}
+
+/// The file of `m` in the cache, found by the `key` `named` gives with it, else downloaded when
+/// `download` allows: a custom model read from the Hub at the commit read, not another revision
+/// of its file.
+fn model_file(
+  hub: &Hub,
+  m: &'static hub::ModelInfo,
+  key: &str,
+  download: Download,
+) -> Result<PathBuf> {
+  if let Some(path) = hub.find(key) {
+    return Ok(path);
+  }
+
   let (name, size) = (m.name, models::gb(m.size));
   let question = format!("{name} is not downloaded ({size}). Download it now?");
   if download == Download::Yes || download == Download::Ask && ask(&question) {
-    return pull_one(&hub, m, &MultiProgress::new()).with_context(|| format!("pulling {name}"));
+    return pull_one(hub, m, &MultiProgress::new()).with_context(|| format!("pulling {name}"));
   }
 
-  bail!("{e}; run: wavo pull {name} ({size})")
+  let pull = if m.custom() { key } else { name };
+  bail!("{name} is not in {hub}; run: wavo pull {pull} ({size})")
+}
+
+/// Whether `arg` is a `.gguf` file in a folder here, such as a mistyped `models/sub/x.gguf`, rather
+/// than one in a repository on the Hub.
+fn local(arg: &str) -> bool {
+  let folder = Path::new(arg).parent().filter(|p| !p.as_os_str().is_empty());
+  arg.ends_with(".gguf") && folder.is_some_and(Path::is_dir)
+}
+
+/// Whether stdin and stderr are terminals, where `ask` asks; never in tests, which neither ask
+/// nor read the Hub.
+fn interactive() -> bool {
+  use std::io::IsTerminal;
+  !cfg!(test) && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 /// Asks on stderr, yes by default. No without a terminal on stdin and stderr, so a script never
 /// waits on it, and on EOF (Ctrl-D).
 fn ask(question: &str) -> bool {
-  use std::io::{IsTerminal, stdin};
-  if !(stdin().is_terminal() && std::io::stderr().is_terminal()) {
+  use std::io::stdin;
+  if !interactive() {
     return false;
   }
   eprint!("{question} [Y/n] ");
@@ -497,15 +567,19 @@ fn run(args: &[&str]) -> Result<()> {
   };
   ensure!(!meta.is_dir(), "{audio}: a folder, not an audio file");
 
-  // The family, from the name or a .gguf file's header, so that wrong options fail before a
-  // download is offered.
-  let arch = match hub::lookup(model) {
-    Ok(m) => Some(m.family.to_lowercase()),
-    Err(_) => models::architecture(Path::new(model)),
+  // The model, from its name, the cache or a .gguf file's header, so that wrong options fail
+  // before a download is offered; a link not downloaded yet, after it.
+  let known = Hub::new().lookup(model).ok();
+  // Moonshine, Cohere Transcribe and Qwen3-ASR time no words.
+  let untimed =
+    |arch: Option<String>| matches!(arch.as_deref(), Some("moonshine" | "cohere_v2" | "qwen3_asr"));
+  let words = match known {
+    Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR"),
+    None => !untimed(models::architecture(Path::new(model))),
   };
-  let (diarizer, detector) = match hub::lookup(model) {
-    Ok(m) => (m.diarization(), m.vad()),
-    Err(_) => (models::diarization(Path::new(model)), models::detector(Path::new(model))),
+  let (diarizer, detector) = match known {
+    Some(m) => (m.diarization(), m.vad()),
+    None => (models::diarization(Path::new(model)), models::detector(Path::new(model))),
   };
   ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
   if diarizer {
@@ -519,17 +593,15 @@ fn run(args: &[&str]) -> Result<()> {
     ensure!(format != Some("--srt"), "{model} prints its turns as text or --json, not --srt");
   }
 
-  ensure!(
-    !diarize
-      || !matches!(arch.as_deref(), Some("moonshine" | "cohere" | "cohere_v2" | "qwen3_asr")),
-    "--diarize needs the time of each word, which {model} doesn't give: use Parakeet, GigaAM or \
-     Whisper"
-  );
+  let timed = "--diarize needs the time of each word, which";
+  let timed = format!("{timed} {model} doesn't give: use Parakeet, GigaAM or Whisper");
+  ensure!(!diarize || words, "{timed}");
   ensure!(
     !vad || segment != Some(0),
     "--segment 0 runs one pass, and --vad cuts the audio: drop one of them"
   );
   let path = model_path(model, download, on)?;
+  ensure!(!diarize || !untimed(models::architecture(&path)), "{timed}");
   let speakers = match diarize && !diarizer {
     true => Some(model_path(DIARIZER, download, Backend::Gpu)?),
     false => None,
@@ -620,21 +692,61 @@ fn load_vad(path: &Path, on: Backend) -> Result<wavo::Vad> {
   wavo::Vad::load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
-/// A model by name, for the commands that manage the cache.
-fn named(arg: &str) -> Result<&'static hub::ModelInfo> {
-  ensure!(
-    !arg.ends_with(".gguf") && !arg.contains(['/', '\\']),
-    "expected a model name, not a path: {arg}"
-  );
-  Ok(hub::lookup(arg)?)
+/// A model by name or link, for the commands that manage the cache: one of `MODELS`, a custom
+/// model in the cache, or with `hub`, one a link gives, from the Hub; with the key `Hub::find`
+/// takes for its file, `arg` or the link of the commit read.
+fn named(arg: &str, hub: Option<&Hub>) -> Result<(&'static hub::ModelInfo, String)> {
+  let path = arg.ends_with(".gguf") || arg.contains(['/', '\\']);
+  match (Hub::new().lookup(arg), hub) {
+    (Err(e), Some(_)) if missing(&e) && local(arg) => bail!("{arg}: no such file"),
+    (Err(e), Some(hub)) if missing(&e) => found(hub, arg),
+    (Err(wavo::Error::UnknownModel { .. }), _) if path => {
+      bail!("expected a model name, not a path: {arg}")
+    }
+    (m, _) => Ok((m?, arg.to_string())),
+  }
+}
+
+/// The one model a link gives that wavo runs, read from the Hub, with the link of the commit
+/// read for a custom one: each GGUF it found goes to stderr, with what it is or why wavo doesn't
+/// run it.
+fn found(hub: &Hub, link: &str) -> Result<(&'static hub::ModelInfo, String)> {
+  let bar = spinner();
+  bar.set_message(format!("reading {link} on Hugging Face"));
+  let found = hub.inspect(link).with_context(|| format!("reading {link}"))?;
+  drop(bar);
+  if let Some(f) = found.first() {
+    eprintln!("{} at {}:", f.repo, &f.commit[..7.min(f.commit.len())]);
+  }
+
+  for f in &found {
+    let (name, about) = match &f.model {
+      Ok(m) => (m.name.to_string(), models::custom(m)),
+      Err(e) => (f.file.clone(), format!("not a model wavo runs: {e}")),
+    };
+    eprintln!("  {name}  {}{}", models::gb(f.size), wrap(&about, 4, 4));
+  }
+
+  let runs: Vec<_> = found.iter().filter_map(|f| Some((f, *f.model.as_ref().ok()?))).collect();
+  match (&found[..], &runs[..]) {
+    (_, [(f, m)]) if m.custom() => {
+      Ok((m, format!("https://huggingface.co/{}/blob/{}/{}", f.repo, f.commit, f.file)))
+    }
+    (_, [(_, m)]) => Ok((m, m.name.into())),
+    ([f], []) => bail!("{}: {}", f.file, f.model.as_ref().unwrap_err()),
+    (_, []) => bail!("{link} has no model wavo runs"),
+    (_, [(_, m), ..]) => bail!("{link} has {} models: name one, such as {}", runs.len(), m.name),
+  }
 }
 
 /// One thread and progress bar per distinct model.
 fn pull(args: &[&str]) -> Result<()> {
-  let mut models = args.iter().map(|arg| named(arg)).collect::<Result<Vec<_>>>()?;
+  let hub = Hub::new();
+  let models = args.iter().map(|arg| Ok(named(arg, Some(&hub))?.0));
+  let mut models = models.collect::<Result<Vec<_>>>()?;
   let mut seen = std::collections::HashSet::new();
   models.retain(|m| seen.insert(m.name));
-  let (hub, bars) = (Hub::new(), MultiProgress::new());
+  let bars = MultiProgress::new();
   let results: Vec<_> = std::thread::scope(|s| {
     let (hub, bars) = (&hub, &bars);
     let pulls: Vec<_> = models.iter().map(|m| s.spawn(move || pull_one(hub, m, bars))).collect();
@@ -668,7 +780,7 @@ fn pull_one(hub: &Hub, m: &hub::ModelInfo, bars: &MultiProgress) -> Result<PathB
   )?;
   let (mut bar, mut retries): (Option<(ProgressBar, u64)>, u32) = (None, 0);
   let mut prepare: Option<ProgressBar> = None;
-  let path = hub.pull(m.name, |p| {
+  let path = hub.pull_model(m, |p| {
     if let (Some(_), Some(e)) = (p.preparing, p.retrying) {
       prepare = None; // dropping a spinner clears it
       bars.suspend(|| eprintln!("warning: {} runs on the GPU, preparing it failed: {e}", m.name));
@@ -727,6 +839,7 @@ fn pull_one(hub: &Hub, m: &hub::ModelInfo, bars: &MultiProgress) -> Result<PathB
   Ok(path)
 }
 
+/// The downloaded models, the custom ones in a table of their own.
 fn list() -> Result<()> {
   let found = Hub::new().downloaded();
   // Whether each runs on the Neural Engine; a column only where one can.
@@ -734,19 +847,30 @@ fn list() -> Result<()> {
   let column = ane.iter().any(Option::is_some);
   if found.is_empty() {
     eprintln!("no models downloaded; try: wavo pull {}", models::DEFAULT);
-  } else {
-    out!("{:<18} {:>7}  {}PATH", "NAME", "SIZE", if column { "ANE  " } else { "" })?;
   }
 
-  for ((m, path), ane) in found.iter().zip(&ane) {
-    let ane = match ane {
-      _ if !column => "",
-      Some(true) => "yes  ",
-      Some(false) => "no   ",
-      None => "-    ",
-    };
-    let size = models::gb(std::fs::metadata(path)?.len());
-    out!("{:<18} {size}  {ane}{}", m.name, path.display())?;
+  let rows: Vec<_> = found.iter().zip(&ane).collect();
+  let (custom, built_in): (Vec<_>, Vec<_>) = rows.into_iter().partition(|((m, _), _)| m.custom());
+  for (title, rows) in [("NAME", built_in), ("CUSTOM MODEL", custom)] {
+    if rows.is_empty() {
+      continue;
+    }
+    if title != "NAME" && found.iter().any(|(m, _)| !m.custom()) {
+      out!("")?;
+    }
+
+    let width = rows.iter().map(|((m, _), _)| m.name.len()).chain([18]).max().unwrap_or(18);
+    out!("{title:<width$} {:>7}  {}PATH", "SIZE", if column { "ANE  " } else { "" })?;
+    for ((m, path), ane) in rows {
+      let ane = match ane {
+        _ if !column => "",
+        Some(true) => "yes  ",
+        Some(false) => "no   ",
+        None => "-    ",
+      };
+      let size = models::gb(std::fs::metadata(path)?.len());
+      out!("{:<width$} {size}  {ane}{}", m.name, path.display())?;
+    }
   }
 
   if let Some(((m, _), _)) = found.iter().zip(&ane).find(|(_, a)| **a == Some(false)) {
@@ -759,11 +883,15 @@ fn list() -> Result<()> {
 }
 
 fn rm(arg: &str) -> Result<()> {
-  let m = named(arg)?;
-  let freed = Hub::new().remove(m.name);
-  let freed = freed.with_context(|| format!("removing {}", m.name))?;
-  let freed = freed.with_context(|| format!("{} is not downloaded", m.name))?;
-  eprintln!("removed {} ({} freed)", m.name, models::gb(freed));
+  // A link of a branch or tag names no model in the cache, yet `remove` takes its file.
+  let name = match named(arg, None) {
+    Ok((m, _)) => m.name,
+    Err(e) if e.downcast_ref().is_some_and(missing) => arg,
+    Err(e) => return Err(e),
+  };
+  let freed = Hub::new().remove(name).with_context(|| format!("removing {name}"))?;
+  let freed = freed.with_context(|| format!("{name} is not downloaded"))?;
+  eprintln!("removed {name} ({} freed)", models::gb(freed));
   Ok(())
 }
 
@@ -879,7 +1007,10 @@ mod tests {
     assert_eq!(error("run gigaam-vad Cargo.toml"), vad);
     let one = "--segment 0 runs one pass, and --vad cuts the audio: drop one of them";
     assert_eq!(error("run gigaam-v3 Cargo.toml --vad --segment 0"), one);
-    assert_eq!(error("help frob"), "no help for frob: try wavo help run, serve, bench or models");
+    assert_eq!(
+      error("help frob"),
+      "no help for frob: try wavo help run, serve, pull, bench or models"
+    );
 
     let srt = "nemotron-diarization prints its turns as text or --json, not --srt";
     assert_eq!(error("run nemotron-diarization Cargo.toml --srt"), srt);
@@ -892,6 +1023,33 @@ mod tests {
     assert_eq!(error("serve --unload-after -1"), unload);
     assert!(error("serve --jsn").starts_with("unknown option --jsn\nusage: wavo serve "));
     assert_eq!(error("serve dir/m.gguf"), "expected a model name, not a path: dir/m.gguf");
+    // A path into a folder here is a mistyped file, not `<owner>/<repo>/<file>` for the Hub.
+    let typo = "src/cli/nope.gguf: no such file";
+    assert_eq!(error("run src/cli/nope.gguf Cargo.toml"), typo);
+    assert_eq!(error("pull src/cli/nope.gguf"), typo);
+    // A folder here named as the owner isn't enough: `src/nope` is no folder.
+    let pull = "; run: wavo pull src/nope/x.gguf and use the file it prints, or add -y";
+    assert!(error("run src/nope/x.gguf Cargo.toml").ends_with(pull));
+    // Which commit a tag is, only the Hub tells; its pull gives the file of that commit.
+    let tag = "https://huggingface.co/o/r/blob/v1/a.gguf";
+    let e = error(&format!("run {tag} Cargo.toml"));
+    let why =
+      format!("{tag}: v1 is no commit, and only the Hub knows which one it is; run: wavo pull");
+    assert!(e.starts_with(&why), "{e}");
+    // A space in the path, as in a user's folder, is one argument.
+    let wav = std::env::temp_dir().join(format!("wavo-cli-{} silence.wav", std::process::id()));
+    let spec = hound::WavSpec {
+      channels: 1,
+      sample_rate: 16000,
+      bits_per_sample: 16,
+      sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+    (0..1600).for_each(|_| w.write_sample(0i16).unwrap());
+    w.finalize().unwrap();
+    let e = format!("{:#}", cli(&["bench", tag, wav.to_str().unwrap()]).unwrap_err());
+    std::fs::remove_file(&wav).unwrap();
+    assert!(e.ends_with(&format!("run: wavo pull {tag} and use the file it prints")), "{e}");
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo serve --vad";
     assert_eq!(error("serve parakeet-v3 gigaam-vad"), vad);
     let ane = "--device picks a GPU, and --backend ane runs on the Neural Engine: drop one of them";

@@ -89,17 +89,27 @@ pub fn rope_table(theta: f32, hd: usize, positions: usize) -> Vec<f32> {
   out
 }
 
-/// Loads `load(i)` for each of `n` layers on its own thread: repacking and uploading dominate load
-/// time.
+/// Loads `load(i)` for each of `n` layers on its own thread, as repacking and uploading dominate
+/// load time; 64 at a time (every model's layers at once), so that a layer count past a crafted
+/// file's layers fails at the first missing one before more threads start.
 pub(crate) fn parallel<T: Send>(
   n: usize,
   load: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-  std::thread::scope(|s| {
-    let load = &load;
-    let threads: Vec<_> = (0..n).map(|i| s.spawn(move || load(i))).collect();
-    threads.into_iter().map(|t| t.join().unwrap()).collect()
-  })
+  const AT_ONCE: usize = 64;
+  let mut out = Vec::new();
+  for start in (0..n).step_by(AT_ONCE) {
+    std::thread::scope(|s| {
+      let load = &load;
+      let threads: Vec<_> =
+        (start..n.min(start + AT_ONCE)).map(|i| s.spawn(move || load(i))).collect();
+      for t in threads {
+        out.push(t.join().unwrap()?);
+      }
+      Ok::<_, crate::Error>(())
+    })?;
+  }
+  Ok(out)
 }
 
 /// Encoder activations: `x` the residual stream `[t][d]`, then scratch; `y` the output after

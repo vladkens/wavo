@@ -68,6 +68,9 @@ impl Config {
 
   /// Fails on shapes the kernels don't take.
   pub fn check(&self) -> Result<()> {
+    if self.heads == 0 || self.d == 0 {
+      bail!("unsupported attention shape: d_model {}, {} heads", self.d, self.heads);
+    }
     let (d, heads, hd) = (self.d, self.heads, self.head_dim());
     // LayerNorms, the conv module's too, keep a row of up to 1024 channels in shared memory.
     let layer_norm = self.rms.is_none() || self.conv_norm == ConvNorm::LayerNorm;
@@ -116,11 +119,7 @@ impl Conformer {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config) -> Result<Self> {
     // Repacking and uploading dominate load time, so blocks load in parallel.
     let c = &cfg;
-    let blocks = std::thread::scope(|s| {
-      let threads: Vec<_> =
-        (0..c.layers).map(|i| s.spawn(move || Block::load(gpu, g, c, i))).collect();
-      threads.into_iter().map(|t| t.join().unwrap()).collect::<Result<Vec<_>>>()
-    })?;
+    let blocks = crate::transformer::parallel(c.layers, |i| Block::load(gpu, g, c, i))?;
     Ok(Self { cfg, blocks })
   }
 

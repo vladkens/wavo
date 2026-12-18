@@ -240,6 +240,12 @@ impl Gigaam {
     self.chars
   }
 
+  /// Whether its head is RNN-T, which hotwords steer.
+  #[cfg(feature = "hub")]
+  pub fn rnnt(&self) -> bool {
+    matches!(self.head, Head::Rnnt(_))
+  }
+
   /// The decoder's bias toward `terms`; `None` for a CTC head, or when it spells none of them.
   pub fn boost(&self, terms: &[String]) -> Option<Boost> {
     match self.head {

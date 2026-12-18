@@ -120,6 +120,7 @@ wavo run talk.wav --diarize           # Speaker 1: ... lines, also with --json a
 wavo run meeting.m4a --vad            # only the speech, cut by a voice activity detector
 wavo talk.wav --hotwords @names.txt   # names and jargon as you spell them, one per line
 wavo pull gigaam-v3 whisper-turbo     # download models
+wavo pull OWNER/REPO/FILE.gguf        # a GGUF on Hugging Face, by link: a custom model
 wavo list                             # downloaded models
 wavo rm gigaam-v3                     # delete one
 wavo bench gigaam-v3 talk.wav         # load time and speed on your machine
@@ -138,6 +139,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `--backend cpu` runs on the CPU; `--backend gpu` skips a Mac's Neural Engine.
 - On a Mac, `wavo pull` prepares Parakeet, GigaAM and `cohere-v2-nano` for the Neural Engine, once.
 - Models live in the Hugging Face cache, shared with `hf download`.
+- `wavo pull` reads a linked GGUF's header before the download and says whether wavo runs it, as for the fine-tune `https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF/blob/main/GigaAM-Dev-Q8_0.gguf`: see [custom models](docs/models.md#custom-models).
 - With `HF_TOKEN` set, downloads get an account's higher rate limit on the Hub.
 
 Without a GPU, 30s of Russian take 5.4s with `gigaam-v3` (0.34GB of memory), 7.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.

@@ -12,8 +12,31 @@
 //! with, and a [`Hub`] downloads and finds that revision's file only: a newer upload to the
 //! repository, or another program updating the cache to one, changes nothing for wavo.
 //!
-//! Only [`Hub::pull`] uses the network. It blocks until the file is complete, so run it on a thread
-//! of your own (the library starts none): [`std::thread::spawn`], or tokio's `spawn_blocking`.
+//! # Custom models
+//!
+//! Any other GGUF of a family wavo runs, such as a fine-tune on Hugging Face, is a custom model.
+//! [`Hub::inspect`] takes a link to its repository or file and says, from the Hub's file list and
+//! each file's header alone, what the file is ([`ModelInfo::family`], [`ModelInfo::base`],
+//! languages, punctuation, [word times](ModelInfo::word_times), [hotwords](ModelInfo::hotwords),
+//! the [Neural Engine](ModelInfo::neural_engine)) or why [`Model::load`](crate::Model::load)
+//! would refuse it. [`Hub::pull_model`] then downloads the file at the commit inspected, into the
+//! same cache as the built-in models.
+//!
+//! A custom model's name is `<owner>/<repo>/<file>`, the file's path on the Hub, such as
+//! `alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-Q8_0.gguf`; `<owner>/<repo>` stands for it while the
+//! cache has no other model of that repository, and its links work as names too. The cache is
+//! the record, without a list of wavo's own: [`Hub::downloaded`] finds the custom models in it
+//! after a restart, and [`Hub::lookup`], [`Hub::find`], [`Hub::pull`] and [`Hub::remove`] take
+//! their names, as they take the built-in ones'. A GGUF in the cache that isn't a model wavo runs,
+//! such as an LLM another program downloaded, is none: each file's header is checked as
+//! `inspect` checks it, once per process.
+//!
+//! # Network
+//!
+//! Only [`Hub::inspect`], [`Hub::pull`] and [`Hub::pull_model`] use the network: `inspect` to
+//! read a link, `pull` a link not in the cache and a model to download. A pull blocks until the
+//! file is complete, so run it on a thread of your own (the library starts none):
+//! [`std::thread::spawn`], or tokio's `spawn_blocking`.
 //!
 //! [`ModelInfo::wer`] and [`ModelInfo::speed`] give what wavo measured of a model, to sort models
 //! for a language, and [`best_for`] the most accurate one.
@@ -37,7 +60,11 @@
 //! ```
 
 mod cache;
+mod custom;
+mod link;
+mod remote;
 mod scores;
+mod sha256;
 
 use std::fmt;
 use std::ops::ControlFlow;
@@ -45,13 +72,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use self::cache::Pin;
+use self::custom::Custom;
 use crate::{Error, PrepareStep, Result};
 
 /// How many more times [`Hub::pull`] tries again after failing on the network, after 1, 2 and
 /// 4 s, or on the Hub's rate limit (HTTP 429), after the wait the Hub asks for.
 pub const RETRIES: u32 = 3;
 
-/// A model wavo can download by name: one entry of [`MODELS`].
+/// A model wavo can download: one entry of [`MODELS`], or a [custom model](Hub::inspect) from a
+/// link, which [`custom`](Self::custom) tells apart.
+///
+/// A custom model's fields come from its repository and its file's header: `name` and
+/// `full_name` are `<owner>/<repo>/<file>`, `owner` and `maker` the repository's owner, `card`
+/// the repository's page, `langs` the GGUF's `general.languages`, and `languages` its base
+/// model's when they are the same, else the codes (`ru, en`) or their count. It is `&'static` as
+/// the built-in ones are: made once per distinct file and process, and never freed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ModelInfo {
@@ -113,15 +148,23 @@ pub struct ModelInfo {
   /// on, so that a new upload to the repository changes nothing until the pin moves.
   commit: &'static str,
   /// The SHA-256 of the file at `commit`, its LFS oid, which names its blob in the cache: the same
-  /// content in another revision's snapshot counts as the pinned file, offline.
+  /// content in another revision's snapshot counts as the pinned file, offline. Empty for a
+  /// custom model whose blob the cache doesn't name (no symlinks).
   sha256: &'static str,
+  /// What a custom model has beyond the fields; `None` in [`MODELS`].
+  custom: Option<&'static Custom>,
 }
 
 impl ModelInfo {
   /// The Hugging Face repository `<owner>/<full name>-gguf`, such as
   /// `handy-computer/parakeet-tdt-0.6b-v3-gguf`; `-GGUF` for `mudler` (parakeet.cpp's author),
   /// `mudler/Nemotron-3-Diarization-GGUF`. Downloads need the name's exact case.
+  ///
+  /// A custom model's repository is the one its link named.
   pub fn repo(&self) -> String {
+    if let Some(c) = self.custom {
+      return c.repo.into();
+    }
     let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
     format!("{}/{}-{suffix}", self.owner, self.full_name)
   }
@@ -129,7 +172,12 @@ impl ModelInfo {
   /// The file name in [`repo`](Self::repo), such as `parakeet-tdt-0.6b-v3-Q8_0.gguf`; lowercase
   /// for `mudler`, `nemotron-3-diarization-q8_0.gguf`; F16 for the [voice activity
   /// detector](Self::vad), `gigaam-vad-F16.gguf`.
+  ///
+  /// A custom model's file is its path in its repository, such as `GigaAM-Dev-Q8_0.gguf`.
   pub fn file(&self) -> String {
+    if let Some(c) = self.custom {
+      return c.file.into();
+    }
     let quant = if self.vad() { "F16" } else { "Q8_0" };
     let file = format!("{}-{quant}.gguf", self.full_name);
     if self.owner == MU { file.to_lowercase() } else { file }
@@ -162,7 +210,66 @@ impl ModelInfo {
   /// but not GigaAM's voice activity detector nor Cohere Transcribe 2's 2B (its program is too big
   /// for an M2's Neural Engine).
   pub fn neural_engine(&self) -> bool {
+    if let Some(c) = self.custom {
+      return c.neural_engine;
+    }
     !self.vad() && self.name != "cohere-v2" && crate::program(&self.arch()).is_some()
+  }
+
+  /// Whether it is a custom model, from a link ([`Hub::inspect`]), rather than one of [`MODELS`].
+  pub fn custom(&self) -> bool {
+    self.custom.is_some()
+  }
+
+  /// What the model is, by transcribe.cpp's name of the model its GGUF was converted from (the
+  /// GGUF's `stt.variant`), such as `gigaam-v4-e2e-rnnt` for a fine-tune of GigaAM v4; a built-in
+  /// model's own full name.
+  ///
+  /// ```
+  /// assert_eq!(wavo::hub::lookup("gigaam-v4")?.variant(), "gigaam-v4-e2e-rnnt");
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn variant(&self) -> &'static str {
+    self.custom.map_or(self.full_name, |c| c.variant)
+  }
+
+  /// The model of [`MODELS`] a custom one is a version of, a fine-tune or another quantization:
+  /// the one whose full name is its [`variant`](Self::variant). `None` for the built-in models,
+  /// and for a custom one of a variant wavo doesn't list.
+  pub fn base(&self) -> Option<&'static ModelInfo> {
+    self.custom.and_then(|c| c.base)
+  }
+
+  /// Whether [`Options::hotwords`](crate::Options::hotwords) steer it: Parakeet, GigaAM's RNN-T
+  /// models and Qwen3-ASR.
+  ///
+  /// ```
+  /// use wavo::hub::lookup;
+  ///
+  /// assert!(lookup("gigaam-v3")?.hotwords());
+  /// assert!(!lookup("gigaam-v3-ctc")?.hotwords() && !lookup("whisper-turbo")?.hotwords());
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn hotwords(&self) -> bool {
+    if let Some(c) = self.custom {
+      return c.hotwords;
+    }
+    match self.family {
+      "Parakeet" | "Qwen3-ASR" => true,
+      "GigaAM" => self.full_name.ends_with("rnnt"),
+      _ => false,
+    }
+  }
+
+  /// Whether each word of its transcripts has its own time
+  /// ([`Transcript::words`](crate::Transcript::words), `--diarize`): Parakeet and GigaAM. Whisper
+  /// times its segments, Cohere Transcribe its pieces of up to 35 s, and Moonshine and Qwen3-ASR
+  /// nothing.
+  pub fn word_times(&self) -> bool {
+    if let Some(c) = self.custom {
+      return c.word_times;
+    }
+    matches!(self.family, "Parakeet" | "GigaAM") && !self.vad()
   }
 
   /// The `general.architecture` of its GGUF: the family's name lowercased, Cohere Transcribe 2's
@@ -285,40 +392,40 @@ static WHISPER_V3: &[&str] = &[
 /// pinned to a commit of its repository.
 #[rustfmt::skip]
 pub static MODELS: &[ModelInfo] = &[
-  ModelInfo { name: "parakeet-v3", owner: HC, full_name: "parakeet-tdt-0.6b-v3", size: 739_508_576, languages: "25 European languages", langs: PARAKEET_V3, punctuated: true, family: "Parakeet", maker: "NVIDIA", card: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3", commit: "d8d8c32cb2017c57e5307767343e97870f8a7f53", sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7" },
-  ModelInfo { name: "parakeet-v2", owner: HC, full_name: "parakeet-tdt-0.6b-v2", size: 729_574_912, languages: "English", langs: EN, punctuated: true, family: "Parakeet", maker: "NVIDIA", card: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2", commit: "58239cf6d0ecb0af921e7936c1e5e0a8dba91dbb", sha256: "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa" },
-  ModelInfo { name: "parakeet-ultra", owner: HC, full_name: "parakeet-ultra", size: 740_363_168, languages: "25 European languages", langs: PARAKEET_V3, punctuated: true, family: "Parakeet", maker: "Moondream", card: "https://huggingface.co/moondream/parakeet-ultra", commit: "a1539be1b849ea7463b88343e5277b373d0c4ea9", sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59" },
-  ModelInfo { name: "parakeet-he", owner: VK, full_name: "parakeet-tdt-0.6b-v3-he", size: 740_915_360, languages: "Hebrew", langs: HE, punctuated: true, family: "Parakeet", maker: "Yakov Kolani", card: "https://huggingface.co/thewh1teagle/parakeet-tdt-0.6b-v3-he", commit: "f8392f9c582f7e8276270f0c21625cd412653fcd", sha256: "25fec5678d09a64676eb360d52908a6c78a8b8a5b80fc9c3396db408585cd1ea" },
-  ModelInfo { name: "parakeet-uk", owner: VK, full_name: "parakeet-tdt-0.6b-v3-uk", size: 739_508_512, languages: "Ukrainian and English", langs: UK_EN, punctuated: true, family: "Parakeet", maker: "Yurii Ihnatov", card: "https://huggingface.co/ihnatov-yuri/parakeet-tdt-0.6b-v3-uk", commit: "df469cd0d1944c4368bef64a37c7f0393d00b42c", sha256: "7645a16ed64f5ceb12e6b4a3cd82558dbbc7e1d505842d08a534ecfdfa471d2d" },
-  ModelInfo { name: "gigaam-v3", owner: HC, full_name: "gigaam-v3-e2e-rnnt", size: 273_724_832, languages: "Russian", langs: RU, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "3efd5b39882ceadca5570a8fb9fa1a2c801d6d6d", sha256: "78d63b47723b7f8d78c6113a6ef983b5a86e2a86f6c273e1f5cb6967b1c4467a" },
-  ModelInfo { name: "gigaam-v3-e2e-ctc", owner: HC, full_name: "gigaam-v3-e2e-ctc", size: 272_151_136, languages: "Russian", langs: RU, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "59717de63d50dd9dd93b3249da6ad3f2f1c4ad6b", sha256: "9ccce4750dc813a493d96ca15ee251712bedec15ac9a02fa3d2bd732f08ae5eb" },
-  ModelInfo { name: "gigaam-v3-rnnt", owner: HC, full_name: "gigaam-v3-rnnt", size: 273_022_880, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "93cba3cdf21d66ca7a746718c849419c2946d6bb", sha256: "130d54450be2922144b265d90d453b781fc2b5adaee52a16954b00f3686201f7" },
-  ModelInfo { name: "gigaam-v3-ctc", owner: HC, full_name: "gigaam-v3-ctc", size: 271_803_328, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "53ac479633748119e11b049cf28bc801f0440f10", sha256: "71e5c82890e9e243a6bd7575f129f5d1bd2c3ca3ae79aab75cfb1a6934c6a62b" },
-  ModelInfo { name: "gigaam-v4", owner: VK, full_name: "gigaam-v4-e2e-rnnt", size: 255_076_352, languages: "Russian and English", langs: RU_EN, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "d139db8fea0461923be7d06b832dcbdcd8288b06", sha256: "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29" },
-  ModelInfo { name: "gigaam-multilingual", owner: VK, full_name: "gigaam-multilingual-large-ctc", size: 711_746_112, languages: "Russian, English, Kazakh, Kyrgyz and Uzbek", langs: GIGAAM_ML, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual", commit: "39b8d193ff3109455867211425fc8db89914fb84", sha256: "db9dc408b9afaafbecc062d2b00a33038db86e212098ce1b3732c6e453e2d4c9" },
-  ModelInfo { name: "gigaam-multilingual-v2", owner: VK, full_name: "gigaam-multilingual-v2-e2e-rnnt", size: 827_536_736, languages: "21 languages", langs: GIGAAM_ML2, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2", commit: "8d82d3f6c4126a3d07ee32da5f3ce5db24aa84c0", sha256: "86505d49f98d8e556be4280e1562cd8a39252e713543dbae85ccbe1a97abee07" },
-  ModelInfo { name: "whisper-turbo", owner: HC, full_name: "whisper-large-v3-turbo", size: 886_381_728, languages: "100 languages", langs: WHISPER_V3, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v3-turbo", commit: "18ada752005f5fddef499256f9a458d0b37a203a", sha256: "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220" },
-  ModelInfo { name: "whisper-turbo-he", owner: VK, full_name: "ivrit-whisper-large-v3-turbo", size: 886_381_920, languages: "Hebrew", langs: HE, punctuated: true, family: "Whisper", maker: "ivrit.ai", card: "https://huggingface.co/ivrit-ai/whisper-large-v3-turbo", commit: "5d15b8bc0cf961639ac3d3647157514a24eb0084", sha256: "da1f765ce2cfc495459fb3cc5deb2aaa2fa741eec79bff259b3da0481c4533ac" },
-  ModelInfo { name: "whisper-tiny", owner: HC, full_name: "whisper-tiny", size: 45_981_088, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-tiny", commit: "1bd61cda36bbd22c88fc5a33842498a6e1d30f45", sha256: "325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834" },
-  ModelInfo { name: "whisper-base", owner: HC, full_name: "whisper-base", size: 84_962_880, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-base", commit: "42fcd2077de47c36d779309e0e91b76ec620f56d", sha256: "81c069428bc8a24551a8169cf31cf09bcfd9d4cf50389ae281323c9aa9648c81" },
-  ModelInfo { name: "whisper-small", owner: HC, full_name: "whisper-small", size: 269_751_136, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-small", commit: "4afdc7942ecf1997f359deae48a63506b062eac4", sha256: "9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860" },
-  ModelInfo { name: "whisper-medium", owner: HC, full_name: "whisper-medium", size: 831_538_144, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-medium", commit: "60cfb00405a9a5bb85ee347ef93b68df7a311dc5", sha256: "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf" },
-  ModelInfo { name: "whisper-large-v3", owner: HC, full_name: "whisper-large-v3", size: 1_668_741_440, languages: "100 languages", langs: WHISPER_V3, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v3", commit: "274ad1d1cf680b7ee53cc70f78461394cd3a344b", sha256: "2fa1a5f179f8a511a53e2108db270aa4af3ce08cd976af4180e2854666bb4ba3" },
-  ModelInfo { name: "whisper-tiny.en", owner: HC, full_name: "whisper-tiny.en", size: 45_904_544, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-tiny.en", commit: "9dd46e00ef0577e354e658c07b3ac5580e9cd211", sha256: "e8c9b73c06344307d8b346e07fbe93dd88d894627854bcff31523f1ce44394fa" },
-  ModelInfo { name: "whisper-base.en", owner: HC, full_name: "whisper-base.en", size: 84_886_208, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-base.en", commit: "0dd374130837de419035c77d76440aad61ca135c", sha256: "3b46ca40bccbf7609c68d88a36d96077a04ca7c87f2060ede06f129fac3e7652" },
-  ModelInfo { name: "whisper-small.en", owner: HC, full_name: "whisper-small.en", size: 269_674_144, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-small.en", commit: "ab86448a84fcc15a96a9a2216d93a8dac8427da3", sha256: "9614e6b7fda2d26018e4f268aece8ca25a83296ea0b534169a585b740bfd71ef" },
-  ModelInfo { name: "whisper-medium.en", owner: HC, full_name: "whisper-medium.en", size: 831_460_928, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-medium.en", commit: "e6370f41cfa6d73e2a89969f4f5055f8c7e4dbb6", sha256: "03d7257fef498750ce272631bc6a34de322fc2b438aab5c268ff49dfd1b64c49" },
-  ModelInfo { name: "whisper-large", owner: HC, full_name: "whisper-large", size: 1_667_964_192, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large", commit: "3fd31d8c72ee5fd06ecc6b4a74f85a951c106173", sha256: "0b9c63f73c68327d6ba2386e40c4a4dc46a9e7114a78c93a464b48b72c001547" },
-  ModelInfo { name: "whisper-large-v2", owner: HC, full_name: "whisper-large-v2", size: 1_667_964_224, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v2", commit: "86dd8fbcd7324624f86d826e7fc241f4922ee987", sha256: "704603cff0f82ddd7f7f51045e12e5c8f85a37a9edec72ab10fd8ede32220702" },
-  ModelInfo { name: "breeze-asr-25", owner: HC, full_name: "Breeze-ASR-25", size: 1_667_964_224, languages: "Taiwanese Mandarin and English", langs: ZH_EN, punctuated: true, family: "Whisper", maker: "MediaTek Research", card: "https://huggingface.co/MediaTek-Research/Breeze-ASR-25", commit: "c827f209c3fcb4956f49f9935ae04a0d88b7fae9", sha256: "1650c163cd1623d13b585368ffd87d7e669c5ff23014511e0fa91bb4ce994756" },
-  ModelInfo { name: "moonshine-tiny", owner: HC, full_name: "moonshine-tiny", size: 35_466_912, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-tiny", commit: "c71a93b8f1cb2b7f7336f31bb54bc96960c16f41", sha256: "2fd348d7b38f97d309cc3ec6848f3f57f537b80244950f07d2637e463f95a3a1" },
-  ModelInfo { name: "moonshine-base", owner: HC, full_name: "moonshine-base", size: 77_476_480, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-base", commit: "124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97", sha256: "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8" },
-  ModelInfo { name: "cohere-v2-nano", owner: HC, full_name: "cohere-transcribe-2.0-nano", size: 527_797_280, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano", commit: "e964315c3683c5c767418452ccce0819f455ac11", sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89" },
-  ModelInfo { name: "cohere-v2", owner: HC, full_name: "cohere-transcribe-2.0", size: 2_352_361_856, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", commit: "c5ee570b152bafdede71a08da15a10526d889209", sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca" },
-  ModelInfo { name: "qwen3-asr-0.6b", owner: HC, full_name: "Qwen3-ASR-0.6B", size: 850_423_456, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B", commit: "7e7c69a577fa2725dfedbe34b5e999336e30a19b", sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8" },
-  ModelInfo { name: "qwen3-asr-1.7b", owner: HC, full_name: "Qwen3-ASR-1.7B", size: 2_185_030_624, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B", commit: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f", sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7" },
-  ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00" },
-  ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9" },
+  ModelInfo { name: "parakeet-v3", owner: HC, full_name: "parakeet-tdt-0.6b-v3", size: 739_508_576, languages: "25 European languages", langs: PARAKEET_V3, punctuated: true, family: "Parakeet", maker: "NVIDIA", card: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3", commit: "d8d8c32cb2017c57e5307767343e97870f8a7f53", sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7", custom: None },
+  ModelInfo { name: "parakeet-v2", owner: HC, full_name: "parakeet-tdt-0.6b-v2", size: 729_574_912, languages: "English", langs: EN, punctuated: true, family: "Parakeet", maker: "NVIDIA", card: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2", commit: "58239cf6d0ecb0af921e7936c1e5e0a8dba91dbb", sha256: "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa", custom: None },
+  ModelInfo { name: "parakeet-ultra", owner: HC, full_name: "parakeet-ultra", size: 740_363_168, languages: "25 European languages", langs: PARAKEET_V3, punctuated: true, family: "Parakeet", maker: "Moondream", card: "https://huggingface.co/moondream/parakeet-ultra", commit: "a1539be1b849ea7463b88343e5277b373d0c4ea9", sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59", custom: None },
+  ModelInfo { name: "parakeet-he", owner: VK, full_name: "parakeet-tdt-0.6b-v3-he", size: 740_915_360, languages: "Hebrew", langs: HE, punctuated: true, family: "Parakeet", maker: "Yakov Kolani", card: "https://huggingface.co/thewh1teagle/parakeet-tdt-0.6b-v3-he", commit: "f8392f9c582f7e8276270f0c21625cd412653fcd", sha256: "25fec5678d09a64676eb360d52908a6c78a8b8a5b80fc9c3396db408585cd1ea", custom: None },
+  ModelInfo { name: "parakeet-uk", owner: VK, full_name: "parakeet-tdt-0.6b-v3-uk", size: 739_508_512, languages: "Ukrainian and English", langs: UK_EN, punctuated: true, family: "Parakeet", maker: "Yurii Ihnatov", card: "https://huggingface.co/ihnatov-yuri/parakeet-tdt-0.6b-v3-uk", commit: "df469cd0d1944c4368bef64a37c7f0393d00b42c", sha256: "7645a16ed64f5ceb12e6b4a3cd82558dbbc7e1d505842d08a534ecfdfa471d2d", custom: None },
+  ModelInfo { name: "gigaam-v3", owner: HC, full_name: "gigaam-v3-e2e-rnnt", size: 273_724_832, languages: "Russian", langs: RU, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "3efd5b39882ceadca5570a8fb9fa1a2c801d6d6d", sha256: "78d63b47723b7f8d78c6113a6ef983b5a86e2a86f6c273e1f5cb6967b1c4467a", custom: None },
+  ModelInfo { name: "gigaam-v3-e2e-ctc", owner: HC, full_name: "gigaam-v3-e2e-ctc", size: 272_151_136, languages: "Russian", langs: RU, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "59717de63d50dd9dd93b3249da6ad3f2f1c4ad6b", sha256: "9ccce4750dc813a493d96ca15ee251712bedec15ac9a02fa3d2bd732f08ae5eb", custom: None },
+  ModelInfo { name: "gigaam-v3-rnnt", owner: HC, full_name: "gigaam-v3-rnnt", size: 273_022_880, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "93cba3cdf21d66ca7a746718c849419c2946d6bb", sha256: "130d54450be2922144b265d90d453b781fc2b5adaee52a16954b00f3686201f7", custom: None },
+  ModelInfo { name: "gigaam-v3-ctc", owner: HC, full_name: "gigaam-v3-ctc", size: 271_803_328, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "53ac479633748119e11b049cf28bc801f0440f10", sha256: "71e5c82890e9e243a6bd7575f129f5d1bd2c3ca3ae79aab75cfb1a6934c6a62b", custom: None },
+  ModelInfo { name: "gigaam-v4", owner: VK, full_name: "gigaam-v4-e2e-rnnt", size: 255_076_352, languages: "Russian and English", langs: RU_EN, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "d139db8fea0461923be7d06b832dcbdcd8288b06", sha256: "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29", custom: None },
+  ModelInfo { name: "gigaam-multilingual", owner: VK, full_name: "gigaam-multilingual-large-ctc", size: 711_746_112, languages: "Russian, English, Kazakh, Kyrgyz and Uzbek", langs: GIGAAM_ML, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual", commit: "39b8d193ff3109455867211425fc8db89914fb84", sha256: "db9dc408b9afaafbecc062d2b00a33038db86e212098ce1b3732c6e453e2d4c9", custom: None },
+  ModelInfo { name: "gigaam-multilingual-v2", owner: VK, full_name: "gigaam-multilingual-v2-e2e-rnnt", size: 827_536_736, languages: "21 languages", langs: GIGAAM_ML2, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2", commit: "8d82d3f6c4126a3d07ee32da5f3ce5db24aa84c0", sha256: "86505d49f98d8e556be4280e1562cd8a39252e713543dbae85ccbe1a97abee07", custom: None },
+  ModelInfo { name: "whisper-turbo", owner: HC, full_name: "whisper-large-v3-turbo", size: 886_381_728, languages: "100 languages", langs: WHISPER_V3, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v3-turbo", commit: "18ada752005f5fddef499256f9a458d0b37a203a", sha256: "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220", custom: None },
+  ModelInfo { name: "whisper-turbo-he", owner: VK, full_name: "ivrit-whisper-large-v3-turbo", size: 886_381_920, languages: "Hebrew", langs: HE, punctuated: true, family: "Whisper", maker: "ivrit.ai", card: "https://huggingface.co/ivrit-ai/whisper-large-v3-turbo", commit: "5d15b8bc0cf961639ac3d3647157514a24eb0084", sha256: "da1f765ce2cfc495459fb3cc5deb2aaa2fa741eec79bff259b3da0481c4533ac", custom: None },
+  ModelInfo { name: "whisper-tiny", owner: HC, full_name: "whisper-tiny", size: 45_981_088, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-tiny", commit: "1bd61cda36bbd22c88fc5a33842498a6e1d30f45", sha256: "325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834", custom: None },
+  ModelInfo { name: "whisper-base", owner: HC, full_name: "whisper-base", size: 84_962_880, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-base", commit: "42fcd2077de47c36d779309e0e91b76ec620f56d", sha256: "81c069428bc8a24551a8169cf31cf09bcfd9d4cf50389ae281323c9aa9648c81", custom: None },
+  ModelInfo { name: "whisper-small", owner: HC, full_name: "whisper-small", size: 269_751_136, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-small", commit: "4afdc7942ecf1997f359deae48a63506b062eac4", sha256: "9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860", custom: None },
+  ModelInfo { name: "whisper-medium", owner: HC, full_name: "whisper-medium", size: 831_538_144, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-medium", commit: "60cfb00405a9a5bb85ee347ef93b68df7a311dc5", sha256: "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf", custom: None },
+  ModelInfo { name: "whisper-large-v3", owner: HC, full_name: "whisper-large-v3", size: 1_668_741_440, languages: "100 languages", langs: WHISPER_V3, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v3", commit: "274ad1d1cf680b7ee53cc70f78461394cd3a344b", sha256: "2fa1a5f179f8a511a53e2108db270aa4af3ce08cd976af4180e2854666bb4ba3", custom: None },
+  ModelInfo { name: "whisper-tiny.en", owner: HC, full_name: "whisper-tiny.en", size: 45_904_544, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-tiny.en", commit: "9dd46e00ef0577e354e658c07b3ac5580e9cd211", sha256: "e8c9b73c06344307d8b346e07fbe93dd88d894627854bcff31523f1ce44394fa", custom: None },
+  ModelInfo { name: "whisper-base.en", owner: HC, full_name: "whisper-base.en", size: 84_886_208, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-base.en", commit: "0dd374130837de419035c77d76440aad61ca135c", sha256: "3b46ca40bccbf7609c68d88a36d96077a04ca7c87f2060ede06f129fac3e7652", custom: None },
+  ModelInfo { name: "whisper-small.en", owner: HC, full_name: "whisper-small.en", size: 269_674_144, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-small.en", commit: "ab86448a84fcc15a96a9a2216d93a8dac8427da3", sha256: "9614e6b7fda2d26018e4f268aece8ca25a83296ea0b534169a585b740bfd71ef", custom: None },
+  ModelInfo { name: "whisper-medium.en", owner: HC, full_name: "whisper-medium.en", size: 831_460_928, languages: "English", langs: EN, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-medium.en", commit: "e6370f41cfa6d73e2a89969f4f5055f8c7e4dbb6", sha256: "03d7257fef498750ce272631bc6a34de322fc2b438aab5c268ff49dfd1b64c49", custom: None },
+  ModelInfo { name: "whisper-large", owner: HC, full_name: "whisper-large", size: 1_667_964_192, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large", commit: "3fd31d8c72ee5fd06ecc6b4a74f85a951c106173", sha256: "0b9c63f73c68327d6ba2386e40c4a4dc46a9e7114a78c93a464b48b72c001547", custom: None },
+  ModelInfo { name: "whisper-large-v2", owner: HC, full_name: "whisper-large-v2", size: 1_667_964_224, languages: "99 languages", langs: WHISPER, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v2", commit: "86dd8fbcd7324624f86d826e7fc241f4922ee987", sha256: "704603cff0f82ddd7f7f51045e12e5c8f85a37a9edec72ab10fd8ede32220702", custom: None },
+  ModelInfo { name: "breeze-asr-25", owner: HC, full_name: "Breeze-ASR-25", size: 1_667_964_224, languages: "Taiwanese Mandarin and English", langs: ZH_EN, punctuated: true, family: "Whisper", maker: "MediaTek Research", card: "https://huggingface.co/MediaTek-Research/Breeze-ASR-25", commit: "c827f209c3fcb4956f49f9935ae04a0d88b7fae9", sha256: "1650c163cd1623d13b585368ffd87d7e669c5ff23014511e0fa91bb4ce994756", custom: None },
+  ModelInfo { name: "moonshine-tiny", owner: HC, full_name: "moonshine-tiny", size: 35_466_912, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-tiny", commit: "c71a93b8f1cb2b7f7336f31bb54bc96960c16f41", sha256: "2fd348d7b38f97d309cc3ec6848f3f57f537b80244950f07d2637e463f95a3a1", custom: None },
+  ModelInfo { name: "moonshine-base", owner: HC, full_name: "moonshine-base", size: 77_476_480, languages: "English", langs: EN, punctuated: true, family: "Moonshine", maker: "Useful Sensors", card: "https://huggingface.co/UsefulSensors/moonshine-base", commit: "124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97", sha256: "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8", custom: None },
+  ModelInfo { name: "cohere-v2-nano", owner: HC, full_name: "cohere-transcribe-2.0-nano", size: 527_797_280, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano", commit: "e964315c3683c5c767418452ccce0819f455ac11", sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89", custom: None },
+  ModelInfo { name: "cohere-v2", owner: HC, full_name: "cohere-transcribe-2.0", size: 2_352_361_856, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", commit: "c5ee570b152bafdede71a08da15a10526d889209", sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca", custom: None },
+  ModelInfo { name: "qwen3-asr-0.6b", owner: HC, full_name: "Qwen3-ASR-0.6B", size: 850_423_456, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B", commit: "7e7c69a577fa2725dfedbe34b5e999336e30a19b", sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8", custom: None },
+  ModelInfo { name: "qwen3-asr-1.7b", owner: HC, full_name: "Qwen3-ASR-1.7B", size: 2_185_030_624, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B", commit: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f", sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7", custom: None },
+  ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00", custom: None },
+  ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9", custom: None },
 ];
 
 /// The model a short or full name stands for.
@@ -419,7 +526,8 @@ pub struct Progress<'a> {
 /// It shares the cache with `hf` and Python's `huggingface_hub`: a model either of them downloaded
 /// is found here, and the other way round. A model's file is at
 /// `<root>/models--<owner>--<full name>-gguf/snapshots/<commit>/<full name>-Q8_0.gguf`, a
-/// symlink into the repository's `blobs/`, where `<commit>` is the commit the model is pinned to.
+/// symlink into the repository's `blobs/`, where `<commit>` is the commit the model is pinned to;
+/// a custom model's at `<root>/models--<owner>--<repo>/snapshots/<commit>/<file>`.
 /// Several processes can pull and remove at once: they take turns through lock files in
 /// `<root>/.locks/`.
 #[derive(Debug, Clone)]
@@ -479,31 +587,176 @@ impl Hub {
     &self.root
   }
 
-  /// The downloaded file of a model by short or full name: the file of the commit the model is
-  /// pinned to, in that commit's snapshot or, with the same content, in another one. A file of
-  /// another revision, such as a newer one `hf download` fetched, doesn't count. Never uses the
-  /// network.
+  /// The downloaded file of a model by any name [`lookup`](Self::lookup) takes: the file of the
+  /// commit the model is pinned to, in that commit's snapshot or, with the same content, in
+  /// another one. A file of another revision, such as a newer one `hf download` fetched, doesn't
+  /// count for a model of [`MODELS`]; a custom model is the newest revision of its file in the
+  /// cache. Never uses the network.
   ///
-  /// `None` when the model isn't downloaded, or `name` isn't in [`MODELS`].
+  /// `None` when the model isn't downloaded, or `name` names no model.
   pub fn find(&self, name: &str) -> Option<PathBuf> {
-    self.find_file(&lookup(name).ok()?.pin())
+    self.find_file(&self.lookup(name).ok()?.pin())
+  }
+
+  /// The model a name or link stands for: one of [`MODELS`] by short or full name, else a
+  /// [custom model](Self::inspect) in this cache by `<owner>/<repo>/<file>` or its link, or by
+  /// `<owner>/<repo>` or its link while the cache has one model of that repository. A link of the
+  /// default branch (`main`) gives the newest revision in the cache, one of a commit that
+  /// commit's; a link of another branch, a tag or a short commit gives none, as only the Hub knows
+  /// its commit: [`pull`](Self::pull) asks it. A link to a built-in model's repository is that
+  /// model. Never uses the network: a custom model's header is read from the cache, once per
+  /// process.
+  ///
+  /// Unlike [`lookup`](fn@lookup), which knows [`MODELS`] only, it finds the custom models an app
+  /// stored by name.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::UnknownModel`]: neither a name of [`MODELS`] nor a link.
+  /// - [`Error::Io`] of kind [`NotFound`](std::io::ErrorKind::NotFound): a custom model that isn't
+  ///   in the cache (`<name> is not in <root>`), or a link of a revision only the Hub resolves:
+  ///   [`pull`](Self::pull) it.
+  /// - [`Error::Model`]: the cache has the file, and it is not a model wavo runs.
+  /// - [`Error::Hub`]: `<owner>/<repo>`, and the cache has several models of it.
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use std::io::ErrorKind;
+  /// use wavo::{Error, hub::Hub};
+  ///
+  /// let hub = Hub::at("/no/such/cache");
+  /// assert_eq!(hub.lookup("gigaam-v4-e2e-rnnt")?.name, "gigaam-v4");
+  /// let custom = hub.lookup("alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-Q8_0.gguf").unwrap_err();
+  /// assert!(matches!(custom, Error::Io(e) if e.kind() == ErrorKind::NotFound));
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn lookup(&self, name: &str) -> Result<&'static ModelInfo> {
+    if let Ok(m) = lookup(name) {
+      return Ok(m);
+    }
+    let Some(l) = link::parse(name) else { return lookup(name) };
+    match custom::built_in(&l) {
+      Some(m) => Ok(m),
+      None => self.cached_model(&l, name),
+    }
+  }
+
+  /// The GGUF files a Hugging Face link points at, each with the model wavo makes of it or why it
+  /// doesn't run it, read before anything is downloaded: what [`pull`](Self::pull) and
+  /// [`pull_model`](Self::pull_model) would get. For an app's "add a model" dialog.
+  ///
+  /// `link` is `https://huggingface.co/<owner>/<repo>` (also `hf.co/...`, with or without the
+  /// scheme), with `/tree/<rev>` for a branch, tag or commit, or `/blob/<rev>/<file>` or
+  /// `/resolve/<rev>/<file>` for one `.gguf` file; or `<owner>/<repo>` and
+  /// `<owner>/<repo>/<file>`, of the default branch. A name of [`MODELS`], or a link to a built-in
+  /// model's repository, gives that model without the network.
+  ///
+  /// Otherwise it uses the network: one request to the Hub's API pins the revision to its commit
+  /// and lists the repository's `.gguf` files with their sizes and SHA-256; then, per file, the
+  /// HEAD request [`pull`](Self::pull) sends and Range requests for its header, as many bytes as
+  /// its metadata and tensor list take (256 KiB to a few MiB, at most 64 MiB). The header gets
+  /// every check of [`Model::load`](crate::Model::load) but those of the tensors' bytes: its
+  /// metadata, and each tensor's name, shape and type. A file of another architecture, such as an
+  /// LLM, fails as soon as its first bytes arrive. `$HF_TOKEN` goes with the Hub's requests, as
+  /// with `pull`. Nothing is retried.
+  ///
+  /// A model it returns is the file at that commit, which [`pull_model`](Self::pull_model)
+  /// downloads, whatever is uploaded meanwhile. Its name, `<owner>/<repo>/<file>`, then finds it
+  /// in the cache.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::UnknownModel`]: neither a name of [`MODELS`] nor a link.
+  /// - [`Error::Hub`]: the Hub refused the repository (no such one, or a private or gated one
+  ///   without a token with access, as the message says), it has no such revision or file, or no
+  ///   `.gguf` file.
+  /// - [`Error::Http`]: the Hub could not be reached within 15 s, answered with another error
+  ///   status (429: rate limited), or a header read broke off.
+  ///
+  /// A file wavo doesn't run is no error: its [`Found::model`] says why.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use std::ops::ControlFlow;
+  ///
+  /// let hub = wavo::hub::Hub::new();
+  /// for found in hub.inspect("https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF")? {
+  ///   match found.model {
+  ///     Ok(m) => {
+  ///       println!("{}: {} {}, {}", found.file, m.family, m.variant(), m.languages);
+  ///       hub.pull_model(m, |_| ControlFlow::Continue(()))?;
+  ///     }
+  ///     Err(e) => println!("{}: {e}", found.file),
+  ///   }
+  /// }
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn inspect(&self, link: &str) -> Result<Vec<Found>> {
+    let built_in = |m: &'static ModelInfo| {
+      let (repo, commit, file, size) = (m.repo(), m.commit.into(), m.file(), m.size);
+      Ok(vec![Found { repo, commit, file, size, model: Ok(m) }])
+    };
+    if let Ok(m) = lookup(link) {
+      return built_in(m);
+    }
+    let Some(l) = link::parse(link) else { return Err(lookup(link).unwrap_err()) };
+    if let Some(m) = custom::built_in(&l) {
+      return built_in(m);
+    }
+
+    let remote = remote::Remote::new();
+    let (repo, commit, mut files) = remote.files(&l.repo, l.rev.as_deref())?;
+    let at = l.rev.as_deref().unwrap_or("its default branch");
+    if let Some(file) = &l.file {
+      files.retain(|f| f.file == *file);
+      if files.is_empty() {
+        return Err(Error::Hub(format!("{repo} has no {file} at {at}")));
+      }
+    }
+    if files.is_empty() {
+      return Err(Error::Hub(format!("{repo} has no .gguf file at {at}")));
+    }
+
+    let mut found = Vec::new();
+    for f in files {
+      let model = match f.sha256 {
+        None => Err(Error::Hub(format!("{}: not in Git LFS, so without a SHA-256", f.file))),
+        Some(sha256) => {
+          let (repo, file, commit) = (repo.clone(), f.file.clone(), commit.clone());
+          let pin = Pin { repo, file, commit, sha256, size: f.size };
+          match remote.header(&pin).and_then(crate::check) {
+            Ok(facts) => Ok(custom::model(&pin, facts)),
+            Err(e @ (Error::Http { .. } | Error::Io(_))) => return Err(e),
+            Err(e) => Err(e),
+          }
+        }
+      };
+      let (repo, commit, file, size) = (repo.clone(), commit.clone(), f.file, f.size);
+      found.push(Found { repo, commit, file, size, model });
+    }
+    Ok(found)
   }
 
   /// The model file a name or path stands for, such as a command line's MODEL argument. Never
   /// uses the network.
   ///
   /// An argument that ends in `.gguf` or has a path separator (`/` or `\`, on every system) is
-  /// a path, returned as is when the file exists. Any other argument is a model's short or full
-  /// name, never a file in the current folder: `parakeet-v3` is the downloaded file of that model
-  /// even beside a file named `parakeet-v3`; pass `./parakeet-v3` for the file.
+  /// a path, returned as is when the file exists; else, when it is a link or
+  /// `<owner>/<repo>[/<file>]`, the [custom model](Self::lookup) it names. Any other argument is
+  /// a model's short or full name, never a file in the current folder: `parakeet-v3` is the
+  /// downloaded file of that model even beside a file named `parakeet-v3`; pass `./parakeet-v3`
+  /// for the file.
   ///
   /// # Errors
   ///
   /// - [`Error::Io`] of kind [`NotFound`](std::io::ErrorKind::NotFound): a path that is not a file
-  ///   (`<path>: no such file`), or a model that isn't downloaded (`<name> is not in <root>`);
-  ///   [`pull`](Self::pull) it then.
+  ///   (`<path>: no such file`, with `, nor a model in <root>` when it could name a custom model),
+  ///   or a model that isn't downloaded (`<name> is not in <root>`); [`pull`](Self::pull) it then.
   /// - [`Error::UnknownModel`]: a name that is not in [`MODELS`], with the closest name when it
   ///   looks like a typo.
+  /// - [`Error::Model`], [`Error::Hub`]: as [`lookup`](Self::lookup) says.
   ///
   /// # Examples
   ///
@@ -518,70 +771,55 @@ impl Hub {
   /// assert!(matches!(hub.resolve("models/my.gguf"), Err(Error::Io(_))));
   /// ```
   pub fn resolve(&self, name_or_path: &str) -> Result<PathBuf> {
-    let not_found =
-      |what: String| Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, what));
-    if name_or_path.ends_with(".gguf") || name_or_path.contains(['/', '\\']) {
-      let path = Path::new(name_or_path);
+    let arg = name_or_path;
+    if arg.ends_with(".gguf") || arg.contains(['/', '\\']) {
+      let path = Path::new(arg);
       if path.is_file() {
         return Ok(path.into());
       }
-
-      return Err(not_found(format!("{name_or_path}: no such file")));
+      let Some(l) = link::parse(arg) else {
+        return Err(not_found(format!("{arg}: no such file")));
+      };
+      let m = match self.lookup(arg) {
+        // Its revision is why, not a mistyped path.
+        Err(Error::Io(e)) if custom::moving(&l).is_some() => return Err(Error::Io(e)),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+          return Err(not_found(format!("{arg}: no such file, nor a model in {self}")));
+        }
+        m => m?,
+      };
+      return self
+        .find_file(&m.pin())
+        .ok_or_else(|| not_found(format!("{} is not in {self}", m.name)));
     }
 
-    let m = lookup(name_or_path)?;
+    let m = lookup(arg)?;
     self.find(m.name).ok_or_else(|| not_found(format!("{} is not in {self}", m.name)))
   }
 
-  /// The models of [`MODELS`] downloaded to this cache, in its order, with their files. Never uses
-  /// the network.
+  /// The models downloaded to this cache, with their files: those of [`MODELS`] in its order,
+  /// then the custom ones by name. A GGUF that isn't a model wavo runs, such as an LLM another
+  /// program downloaded, isn't one, nor is a file of another revision of a built-in model. Never
+  /// uses the network; a custom model's header is read once per process.
   ///
   /// ```
   /// assert!(wavo::hub::Hub::at("/no/such/cache").downloaded().is_empty());
   /// ```
   pub fn downloaded(&self) -> Vec<(&'static ModelInfo, PathBuf)> {
-    MODELS.iter().filter_map(|m| self.find(m.name).map(|path| (m, path))).collect()
+    let built_in = MODELS.iter().filter_map(|m| self.find(m.name).map(|path| (m, path)));
+    built_in.chain(self.customs()).collect()
   }
 
-  /// Downloads a model by short or full name, unless the cache has its file already, and returns
-  /// the path of its file.
-  ///
-  /// The file is that of the commit the model is pinned to, never a newer upload: it goes into
-  /// `snapshots/<commit>/`, and `refs/main` stays as it is, as with `huggingface_hub` downloading
-  /// a commit. When the cache has the file, in that snapshot or with the same content in another
-  /// one, nothing is downloaded and the network isn't used.
-  ///
-  /// It blocks until the file is complete: run it on a thread of your own. One HEAD request of
-  /// `resolve/<commit>/<file>` checks that the Hub serves the pinned file, which then downloads
-  /// into `blobs/<sha256>.incomplete`, resuming a part an earlier pull left there, and moves into
-  /// place once complete. The HEAD carries `$HF_TOKEN` when it is set: the Hub's rate limit for
-  /// an account is higher than for an IP. A try that fails on the network or with a 5xx, or a
-  /// download that breaks off or receives nothing for 30 s, goes again up to [`RETRIES`] more
-  /// times, and so does one the Hub rate-limits (HTTP 429), once the wait it asks for has passed:
-  /// up to 5 minutes, its window. There is no limit on the time a whole download takes.
-  ///
-  /// Then, for Parakeet, GigaAM and Cohere Transcribe on a Mac with a Neural Engine, it
-  /// [prepares](crate::Model::prepare) the file for it, which takes the longest the first time.
-  /// Elsewhere, for the other families and with [`prepare(false)`](Self::prepare), this step is
-  /// skipped. When preparing fails, `pull` still returns the path: the file runs on the GPU,
-  /// `progress` gets the error ([`Progress::retrying`]), and the next pull prepares again.
-  ///
-  /// `progress` is called when the download starts, after every chunk it receives (often: throttle
-  /// your own UI updates), before every retry and about every second while it waits for one
-  /// ([`Progress::waiting`]), and as each step of preparing starts
-  /// ([`Progress::preparing`]). Return [`ControlFlow::Break`] to cancel: a partial file stays for
-  /// the next pull to resume. While preparing, `Break` cancels before the next step starts; a
-  /// step that has started (the system's compile in `Load` takes the longest) runs to its end.
+  /// Downloads a model by any name [`lookup`](Self::lookup) takes or a link
+  /// [`inspect`](Self::inspect) takes, unless the cache has its file already, and returns the
+  /// path of its file. A link not in the cache is inspected first, and must give one model wavo
+  /// runs: name the file of a repository with several. Then as [`pull_model`](Self::pull_model).
   ///
   /// # Errors
   ///
-  /// - [`Error::UnknownModel`]: `name` is not in [`MODELS`].
-  /// - [`Error::Http`]: the Hub could not be reached within 15 s or answered with an error status,
-  ///   or the download broke off or stalled more times than it retries.
-  /// - [`Error::Hub`]: the Hub's answer lacks the expected headers or names another file than the
-  ///   pinned one, or the file came out at the wrong size.
-  /// - [`Error::Cancelled`]: `progress` returned [`ControlFlow::Break`].
-  /// - [`Error::Io`]: writing to the cache failed, for example on a full disk.
+  /// Those of [`lookup`](Self::lookup), [`inspect`](Self::inspect) and
+  /// [`pull_model`](Self::pull_model); [`Error::Hub`] for a link of no model wavo runs, or of
+  /// several, which the message names.
   ///
   /// # Examples
   ///
@@ -602,12 +840,85 @@ impl Hub {
   pub fn pull(
     &self,
     name: &str,
+    progress: impl FnMut(Progress<'_>) -> ControlFlow<()>,
+  ) -> Result<PathBuf> {
+    let m = match self.lookup(name) {
+      Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => self.only(name)?,
+      m => m?,
+    };
+    self.pull_model(m, progress)
+  }
+
+  /// The one model wavo runs that a link gives, from the Hub.
+  fn only(&self, link: &str) -> Result<&'static ModelInfo> {
+    let mut found = self.inspect(link)?;
+    let runs: Vec<&'static ModelInfo> =
+      found.iter().filter_map(|f| f.model.as_ref().ok().copied()).collect();
+    match runs[..] {
+      [m] => Ok(m),
+      [] if found.len() == 1 => found.remove(0).model,
+      [] => {
+        let why = found.iter().map(|f| format!("{}: {}", f.file, f.model.as_ref().unwrap_err()));
+        Err(Error::Hub(format!(
+          "{link} has no model wavo runs: {}",
+          why.collect::<Vec<_>>().join("; ")
+        )))
+      }
+      [m, ..] => {
+        let n = runs.len();
+        Err(Error::Hub(format!("{link} has {n} models: name one, such as {}", m.name)))
+      }
+    }
+  }
+
+  /// Downloads a model, one of [`MODELS`] or a custom one from [`inspect`](Self::inspect) or
+  /// [`lookup`](Self::lookup), unless the cache has its file already, and returns the path of its
+  /// file.
+  ///
+  /// The file is that of the commit the model is pinned to, never a newer upload: it goes into
+  /// `snapshots/<commit>/`, and `refs/main` stays as it is, as with `huggingface_hub` downloading
+  /// a commit. When the cache has the file, in that snapshot or with the same content in another
+  /// one, nothing is downloaded and the network isn't used.
+  ///
+  /// It blocks until the file is complete: run it on a thread of your own. One HEAD request of
+  /// `resolve/<commit>/<file>` checks that the Hub serves the pinned file, which then downloads
+  /// into `blobs/<sha256>.incomplete`, resuming a part an earlier pull left there, and moves into
+  /// place once complete and its SHA-256 is the pinned one. The HEAD carries `$HF_TOKEN` when it
+  /// is set: the Hub's rate limit for an account is higher than for an IP. A try that fails on
+  /// the network or with a 5xx, or a download that breaks off or receives nothing for 30 s, goes
+  /// again up to [`RETRIES`] more times, and so does one the Hub rate-limits (HTTP 429), once the
+  /// wait it asks for has passed: up to 5 minutes, its window. There is no limit on the time a
+  /// whole download takes.
+  ///
+  /// Then, for Parakeet, GigaAM and Cohere Transcribe on a Mac with a Neural Engine, it
+  /// [prepares](crate::Model::prepare) the file for it, which takes the longest the first time.
+  /// Elsewhere, for the other families and with [`prepare(false)`](Self::prepare), this step is
+  /// skipped. When preparing fails, `pull` still returns the path: the file runs on the GPU,
+  /// `progress` gets the error ([`Progress::retrying`]), and the next pull prepares again.
+  ///
+  /// `progress` is called when the download starts, after every chunk it receives (often: throttle
+  /// your own UI updates), before every retry and about every second while it waits for one
+  /// ([`Progress::waiting`]), and as each step of preparing starts
+  /// ([`Progress::preparing`]). Return [`ControlFlow::Break`] to cancel: a partial file stays for
+  /// the next pull to resume. While preparing, `Break` cancels before the next step starts; a
+  /// step that has started (the system's compile in `Load` takes the longest) runs to its end.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::Http`]: the Hub could not be reached within 15 s or answered with an error status,
+  ///   or the download broke off or stalled more times than it retries.
+  /// - [`Error::Hub`]: the Hub's answer lacks the expected headers or names another file than the
+  ///   pinned one, or the file came out at the wrong size or SHA-256 (the part is deleted then).
+  /// - [`Error::Cancelled`]: `progress` returned [`ControlFlow::Break`].
+  /// - [`Error::Io`]: writing to the cache failed, for example on a full disk.
+  pub fn pull_model(
+    &self,
+    model: &ModelInfo,
     mut progress: impl FnMut(Progress<'_>) -> ControlFlow<()>,
   ) -> Result<PathBuf> {
-    let m = lookup(name)?;
     // The repository lock, held from the download through preparing, as `remove` takes it: the
     // file stays while it is read.
-    let (path, _repo) = self.pull_file(&m.pin(), &mut progress)?;
+    let (path, _repo) = self.pull_file(&model.pin(), &mut progress)?;
     if !self.prepare {
       return Ok(path);
     }
@@ -629,9 +940,10 @@ impl Hub {
     }
   }
 
-  /// Deletes a model by short or full name from the cache, along with what
+  /// Deletes a model by any name [`lookup`](Self::lookup) takes from the cache, along with what
   /// [`Model::prepare`](crate::Model::prepare) made for it, and returns the bytes freed; `None`
-  /// when it wasn't downloaded. Other files in the model's repository folder stay.
+  /// when it wasn't downloaded. Other files in the model's repository folder stay; every revision
+  /// of a custom model's file goes, whichever revision its link names.
   ///
   /// Newer `hf` versions keep a file's bytes in a store shared across repositories,
   /// `<root>/blobs/`. As with `hf cache rm`, such a file is deleted only once no other repository
@@ -641,12 +953,46 @@ impl Hub {
   ///
   /// # Errors
   ///
-  /// - [`Error::UnknownModel`]: `name` is not in [`MODELS`].
+  /// - [`Error::UnknownModel`], [`Error::Model`], [`Error::Hub`]: as [`lookup`](Self::lookup) says.
   /// - [`Error::Io`]: deleting failed.
   pub fn remove(&self, name: &str) -> Result<Option<u64>> {
-    let m = lookup(name)?;
+    // Every revision of a custom model's file goes, so a link's revision, which only the Hub may
+    // pin, picks none.
+    let name = match link::parse(name) {
+      Some(l) if l.rev.is_some() => [Some(l.repo), l.file].into_iter().flatten().collect(),
+      _ => vec![name.to_string()],
+    }
+    .join("/");
+    let m = match self.lookup(&name) {
+      Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+      m => m?,
+    };
     self.remove_file(&m.repo(), &m.file())
   }
+}
+
+/// A GGUF file [`Hub::inspect`] found, with the model wavo makes of it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Found {
+  /// The repository, `<owner>/<repo>`, as the Hub spells it.
+  pub repo: String,
+  /// The commit the link's revision is at: the file's revision that a pull downloads.
+  pub commit: String,
+  /// The file's path in the repository, such as `GigaAM-Dev-Q8_0.gguf`.
+  pub file: String,
+  /// The file's size in bytes.
+  pub size: u64,
+  /// The model, for [`Hub::pull_model`]; or why wavo doesn't run the file: [`Error::Model`] with
+  /// what [`Model::load`](crate::Model::load) would fail with (another architecture, a missing
+  /// tensor or metadata key, a tensor of a type wavo doesn't read), or [`Error::Hub`] for a file
+  /// outside Git LFS, whose download can't be checked.
+  pub model: Result<&'static ModelInfo>,
+}
+
+/// An [`Error::Io`] of kind `NotFound`.
+pub(super) fn not_found(what: String) -> Error {
+  Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, what))
 }
 
 /// The root, with the environment variable that set it: `/data/hub (set by HF_HOME)`.

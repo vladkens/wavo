@@ -7,9 +7,11 @@
 //! `--hotwords` go to each request without a `hotwords` field, as `wavo run --hotwords` takes them.
 #![cfg(feature = "cli")]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WAVO: &str = env!("CARGO_BIN_EXE_wavo");
@@ -50,12 +52,12 @@ fn headerless(wav: &Path) -> PathBuf {
 
 /// `wavo serve` with `args` on a free port, and its URL once the models have loaded.
 fn serve(args: &[&str]) -> (Server, String) {
-  let mut child = Command::new(WAVO)
-    .args(["serve", "--port", "0"])
-    .args(args)
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+  listen(Command::new(WAVO).arg("serve").args(args))
+}
+
+/// `wavo serve` as `command` sets it up, with its URL once the models have loaded.
+fn listen(command: &mut Command) -> (Server, String) {
+  let mut child = command.args(["--port", "0"]).stderr(Stdio::piped()).spawn().unwrap();
   let stderr = child.stderr.take().unwrap();
   let server = Server(child);
   // Ready once the models have loaded: `listening on http://127.0.0.1:PORT`.
@@ -65,6 +67,203 @@ fn serve(args: &[&str]) -> (Server, String) {
     .expect("wavo serve exited before listening");
   std::thread::spawn(move || lines.for_each(drop)); // the request log, so it never blocks
   (server, url)
+}
+
+/// A Hub of one repository, `o/r`, whose tag `v1` is commit `1…1` with `a.gguf`, the bytes
+/// `file` of SHA-256 `sha`; its default branch is unknown. Returns its URL and the requests.
+fn mock_hub(file: Vec<u8>, sha: String) -> (String, Arc<Mutex<Vec<String>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}", listener.local_addr().unwrap());
+  let (log, base, file) = (Arc::new(Mutex::new(Vec::new())), url.clone(), Arc::new(file));
+  let seen = log.clone();
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      let (seen, base, file, sha) = (seen.clone(), base.clone(), file.clone(), sha.clone());
+      std::thread::spawn(move || answer(stream.unwrap(), &seen, &base, &file, &sha));
+    }
+  });
+  (url, log)
+}
+
+/// One request to `mock_hub`: the API's listing at `v1`, the HEAD of the file at its commit, which
+/// redirects to `/cdn`, and the file there, whole or a range of it.
+fn answer(mut stream: TcpStream, log: &Mutex<Vec<String>>, base: &str, file: &[u8], sha: &str) {
+  let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+  let first = lines.next().unwrap_or_default();
+  let headers: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+  let range =
+    headers.iter().find_map(|l| l.to_lowercase().strip_prefix("range: bytes=").map(String::from));
+  let mut words = first.split(' ');
+  let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+  log.lock().unwrap().push(format!("{method} {path}"));
+
+  let (commit, len) = ("1".repeat(40), file.len());
+  let (status, headers, body) = match path.split('?').next().unwrap() {
+    "/api/models/o/r/revision/v1" => {
+      let lfs = format!(r#""lfs": {{"sha256": "{sha}", "size": {len}}}"#);
+      let a = format!(r#"{{"rfilename": "a.gguf", "size": {len}, {lfs}}}"#);
+      let json = format!(r#"{{"id": "o/r", "sha": "{commit}", "siblings": [{a}]}}"#);
+      ("200 OK", String::new(), json.into_bytes())
+    }
+    p if p == format!("/o/r/resolve/{commit}/a.gguf") => {
+      let headers = format!(
+        "X-Repo-Commit: {commit}\r\nX-Linked-Etag: \"{sha}\"\r\nX-Linked-Size: {len}\r\n\
+         Location: {base}/cdn\r\n"
+      );
+      ("302 Found", headers, Vec::new())
+    }
+    "/cdn" => match range.as_deref().and_then(|r| r.split_once('-')) {
+      Some((from, to)) => {
+        let from: usize = from.parse().unwrap();
+        let to = to.parse::<usize>().map_or(len, |t| (t + 1).min(len));
+        let headers = format!("Content-Range: bytes {from}-{}/{len}\r\n", to - 1);
+        ("206 Partial Content", headers, file[from..to].to_vec())
+      }
+      None => ("200 OK", String::new(), file.to_vec()),
+    },
+    _ => ("404 Not Found", String::new(), br#"{"error": "Invalid rev id: main"}"#.to_vec()),
+  };
+  let length = if method == "HEAD" { 0 } else { body.len() };
+  let head =
+    format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n");
+  let _ = stream.write_all(head.as_bytes());
+  if method != "HEAD" {
+    let _ = stream.write_all(&body);
+  }
+}
+
+/// A startup model given as a link to a tag is read from the Hub once and served at that tag's
+/// commit, not looked up again by name on the default branch.
+#[test]
+fn serves_a_link_at_its_revision() {
+  let path = wavo::hub::Hub::new().find("whisper-tiny").expect("whisper-tiny: run make models");
+  let blob = std::fs::canonicalize(&path).unwrap();
+  let sha = blob.file_name().unwrap().to_str().unwrap().to_string();
+  assert_eq!(sha.len(), 64, "{blob:?} is no blob of the Hugging Face cache");
+  let (hub, log) = mock_hub(std::fs::read(&path).unwrap(), sha);
+  let home = std::env::temp_dir().join(format!("wavo-serve-hub-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&home);
+
+  let mut command = Command::new(WAVO);
+  command.env("HF_HOME", &home).env("HF_ENDPOINT", &hub).env_remove("HF_HUB_CACHE");
+  let link = "https://huggingface.co/o/r/blob/v1/a.gguf";
+  let (server, url) = listen(command.env_remove("HF_TOKEN").args(["serve", "-y", link]));
+  let models = output(Command::new("curl").args(["-sS", &format!("{url}/v1/models")]));
+  drop(server);
+  assert!(models.contains(r#""id": "o/r/a.gguf""#), "{models}");
+  let snapshot = home.join("hub/models--o--r/snapshots").join("1".repeat(40));
+  assert!(snapshot.join("a.gguf").is_file());
+  let api = log.lock().unwrap().iter().filter(|l| l.contains("/api/")).cloned().collect::<Vec<_>>();
+  assert_eq!(api, ["GET /api/models/o/r/revision/v1?blobs=true"]);
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A tag's file already in the cache as a copy, as where symlinks are off, beside a newer revision
+/// of it: its pull prints that file, which runs, and a server started from the tag loads it once
+/// for a request by its commit's link.
+#[test]
+fn pulls_and_serves_a_cached_tag() {
+  let cache = wavo::hub::Hub::new();
+  let path = cache.find("whisper-tiny").expect("whisper-tiny: run make models");
+  let blob = std::fs::canonicalize(&path).unwrap();
+  let sha = blob.file_name().unwrap().to_str().unwrap().to_string();
+  let (hub, _) = mock_hub(std::fs::read(&path).unwrap(), sha);
+  let home = std::env::temp_dir().join(format!("wavo-serve-copies-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&home);
+  let snapshots = home.join("hub/models--o--r/snapshots");
+  let newer = cache.find("moonshine-tiny").expect("moonshine-tiny: run make models");
+  for (commit, model) in [('1', &path), ('2', &newer)] {
+    let snapshot = snapshots.join(commit.to_string().repeat(40));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::thread::sleep(Duration::from_millis(20)); // the second is the newer
+    std::fs::copy(model, snapshot.join("a.gguf")).unwrap();
+  }
+
+  let wavo = || {
+    let mut command = Command::new(WAVO);
+    command.env("HF_HOME", &home).env("HF_ENDPOINT", &hub).env_remove("HF_HUB_CACHE");
+    command.env_remove("HF_TOKEN");
+    command
+  };
+  let tag = "https://huggingface.co/o/r/blob/v1/a.gguf";
+  let file = output(wavo().args(["pull", tag]));
+  let file = std::fs::canonicalize(file.trim_end()).unwrap();
+  let tagged = snapshots.join("1".repeat(40)).join("a.gguf");
+  assert_eq!(file, std::fs::canonicalize(&tagged).unwrap());
+  let jfk = sample("jfk");
+  let text = output(Command::new(WAVO).args(["run", "whisper-tiny", "--backend", "gpu"]).arg(&jfk));
+  let run = output(wavo().arg("run").arg(&file).args(["--backend", "gpu"]).arg(&jfk));
+  assert_eq!(run, text);
+
+  let (_server, url) = listen(wavo().args(["serve", "-y", tag, "--backend", "gpu"]));
+  let link = format!("https://huggingface.co/o/r/blob/{}/a.gguf", "1".repeat(40));
+  let mut curl = Command::new("curl");
+  let form = [format!("file=@{}", jfk.display()), format!("model={link}")];
+  curl.args(["-sS", "--fail-with-body", "-F", &form[0], "-F", &form[1]]);
+  let reply = output(curl.arg(format!("{url}/v1/audio/transcriptions")));
+  assert_eq!(reply, format!("{{\"text\": \"{}\"}}\n", text.trim_end()));
+  let health = output(Command::new("curl").args(["-sS", &format!("{url}/health")]));
+  assert_eq!(health.matches("\"o/r/a.gguf\"").count(), 1, "{health}");
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A custom model given as the link of a commit is served from that commit's file, loaded again
+/// from it after being freed, also for a request by the id it is listed under, and loaded from it
+/// when a request names it, while the cache holds a newer revision of the file: another model's
+/// file here.
+#[cfg(unix)]
+#[test]
+fn serves_a_commit_of_a_custom_model() {
+  let cache = wavo::hub::Hub::new();
+  let blob = |name| std::fs::canonicalize(cache.find(name).expect("run make models")).unwrap();
+  let home = std::env::temp_dir().join(format!("wavo-serve-commits-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&home);
+  let link = |commit: char| {
+    format!("https://huggingface.co/o/r/blob/{}/a.gguf", commit.to_string().repeat(40))
+  };
+  for (commit, model) in [('1', "whisper-tiny"), ('2', "gigaam-v3-e2e-rnnt")] {
+    let snapshot = home.join("hub/models--o--r/snapshots").join(commit.to_string().repeat(40));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::thread::sleep(Duration::from_millis(20)); // the second is the newer
+    std::os::unix::fs::symlink(blob(model), snapshot.join("a.gguf")).unwrap();
+  }
+
+  // No Hub to reach, and no terminal to ask on: all from the cache.
+  let serve = |commit: char, args: &[&str]| {
+    let mut command = Command::new(WAVO);
+    command.env("HF_HOME", &home).env("HF_ENDPOINT", "http://127.0.0.1:9");
+    let link = link(commit);
+    let args = [&["serve", &link, "--backend", "gpu"], args].concat();
+    listen(command.env_remove("HF_HUB_CACHE").args(args))
+  };
+  let jfk = sample("jfk");
+  let text = output(Command::new(WAVO).args(["run", "whisper-tiny"]).arg(&jfk));
+  let text = format!("{{\"text\": \"{}\"}}\n", text.trim_end());
+  let file = format!("file=@{}", jfk.display());
+  let post = |url: &str, model: &str| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "--fail-with-body", "-F", &file, "-F", &format!("model={model}")]);
+    output(curl.arg(format!("{url}/v1/audio/transcriptions")))
+  };
+
+  let (server, url) = serve('1', &["--unload-after", "0"]);
+  let health = || output(Command::new("curl").args(["-sS", &format!("{url}/health")]));
+  let freed = || {
+    (0..50).any(|_| {
+      std::thread::sleep(Duration::from_millis(100));
+      health().contains("\"models\": []")
+    })
+  };
+  assert_eq!(post(&url, ""), text, "loaded at startup");
+  assert!(freed(), "still loaded 5 s after the request: {}", health());
+  assert_eq!(post(&url, ""), text, "loaded again");
+  assert_eq!(post(&url, "o/r/a.gguf"), text, "by its id");
+  drop(server);
+
+  // Asked for by a request, beside the newer revision given at startup.
+  let (_server, url) = serve('2', &[]);
+  assert_eq!(post(&url, &link('1')), text, "loaded on demand");
+  std::fs::remove_dir_all(&home).unwrap();
 }
 
 #[test]

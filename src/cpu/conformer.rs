@@ -64,10 +64,7 @@ impl Conformer {
     }
 
     let c = &cfg;
-    let blocks = std::thread::scope(|s| {
-      let threads: Vec<_> = (0..c.layers).map(|i| s.spawn(move || Block::load(g, c, i))).collect();
-      threads.into_iter().map(|t| t.join().unwrap()).collect::<Result<Vec<_>>>()
-    })?;
+    let blocks = crate::transformer::parallel(c.layers, |i| Block::load(g, c, i))?;
     Ok(Self { cfg, blocks })
   }
 
