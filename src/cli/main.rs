@@ -320,7 +320,9 @@ fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
       match download {
         Download::Yes => found(&hub, arg)?,
         Download::Ask if interactive() => found(&hub, arg)?,
-        _ => bail!("{e}; run: wavo pull {arg}"),
+        // After a pull its name works, also for a link of a tag, which only the Hub pins.
+        Download::Ask => bail!("{e}; run: wavo pull {arg} and use the name it prints, or add -y"),
+        Download::Never => bail!("{e}; run: wavo pull {arg} and use the name it prints"),
       }
     }
     Err(_) => return Err(e.into()),
@@ -369,10 +371,11 @@ fn local(arg: &str) -> bool {
   arg.ends_with(".gguf") && folder.is_some_and(Path::is_dir)
 }
 
-/// Whether stdin and stderr are terminals, where `ask` asks.
+/// Whether stdin and stderr are terminals, where `ask` asks; never in tests, which neither ask
+/// nor read the Hub.
 fn interactive() -> bool {
   use std::io::IsTerminal;
-  std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+  !cfg!(test) && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 /// Asks on stderr, yes by default. No without a terminal on stdin and stderr, so a script never
@@ -1025,7 +1028,27 @@ mod tests {
     assert_eq!(error("run src/cli/nope.gguf Cargo.toml"), typo);
     assert_eq!(error("pull src/cli/nope.gguf"), typo);
     // A folder here named as the owner isn't enough: `src/nope` is no folder.
-    assert!(error("run src/nope/x.gguf Cargo.toml").ends_with("; run: wavo pull src/nope/x.gguf"));
+    let pull = "; run: wavo pull src/nope/x.gguf and use the name it prints, or add -y";
+    assert!(error("run src/nope/x.gguf Cargo.toml").ends_with(pull));
+    // Which commit a tag is, only the Hub tells; its pull gives a name that works offline.
+    let tag = "https://huggingface.co/o/r/blob/v1/a.gguf";
+    let e = error(&format!("run {tag} Cargo.toml"));
+    let why =
+      format!("{tag}: v1 is no commit, and only the Hub knows which one it is; run: wavo pull");
+    assert!(e.starts_with(&why), "{e}");
+    let wav = std::env::temp_dir().join(format!("wavo-cli-{}-silence.wav", std::process::id()));
+    let spec = hound::WavSpec {
+      channels: 1,
+      sample_rate: 16000,
+      bits_per_sample: 16,
+      sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+    (0..1600).for_each(|_| w.write_sample(0i16).unwrap());
+    w.finalize().unwrap();
+    let e = error(&format!("bench {tag} {}", wav.display()));
+    std::fs::remove_file(&wav).unwrap();
+    assert!(e.ends_with(&format!("run: wavo pull {tag} and use the name it prints")), "{e}");
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo serve --vad";
     assert_eq!(error("serve parakeet-v3 gigaam-vad"), vad);
     let ane = "--device picks a GPU, and --backend ane runs on the Neural Engine: drop one of them";

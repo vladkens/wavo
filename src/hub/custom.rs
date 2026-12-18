@@ -225,16 +225,12 @@ impl Hub {
     let same = |r: &&String| r.eq_ignore_ascii_case(&l.repo);
     let repo = repos.iter().find(|r| **r == l.repo).or_else(|| repos.iter().find(same));
     let repo = repo.unwrap_or(&l.repo);
-    let commit = match l.rev.as_deref() {
-      // The default branch, as a name without a revision gives it: the newest one cached.
-      None | Some("main") => None,
-      Some(r) if hex(r, &[40]) => Some(r),
-      // Another branch, a tag or a short commit: only the Hub knows its commit.
-      Some(r) => {
-        let why = format!("{name}: {r} is no commit, and only the Hub knows which one it is");
-        return Err(super::not_found(why));
-      }
-    };
+    // The default branch, as a name without a revision gives it, is the newest one cached.
+    let commit = l.rev.as_deref().filter(|r| hex(r, &[40]));
+    if let Some(r) = moving(l) {
+      let why = format!("{name}: {r} is no commit, and only the Hub knows which one it is");
+      return Err(super::not_found(why));
+    }
     let files = self.cached(repo, commit);
     let missing = || Err(super::not_found(format!("{name} is not in {self}")));
     if let Some(file) = &l.file {
@@ -259,6 +255,12 @@ impl Hub {
       }
     }
   }
+}
+
+/// A link's revision that only the Hub can pin: another branch than `main`, a tag or a short
+/// commit.
+pub(super) fn moving(l: &Link) -> Option<&str> {
+  l.rev.as_deref().filter(|r| *r != "main" && !hex(r, &[40]))
 }
 
 /// The `.gguf` files under `dir`, by their path from the snapshot (`prefix`), at most 8 folders

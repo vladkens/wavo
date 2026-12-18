@@ -777,10 +777,12 @@ impl Hub {
       if path.is_file() {
         return Ok(path.into());
       }
-      if link::parse(arg).is_none() {
+      let Some(l) = link::parse(arg) else {
         return Err(not_found(format!("{arg}: no such file")));
-      }
+      };
       let m = match self.lookup(arg) {
+        // Its revision is why, not a mistyped path.
+        Err(Error::Io(e)) if custom::moving(&l).is_some() => return Err(Error::Io(e)),
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
           return Err(not_found(format!("{arg}: no such file, nor a model in {self}")));
         }
