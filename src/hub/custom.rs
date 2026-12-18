@@ -718,11 +718,13 @@ pub(super) mod tests {
     assert_eq!(hub.pull("org/two/a.gguf", none).unwrap(), a);
     assert_eq!(log.lock().unwrap().len(), before);
 
-    assert!(hub.remove("org/two/q8/b.gguf").unwrap().unwrap() > 0);
-    assert_eq!(hub.remove("org/two/q8/b.gguf").unwrap(), None);
-    assert_eq!(names(&hub), ["Org/Two/a.gguf"]);
-    assert_eq!(hub.lookup("org/two").unwrap().name, "Org/Two/a.gguf", "the one left");
+    assert!(hub.remove("org/two/a.gguf").unwrap().unwrap() > 0);
+    assert_eq!(hub.remove("org/two/a.gguf").unwrap(), None);
+    assert_eq!(names(&hub), ["Org/Two/q8/b.gguf"]);
+    assert_eq!(hub.lookup("org/two").unwrap().name, "Org/Two/q8/b.gguf", "the one left");
+    // A nested file's folders go with it, its snapshot and the repository's folder once empty.
     assert!(hub.remove("Org/Two").unwrap().is_some());
+    assert!(!hub.root().join("models--Org--Two").exists());
     assert!(hub.downloaded().is_empty());
     fs::remove_dir_all(hub.root()).unwrap();
   }

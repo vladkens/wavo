@@ -165,8 +165,9 @@ impl Hub {
       return Ok(None);
     }
     let _repo = self.lock(repo, "wavo")?;
-    let pointers: Vec<PathBuf> =
-      self.snapshots(repo).map(|s| s.join(file)).filter(|p| p.symlink_metadata().is_ok()).collect();
+    let pointers: Vec<(PathBuf, PathBuf)> = (self.snapshots(repo).map(|s| (s.join(file), s)))
+      .filter(|(p, _)| p.symlink_metadata().is_ok())
+      .collect();
     if pointers.is_empty() {
       return Ok(None);
     }
@@ -174,22 +175,27 @@ impl Hub {
     // What `Model::prepare` made for each revision's file, named by the file: hashed before it
     // goes, under the lock a pull holds while it prepares.
     let mut prepared = Vec::new();
-    for p in pointers.iter().filter(|p| p.is_file()) {
+    for (p, _) in pointers.iter().filter(|(p, _)| p.is_file()) {
       prepared.extend(crate::ane::key(p)?);
     }
 
     prepared.dedup();
-    let blobs: Vec<PathBuf> = (pointers.iter().filter_map(|p| fs::read_link(p).ok()))
+    let blobs: Vec<PathBuf> = (pointers.iter().filter_map(|(p, _)| fs::read_link(p).ok()))
       .filter_map(|target| target.file_name().map(|etag| dir.join("blobs").join(etag)))
       .collect();
     let (mut freed, mut emptied) = (0, Vec::new());
-    for pointer in &pointers {
+    for (pointer, snapshot) in &pointers {
       let meta = pointer.symlink_metadata()?;
       freed += if meta.is_file() { meta.len() } else { 0 };
       fs::remove_file(pointer)?;
-      let snapshot = pointer.parent().unwrap();
-      if fs::remove_dir(snapshot).is_ok() {
-        emptied.push(snapshot.file_name().unwrap().to_string_lossy().into_owned());
+      // The folders it leaves empty, a nested file's too, up to its snapshot.
+      for folder in pointer.ancestors().skip(1).take_while(|f| f.starts_with(snapshot)) {
+        if fs::remove_dir(folder).is_err() {
+          break;
+        }
+        if folder == snapshot {
+          emptied.push(snapshot.file_name().unwrap().to_string_lossy().into_owned());
+        }
       }
     }
     // Blobs are content-addressed: another file name may still point at the same one. A blob two
