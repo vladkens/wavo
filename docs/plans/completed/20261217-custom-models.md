@@ -1,6 +1,6 @@
 # Custom models
 
-Done: 2026-12-18, PR #N
+Done: 2026-12-18, PR #150
 
 Any GGUF of a family wavo runs, from a Hugging Face link, for wavo 0.10.0, approved by the
 person. The motivating case is [alesha-pro/GigaAM-Dev-GGUF](https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF):
