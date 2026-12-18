@@ -1,3 +1,26 @@
+## v0.10.0 – 2026-12-18
+
+### Features
+
+- Added custom models from a Hugging Face link: `wavo pull` takes a link to a GGUF of a family wavo runs, such as a fine-tune of GigaAM, says what it is or why it can't run it before downloading anything, and `wavo run`, `serve`, `list` and `rm` take it as `OWNER/REPO/FILE`; in the library, `Hub::inspect`, `Hub::lookup`, `Hub::pull_model` and `ModelInfo::custom` (#150)
+- Added Qwen3-ASR, `qwen3-asr-0.6b` (0.85GB) and `qwen3-asr-1.7b` (2.19GB): 30 languages, Chinese and Cantonese above all (#142)
+- Added `HF_TOKEN`: when set, downloads get an account's higher rate limit, and private or gated custom models open (#143, #150)
+
+### Fixes
+
+- Fixed `wavo pull` failing at once when the Hub rate-limits it: it now waits as long as the Hub asks and retries, and the library's `Progress::waiting` reports the wait (#143)
+- Fixed GigaAM v4 dropping short words mid-phrase: on 1000 dictations it loses 0.43% of words, not 1.26% (#146)
+- Fixed diarization giving short extra speakers, of half a second, when a voice briefly doesn't match its own: a voice with less than 5 s of speech, or 2% of the audio's speech, is no speaker now (#148)
+
+### Improvements
+
+- Improved downloads: every file pulled is checked against its SHA-256, so a corrupt download is an error, not a broken model (#150)
+- Improved loading of damaged or crafted model files: an error instead of a crash or a huge memory allocation (#150)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.9.0...v0.10.0
+
+---
+
 ## v0.9.0 – 2026-12-10
 
 ### Features
