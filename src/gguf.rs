@@ -51,7 +51,7 @@ impl Type {
     match self {
       Self::F32 => n.checked_mul(4),
       Self::F16 => n.checked_mul(2),
-      Self::Q8_0 => dims.first().filter(|&&row| row % 32 == 0).map(|_| n / 32 * 34),
+      Self::Q8_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(34)),
     }
   }
 }
@@ -220,6 +220,10 @@ fn parse(head: &[u8], len: u64) -> std::result::Result<Parsed, Parse> {
     let mut dims = Vec::with_capacity(n_dims);
     for _ in 0..n_dims {
       dims.push(usize::try_from(r.u64()?).map_err(|_| r.bad(&name))?);
+    }
+    // Loaders divide by and index the dims: a weight has at least one, none empty.
+    if dims.is_empty() || dims.contains(&0) {
+      bad!("tensor {name}: shape {dims:?}");
     }
     let id = r.u32()?;
     let ty = Type::from_ggml(id).ok_or(id);
@@ -622,6 +626,14 @@ pub(crate) mod tests {
       self
     }
 
+    pub(crate) fn u32s(mut self, key: &str, v: &[u32]) -> Self {
+      let out = self.key(key, 9);
+      out.extend(4u32.to_le_bytes());
+      out.extend((v.len() as u64).to_le_bytes());
+      v.iter().for_each(|x| out.extend(x.to_le_bytes()));
+      self
+    }
+
     pub(crate) fn i32s(mut self, key: &str, v: &[i32]) -> Self {
       let out = self.key(key, 9);
       out.extend(5u32.to_le_bytes());
@@ -686,7 +698,8 @@ pub(crate) mod tests {
       .build()
   }
 
-  fn parse(f: Vec<u8>) -> Result<Gguf> {
+  /// The `Gguf` of a whole file `f`.
+  pub(crate) fn parse(f: Vec<u8>) -> Result<Gguf> {
     let len = f.len() as u64;
     let p = super::parse(&f, len).map_err(Parse::into_error)?;
     Ok(Gguf::new(None, f, p))
@@ -842,6 +855,14 @@ pub(crate) mod tests {
     assert!(error(&q8).contains("corrupt tensor info"), "{}", error(&q8));
     let dims = Builder::default().raw("w", &[1 << 32, 1 << 32, 1 << 32], 0, Vec::new()).build();
     assert!(error(&dims).contains("corrupt tensor info"));
+    // Q8_0 bytes past `usize`: n / 32 · 34 wraps to 16 unchecked.
+    let q8 = Builder::default().raw("q", &[17361641481138401536], 8, Vec::new()).build();
+    assert!(error(&q8).contains("corrupt tensor info"), "{}", error(&q8));
+    // A tensor without dims, or with an empty one, which loaders would index or divide by.
+    for dims in [&[][..], &[0], &[32, 0]] {
+      let f = Builder::default().raw("w", dims, 0, Vec::new()).build();
+      assert_eq!(error(&f), format!("invalid model: tensor w: shape {dims:?}"));
+    }
     let mut version = sample();
     version[4] = 2;
     assert_eq!(error(&version), "invalid model: unsupported GGUF version 2");
