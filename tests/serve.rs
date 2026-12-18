@@ -7,9 +7,11 @@
 //! `--hotwords` go to each request without a `hotwords` field, as `wavo run --hotwords` takes them.
 #![cfg(feature = "cli")]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WAVO: &str = env!("CARGO_BIN_EXE_wavo");
@@ -50,12 +52,12 @@ fn headerless(wav: &Path) -> PathBuf {
 
 /// `wavo serve` with `args` on a free port, and its URL once the models have loaded.
 fn serve(args: &[&str]) -> (Server, String) {
-  let mut child = Command::new(WAVO)
-    .args(["serve", "--port", "0"])
-    .args(args)
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+  listen(Command::new(WAVO).arg("serve").args(args))
+}
+
+/// `wavo serve` as `command` sets it up, with its URL once the models have loaded.
+fn listen(command: &mut Command) -> (Server, String) {
+  let mut child = command.args(["--port", "0"]).stderr(Stdio::piped()).spawn().unwrap();
   let stderr = child.stderr.take().unwrap();
   let server = Server(child);
   // Ready once the models have loaded: `listening on http://127.0.0.1:PORT`.
@@ -65,6 +67,95 @@ fn serve(args: &[&str]) -> (Server, String) {
     .expect("wavo serve exited before listening");
   std::thread::spawn(move || lines.for_each(drop)); // the request log, so it never blocks
   (server, url)
+}
+
+/// A Hub of one repository, `o/r`, whose tag `v1` is commit `1…1` with `a.gguf`, the bytes
+/// `file` of SHA-256 `sha`; its default branch is unknown. Returns its URL and the requests.
+fn mock_hub(file: Vec<u8>, sha: String) -> (String, Arc<Mutex<Vec<String>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}", listener.local_addr().unwrap());
+  let (log, base, file) = (Arc::new(Mutex::new(Vec::new())), url.clone(), Arc::new(file));
+  let seen = log.clone();
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      let (seen, base, file, sha) = (seen.clone(), base.clone(), file.clone(), sha.clone());
+      std::thread::spawn(move || answer(stream.unwrap(), &seen, &base, &file, &sha));
+    }
+  });
+  (url, log)
+}
+
+/// One request to `mock_hub`: the API's listing at `v1`, the HEAD of the file at its commit, which
+/// redirects to `/cdn`, and the file there, whole or a range of it.
+fn answer(mut stream: TcpStream, log: &Mutex<Vec<String>>, base: &str, file: &[u8], sha: &str) {
+  let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+  let first = lines.next().unwrap_or_default();
+  let headers: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+  let range =
+    headers.iter().find_map(|l| l.to_lowercase().strip_prefix("range: bytes=").map(String::from));
+  let mut words = first.split(' ');
+  let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+  log.lock().unwrap().push(format!("{method} {path}"));
+
+  let (commit, len) = ("1".repeat(40), file.len());
+  let (status, headers, body) = match path.split('?').next().unwrap() {
+    "/api/models/o/r/revision/v1" => {
+      let lfs = format!(r#""lfs": {{"sha256": "{sha}", "size": {len}}}"#);
+      let a = format!(r#"{{"rfilename": "a.gguf", "size": {len}, {lfs}}}"#);
+      let json = format!(r#"{{"id": "o/r", "sha": "{commit}", "siblings": [{a}]}}"#);
+      ("200 OK", String::new(), json.into_bytes())
+    }
+    p if p == format!("/o/r/resolve/{commit}/a.gguf") => {
+      let headers = format!(
+        "X-Repo-Commit: {commit}\r\nX-Linked-Etag: \"{sha}\"\r\nX-Linked-Size: {len}\r\n\
+         Location: {base}/cdn\r\n"
+      );
+      ("302 Found", headers, Vec::new())
+    }
+    "/cdn" => match range.as_deref().and_then(|r| r.split_once('-')) {
+      Some((from, to)) => {
+        let from: usize = from.parse().unwrap();
+        let to = to.parse::<usize>().map_or(len, |t| (t + 1).min(len));
+        let headers = format!("Content-Range: bytes {from}-{}/{len}\r\n", to - 1);
+        ("206 Partial Content", headers, file[from..to].to_vec())
+      }
+      None => ("200 OK", String::new(), file.to_vec()),
+    },
+    _ => ("404 Not Found", String::new(), br#"{"error": "Invalid rev id: main"}"#.to_vec()),
+  };
+  let length = if method == "HEAD" { 0 } else { body.len() };
+  let head =
+    format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n");
+  let _ = stream.write_all(head.as_bytes());
+  if method != "HEAD" {
+    let _ = stream.write_all(&body);
+  }
+}
+
+/// A startup model given as a link to a tag is read from the Hub once and served at that tag's
+/// commit, not looked up again by name on the default branch.
+#[test]
+fn serves_a_link_at_its_revision() {
+  let path = wavo::hub::Hub::new().find("whisper-tiny").expect("whisper-tiny: run make models");
+  let blob = std::fs::canonicalize(&path).unwrap();
+  let sha = blob.file_name().unwrap().to_str().unwrap().to_string();
+  assert_eq!(sha.len(), 64, "{blob:?} is no blob of the Hugging Face cache");
+  let (hub, log) = mock_hub(std::fs::read(&path).unwrap(), sha);
+  let home = std::env::temp_dir().join(format!("wavo-serve-hub-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&home);
+
+  let mut command = Command::new(WAVO);
+  command.env("HF_HOME", &home).env("HF_ENDPOINT", &hub).env_remove("HF_HUB_CACHE");
+  let link = "https://huggingface.co/o/r/blob/v1/a.gguf";
+  let (server, url) = listen(command.env_remove("HF_TOKEN").args(["serve", "-y", link]));
+  let models = output(Command::new("curl").args(["-sS", &format!("{url}/v1/models")]));
+  drop(server);
+  assert!(models.contains(r#""id": "o/r/a.gguf""#), "{models}");
+  let snapshot = home.join("hub/models--o--r/snapshots").join("1".repeat(40));
+  assert!(snapshot.join("a.gguf").is_file());
+  let api = log.lock().unwrap().iter().filter(|l| l.contains("/api/")).cloned().collect::<Vec<_>>();
+  assert_eq!(api, ["GET /api/models/o/r/revision/v1?blobs=true"]);
+  std::fs::remove_dir_all(&home).unwrap();
 }
 
 #[test]

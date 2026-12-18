@@ -305,8 +305,7 @@ enum Download {
 
 /// A model by name or link, downloaded when `download` allows, or a `.gguf` path.
 fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
-  // `--backend gpu` or `cpu` and `--device` skip preparing for the Neural Engine after a download.
-  let hub = Hub::new().prepare(!matches!(on, Backend::Gpu | Backend::GpuAt(_) | Backend::Cpu));
+  let hub = hub_for(on);
   let e = match hub.resolve(arg) {
     Ok(path) => return Ok(path),
     Err(e) => e,
@@ -323,13 +322,32 @@ fn model_path(arg: &str, download: Download, on: Backend) -> Result<PathBuf> {
     },
     Err(_) => return Err(e.into()),
   };
+  model_file(&hub, m, download)
+}
+
+/// The cache, preparing for the Neural Engine after a download unless `--backend gpu` or `cpu` or
+/// `--device` rule it out.
+fn hub_for(on: Backend) -> Hub {
+  Hub::new().prepare(!matches!(on, Backend::Gpu | Backend::GpuAt(_) | Backend::Cpu))
+}
+
+/// The file of `m` in the cache, else downloaded when `download` allows: a custom model's at the
+/// commit it was read at, not another revision of its file.
+fn model_file(hub: &Hub, m: &'static hub::ModelInfo, download: Download) -> Result<PathBuf> {
+  // The cache's model of that name is `m` itself, commit and all, when it has `m`'s file.
+  if hub.lookup(m.name).is_ok_and(|cached| cached == m)
+    && let Some(path) = hub.find(m.name)
+  {
+    return Ok(path);
+  }
+
   let (name, size) = (m.name, models::gb(m.size));
   let question = format!("{name} is not downloaded ({size}). Download it now?");
   if download == Download::Yes || download == Download::Ask && ask(&question) {
-    return pull_one(&hub, m, &MultiProgress::new()).with_context(|| format!("pulling {name}"));
+    return pull_one(hub, m, &MultiProgress::new()).with_context(|| format!("pulling {name}"));
   }
 
-  bail!("{e}; run: wavo pull {name} ({size})")
+  bail!("{name} is not in {hub}; run: wavo pull {name} ({size})")
 }
 
 /// Whether stdin and stderr are terminals, where `ask` asks.

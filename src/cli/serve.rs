@@ -206,7 +206,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
   // Before the models load: a port in use fails at once.
   let listener =
     TcpListener::bind((host, port)).with_context(|| format!("listening on {host}:{port}"))?;
-  let models = names.iter().map(|m| load(m, &crate::model_path(m.name, download, on)?, on));
+  // By the model `named` gave: a link's custom model at the commit read, without reading it again.
+  let hub = crate::hub_for(on);
+  let models = names.iter().map(|m| load(m, &crate::model_file(&hub, m, download)?, on));
   let models = models.collect::<Result<Vec<_>>>()?;
   let speakers = match diarize {
     true => Some(speakers(&crate::model_path(crate::DIARIZER, download, Backend::Gpu)?, on)?),
