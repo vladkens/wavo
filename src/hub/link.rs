@@ -57,12 +57,13 @@ pub(super) fn segment(s: &str) -> bool {
 }
 
 /// A file's path in a repository from its link's segments, percent-decoded: a `.gguf` file, no
-/// segment empty, `.` or `..`, no backslash or control character.
+/// segment empty, `.` or `..`, no backslash, colon or control character, so that it stays inside
+/// the snapshot it is joined onto (`C:` is a drive on Windows).
 fn path(segments: &[&str]) -> Option<String> {
   let segments: Vec<String> = segments.iter().map(|s| decode(s)).collect::<Option<_>>()?;
   let fine = |s: &String| {
     !matches!(s.as_str(), "" | "." | "..")
-      && !s.contains(['\\', '/'])
+      && !s.contains(['\\', '/', ':'])
       && !s.chars().any(char::is_control)
   };
   let file = segments.join("/");
@@ -145,6 +146,12 @@ mod tests {
       "https://github.com/a/b",
       "https://huggingface.co/a/b/blob/main/x%2F..%2Fy.gguf",
       "https://huggingface.co/a/b/blob/main/%zz.gguf",
+      "https://huggingface.co/a/b/blob/main/C:/Users/x/a.gguf",
+      "https://huggingface.co/a/b/blob/main/C%3A%5Cx.gguf",
+      "https://huggingface.co/a/b/blob/main/%2Fetc%2Fa.gguf",
+      "https://huggingface.co/a/b/blob/main/q8%5C..%5Ca.gguf",
+      "a/b/C:/x.gguf",
+      "a/b/x.gguf:stream.gguf",
     ] {
       assert_eq!(parse(s), None, "{s}");
     }
