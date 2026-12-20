@@ -248,6 +248,11 @@ impl<F: FftFloat> Rfft8<F> {
     im: &mut [[F; 8]],
     power: &mut [[P; 8]],
   ) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+      // SAFETY: AVX2 support was verified at runtime above.
+      return unsafe { self.power_windowed_avx2(frames, window, re, im, power) };
+    }
     let n = self.n;
     let m = n / 2;
     let fs = std::array::from_fn(|l| &frames[l][..n]);
@@ -267,8 +272,42 @@ impl<F: FftFloat> Rfft8<F> {
     self.unpack_power(re, im, &mut power[..=m]);
   }
 
+  #[cfg(target_arch = "x86_64")]
+  #[target_feature(enable = "avx2")]
+  fn power_windowed_avx2<P: PowerOut>(
+    &self,
+    frames: [&[F]; 8],
+    window: &[F],
+    re: &mut [[F; 8]],
+    im: &mut [[F; 8]],
+    power: &mut [[P; 8]],
+  ) {
+    let n = self.n;
+    let m = n / 2;
+    let fs = std::array::from_fn(|l| &frames[l][..n]);
+    let w = &window[..n];
+    let (re, im) = (&mut re[..m], &mut im[..m]);
+    match self.stage0 {
+      Stage0::Radix5 => load_stage_r5_body(fs, w, &self.perm2, re, im),
+      Stage0::Radix4 => load_stage_r4_body(fs, w, &self.perm2, re, im),
+    }
+    for stage in &self.stages {
+      match stage {
+        Stage::Radix2 { stride, tw } => stage_r2_body(re, im, *stride, tw),
+        Stage::Radix4 { stride, tw } => stage_r4_body(re, im, *stride, tw),
+        Stage::Radix5 { stride, tw } => stage_r5_body(re, im, *stride, tw),
+      }
+    }
+    self.unpack_power_body(re, im, &mut power[..=m]);
+  }
+
   #[inline(never)]
   fn unpack_power<P: PowerOut>(&self, re: &[[F; 8]], im: &[[F; 8]], power: &mut [[P; 8]]) {
+    self.unpack_power_body(re, im, power);
+  }
+
+  #[inline(always)]
+  fn unpack_power_body<P: PowerOut>(&self, re: &[[F; 8]], im: &[[F; 8]], power: &mut [[P; 8]]) {
     let m = self.n / 2;
     let half = m / 2;
     let (r0, i0) = (re[0], im[0]);
@@ -377,8 +416,8 @@ fn butterfly_r4<F: FftFloat>(zr: [[F; 8]; 4], zi: [[F; 8]; 4]) -> ([[F; 8]; 4], 
   (yr, yi)
 }
 
-#[inline(never)]
-fn load_stage_r4<F: FftFloat>(
+#[inline(always)]
+fn load_stage_r4_body<F: FftFloat>(
   fs: [&[F]; 8],
   w: &[F],
   perm2: &[u32],
@@ -397,6 +436,17 @@ fn load_stage_r4<F: FftFloat>(
     gr.copy_from_slice(&yr);
     gi.copy_from_slice(&yi);
   }
+}
+
+#[inline(never)]
+fn load_stage_r4<F: FftFloat>(
+  fs: [&[F]; 8],
+  w: &[F],
+  perm2: &[u32],
+  re: &mut [[F; 8]],
+  im: &mut [[F; 8]],
+) {
+  load_stage_r4_body(fs, w, perm2, re, im);
 }
 
 #[inline(always)]
@@ -434,8 +484,8 @@ fn butterfly_r5<F: FftFloat>(zr: [[F; 8]; 5], zi: [[F; 8]; 5]) -> ([[F; 8]; 5], 
   (yr, yi)
 }
 
-#[inline(never)]
-fn load_stage_r5<F: FftFloat>(
+#[inline(always)]
+fn load_stage_r5_body<F: FftFloat>(
   fs: [&[F]; 8],
   w: &[F],
   perm2: &[u32],
@@ -457,7 +507,18 @@ fn load_stage_r5<F: FftFloat>(
 }
 
 #[inline(never)]
-fn stage_r2<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 2]]) {
+fn load_stage_r5<F: FftFloat>(
+  fs: [&[F]; 8],
+  w: &[F],
+  perm2: &[u32],
+  re: &mut [[F; 8]],
+  im: &mut [[F; 8]],
+) {
+  load_stage_r5_body(fs, w, perm2, re, im);
+}
+
+#[inline(always)]
+fn stage_r2_body<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 2]]) {
   let tw = &tw[..stride];
   for (gr, gi) in re.chunks_exact_mut(2 * stride).zip(im.chunks_exact_mut(2 * stride)) {
     let (r0, r1) = gr.split_at_mut(stride);
@@ -485,7 +546,12 @@ fn stage_r2<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw
 }
 
 #[inline(never)]
-fn stage_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 6]]) {
+fn stage_r2<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 2]]) {
+  stage_r2_body(re, im, stride, tw);
+}
+
+#[inline(always)]
+fn stage_r4_body<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 6]]) {
   let tw = &tw[..stride];
   for (gr, gi) in re.chunks_exact_mut(4 * stride).zip(im.chunks_exact_mut(4 * stride)) {
     let (r0, rest) = gr.split_at_mut(stride);
@@ -494,7 +560,10 @@ fn stage_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw
     let (i0, rest) = gi.split_at_mut(stride);
     let (i1, rest) = rest.split_at_mut(stride);
     let (i2, i3) = rest.split_at_mut(stride);
-    for (u, &[c1, s1, c2, s2, c3, s3]) in tw.iter().enumerate() {
+    let (yr, yi) = butterfly_r4([r0[0], r1[0], r2[0], r3[0]], [i0[0], i1[0], i2[0], i3[0]]);
+    (r0[0], r1[0], r2[0], r3[0]) = (yr[0], yr[1], yr[2], yr[3]);
+    (i0[0], i1[0], i2[0], i3[0]) = (yi[0], yi[1], yi[2], yi[3]);
+    for (u, &[c1, s1, c2, s2, c3, s3]) in tw.iter().enumerate().skip(1) {
       let (x0r, x1r, x2r, x3r) = (r0[u], r1[u], r2[u], r3[u]);
       let (x0i, x1i, x2i, x3i) = (i0[u], i1[u], i2[u], i3[u]);
       let (mut y0r, mut y1r, mut y2r, mut y3r) =
@@ -532,7 +601,12 @@ fn stage_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw
 }
 
 #[inline(never)]
-fn stage_r5<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 8]]) {
+fn stage_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 6]]) {
+  stage_r4_body(re, im, stride, tw);
+}
+
+#[inline(always)]
+fn stage_r5_body<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 8]]) {
   let tw = &tw[..stride];
   for (gr, gi) in re.chunks_exact_mut(5 * stride).zip(im.chunks_exact_mut(5 * stride)) {
     let (r0, rest) = gr.split_at_mut(stride);
@@ -543,7 +617,11 @@ fn stage_r5<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw
     let (i1, rest) = rest.split_at_mut(stride);
     let (i2, rest) = rest.split_at_mut(stride);
     let (i3, i4) = rest.split_at_mut(stride);
-    for (u, &[c1, s1, c2, s2, c3, s3, c4, s4]) in tw.iter().enumerate() {
+    let (yr, yi) =
+      butterfly_r5([r0[0], r1[0], r2[0], r3[0], r4[0]], [i0[0], i1[0], i2[0], i3[0], i4[0]]);
+    (r0[0], r1[0], r2[0], r3[0], r4[0]) = (yr[0], yr[1], yr[2], yr[3], yr[4]);
+    (i0[0], i1[0], i2[0], i3[0], i4[0]) = (yi[0], yi[1], yi[2], yi[3], yi[4]);
+    for (u, &[c1, s1, c2, s2, c3, s3, c4, s4]) in tw.iter().enumerate().skip(1) {
       let (x0r, x1r, x2r, x3r, x4r) = (r0[u], r1[u], r2[u], r3[u], r4[u]);
       let (x0i, x1i, x2i, x3i, x4i) = (i0[u], i1[u], i2[u], i3[u], i4[u]);
       let mut zr = [x0r, [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]];
@@ -571,6 +649,11 @@ fn stage_r5<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw
       i4[u] = yi[4];
     }
   }
+}
+
+#[inline(never)]
+fn stage_r5<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 8]]) {
+  stage_r5_body(re, im, stride, tw);
 }
 
 #[cfg(test)]

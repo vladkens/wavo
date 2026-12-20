@@ -318,8 +318,9 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
     return;
   }
   let workers = super::p_cores();
-  // Fine-grained 64-row blocks (at least 2^17 multiply-adds) on memory-bandwidth-bound P-cores.
-  let rows = ((1 << 17) / k).min(l.n.div_ceil(workers).max(4)).max(64).next_multiple_of(4);
+  // Fine-grained blocks (at least 64 rows and 2^17 multiply-adds) so small layers stay on few
+  // threads while large vocab heads still load-balance dynamically across workers.
+  let rows = ((1 << 17) / k).max(64).next_multiple_of(4);
   par_each_n(
     workers,
     c[..l.n].chunks_mut(rows).enumerate(),
@@ -359,6 +360,38 @@ fn to_half(x: f32) -> f32 {
   if ax < f32::from_bits(0x3880_0000) { sub } else { normal }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackedGroup {
+  Empty,
+  Group(usize),
+}
+
+struct PanelCache<S> {
+  packed: PackedGroup,
+  buf: S,
+}
+
+impl<S> PanelCache<S> {
+  fn new(buf: S) -> Self {
+    Self { packed: PackedGroup::Empty, buf }
+  }
+
+  fn load(
+    &mut self,
+    group: usize,
+    panels: std::ops::Range<usize>,
+    pack: &impl Fn(&mut S, usize, usize),
+  ) -> &S {
+    if self.packed != PackedGroup::Group(group) {
+      for (i, p) in panels.enumerate() {
+        pack(&mut self.buf, i, p);
+      }
+      self.packed = PackedGroup::Group(group);
+    }
+    &self.buf
+  }
+}
+
 /// Runs a GEMM's jobs over `l`'s panels of `bytes` each: a job packs a group of panels that fits
 /// the L2 cache into its `scratch` (made for so many panels) with `pack(scratch, index in the
 /// group, panel)`, then takes `tile(scratch, index in the group, first row, end of its rows)` over
@@ -389,13 +422,11 @@ fn jobs<S>(
   let c = Out(c.as_mut_ptr());
   par_each(
     0..groups * splits,
-    || scratch(per_group),
-    |buf, job| {
+    || PanelCache::new(scratch(per_group)),
+    |cache, job| {
       let (g, s) = (job / splits, job % splits);
       let ps = g * per_group..((g + 1) * per_group).min(panels);
-      for (i, p) in ps.clone().enumerate() {
-        pack(buf, i, p);
-      }
+      let buf = cache.load(g, ps.clone(), &pack);
 
       let (r0, r1) = (s * rows, ((s + 1) * rows).min(m));
       for row in (r0..r1).step_by(MR) {
@@ -603,25 +634,29 @@ mod x86 {
   }
 
   /// Panel `p` of `w` (`n` rows) for `tile_i16`: values `[k / 2][NR][2]` (two of k per lane) and
-  /// scales `[k / 32][NR]`, zeros past the last row.
+  /// scales `[k / 32][NR]`, zeros past the last row. Packed one 32-weight block at a time so each
+  /// 1 KiB block stays L1-resident across all `NR` rows.
   pub fn pack(w: &Q8, n: usize, p: usize, q: &mut [i16], d: &mut [f32]) {
     let k = w.k;
-    for j in 0..NR {
-      let row = NR * p + j;
-      let lanes = q.as_chunks_mut::<{ 2 * NR }>().0.iter_mut().map(|q| &mut q[2 * j..][..2]);
-      let scales = d.iter_mut().skip(j).step_by(NR);
-      if row >= n {
-        lanes.for_each(|l| l.fill(0));
-        scales.for_each(|d| *d = 0.0);
-        continue;
-      }
-
-      for (l, w) in lanes.zip(w.q[row * k..][..k].as_chunks::<2>().0) {
-        l.copy_from_slice(&[w[0] as i16, w[1] as i16]);
-      }
-
-      for (d, w) in scales.zip(&w.d[row * k / 32..][..k / 32]) {
-        *d = *w;
+    let blocks = k / 32;
+    let row0 = NR * p;
+    let valid = NR.min(n.saturating_sub(row0));
+    if valid < NR {
+      q.fill(0);
+      d.fill(0.0);
+    }
+    for (blk, (qb, db)) in
+      q.as_chunks_mut::<{ 16 * 2 * NR }>().0.iter_mut().zip(d.as_chunks_mut::<NR>().0).enumerate()
+    {
+      let k0 = blk * 32;
+      for j in 0..valid {
+        let row = row0 + j;
+        let src = &w.q[row * k + k0..][..32];
+        for (t, dst) in qb.as_chunks_mut::<{ 2 * NR }>().0.iter_mut().enumerate() {
+          dst[2 * j] = src[2 * t] as i16;
+          dst[2 * j + 1] = src[2 * t + 1] as i16;
+        }
+        db[j] = w.d[row * blocks + blk];
       }
     }
   }

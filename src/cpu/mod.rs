@@ -934,18 +934,49 @@ mod x86 {
 /// (an M1/M2 has four performance cores) as they come free, so a thread on an efficiency core takes
 /// fewer.
 pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]) {
-  let blocks = jobs.iter_mut().flat_map(|(w, x, out)| {
+  struct OutPtr(*mut f32);
+  // SAFETY: each atomic block index maps to a unique disjoint 64-row slice of one job's `out`.
+  unsafe impl Sync for OutPtr {}
+
+  struct Job<'a> {
+    w: &'a Matrix,
+    x: &'a [f32],
+    out: OutPtr,
+    len: usize,
+    blocks: usize,
+  }
+
+  let mut total = 0usize;
+  let jobs: [Job<'_>; N] = jobs.each_mut().map(|(w, x, out)| {
     assert_eq!(out.len(), w.len());
-    out.chunks_mut(64).enumerate().map(move |(i, out)| (*w, *x, 64 * i, out))
+    let blocks = out.len().div_ceil(64);
+    total += blocks;
+    Job { w, x, out: OutPtr(out.as_mut_ptr()), len: out.len(), blocks }
   });
-  let blocks = Mutex::new(blocks);
-  let next = || blocks.lock().unwrap_or_else(PoisonError::into_inner).next();
+  if total == 0 {
+    return;
+  }
+  let next = AtomicUsize::new(0);
   let work = || {
-    while let Some((w, x, r0, out)) = next() {
-      w.rows(r0, x, out);
+    loop {
+      let mut idx = next.fetch_add(1, Ordering::Relaxed);
+      if idx >= total {
+        break;
+      }
+      let mut j = 0;
+      while j + 1 < N && idx >= jobs[j].blocks {
+        idx -= jobs[j].blocks;
+        j += 1;
+      }
+      let job = &jobs[j];
+      let r0 = 64 * idx;
+      let take = 64.min(job.len - r0);
+      // SAFETY: `(j, idx)` is claimed by at most one thread and `r0 + take <= job.len`.
+      let slice = unsafe { std::slice::from_raw_parts_mut(job.out.0.add(r0), take) };
+      job.w.rows(r0, job.x, slice);
     }
   };
-  run_threads(p_cores().min(4), &work);
+  run_threads(p_cores().min(4).min(total), &work);
 }
 
 /// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has

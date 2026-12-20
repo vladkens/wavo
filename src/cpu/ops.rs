@@ -73,7 +73,28 @@ fn map_chunks16_inplace(xs: &mut [f32], mut f: impl FnMut(f32) -> f32) {
   }
 }
 
-/// Applies `ln(x.clamp(lo, hi))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(always)]
+fn ln_clamp_body(xs: &mut [f32], lo: f32, hi: f32) {
+  map_chunks16_inplace(xs, |v| {
+    let x = if v < lo {
+      lo
+    } else if v > hi {
+      hi
+    } else {
+      v
+    };
+    ln(x)
+  });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn ln_clamp_avx2(xs: &mut [f32], lo: f32, hi: f32) {
+  ln_clamp_body(xs, lo, hi);
+}
+
+/// Applies `ln(x.clamp(lo, hi))` in place in 16-wide chunks so NEON/AVX2 constants stay in
+/// registers.
 #[inline(never)]
 pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
   if lo.is_finite()
@@ -82,16 +103,12 @@ pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
     && hi >= lo
     && xs.iter().all(|v| v.is_finite())
   {
-    map_chunks16_inplace(xs, |v| {
-      let x = if v < lo {
-        lo
-      } else if v > hi {
-        hi
-      } else {
-        v
-      };
-      ln(x)
-    });
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+      // SAFETY: AVX2 support was verified at runtime above.
+      return unsafe { ln_clamp_avx2(xs, lo, hi) };
+    }
+    ln_clamp_body(xs, lo, hi);
   } else {
     for v in xs {
       *v = v.clamp(lo, hi).ln();
@@ -99,7 +116,18 @@ pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
   }
 }
 
-/// Applies `ln(x + eps)` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(always)]
+fn ln_add_body(xs: &mut [f32], eps: f32) {
+  map_chunks16_inplace(xs, |v| ln(v + eps));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn ln_add_avx2(xs: &mut [f32], eps: f32) {
+  ln_add_body(xs, eps);
+}
+
+/// Applies `ln(x + eps)` in place in 16-wide chunks so NEON/AVX2 constants stay in registers.
 #[inline(never)]
 pub fn ln_add_inplace(xs: &mut [f32], eps: f32) {
   if eps.is_finite()
@@ -108,7 +136,12 @@ pub fn ln_add_inplace(xs: &mut [f32], eps: f32) {
       x.is_finite() && x >= f32::MIN_POSITIVE
     })
   {
-    map_chunks16_inplace(xs, |v| ln(v + eps));
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+      // SAFETY: AVX2 support was verified at runtime above.
+      return unsafe { ln_add_avx2(xs, eps) };
+    }
+    ln_add_body(xs, eps);
   } else {
     for v in xs {
       *v = (*v + eps).ln();
@@ -116,14 +149,31 @@ pub fn ln_add_inplace(xs: &mut [f32], eps: f32) {
   }
 }
 
-/// Applies `log10(max(x, floor))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(always)]
+fn log10_floor_body(xs: &mut [f32], floor: f32) {
+  map_chunks16_inplace(xs, |v| {
+    let x = if v < floor { floor } else { v };
+    ln(x) * std::f32::consts::LOG10_E
+  });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn log10_floor_avx2(xs: &mut [f32], floor: f32) {
+  log10_floor_body(xs, floor);
+}
+
+/// Applies `log10(max(x, floor))` in place in 16-wide chunks so NEON/AVX2 constants stay in
+/// registers.
 #[inline(never)]
 pub fn log10_floor_inplace(xs: &mut [f32], floor: f32) {
   if floor.is_finite() && floor >= f32::MIN_POSITIVE && xs.iter().all(|v| v.is_finite()) {
-    map_chunks16_inplace(xs, |v| {
-      let x = if v < floor { floor } else { v };
-      ln(x) * std::f32::consts::LOG10_E
-    });
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+      // SAFETY: AVX2 support was verified at runtime above.
+      return unsafe { log10_floor_avx2(xs, floor) };
+    }
+    log10_floor_body(xs, floor);
   } else {
     for v in xs {
       let x = if *v < floor { floor } else { *v };
@@ -261,10 +311,8 @@ fn mel_dot8<T: MelFloat>(ws: &[T], power_span: &[[T; 8]]) -> [T; 8] {
   acc
 }
 
-/// Applies compact sparse mel filterbank (`weights`, `spans`) to eight power spectra
-/// `power[bin][frame]` into `chunk` (`count` rows of `spans.len()` floats, `1..=8`), keeping
-/// exact bin-order FMA per filter and 4×8 block transposes for contiguous stores.
-fn mel_filter8<T: MelFloat>(
+#[inline(always)]
+fn mel_filter8_body<T: MelFloat>(
   weights: &[T],
   spans: &[(u16, u16)],
   power: &[[T; 8]],
@@ -315,6 +363,36 @@ fn mel_filter8<T: MelFloat>(
       }
     }
   }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mel_filter8_avx2<T: MelFloat>(
+  weights: &[T],
+  spans: &[(u16, u16)],
+  power: &[[T; 8]],
+  chunk: &mut [f32],
+  count: usize,
+) {
+  mel_filter8_body(weights, spans, power, chunk, count);
+}
+
+/// Applies compact sparse mel filterbank (`weights`, `spans`) to eight power spectra
+/// `power[bin][frame]` into `chunk` (`count` rows of `spans.len()` floats, `1..=8`), keeping
+/// exact bin-order FMA per filter and 4×8 block transposes for contiguous stores.
+fn mel_filter8<T: MelFloat>(
+  weights: &[T],
+  spans: &[(u16, u16)],
+  power: &[[T; 8]],
+  chunk: &mut [f32],
+  count: usize,
+) {
+  #[cfg(target_arch = "x86_64")]
+  if is_x86_feature_detected!("avx2") {
+    // SAFETY: AVX2 support was verified at runtime above.
+    return unsafe { mel_filter8_avx2(weights, spans, power, chunk, count) };
+  }
+  mel_filter8_body(weights, spans, power, chunk, count);
 }
 
 /// e^x as Cephes' `expf` computes it (relative error ~1e-7) without branches or calls, using
@@ -469,13 +547,20 @@ pub fn layer_norm(
   );
 }
 
-fn sum(v: impl Iterator<Item = f32>) -> f32 {
-  let mut acc = [0.0; 8];
-  for (i, v) in v.enumerate() {
-    acc[i % 8] += v;
+#[inline]
+fn sum_sq_slice(x: &[f32]) -> f32 {
+  let (chunks, tail) = x.as_chunks::<16>();
+  let mut acc = [0.0f32; 16];
+  for c in chunks {
+    for (s, &v) in acc.iter_mut().zip(c) {
+      *s = fma(v, v, *s);
+    }
   }
-
-  acc.iter().sum()
+  let mut s = reduce16(acc);
+  for &v in tail {
+    s = fma(v, v, s);
+  }
+  s
 }
 
 /// RMS norm of the rows of `x` into `y`, both `[rows][w.len()]`: `x · w / √(mean(x²) + eps)`.
@@ -487,7 +572,7 @@ pub fn rms_norm(x: &[f32], w: &[f32], y: &mut [f32], eps: f32) {
     || (),
     |_, (x, y)| {
       for (x, y) in x.chunks_exact(cols).zip(y.chunks_exact_mut(cols)) {
-        let r = 1.0 / (sum(x.iter().map(|v| v * v)) / cols as f32 + eps).sqrt();
+        let r = 1.0 / (sum_sq_slice(x) / cols as f32 + eps).sqrt();
         for ((y, x), w) in y.iter_mut().zip(x).zip(w) {
           *y = x * r * w;
         }
@@ -510,7 +595,7 @@ pub fn head_norm(
   let (hd, half) = (w.len(), w.len() / 2);
   for (j, row) in x.chunks_exact_mut(stride).enumerate() {
     for head in row[first..][..heads * hd].chunks_exact_mut(hd) {
-      let r = 1.0 / (sum(head.iter().map(|v| v * v)) / hd as f32 + eps).sqrt();
+      let r = 1.0 / (sum_sq_slice(head) / hd as f32 + eps).sqrt();
       head.iter_mut().zip(w).for_each(|(x, w)| *x *= r * w);
       if let Some(table) = table {
         let (cos, sin) = table[j * hd..][..hd].split_at(half);

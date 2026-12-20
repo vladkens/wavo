@@ -74,7 +74,7 @@ impl Frontend {
     } else {
       frames
     };
-    ops::par_frame_chunks(&mut mel[..active * mels], mels, 0, 1, |frame0, out| {
+    ops::par_frame_chunks(&mut mel[..active * mels], mels, 0, 256, |frame0, out| {
       self.compute_range(&padded, frame0, out, silent);
     });
     // The tail is digital silence and cannot exceed the active prefix's max. Avoid scanning it;

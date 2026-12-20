@@ -663,6 +663,22 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   FMA, `mul_add` is a libm call per element, and the Whisper and Moonshine decoders' attention
   scores run through `dot`. Bit-identical (both fused). N100 whisper-small `ru-30s.wav` warm on
   two cores 20.0 → 17.6 s. Kept.
+- 2026-12-20, Ryzen 5 8600G, CPU hardening + zero-drift optimizations (cached panel-group packing
+  in `gemm::jobs`, L1-blocked 32-weight `x86::pack`, dynamic `gemv` chunk floor, lock-free
+  `AtomicUsize` `matvecs_into`, runtime `avx2` dispatch for `Rfft8` and `ops::{mel_filter8, ln_*,
+  log10_*}`, `u == 0` twiddle skip in `stage_r4`/`stage_r5`, 16-lane `sum_sq_slice`, Whisper
+  silent-tail skip and `par_min_frames = 256`): A/B/A warm medians vs `04ca95e` (`-n 15`):
+  `moonshine-tiny` `jfk` 46.3 / 43.2 / 46.3 ms (−6.7%), `parakeet-v3` `jfk` 239.7 / 228.1 /
+  235.1 ms (−3.9%), `gigaam-v3` `ru-short` 142.6 / 141.9 / 143.1, `ru-long` 508.5 / 499.6 / 499.8,
+  `whisper-tiny` `jfk` (`-n 25`) 116.0 / 117.9 / 117.6 (min 108.3 / 108.0 / 109.0); vs `main`
+  (`7305df3`, `-n 15`/`-n 10`): `gigaam-v3` `ru-short` 236.6 / 141.6 / 238.5 (1.68×), `ru-long`
+  675.2 / 490.8 / 683.7 (1.38×), `parakeet-v3` `jfk` 351.0 / 229.5 / 354.2 (1.54×),
+  `whisper-tiny` `jfk` 154.3 / 119.6 / 154.2 (1.29×), `moonshine-tiny` `jfk` 79.3 / 44.0 / 78.6
+  (1.79×), RX 5700 XT `parakeet-ultra` `dots` 273.0 / 243.8 / 273.7 (1.12×). Kept.
+- 2026-12-20, Ryzen 5 8600G, x86 Q8 rows in 32-weight blocks: A/B/A warm medians with 10 calls,
+  parent PR / candidate / parent PR. GigaAM `ru-short`: 154.6 / 164.5 / 158.6 ms; Parakeet V3
+  `jfk`: 250.7 / 259.1 / 249.1 ms. The candidate was 5.0% and 3.7% slower than the mean of its
+  two reference runs. Rejected and reverted.
 
 ### Whisper decoder
 
