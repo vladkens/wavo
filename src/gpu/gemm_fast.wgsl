@@ -2,21 +2,19 @@
 // gemm.wgsl on F×F cooperative matrices with f16 operands and F32 accumulators, as ggml-metal's
 // `kernel_mul_mm` (`ggml/src/ggml-metal/kernels/mul_mm.metal`) multiplies (a and W both rounded to
 // f16): WG threads (four subgroups, WG = 4 * wave: 128 at Wave32, 256 at Wave64) compute a
-// ROWS×8F tile of c, each subgroup a (ROWS / 2)×4F quadrant. F is 8 (Apple) or 16: the module is
-// built with F, WG and the matrix types replaced. ROWS is 4F or 8F, and K advances KS per step
-// (default 8F² / ROWS, overridden to 32 on F = 16 Wave64), so staging takes 2–3 KB of shared
-// memory at F = 8, and the c tile goes out in rounds of 2F rows: shared memory sets occupancy.
+// ROWS×8F tile of c, each subgroup a (ROWS / 2)×4F quadrant. `compile_fast` prepends `enable`
+// directives, `const F` (8 on Apple, 16 on NVIDIA/RADV) and the `AM`/`BM`/`CM` cooperative-matrix
+// aliases; `WG`, `ROWS`, `KS` and `PAIR_ROWS` are pipeline overrides. ROWS is 4F or 8F, and K
+// advances KS per step (default 8F² / ROWS, overridden to 32 on F = 16 Wave64), so staging takes
+// 2–3 KB of shared memory at F = 8, and the c tile goes out in rounds of 2F rows: shared memory
+// sets occupancy.
 // 4F-row tiles serve short inputs, where 8F-row ones leave too few workgroups or too much padding.
 // A dispatch with m == 0 is a probe: it writes the subgroup size and count to c[0..2].
 
-enable f16;
-enable wgpu_cooperative_matrix;
-
 override WTYPE: u32;
-const F: u32 = 8u;
 // Four subgroups per workgroup: 128 threads at Wave32, 256 at Wave64.
-const WG: u32 = 128u;
-const PAIR_ROWS: bool = false;
+override WG: u32 = 128u;
+override PAIR_ROWS: bool = false;
 // 4F or 8F, and the K step.
 override ROWS: u32;
 override KS: u32 = 8u * F * F / ROWS;
@@ -44,13 +42,11 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<storage, read> w: array<u32>;
+// Second view of @binding(3) for native vec4<f16> loads: Naga 30 does not support width-changing
+// `bitcast<vec2<f16>>(u32)`, and `unpack2x16float` would round-trip through f32.
 @group(0) @binding(3) var<storage, read> wf16: array<vec4<f16>>;
 // Q8_0 block scales as f16 pairs.
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
-
-alias AM = coop_mat8x8<f16, A>;
-alias BM = coop_mat8x8<f16, B>;
-alias CM = coop_mat8x8<f32, C>;
 
 // a as F×F row-major fragments [k / F][row / F] at 0, Wᵀ as fragments [k / F][col / F] (k as rows)
 // at AT.

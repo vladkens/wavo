@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use wavo::hub::Hub;
-use wavo::{Device, DeviceKind, Kernels};
+use wavo::{Device, DeviceKind};
 use wgpu::{CooperativeMatrixProperties as Matrix, CooperativeScalarType as Scalar, Features};
 
 /// How long a system command (sysctl, ioreg, lscpu, PowerShell) may take.
@@ -113,7 +113,7 @@ fn adapters(w: &mut impl Write, devices: &[Device]) -> Result<()> {
       info.name == d.name && driver.trim() == d.driver && format!("{:?}", info.backend) == api
     };
     if let Some(a) = raw.iter().position(same).map(|i| raw.remove(i)) {
-      rows.extend(facts(d, &a));
+      rows.extend(facts(&a));
     }
 
     for (key, value) in rows {
@@ -125,12 +125,10 @@ fn adapters(w: &mut impl Write, devices: &[Device]) -> Result<()> {
 }
 
 /// The rows of an adapter's kernel tier and the features and limits it depends on.
-fn facts(d: &Device, a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
+fn facts(a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
   let (info, limits, features) = (a.get_info(), a.limits(), a.features());
   let subgroups = [info.subgroup_min_size, info.subgroup_max_size];
-  let radv = info.backend == wgpu::Backend::Vulkan && info.driver == "radv";
-  let (vendor, matrices) = (info.vendor, a.cooperative_matrix_properties());
-  let facts = Facts { vendor, radv, features, subgroups, matrices };
+  let matrices = a.cooperative_matrix_properties();
   let has = |f, value: String| if features.contains(f) { value } else { "no".into() };
   let yes = |f| has(f, "yes".into());
   let [min, max] = subgroups;
@@ -140,67 +138,16 @@ fn facts(d: &Device, a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
   let binding = bytes(limits.max_storage_buffer_binding_size);
   vec![
     ("ids", format!("vendor 0x{:04x}, device 0x{:04x}", info.vendor, info.device)),
-    ("kernels", kernels(d.kernels, d.kind == DeviceKind::SoftwareGpu, &facts)),
+    ("kernels", wavo::debug_kernels(a)),
     ("subgroups", has(Features::SUBGROUP, format!("{min}..{max}, barriers {barriers}"))),
     ("shader-f16", yes(Features::SHADER_F16)),
-    ("coop matrix", has(Features::EXPERIMENTAL_COOPERATIVE_MATRIX, shapes(&facts.matrices))),
+    ("coop matrix", has(Features::EXPERIMENTAL_COOPERATIVE_MATRIX, shapes(&matrices))),
     ("passthrough", yes(Features::PASSTHROUGH_SHADERS)),
     ("mappable", yes(Features::MAPPABLE_PRIMARY_BUFFERS)),
     ("workgroup", format!("{invocations} invocations, {shared} shared")),
     ("buffer", format!("{}, storage binding {binding}", bytes(limits.max_buffer_size))),
     ("immediates", has(Features::IMMEDIATES, bytes(limits.max_immediate_size.into()))),
   ]
-}
-
-/// What the kernel tiers depend on, from an adapter's info and features.
-struct Facts {
-  vendor: u32,
-  radv: bool,
-  features: Features,
-  subgroups: [u32; 2],
-  matrices: Vec<Matrix>,
-}
-
-/// The kernels, on a CPU adapter or not, and why not a faster tier: the first need of wavo's choice
-/// (in `src/gpu/mod.rs`) the adapter misses.
-fn kernels(kernels: Kernels, cpu: bool, f: &Facts) -> String {
-  let has = |n, ab| {
-    let shape = (n, n, n, ab, Scalar::F32);
-    f.matrices.iter().any(|p| (p.m_size, p.n_size, p.k_size, p.ab_type, p.cr_type) == shape)
-  };
-  let needs = [
-    (Features::SUBGROUP, "subgroups"),
-    (Features::SUBGROUP_BARRIER, "subgroup barriers"),
-    (Features::SHADER_F16, "shader-f16"),
-    (Features::EXPERIMENTAL_COOPERATIVE_MATRIX, "cooperative matrices"),
-  ];
-  let missing: Vec<_> =
-    needs.iter().filter(|(x, _)| !f.features.contains(*x)).map(|x| x.1).collect();
-  let [min, max] = f.subgroups;
-  let (tier, why) = match kernels {
-    Kernels::Tensor => ("8x8 matrices, Metal 4 tensor GEMM", None),
-    Kernels::Matrix16 => ("16x16 matrices", None),
-    Kernels::Matrix8 if !f.features.contains(Features::PASSTHROUGH_SHADERS) => {
-      ("8x8 matrices", Some("no passthrough shaders for the tensor GEMM".into()))
-    }
-    Kernels::Matrix8 => {
-      ("8x8 matrices", Some("the tensor GEMM is for Apple M5 / A19 and newer".into()))
-    }
-    _ if cpu => ("portable, CPU tiles", None),
-    _ if !missing.is_empty() => ("portable", Some(format!("no {}", missing.join(", ")))),
-    _ if !(min..=max).contains(&32) && !(min..=max).contains(&64) => {
-      ("portable", Some("the fast kernels need 32- or 64-lane subgroups".into()))
-    }
-    _ if has(8, Scalar::F32) && has(8, Scalar::F16) => ("portable", None),
-    _ if has(16, Scalar::F16) => (
-      "portable",
-      (f.vendor != 0x10de && !f.radv).then(|| {
-        format!("16x16 matrices run on NVIDIA and RADV only so far, vendor 0x{:04x}", f.vendor)
-      }),
-    ),
-    _ => ("portable", Some("no 8x8 or 16x16 matrices into f32".into())),
-  };
-  why.map_or(tier.into(), |why: String| format!("{tier}: {why}"))
 }
 
 /// `8x8x8 f16>f32, ...`: M×N×K, the type of A and B, then of C.
@@ -489,98 +436,12 @@ mod tests {
   }
 
   #[test]
-  fn kernels_and_why() {
+  fn matrix_shapes() {
     let matrix = |n, ab_type| {
       let (m_size, n_size, k_size, cr_type) = (n, n, n, Scalar::F32);
       Matrix { m_size, n_size, k_size, ab_type, cr_type, saturating_accumulation: false }
     };
-    let coop = Features::SUBGROUP
-      | Features::SUBGROUP_BARRIER
-      | Features::SHADER_F16
-      | Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
-    let pass = coop | Features::PASSTHROUGH_SHADERS;
     let apple = vec![matrix(8, Scalar::F32), matrix(8, Scalar::F16)];
-    let nvidia = vec![matrix(16, Scalar::F16)];
-    let cases = [
-      (
-        Kernels::Tensor,
-        0,
-        false,
-        pass,
-        [4, 64],
-        apple.clone(),
-        "8x8 matrices, Metal 4 tensor GEMM",
-      ),
-      (
-        Kernels::Matrix8,
-        0,
-        false,
-        pass,
-        [4, 64],
-        apple.clone(),
-        "8x8 matrices: the tensor GEMM is for Apple M5 / A19 and newer",
-      ),
-      (
-        Kernels::Matrix8,
-        0,
-        false,
-        coop,
-        [4, 64],
-        apple.clone(),
-        "8x8 matrices: no passthrough shaders for the tensor GEMM",
-      ),
-      (Kernels::Matrix16, 0x10de, false, coop, [32, 32], nvidia.clone(), "16x16 matrices"),
-      // DX12 on Windows
-      (
-        Kernels::Portable,
-        0x1002,
-        false,
-        Features::SUBGROUP | Features::SHADER_F16,
-        [4, 128],
-        vec![],
-        "portable: no subgroup barriers, cooperative matrices",
-      ),
-      // AMD GCN
-      (
-        Kernels::Portable,
-        0x1002,
-        false,
-        coop,
-        [64, 64],
-        vec![],
-        "portable: no 8x8 or 16x16 matrices into f32",
-      ),
-      // AMD RDNA on Windows, whose driver crashes compiling 16×16 matrices
-      (
-        Kernels::Portable,
-        0x1002,
-        false,
-        coop,
-        [32, 64],
-        nvidia.clone(),
-        "portable: 16x16 matrices run on NVIDIA and RADV only so far, vendor 0x1002",
-      ),
-      // AMD RDNA 3 on Linux RADV
-      (Kernels::Matrix16, 0x1002, true, coop, [32, 64], nvidia, "16x16 matrices"),
-      (
-        Kernels::Portable,
-        0x8086,
-        false,
-        coop,
-        [8, 32],
-        vec![],
-        "portable: no 8x8 or 16x16 matrices into f32",
-      ),
-    ];
-    for (k, vendor, radv, features, subgroups, matrices, want) in cases {
-      let facts = Facts { vendor, radv, features, subgroups, matrices };
-      assert_eq!(kernels(k, false, &facts), want);
-    }
-
-    let llvmpipe =
-      Facts { vendor: 0x10005, radv: false, features: coop, subgroups: [8, 8], matrices: vec![] };
-    assert_eq!(kernels(Kernels::Portable, true, &llvmpipe), "portable, CPU tiles");
-
     assert_eq!(shapes(&apple), "8x8x8 f32>f32, 8x8x8 f16>f32");
     assert_eq!(shapes(&[]), "none");
   }

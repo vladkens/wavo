@@ -9,8 +9,7 @@
 // flash.wgsl does, kept the speed but moved a GigaAM e2e-ctc token by a frame.) A dispatch with
 // t == 0 is a probe: it writes the subgroup size and count to the first two floats of o.
 
-enable f16;
-enable wgpu_cooperative_matrix;
+// `compile_fast` prepends `enable` directives and `const WG` (128 at Wave32, 256 at Wave64).
 
 struct Params {
   t: u32,
@@ -35,8 +34,7 @@ const KS: u32 = 68u;
 const KV: u32 = 36u;
 const SS: u32 = 36u;
 // Four subgroups per workgroup: 128 threads at Wave32 (2 lanes/row, 16 keys), 256 at Wave64 (4
-// lanes/row, 8 keys).
-const WG: u32 = 128u;
+// lanes/row, 8 keys). `WG` is prepended as a `const` because function-scope `sv` sizes off `KEYS`.
 const WIDTH: u32 = WG / 4u;
 const KEYS: u32 = 512u / WIDTH;
 
