@@ -129,6 +129,12 @@ fn perf_core_count(levels: &[(u32, Option<&str>)]) -> Option<usize> {
 #[cfg(target_os = "macos")]
 mod macos {
   use std::ffi::{CStr, c_char, c_int, c_void};
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  static CLI_USER_INITIATED: AtomicBool = AtomicBool::new(false);
+
+  /// `QOS_CLASS_USER_INITIATED` from `<sys/qos.h>`.
+  pub const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 
   unsafe extern "C" {
     fn sysctlbyname(
@@ -138,6 +144,48 @@ mod macos {
       newp: *const c_void,
       newlen: usize,
     ) -> c_int;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    #[cfg(test)]
+    fn pthread_self() -> *mut c_void;
+    #[cfg(test)]
+    fn pthread_get_qos_class_np(
+      pthread: *mut c_void,
+      qos_class: *mut u32,
+      relative_priority: *mut i32,
+    ) -> c_int;
+  }
+
+  fn set_user_initiated_qos() {
+    // SAFETY: libSystem FFI call with a valid constant QoS class and relative priority 0.
+    unsafe {
+      let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+  }
+
+  pub fn user_initiated() {
+    CLI_USER_INITIATED.store(true, Ordering::Relaxed);
+    set_user_initiated_qos();
+  }
+
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  pub enum WorkerQos {
+    Default,
+    UserInitiated,
+  }
+
+  pub fn apply_cli_qos(qos: &mut WorkerQos) {
+    if *qos == WorkerQos::Default && CLI_USER_INITIATED.load(Ordering::Relaxed) {
+      set_user_initiated_qos();
+      *qos = WorkerQos::UserInitiated;
+    }
+  }
+
+  #[cfg(test)]
+  pub fn current_qos() -> u32 {
+    let (mut qos, mut rel) = (0u32, 0i32);
+    // SAFETY: `pthread_self()` returns the calling thread handle and output pointers are valid.
+    let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel) };
+    if rc == 0 { qos } else { 0 }
   }
 
   fn sysctl_pos_u32(name: &CStr) -> Option<u32> {
@@ -194,6 +242,16 @@ pub fn p_cores() -> usize {
     }
     threads()
   })
+}
+
+/// Mark a CLI transcription request as user initiated so macOS can schedule it appropriately.
+///
+/// On Apple Silicon, QoS influences performance-core placement, but macOS controls core placement
+/// and does not guarantee a specific core. This is a no-op on other operating systems.
+#[doc(hidden)]
+pub fn cli_user_initiated_qos() {
+  #[cfg(target_os = "macos")]
+  macos::user_initiated();
 }
 
 /// Threads for the encoders' kernels: the CPUs this process may run on (`taskset` and cgroup
@@ -259,6 +317,8 @@ fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
     .name(format!("wavo-cpu-{id}"))
     .spawn(move || {
       let mut seen = 0usize;
+      #[cfg(target_os = "macos")]
+      let mut qos = macos::WorkerQos::Default;
       loop {
         let job = {
           let mut guard = w.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -275,6 +335,8 @@ fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
             }
           }
         };
+        #[cfg(target_os = "macos")]
+        macos::apply_cli_qos(&mut qos);
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
           (job.func)(job.data);
         })) {
@@ -1089,5 +1151,29 @@ mod tests {
     assert_eq!(super::perf_core_count(&[(4, None), (4, None)]), Some(4));
     assert_eq!(super::perf_core_count(&[(4, Some("Efficiency"))]), None);
     assert_eq!(super::perf_core_count(&[]), None);
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn cli_qos_reaches_caller_and_existing_pool_workers() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let pool = super::Pool::new();
+    pool.run_threads(2, &|| {});
+
+    super::cli_user_initiated_qos();
+    assert_eq!(super::macos::current_qos(), super::macos::QOS_CLASS_USER_INITIATED);
+    if super::threads() < 2 {
+      return;
+    }
+
+    let caller = std::thread::current().id();
+    let worker_qos = AtomicU32::new(0);
+    pool.run_threads(2, &|| {
+      if std::thread::current().id() != caller {
+        worker_qos.store(super::macos::current_qos(), Ordering::Relaxed);
+      }
+    });
+    assert_eq!(worker_qos.load(Ordering::Relaxed), super::macos::QOS_CLASS_USER_INITIATED);
   }
 }
