@@ -125,9 +125,9 @@ impl Idle for Detector {
   }
 }
 
-/// A model given on the command line, its file, which it loads from again after being freed, and
-/// the model, `None` while freed.
-type Given = (&'static ModelInfo, PathBuf, Mutex<Option<Arc<Loaded>>>);
+/// A model given on the command line, its file, its GGUF's `general.languages`, and the loaded
+/// model (`None` while freed).
+type Given = (&'static ModelInfo, PathBuf, Vec<String>, Mutex<Option<Arc<Loaded>>>);
 
 struct Server {
   /// The models given on the command line; the first is the default.
@@ -242,7 +242,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
   names.extend(detector.as_ref().map(|d| d.name()));
   eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
 
-  let models = models.into_iter().zip(paths).map(|(m, path)| (m.info, path, Mutex::new(Some(m))));
+  let models = models.into_iter().zip(paths).map(|(m, path)| {
+    let langs = m.model.languages().to_vec();
+    (m.info, path, langs, Mutex::new(Some(m)))
+  });
   let models = models.collect();
   let (extra, speakers) =
     (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
@@ -256,7 +259,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
       s.spawn(move || {
         loop {
           std::thread::sleep(Duration::from_secs(1));
-          for (_, _, m) in &server.models {
+          for (_, _, _, m) in &server.models {
             free(&mut m.lock().unwrap_or_else(PoisonError::into_inner), after);
           }
 
@@ -413,6 +416,7 @@ impl Server {
     match (head.method.as_str(), head.path.as_str()) {
       ("GET", "/health") => Ok(self.health()),
       ("GET", "/status") => Ok(status()),
+      ("GET", "/models") => Ok(self.models()),
       ("GET", "/v1/models") => Ok(self.list()),
       ("POST", "/v1/audio/transcriptions") => self.transcribe(head, r, w),
       ("POST", "/asr") => self.asr(head, r, w),
@@ -424,7 +428,7 @@ impl Server {
   /// The GPU, the loaded models (not one still loading) and any warning about the GPU.
   fn health(&self) -> Reply {
     let device = &self.device;
-    let given = self.models.iter().filter_map(|(_, _, m)| m.try_lock().ok()?.clone());
+    let given = self.models.iter().filter_map(|(_, _, _, m)| m.try_lock().ok()?.clone());
     let extra = self.extra.try_lock().map(|x| x.used.iter().filter_map(Weak::upgrade).collect());
     let extra: Vec<_> = extra.unwrap_or_default();
     let speakers = self.speakers.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.name()));
@@ -439,19 +443,38 @@ impl Server {
     Reply { content_type: JSON, body, note: String::new() }
   }
 
-  /// The downloaded models in OpenAI's list format, the ones given on the command line first.
-  fn list(&self) -> Reply {
+  /// Whether `m` runs on the backend served.
+  fn fits(&self, m: &ModelInfo) -> bool {
+    self.backend != Backend::NeuralEngine || m.neural_engine()
+  }
+
+  /// The downloaded speech-to-text models, the ones given on the command line first (using each
+  /// CLI-given model's pinned `ModelInfo` when it shares a name with a newer cache revision).
+  fn downloaded(&self) -> Vec<&'static ModelInfo> {
     let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
-    let mut found: Vec<_> = found.filter(|m| !m.diarization() && !m.vad()).collect();
+    let mut found: Vec<_> = found
+      .filter(|m| !m.diarization() && !m.vad())
+      .map(|m| self.models.iter().find(|x| x.0.name == m.name).map_or(m, |x| x.0))
+      .collect();
     let given = |m: &ModelInfo| self.models.iter().position(|x| x.0.name == m.name);
     found.sort_by_key(|m| given(m).unwrap_or(usize::MAX));
-    let model = |m: &ModelInfo| {
-      let (id, owner) = (quote(m.name), quote(m.owner));
-      format!("{{\"id\": {id}, \"object\": \"model\", \"created\": 0, \"owned_by\": {owner}}}")
-    };
-    let data: Vec<String> = found.into_iter().map(model).collect();
-    let body = format!("{{\"object\": \"list\", \"data\": [{}]}}\n", data.join(", "));
-    Reply { content_type: JSON, body, note: String::new() }
+    found
+  }
+
+  /// The downloaded models in OpenAI's list format, the ones given on the command line first.
+  fn list(&self) -> Reply {
+    Reply { content_type: JSON, body: openai_models_json(&self.downloaded()), note: String::new() }
+  }
+
+  /// The downloaded models with wavo's static capability metadata, the ones given on the command
+  /// line first. Loads no models.
+  fn models(&self) -> Reply {
+    let default = self.models.first().map(|m| m.0.name);
+    Reply {
+      content_type: JSON,
+      body: wavo_models_json(&self.downloaded(), default),
+      note: String::new(),
+    }
   }
 
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
@@ -490,16 +513,8 @@ impl Server {
     };
 
     let name = field("model")?.unwrap_or_default();
-    // Before a model loads: Moonshine's tokens have no times to give words their speakers.
-    let info = wanted(&name).unwrap_or(self.models[0].0);
     let diarize = format == "diarized_json";
-    if diarize && matches!(info.family, "Moonshine" | "Cohere" | "Qwen3-ASR") {
-      let name = info.name;
-      let e = format!("diarized_json needs the time of each word, which {name} doesn't give");
-      return Err(fail(400, e + ": use Parakeet, GigaAM or Whisper"));
-    }
-
-    let model = self.pick(&name)?;
+    let model = self.select(&name, options.language.as_deref(), diarize)?;
     let speakers = if diarize { Some(self.speakers()?) } else { None };
     let _detector = self.vad(&mut options)?;
     let pcm = decode(body, &parts, "file", false)?;
@@ -507,12 +522,13 @@ impl Server {
       Some(s) => Some(s.diarizer.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    reply(&model, &pcm, &options, &format, turns.as_deref(), false)
+    reply(&model, &pcm, &options, &format, turns.as_deref())
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
   /// in the query `language`, `output` (txt, srt, vtt or json) and `encode` (`false` for raw
-  /// 16 kHz mono 16-bit PCM). The first model answers; `task=translate` fails, the rest is ignored.
+  /// 16 kHz mono 16-bit PCM). The first model that lists `language` answers (else the best
+  /// downloaded one); `task=translate` fails, the rest is ignored.
   fn asr(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
     let query = |key| http::query(&head.query, key).filter(|v| !v.is_empty());
     if query("task").is_some_and(|t| t != "transcribe") {
@@ -523,15 +539,7 @@ impl Server {
     let Some(&(_, format)) = ASR_FORMATS.iter().find(|f| f.0 == output) else {
       return Err(fail(400, format!("output {output:?} is not one of txt, srt, vtt, json")));
     };
-    let model = &self.given(0)?;
-    let listed = |c: &&str| model.model.languages().iter().any(|l| l == c);
-    if let Some(code) = query("language").filter(|c| !listed(c)) {
-      let name = model.info.name;
-      return Err(fail(
-        400,
-        format!("{name} doesn't transcribe {code:?}: serve a model that does"),
-      ));
-    }
+    let model = self.select("", query("language"), false)?;
 
     let mut options = wavo::Options::default();
     options.language = query("language").map(str::to_string);
@@ -541,7 +549,7 @@ impl Server {
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
     let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"))?;
-    reply(model, &pcm, &options, format, None, true)
+    reply(&model, &pcm, &options, format, None)
   }
 
   /// `POST /detect-language` of whisper-asr-webservice, as Bazarr calls it: the form field
@@ -588,10 +596,69 @@ impl Server {
     Ok(Reply { content_type: JSON, body, note })
   }
 
-  /// The model a request's `model` names: one given on the command line, else another loaded
-  /// one, else a downloaded one, loaded. 404 for a model not downloaded.
-  fn pick(&self, name: &str) -> Res<Arc<Loaded>> {
-    let Some(m) = wanted(name) else { return self.given(0) };
+  /// Picks and validates the model for `name`, optional `language`, and `diarize`.
+  ///
+  /// An explicit known wavo model (`wanted(name)`) is used directly (404 if not downloaded) and
+  /// checked against its GGUF `languages()`. Otherwise (`""`, `"auto"`, or an OpenAI alias such as
+  /// `"whisper-1"`): without `language`, uses the first CLI-given model; with `language` and
+  /// `name == "auto"`, picks the lowest-WER downloaded model for it; with `language` and any other
+  /// default/alias, prefers the first CLI-given model that lists it, then falls back to the
+  /// lowest-WER downloaded model (or a CLI-given fine-tune whose GGUF carries `language`).
+  fn select(&self, name: &str, language: Option<&str>, diarize: bool) -> Res<Arc<Loaded>> {
+    if let Some(m) = wanted(name) {
+      let info = self.models.iter().find(|x| x.0 == m || x.0.name == name).map_or(m, |x| x.0);
+      check_diarize(info, diarize)?;
+      let model = self.pick_info(info, name)?;
+      check_language(model.info.name, model.model.languages(), language)?;
+      return Ok(model);
+    }
+
+    let Some(code) = language else {
+      check_diarize(self.models[0].0, diarize)?;
+      return self.given(0);
+    };
+
+    let given: Vec<&'static ModelInfo> = self.models.iter().map(|x| x.0).collect();
+    let downloaded: Vec<&'static ModelInfo> =
+      self.downloaded().into_iter().filter(|m| self.fits(m)).collect();
+    let prefer_given = name != "auto";
+    if let Some(m) = choose_by_language(&given, &downloaded, code, diarize, prefer_given) {
+      let model = self.pick_info(m, m.name)?;
+      check_language(model.info.name, model.model.languages(), Some(code))?;
+      return Ok(model);
+    }
+
+    // Fine-tunes such as whisper-turbo-he list only their target language in `ModelInfo::langs`,
+    // while their GGUF carries all base-model languages (cached at startup in `Given`).
+    if let Some(i) = self.models.iter().position(|(info, _, langs, _)| {
+      (!diarize || supports_diarize(info)) && langs.iter().any(|l| l == code)
+    }) {
+      return self.given(i);
+    }
+
+    if diarize {
+      if let Some(m) = choose_by_language(&given, &downloaded, code, false, prefer_given) {
+        check_diarize(m, true)?;
+      }
+      if let Some((info, _, _, _)) =
+        self.models.iter().find(|(_, _, langs, _)| langs.iter().any(|l| l == code))
+      {
+        check_diarize(info, true)?;
+      }
+    }
+
+    let catalog: Vec<&'static ModelInfo> = hub::MODELS.iter().filter(|m| self.fits(m)).collect();
+    match choose_by_language(&[], &catalog, code, diarize, false) {
+      Some(m) => {
+        Err(fail(404, format!("no downloaded model transcribes {code}; run: wavo pull {}", m.name)))
+      }
+      None => Err(fail(400, format!("no model transcribes {code:?}"))),
+    }
+  }
+
+  /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
+  /// downloaded.
+  fn pick_info(&self, m: &'static ModelInfo, name: &str) -> Res<Arc<Loaded>> {
     // The model itself, a custom one at its commit as a link may name another revision of its
     // file, or the one listed under that id.
     if let Some(i) = self.models.iter().position(|x| x.0 == m || x.0.name == name) {
@@ -606,7 +673,7 @@ impl Server {
 
   /// The `i`th model given on the command line, loaded again from its file when it was freed.
   fn given(&self, i: usize) -> Res<Arc<Loaded>> {
-    let (info, path, slot) = &self.models[i];
+    let (info, path, _, slot) = &self.models[i];
     let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(m) = &*slot {
       m.touch();
@@ -739,24 +806,22 @@ fn decode(mut body: Vec<u8>, parts: &[Part], name: &str, raw: bool) -> Res<Vec<f
 }
 
 /// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` by the speakers of
-/// `turns`. With `lenient`, a language the model lists but can't be told (Parakeet v3 detects its
-/// own) is left to it: Bazarr names every audio track's language.
+/// `turns`. Callers validate `o.language` with [`check_language`] first; for a model that detects
+/// among several languages itself (Parakeet v3 and ultra), the hint is cleared before calling
+/// `split::transcribe` so VAD and hotword setup run only once.
 fn reply(
   m: &Loaded,
   pcm: &[f32],
   o: &wavo::Options,
   format: &str,
   turns: Option<&[wavo::Turn]>,
-  lenient: bool,
 ) -> Res<Reply> {
-  let run = |o: &wavo::Options| split::transcribe(&m.model, pcm, None, o, |_, _| ());
-  let transcript = match run(o) {
-    Err(wavo::Error::Language(_)) if lenient => {
-      let mut o = o.clone();
-      o.language = None;
-      run(&o)
-    }
-    transcript => transcript,
+  let transcript = if o.language.is_some() && !m.model.takes_language() {
+    let mut o = o.clone();
+    o.language = None;
+    split::transcribe(&m.model, pcm, None, &o, |_, _| ())
+  } else {
+    split::transcribe(&m.model, pcm, None, o, |_, _| ())
   };
   let (t, starts) = transcript.map_err(|e| match e {
     wavo::Error::Language(_) => fail(400, e.to_string()),
@@ -786,6 +851,116 @@ fn reply(
   };
   let note = format!("{}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
   Ok(Reply { content_type, body, note })
+}
+
+/// Serializes `found` into OpenAI's strict `/v1/models` list JSON (`id`, `object`, `created`,
+/// `owned_by` only).
+fn openai_models_json(found: &[&ModelInfo]) -> String {
+  let model = |m: &&ModelInfo| {
+    let (id, owner) = (quote(m.name), quote(m.owner));
+    format!("{{\"id\": {id}, \"object\": \"model\", \"created\": 0, \"owned_by\": {owner}}}")
+  };
+  let data: Vec<String> = found.iter().map(model).collect();
+  format!("{{\"object\": \"list\", \"data\": [{}]}}\n", data.join(", "))
+}
+
+/// Serializes `found` into wavo's native `GET /models` JSON with static `ModelInfo` capabilities,
+/// marking `default` as the first CLI-served model.
+fn wavo_models_json(found: &[&ModelInfo], default: Option<&str>) -> String {
+  let model = |m: &&ModelInfo| {
+    let (id, family) = (quote(m.name), quote(m.family));
+    let langs: Vec<String> = m.langs.iter().map(|l| quote(l)).collect();
+    let langs = langs.join(", ");
+    let takes_lang = takes_language(m);
+    let word_times = m.word_times();
+    let hotwords = m.hotwords();
+    let punctuated = m.punctuated;
+    let is_default = default == Some(m.name);
+    format!(
+      "{{\"id\": {id}, \"family\": {family}, \"languages\": [{langs}], \
+       \"takes_language\": {takes_lang}, \"word_times\": {word_times}, \
+       \"hotwords\": {hotwords}, \"punctuated\": {punctuated}, \"default\": {is_default}}}"
+    )
+  };
+  let models: Vec<String> = found.iter().map(model).collect();
+  format!("{{\"models\": [{}]}}\n", models.join(", "))
+}
+
+/// Whether `wavo::Model::takes_language` is true for `m`: models with language tokens (multilingual
+/// Whisper, Cohere Transcribe, Qwen3-ASR) and single-language models.
+fn takes_language(m: &ModelInfo) -> bool {
+  let tokens = match m.family {
+    "Whisper" => !m.variant().ends_with(".en"),
+    "Cohere" | "Qwen3-ASR" => true,
+    _ => false,
+  };
+  tokens || m.langs.len() == 1
+}
+
+/// Whether `m` provides word or segment timings usable for `diarized_json`.
+fn supports_diarize(m: &ModelInfo) -> bool {
+  !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR")
+}
+
+/// Rejects `diarized_json` before loading models whose tokens have no timings.
+fn check_diarize(m: &ModelInfo, diarize: bool) -> Res<()> {
+  if diarize && !supports_diarize(m) {
+    let name = m.name;
+    let e = format!("diarized_json needs the time of each word, which {name} doesn't give");
+    return Err(fail(400, e + ": use Parakeet, GigaAM or Whisper"));
+  }
+  Ok(())
+}
+
+/// Picks a speech-to-text model supporting `code` from CLI-given and downloaded models. When
+/// `prefer_given` is true, the first CLI-given model listing `code` wins; otherwise (`model=auto`),
+/// the lowest-WER candidate wins, breaking ties in favor of CLI-given models and then catalog
+/// order.
+fn choose_by_language(
+  given: &[&'static ModelInfo],
+  downloaded: &[&'static ModelInfo],
+  code: &str,
+  diarize: bool,
+  prefer_given: bool,
+) -> Option<&'static ModelInfo> {
+  let ok = |m: &&&ModelInfo| {
+    !m.diarization() && !m.vad() && (!diarize || supports_diarize(m)) && m.langs.contains(&code)
+  };
+  if prefer_given && let Some(&m) = given.iter().find(ok) {
+    return Some(m);
+  }
+
+  let mut pool: Vec<&'static ModelInfo> = given.to_vec();
+  for &m in downloaded {
+    if !pool.iter().any(|g| g.name == m.name) {
+      pool.push(m);
+    }
+  }
+  pool
+    .into_iter()
+    .enumerate()
+    .filter(|(_, m)| ok(&m))
+    .min_by(|(i, a), (j, b)| {
+      let wa = a.wer(code).unwrap_or(f32::INFINITY);
+      let wb = b.wer(code).unwrap_or(f32::INFINITY);
+      let a_extra = !given.iter().any(|g| g.name == a.name);
+      let b_extra = !given.iter().any(|g| g.name == b.name);
+      wa.total_cmp(&wb).then_with(|| a_extra.cmp(&b_extra)).then_with(|| i.cmp(j))
+    })
+    .map(|(_, m)| m)
+}
+
+/// Rejects a requested `language` that the model does not list in `languages`.
+fn check_language(name: &str, languages: &[String], code: Option<&str>) -> Res<()> {
+  let Some(code) = code.filter(|c| !languages.iter().any(|l| l == c)) else { return Ok(()) };
+  let msg = match languages.len() {
+    0 => format!("{name} doesn't transcribe {code:?}: the model lists no languages"),
+    _ => format!(
+      "{name} doesn't transcribe {code:?}: supported languages are {}",
+      languages.join(", ")
+    ),
+  };
+  Err(fail(400, msg))
 }
 
 /// wavo's version, for Bazarr's Test Connection (whisper-asr-webservice's `GET /status`).
@@ -940,5 +1115,162 @@ mod tests {
     }
     assert!(!authorized(Some("k3y"), Some("Basic k3y")));
     assert!(!authorized(Some("k3y"), Some("k3y")));
+  }
+
+  #[test]
+  fn models_list_and_capabilities() {
+    let pick = |name| hub::lookup(name).unwrap();
+    let list = [
+      pick("parakeet-ultra"),
+      pick("whisper-turbo"),
+      pick("whisper-tiny.en"),
+      pick("moonshine-tiny"),
+      pick("gigaam-v3"),
+      pick("gigaam-v4"),
+      pick("cohere-v2"),
+      pick("qwen3-asr-0.6b"),
+    ];
+
+    // GET /v1/models stays strictly OpenAI-shaped (id, object, created, owned_by only).
+    let openai: serde_json::Value = serde_json::from_str(&openai_models_json(&list)).unwrap();
+    assert_eq!(openai["object"], "list");
+    for item in openai["data"].as_array().unwrap() {
+      let mut keys: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
+      keys.sort_unstable();
+      assert_eq!(keys, ["created", "id", "object", "owned_by"]);
+    }
+
+    // GET /models exposes wavo's static ModelInfo capabilities.
+    let body = wavo_models_json(&list, Some("parakeet-ultra"));
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let models = json["models"].as_array().unwrap();
+    let entry = |id: &str| models.iter().find(|m| m["id"] == id).unwrap();
+
+    let parakeet = entry("parakeet-ultra");
+    assert_eq!(parakeet["family"], "Parakeet");
+    assert_eq!(parakeet["languages"].as_array().unwrap().len(), 25);
+    assert!(parakeet["languages"].as_array().unwrap().iter().any(|l| l == "en"));
+    assert_eq!(parakeet["takes_language"], false);
+    assert_eq!(parakeet["word_times"], true);
+    assert_eq!(parakeet["hotwords"], true);
+    assert_eq!(parakeet["punctuated"], true);
+    assert_eq!(parakeet["default"], true);
+
+    let whisper = entry("whisper-turbo");
+    assert_eq!(whisper["family"], "Whisper");
+    assert_eq!(whisper["languages"].as_array().unwrap().len(), 100);
+    assert_eq!(whisper["takes_language"], true);
+    assert_eq!(whisper["word_times"], false);
+    assert_eq!(whisper["hotwords"], false);
+    assert_eq!(whisper["punctuated"], true);
+    assert_eq!(whisper["default"], false);
+
+    let whisper_en = entry("whisper-tiny.en");
+    assert_eq!(whisper_en["family"], "Whisper");
+    assert_eq!(whisper_en["languages"], serde_json::json!(["en"]));
+    assert_eq!(whisper_en["takes_language"], true);
+    assert_eq!(whisper_en["word_times"], false);
+    assert_eq!(whisper_en["default"], false);
+
+    let moonshine = entry("moonshine-tiny");
+    assert_eq!(moonshine["family"], "Moonshine");
+    assert_eq!(moonshine["languages"], serde_json::json!(["en"]));
+    assert_eq!(moonshine["takes_language"], true);
+    assert_eq!(moonshine["word_times"], false);
+    assert_eq!(moonshine["hotwords"], false);
+    assert_eq!(moonshine["default"], false);
+
+    let gigaam = entry("gigaam-v3");
+    assert_eq!(gigaam["family"], "GigaAM");
+    assert_eq!(gigaam["languages"], serde_json::json!(["ru"]));
+    assert_eq!(gigaam["takes_language"], true);
+    assert_eq!(gigaam["word_times"], true);
+    assert_eq!(gigaam["hotwords"], true);
+    assert_eq!(gigaam["default"], false);
+
+    let gigaam_v4 = entry("gigaam-v4");
+    assert_eq!(gigaam_v4["takes_language"], false);
+    assert_eq!(gigaam_v4["word_times"], true);
+
+    let cohere = entry("cohere-v2");
+    assert_eq!(cohere["family"], "Cohere");
+    assert_eq!(cohere["takes_language"], true);
+    assert_eq!(cohere["word_times"], false);
+
+    let qwen = entry("qwen3-asr-0.6b");
+    assert_eq!(qwen["family"], "Qwen3-ASR");
+    assert_eq!(qwen["takes_language"], true);
+    assert_eq!(qwen["word_times"], false);
+    assert_eq!(qwen["hotwords"], true);
+  }
+
+  #[test]
+  fn language_routing() {
+    let pick = |name| hub::lookup(name).unwrap();
+    let downloaded = [
+      pick("parakeet-ultra"),
+      pick("parakeet-v3"),
+      pick("gigaam-v3"),
+      pick("whisper-tiny"),
+      pick("cohere-v2"),
+      pick("moonshine-tiny"),
+    ];
+
+    // Omitted/alias model keeps the first CLI-given model when it lists the language.
+    let given = [pick("parakeet-v3")];
+    let route = |code, diarize, prefer| {
+      choose_by_language(&given, &downloaded, code, diarize, prefer).map(|m| m.name)
+    };
+    assert_eq!(route("en", false, true), Some("parakeet-v3"));
+    assert_eq!(route("uk", false, true), Some("parakeet-v3"));
+    // When CLI-given models don't list the language, fall back to the lowest-WER downloaded model.
+    assert_eq!(route("ja", false, true), Some("cohere-v2"));
+    // diarized_json skips Cohere (no word/segment timings) and picks Whisper.
+    assert_eq!(route("ja", true, true), Some("whisper-tiny"));
+    assert_eq!(route("xx", false, true), None);
+
+    // model=auto picks the lowest-WER downloaded model regardless of CLI order.
+    assert_eq!(route("ru", false, false), Some("gigaam-v3"));
+    assert_eq!(route("en", false, false), Some("cohere-v2"));
+    assert_eq!(route("en", true, false), Some("parakeet-ultra"));
+
+    // Multiple CLI-given models: prefer_given picks the first given model listing the language.
+    let multi = [pick("gigaam-v3"), pick("parakeet-v3")];
+    assert_eq!(
+      choose_by_language(&multi, &downloaded, "en", false, true).map(|m| m.name),
+      Some("parakeet-v3")
+    );
+    assert_eq!(
+      choose_by_language(&multi, &downloaded, "ru", false, true).map(|m| m.name),
+      Some("gigaam-v3")
+    );
+
+    // Ties on unmeasured languages (WER = None) prefer CLI-given models, then catalog order.
+    let unmeasured = [pick("whisper-medium"), pick("whisper-large")];
+    assert_eq!(
+      choose_by_language(&[pick("whisper-large")], &unmeasured, "ja", false, false).map(|m| m.name),
+      Some("whisper-large")
+    );
+    assert_eq!(
+      choose_by_language(&[], &unmeasured, "ja", false, false).map(|m| m.name),
+      Some("whisper-medium")
+    );
+  }
+
+  #[test]
+  fn language_validation() {
+    let langs = ["en", "de", "uk"].map(String::from);
+    assert_eq!(check_language("parakeet-ultra", &langs, None), Ok(()));
+    assert_eq!(check_language("parakeet-ultra", &langs, Some("en")), Ok(()));
+    let err = check_language("parakeet-ultra", &langs, Some("ja")).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("parakeet-ultra"), "{}", err.message);
+    assert!(err.message.contains("ja"), "{}", err.message);
+    assert!(err.message.contains("en, de, uk"), "{}", err.message);
+
+    let empty: [String; 0] = [];
+    let err = check_language("m", &empty, Some("en")).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("no languages"), "{}", err.message);
   }
 }
