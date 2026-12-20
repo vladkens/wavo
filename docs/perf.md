@@ -470,10 +470,28 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
-- 2026-12-20, Parakeet Ultra, AMD Radeon RX 5700 XT and Radeon 760M: rejected unrolling
-  `relative_f16.wgsl`'s `c0` loop into 4 blocks with streamed `qv`: stayed at `VGPRs: 128` while
-  nearly doubling code size (`23028 → 44724 B`), with no gain on `parakeet-ultra` `dots`
-  (`221.9 / 225.6 / 224.7` ms on 5700 XT, `502.4 / 512.3 / 490.8` ms on 760M).
+- 2026-12-20, GigaAM v3 / Moonshine Tiny / Whisper Turbo, AMD Radeon RX 5700 XT and Radeon 760M:
+  - Rejected `flash_sg.wgsl` dead-column skipping for `head_dim < 64`: runtime-bound
+    `min(h4, 8u)` / `min(h4 - 8u, 8u)` regressed `whisper-turbo` `jfk` (`355.9 / 360.8 / 356.7` ms
+    on 5700 XT, `1510.2 / 1532.6 / 1509.3` ms on 760M); constant-bound `if (h4 > 8u)` (`0..4`) and
+    `if (h4 > 12u)` (`4..8`) chunks with guarded `vb` still regressed `whisper-turbo` `jfk` on
+    5700 XT (`356.3 / 359.6 / 354.9` ms) and `moonshine-tiny` `dots` on 760M (`247.4 / 257.4 /
+    245.4` ms).
+  - Rejected unrolling `relative_f16.wgsl`'s `c0` loop into 4 blocks with streamed `qv`: stayed at
+    `VGPRs: 128` while nearly doubling code size (`23028 → 44724 B`), with no gain on
+    `parakeet-ultra` `dots` (`221.9 / 225.6 / 224.7` ms on 5700 XT, `502.4 / 512.3 / 490.8` ms on
+    760M).
+
+- 2026-12-19, GigaAM v3 RNN-T (`ru-long.wav`, `head_dim = 64`), AMD Radeon RX 5700 XT (RADV
+  NAVI10): added `flash_sg.wgsl` for non-cooperative adapters with `SUBGROUP` and
+  `subgroup_min_size >= 8` (register-hoisted `f16`-packed queries shared via `subgroupShuffle`,
+  `f16`-packed `k`/`v` tiles in `8 KiB` total LDS, single-barrier `k` staging, `exp2` softmax, and
+  8-lane `subgroupShuffleXor` reductions; probe checks `subgroupAll((sg_lane & 7u) == l.x)` and
+  `width >= 8 && width * count == 128`). `shaderstats`: `8192 B` LDS, `0` spills, `0` scratch,
+  `1926` instructions. `--profile` call 2 GPU timestamps (portable → `flash_sg`, `flash` ms):
+  `11.947 → 7.903` (`cswave32`, −33.8%) and `11.959 → 7.902` (Wave64, −33.9%).
+  `gpu::tests::attention` passes on Wave64, `cswave32`, and `portable`; GigaAM v3 RNN-T/CTC,
+  Moonshine Tiny, and Whisper Tiny match fixtures exactly. Kept.
 
 - 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
   PHOENIX): hoisted `(q + u, q + v)` out of the `j0` key loop into registers (`Q4` per lane, shared

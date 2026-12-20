@@ -805,7 +805,7 @@ struct Decoder {
 /// Which fast attention kernel family a probed pipeline belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttentionTier {
-  /// Non-cooperative subgroup fast attention (`relative_f16.wgsl`).
+  /// Non-cooperative subgroup fast attention (`flash_sg.wgsl` / `relative_f16.wgsl`).
   Subgroup,
   /// 8×8 cooperative matrices (Apple: `flash.wgsl` / `attention_fast.wgsl`).
   Matrix8,
@@ -889,7 +889,8 @@ struct Fast {
   layer_norm: Option<Pipeline>,
   conv_glu: Option<Pipeline>,
   /// Flash attention paired with its tier: `flash.wgsl` (`Matrix8`, `head_dim` 32..=64 or multiple
-  /// of 32) or `flash_f16.wgsl` (`Matrix16`, `head_dim` ≤ 64), all in steps of 4.
+  /// of 32), `flash_f16.wgsl` (`Matrix16`, `head_dim` ≤ 64), or `flash_sg.wgsl` (`Subgroup`,
+  /// `head_dim` ≤ 64), all in steps of 4.
   attention: Option<(AttentionTier, Pipeline)>,
   /// Flash attention with relative positions paired with its tier: `attention_fast.wgsl`
   /// (`Matrix8`, `head_dim` 8..=128 in steps of 8) or `relative_f16.wgsl` (`Matrix16`/`Subgroup`,
@@ -1062,6 +1063,7 @@ impl Gpu {
         }
         KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
           relative: compile_pipeline(&device, include_str!("relative_f16.wgsl"), "relative"),
+          flash: compile_pipeline(&device, include_str!("flash_sg.wgsl"), "flash"),
         },
         KernelPlan::Matrix8 { tensor } => CompiledFast::Coop {
           tier: FastTier::Matrix8,
@@ -1106,10 +1108,12 @@ impl Gpu {
       halves: Mutex::new(None),
     };
     match compiled {
-      CompiledFast::Subgroup { relative: Some(relative) } => {
-        gpu.fast.relative = gpu.probe_subgroup(relative).map(|k| (AttentionTier::Subgroup, k));
+      CompiledFast::Subgroup { relative, flash } if relative.is_some() || flash.is_some() => {
+        let (rel, fl) = gpu.probe_subgroup(relative, flash);
+        gpu.fast.relative = rel.map(|k| (AttentionTier::Subgroup, k));
+        gpu.fast.attention = fl.map(|k| (AttentionTier::Subgroup, k));
       }
-      CompiledFast::None | CompiledFast::Subgroup { relative: None } => {}
+      CompiledFast::None | CompiledFast::Subgroup { .. } => {}
       CompiledFast::Coop { tier, fast, tensor } => {
         if let Some(fast) = fast {
           gpu.fast = gpu.probe(tier, fast);
@@ -1182,11 +1186,20 @@ impl Gpu {
     VALID_LAYOUTS.contains(&got)
   }
 
-  /// Keeps `relative_f16.wgsl` on a non-cooperative adapter when its probe reports a row-aligned
-  /// subgroup layout of at least 8 lanes covering the 128-thread workgroup.
-  fn probe_subgroup(&self, relative: Pipeline) -> Option<Pipeline> {
-    let [rel] = self.run_probes(&[ProbeSpec::relative(Some(&relative))])?;
-    Self::subgroup_aligned(rel).then_some(relative)
+  /// Keeps `relative_f16.wgsl` and `flash_sg.wgsl` on a non-cooperative adapter in one submission
+  /// when their probes report a row-aligned subgroup layout of at least 8 lanes covering the
+  /// 128-thread workgroup.
+  fn probe_subgroup(
+    &self,
+    relative: Option<Pipeline>,
+    flash: Option<Pipeline>,
+  ) -> (Option<Pipeline>, Option<Pipeline>) {
+    let Some([rel, fl]) =
+      self.run_probes(&[ProbeSpec::relative(relative.as_ref()), ProbeSpec::flash(flash.as_ref())])
+    else {
+      return (None, None);
+    };
+    (relative.filter(|_| Self::subgroup_aligned(rel)), flash.filter(|_| Self::subgroup_aligned(fl)))
   }
 
   /// Whether the tensor GEMM computes a small product right, over two tiles of rows: c[r][j] =
@@ -1785,7 +1798,7 @@ impl AdapterFacts {
     }
   }
 
-  /// Whether a non-cooperative adapter can run `relative_f16.wgsl`.
+  /// Whether a non-cooperative adapter can run `relative_f16.wgsl` and `flash_sg.wgsl`.
   fn supports_subgroup_attention(&self) -> bool {
     self.device_type != wgpu::DeviceType::Cpu
       && self.backend != wgpu::Backend::Dx12
@@ -1882,7 +1895,7 @@ impl KernelPlan {
 /// Fast-path pipelines compiled for a [`KernelPlan`], before their probes.
 enum CompiledFast {
   None,
-  Subgroup { relative: Option<Pipeline> },
+  Subgroup { relative: Option<Pipeline>, flash: Option<Pipeline> },
   Coop { tier: FastTier, fast: Option<FastPipelines>, tensor: Option<TensorGemm> },
 }
 
@@ -2865,6 +2878,7 @@ mod tests {
           assert_eq!(fast.kernels.gemm_module.is_none(), f16_gemm);
           if subgroup_attention {
             assert!(f.relative.is_some(), "relative_f16 failed its subgroup probe");
+            assert!(f.attention.is_some(), "flash_sg failed its subgroup probe");
           }
         }
         KernelPlan::Portable(_) => {}
@@ -3819,5 +3833,234 @@ mod tests {
       KernelChoice::Portable(PortableReason::Cpu),
       "portable, CPU tiles",
     );
+  }
+
+  #[test]
+  fn kernel_plan_selection() {
+    use wgpu::{Backend, CooperativeScalarType as Scalar, DeviceType, Features};
+    let facts =
+      |backend, driver, vendor, silicon, device_type, features, subgroups, matrices: &[_]| {
+        AdapterFacts {
+          backend,
+          driver,
+          vendor,
+          silicon,
+          device_type,
+          features,
+          subgroups,
+          matrices: matrices.to_vec(),
+        }
+      };
+
+    // Non-cooperative Vulkan GPU (e.g. RADV Navi 10) with f16 + subgroups >= 8.
+    let navi10 = facts(
+      Backend::Vulkan,
+      Driver::Radv,
+      Vendor::Amd,
+      Silicon::Generic,
+      DeviceType::DiscreteGpu,
+      Features::SHADER_F16 | Features::SUBGROUP,
+      [32, 64],
+      &[],
+    );
+    let plan = KernelPlan::choose(true, None, &navi10);
+    assert_eq!(plan, KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true });
+    assert_eq!(plan.portable_gemm_mode(), PortableGemmMode::F16);
+    assert_eq!(
+      plan.required_features(),
+      Features::IMMEDIATES | Features::SHADER_F16 | Features::SUBGROUP
+    );
+    assert!(plan.fast_tier().is_none());
+
+    // `fast == false` and `WAVO_KERNELS=portable*` stay strictly on F32 portable without extras.
+    let no_fast = KernelPlan::choose(false, None, &navi10);
+    assert_eq!(no_fast, KernelPlan::Portable(PortableTile::Rows64));
+    assert_eq!(no_fast.required_features(), Features::IMMEDIATES);
+    for tile in [PortableTile::Rows64, PortableTile::Rows32, PortableTile::Cpu] {
+      assert!(Forced::Portable(tile).check(&navi10, "RX 5700 XT").is_ok());
+      let forced = KernelPlan::choose(true, Some(Forced::Portable(tile)), &navi10);
+      assert_eq!(forced, KernelPlan::Portable(tile));
+      assert_eq!(forced.portable_gemm_mode(), PortableGemmMode::F32(tile));
+      assert_eq!(forced.required_features(), Features::IMMEDIATES);
+    }
+
+    // Subgroups narrower than 8 lanes cannot run the 8-lane subgroup attention shuffles.
+    let narrow_sg = facts(
+      Backend::Vulkan,
+      Driver::Intel,
+      Vendor::Intel,
+      Silicon::Generic,
+      DeviceType::IntegratedGpu,
+      Features::SHADER_F16 | Features::SUBGROUP,
+      [4, 32],
+      &[],
+    );
+    assert_eq!(
+      KernelPlan::choose(true, None, &narrow_sg),
+      KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false }
+    );
+
+    // Subgroups without shader-f16 keep F32 portable GEMM and enable subgroup attention.
+    let sg_only = facts(
+      Backend::Vulkan,
+      Driver::Radv,
+      Vendor::Amd,
+      Silicon::Generic,
+      DeviceType::DiscreteGpu,
+      Features::SUBGROUP,
+      [32, 64],
+      &[],
+    );
+    let sg_plan = KernelPlan::choose(true, None, &sg_only);
+    assert_eq!(sg_plan, KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: true });
+    assert_eq!(sg_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows64));
+    assert_eq!(sg_plan.required_features(), Features::IMMEDIATES | Features::SUBGROUP);
+
+    // DX12 skips subgroup attention even when SUBGROUP is exposed.
+    let dx12 = facts(
+      Backend::Dx12,
+      Driver::Dx12,
+      Vendor::Amd,
+      Silicon::Generic,
+      DeviceType::DiscreteGpu,
+      Features::SHADER_F16 | Features::SUBGROUP,
+      [32, 64],
+      &[],
+    );
+    assert_eq!(
+      KernelPlan::choose(true, None, &dx12),
+      KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false }
+    );
+
+    // CPU adapters stay on CPU 64×64 tiles even if they advertise SHADER_F16 / SUBGROUP.
+    let cpu = facts(
+      Backend::Vulkan,
+      Driver::Llvmpipe,
+      Vendor::Llvmpipe,
+      Silicon::Generic,
+      DeviceType::Cpu,
+      Features::SHADER_F16 | Features::SUBGROUP,
+      [8, 8],
+      &[],
+    );
+    let cpu_plan = KernelPlan::choose(true, None, &cpu);
+    assert_eq!(cpu_plan, KernelPlan::Portable(PortableTile::Cpu));
+    assert_eq!(cpu_plan.required_features(), Features::IMMEDIATES);
+    assert!(Forced::Portable(PortableTile::Rows64).check(&cpu, "llvmpipe").is_err());
+    assert!(Forced::Portable(PortableTile::Rows32).check(&cpu, "llvmpipe").is_err());
+    assert!(Forced::Portable(PortableTile::Cpu).check(&cpu, "llvmpipe").is_ok());
+
+    // Cooperative 16×16: NVIDIA Wave32 and RADV Phoenix Wave64 use Matrix16 + 128×32 fallback;
+    // unsupported 16×16 drivers (e.g. AMD proprietary on Windows) stay on NonCoop f16+subgroup.
+    let m16 = [coop_matrix(16, Scalar::F16)];
+    let nvidia = facts(
+      Backend::Vulkan,
+      Driver::Nvidia,
+      Vendor::Nvidia,
+      Silicon::Generic,
+      DeviceType::DiscreteGpu,
+      COOP,
+      [32, 32],
+      &m16,
+    );
+    let nv_plan = KernelPlan::choose(true, None, &nvidia);
+    assert_eq!(nv_plan, KernelPlan::Matrix16(Matrix16::Wave32));
+    assert_eq!(nv_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows32));
+    assert_eq!(nv_plan.required_features(), Features::IMMEDIATES | COOP);
+    assert_eq!(nv_plan.fast_tier(), Some(FastTier::Matrix16(Matrix16::Wave32)));
+
+    let radv_phoenix = facts(
+      Backend::Vulkan,
+      Driver::Radv,
+      Vendor::Amd,
+      Silicon::AmdPhoenix,
+      DeviceType::IntegratedGpu,
+      COOP,
+      [32, 64],
+      &m16,
+    );
+    let phoenix_plan = KernelPlan::choose(true, None, &radv_phoenix);
+    assert_eq!(phoenix_plan, KernelPlan::Matrix16(Matrix16::Wave64(RowTiling::Paired)));
+    assert_eq!(phoenix_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows32));
+    assert_eq!(
+      phoenix_plan.fast_tier(),
+      Some(FastTier::Matrix16(Matrix16::Wave64(RowTiling::Paired)))
+    );
+
+    let amd_prop = facts(
+      Backend::Vulkan,
+      Driver::AmdProprietary,
+      Vendor::Amd,
+      Silicon::AmdPhoenix,
+      DeviceType::IntegratedGpu,
+      COOP,
+      [32, 64],
+      &m16,
+    );
+    assert_eq!(
+      KernelPlan::choose(true, None, &amd_prop),
+      KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true }
+    );
+
+    // Apple M5 upgrades to tensor unless Forced::Matrix8 downgrades it.
+    let m8 = [coop_matrix(8, Scalar::F32), coop_matrix(8, Scalar::F16)];
+    let m5 = facts(
+      Backend::Metal,
+      Driver::Metal,
+      Vendor::Other(0),
+      Silicon::AppleM5OrNewer,
+      DeviceType::IntegratedGpu,
+      COOP | Features::PASSTHROUGH_SHADERS,
+      [4, 64],
+      &m8,
+    );
+    let m5_plan = KernelPlan::choose(true, None, &m5);
+    assert_eq!(m5_plan, KernelPlan::Matrix8 { tensor: true });
+    assert_eq!(m5_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows64));
+    assert_eq!(
+      m5_plan.required_features(),
+      Features::IMMEDIATES | COOP | Features::PASSTHROUGH_SHADERS
+    );
+    let m5_no_tensor = KernelPlan::choose(true, Some(Forced::Matrix8), &m5);
+    assert_eq!(m5_no_tensor, KernelPlan::Matrix8 { tensor: false });
+    assert_eq!(m5_no_tensor.required_features(), Features::IMMEDIATES | COOP);
+  }
+
+  #[test]
+  fn attention_tier_rules() {
+    assert!(!AttentionTier::Matrix8.supports(0, false));
+    assert!(!AttentionTier::Matrix8.supports(16, false));
+    assert!(AttentionTier::Matrix8.supports(32, false));
+    assert!(AttentionTier::Matrix8.supports(48, false));
+    assert!(AttentionTier::Matrix8.supports(96, false));
+    assert!(!AttentionTier::Matrix8.supports(80, false));
+    assert!(AttentionTier::Matrix8.supports(8, true));
+    assert!(!AttentionTier::Matrix8.supports(12, true));
+    assert!(AttentionTier::Matrix8.supports(128, true));
+
+    for tier in [AttentionTier::Matrix16, AttentionTier::Subgroup] {
+      assert!(!tier.supports(0, false));
+      assert!(tier.supports(4, false));
+      assert!(tier.supports(64, false));
+      assert!(!tier.supports(80, false));
+      assert!(!tier.supports(0, true));
+      assert!(tier.supports(4, true));
+      assert!(tier.supports(128, true));
+      assert!(!tier.supports(132, true));
+    }
+
+    assert_eq!(AttentionTier::Matrix8.queries(false), 64);
+    assert_eq!(AttentionTier::Matrix8.queries(true), 16);
+    assert_eq!(AttentionTier::Matrix16.queries(false), 64);
+    assert_eq!(AttentionTier::Matrix16.queries(true), 32);
+    assert_eq!(AttentionTier::Subgroup.queries(false), 32);
+    assert_eq!(AttentionTier::Subgroup.queries(true), 32);
+
+    for ok in [[8.0, 16.0], [16.0, 8.0], [32.0, 4.0], [64.0, 2.0], [128.0, 1.0]] {
+      assert!(Gpu::subgroup_aligned(ok));
+    }
+    for bad in [[0.0, 4.0], [4.0, 32.0], [32.0, 2.0], [64.0, 4.0]] {
+      assert!(!Gpu::subgroup_aligned(bad));
+    }
   }
 }
