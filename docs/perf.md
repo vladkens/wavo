@@ -470,6 +470,32 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-20, Parakeet Ultra, AMD Radeon RX 5700 XT and Radeon 760M: rejected unrolling
+  `relative_f16.wgsl`'s `c0` loop into 4 blocks with streamed `qv`: stayed at `VGPRs: 128` while
+  nearly doubling code size (`23028 → 44724 B`), with no gain on `parakeet-ultra` `dots`
+  (`221.9 / 225.6 / 224.7` ms on 5700 XT, `502.4 / 512.3 / 490.8` ms on 760M).
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): hoisted `(q + u, q + v)` out of the `j0` key loop into registers (`Q4` per lane, shared
+  across the 8 key lanes via `subgroupShuffle` on 1D `@workgroup_size(128)`), reused `rr2` for
+  `stage_v`, and dropped `rq` (`14 → 10 KiB` LDS, `0` spills, probe checks
+  `subgroupAll((sg_lane & 7u) == l.x)`). `--profile` call 2 GPU timestamps (shared-`rq` →
+  register-hoisted, `relative` ms): RX 5700 XT `dots` `13.271 → 8.387` (`cswave32`, −36.8%) and
+  `13.49 → 8.489` (Wave64, −37.1%), `jfk` `2.372 → 2.148` (`cswave32`) and `2.396 → 2.148` (Wave64);
+  Radeon 760M Wave64 `dots` `48.063 → 23.093` (**−52.0%**), `jfk` `5.597 → 4.441` (−20.7%). Kept.
+  Rejected switching `relative_f16.wgsl` to `enable f16;` (`vec4<f16>` LDS and registers): slightly
+  slower on RX 5700 XT (`8.387 → 8.608` `cswave32`, `8.489 → 8.566` Wave64) and tied on 760M
+  (`23.093 → 23.024`).
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): added `relative_f16.wgsl` (`f16`-packed shared tiles with `rr2` 64-bit position row
+  packing, `exp2` softmax, and 8-lane `subgroupShuffleXor` reductions) for both `F = 16`
+  cooperative-matrix adapters and non-cooperative subgroup-capable adapters (`SUBGROUP`,
+  `subgroup_min_size >= 8`, probed for `width >= 8 && width * count == 128`). `wavo bench -n 10`
+  A/B/A (`WAVO_KERNELS=portable` / this / `portable`) on Parakeet Ultra `dots`: RX 5700 XT warm
+  median `255.1 / 244.0 / 255.1` (min `253.2 / 243.4 / 254.0`, −11.1 ms / −4.4%), Radeon 760M min
+  `544.7 / 529.0 / 546.1` (−16.4 ms). `gpu::tests` and Parakeet fixtures match on both GPUs. Kept.
+
 - 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
   A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
   (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
