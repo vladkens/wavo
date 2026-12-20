@@ -232,14 +232,84 @@ pub struct Gpu {
   halves: Mutex<Option<Buffer>>,
 }
 
+/// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortableTile {
+  /// 128 × 64 (`gemm.wgsl`, `ROWS = 64`).
+  Rows64,
+  /// 128 × 32 (`gemm.wgsl`, `ROWS = 32`), used as the 16×16 tier's small-GEMM fallback.
+  Rows32,
+  /// 64 × 64 (`gemm_cpu.wgsl`, `gemm64`), used on CPU adapters.
+  Cpu,
+}
+
+impl PortableTile {
+  const fn dims(self) -> (u16, u16) {
+    match self {
+      Self::Rows64 => (128, 64),
+      Self::Rows32 => (128, 32),
+      Self::Cpu => (64, 64),
+    }
+  }
+}
+
+/// Which portable GEMM shader and tile geometry `Portable::new` compiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortableGemmMode {
+  /// `gemm.wgsl` (or `gemm_cpu.wgsl` for [`PortableTile::Cpu`]).
+  F32(PortableTile),
+  /// `gemm_f16.wgsl` (64 × 64 and 64 × 32 tiles) on non-cooperative GPUs with `SHADER_F16`.
+  F16,
+}
+
+/// Portable GEMM pipelines: either `gemm.wgsl` (`F32`) or `gemm_f16.wgsl` (`F16`) on
+/// non-cooperative GPUs with `SHADER_F16`.
+enum PortableGemm {
+  /// `gemm.wgsl` (`gemm` or `gemm64`), all 5 bindings.
+  F32 { pipes: ByWeight<Pipeline>, tile: PortableTile },
+  /// `gemm_f16.wgsl` (64-column tiles, 4 bindings for F32/F16 and 5 for `Q8_0`), specialized for
+  /// 64- and 32-row tiles.
+  F16 { rows64: ByWeight<Pipeline>, rows32: ByWeight<Pipeline> },
+}
+
+impl PortableGemm {
+  /// Picks the portable GEMM pipeline, active buffer bindings, and dispatch grid for `l` × `m`.
+  fn dispatch<'a>(
+    &'a self,
+    l: &Linear,
+    m: usize,
+    buffers: &'a [&'a Buffer; 5],
+  ) -> (&'a Pipeline, &'a [&'a Buffer], [usize; 3]) {
+    let ty = l.weight.kind();
+    match self {
+      Self::F16 { rows64, rows32 } => {
+        let cols = l.n.div_ceil(64);
+        let (m4, m8) = (m.div_ceil(32), m.div_ceil(64));
+        // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
+        let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
+        let (pipe, rows) = if use_32 { (rows32.get(ty), 32) } else { (rows64.get(ty), 64) };
+        // `gemm_w_f32` and `gemm_w_f16` bind 4 slots; `gemm_q8` binds all 5 (including scales).
+        let bind = match ty {
+          GemmWeight::Q8_0 => &buffers[..],
+          GemmWeight::F32 | GemmWeight::F16 => &buffers[..4],
+        };
+        (pipe, bind, [cols, m.div_ceil(rows), 1])
+      }
+      Self::F32 { pipes, tile } => {
+        let (cols, rows) = tile.dims();
+        (
+          pipes.get(ty),
+          &buffers[..],
+          [l.n.div_ceil(usize::from(cols)), m.div_ceil(usize::from(rows)), 1],
+        )
+      }
+    }
+  }
+}
+
 /// The portable kernels, which every adapter runs; `Fast` replaces some of them.
 struct Portable {
-  /// One per weight type.
-  gemm: Vec<Pipeline>,
-  /// Columns and rows of the GEMM's tile: 128 × 32 on the 16×16 tier, whose GEMMs that come here
-  /// are too small for its tiles and run faster with more workgroups, 64 × 64 on a CPU adapter
-  /// (`gemm_cpu.wgsl`), else 128 × 64.
-  gemm_tile: [usize; 2],
+  gemm: PortableGemm,
   layer_norm: Pipeline,
   im2col: Pipeline,
   conv_glu: Pipeline,
@@ -257,7 +327,9 @@ struct Portable {
   relu: Pipeline,
   argmax: Pipeline,
   mark: Pipeline,
-  gemm_module: wgpu::ShaderModule,
+  /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
+  /// models skip compiling `gemm.wgsl`.
+  gemm_module: Option<wgpu::ShaderModule>,
   /// Compiled on first use: only encoder–decoder models need them.
   decoder: OnceLock<Decoder>,
   /// Compiled on first use: only GigaAM's Zapformer needs them.
@@ -287,26 +359,60 @@ struct Cohere {
 }
 
 impl Portable {
-  fn new(device: &wgpu::Device, gemm_tile: [usize; 2]) -> Self {
-    let cpu = gemm_tile[0] == 64;
-    let gemm = match cpu {
-      true => module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat()),
-      false => module(device, include_str!("gemm.wgsl")),
+  fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
+    try_compile(device, || {
+      let m = module(device, include_str!("gemm_f16.wgsl"));
+      PortableGemm::F16 {
+        rows64: ByWeight::new(|w| pipeline(device, &m, w.f16_entry(), &[("ROWS", 64.0)])),
+        rows32: ByWeight::new(|w| pipeline(device, &m, w.f16_entry(), &[("ROWS", 32.0)])),
+      }
+    })
+  }
+
+  fn compile_f32_gemm(
+    device: &wgpu::Device,
+    tile: PortableTile,
+  ) -> (wgpu::ShaderModule, PortableGemm) {
+    let gemm_module = match tile {
+      PortableTile::Cpu => {
+        module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat())
+      }
+      PortableTile::Rows64 | PortableTile::Rows32 => module(device, include_str!("gemm.wgsl")),
     };
+    let pipes = match tile {
+      PortableTile::Cpu => {
+        ByWeight::new(|w| pipeline(device, &gemm_module, "gemm64", &[("WTYPE", w.wtype())]))
+      }
+      PortableTile::Rows64 | PortableTile::Rows32 => {
+        let (_, rows) = tile.dims();
+        ByWeight::new(|w| {
+          let constants = [("WTYPE", w.wtype()), ("ROWS", f64::from(rows))];
+          pipeline(device, &gemm_module, "gemm", &constants)
+        })
+      }
+    };
+    (gemm_module, PortableGemm::F32 { pipes, tile })
+  }
+
+  fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> Self {
     let ops = module(device, include_str!("ops.wgsl"));
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
+    let (gemm_module, gemm) = match gemm_mode {
+      PortableGemmMode::F16 => match Self::compile_f16_gemm(device) {
+        Some(gemm) => (None, gemm),
+        None => {
+          let (m, gemm) = Self::compile_f32_gemm(device, PortableTile::Rows64);
+          (Some(m), gemm)
+        }
+      },
+      PortableGemmMode::F32(tile) => {
+        let (m, gemm) = Self::compile_f32_gemm(device, tile);
+        (Some(m), gemm)
+      }
+    };
     Self {
-      gemm: (0..3)
-        .map(|ty| match cpu {
-          true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
-          false => {
-            let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
-            pipeline(device, &gemm, "gemm", &constants)
-          }
-        })
-        .collect(),
-      gemm_tile,
+      gemm,
       layer_norm: pipeline(device, &ops, "layer_norm", &[]),
       im2col: pipeline(device, &ops, "im2col", &[]),
       conv_glu: pipeline(device, &ops, "conv_glu", &[]),
@@ -324,7 +430,7 @@ impl Portable {
       relu: pipeline(device, &ops, "relu", &[]),
       argmax: pipeline(device, &ops, "argmax", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
-      gemm_module: gemm,
+      gemm_module,
       decoder: OnceLock::new(),
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
@@ -336,8 +442,8 @@ impl Portable {
 #[derive(Clone)]
 struct FastGemm {
   size: MatrixSize,
-  short: [Pipeline; 3],
-  tall: [Pipeline; 3],
+  short: ByWeight<Pipeline>,
+  tall: ByWeight<Pipeline>,
 }
 
 /// Compiled fast kernels (before their subgroup layout probes).
@@ -383,6 +489,51 @@ enum GemmWeight {
 
 impl GemmWeight {
   const ALL: [Self; 3] = [Self::F32, Self::F16, Self::Q8_0];
+
+  const fn wtype(self) -> f64 {
+    self as u8 as f64
+  }
+
+  /// Entry point name in `gemm_f16.wgsl`.
+  const fn f16_entry(self) -> &'static str {
+    match self {
+      Self::F32 => "gemm_w_f32",
+      Self::F16 => "gemm_w_f16",
+      Self::Q8_0 => "gemm_q8",
+    }
+  }
+
+  /// Entry point name in `gemm_tensor.metal`.
+  const fn tensor_entry(self) -> &'static str {
+    match self {
+      Self::F32 => "gemm_f32",
+      Self::F16 => "gemm_f16",
+      Self::Q8_0 => "gemm_q8",
+    }
+  }
+}
+
+/// One entry per [`GemmWeight`] (`F32`, `F16`, `Q8_0`), indexed by enum instead of raw ints.
+#[derive(Clone)]
+struct ByWeight<T>([T; 3]);
+
+impl<T> ByWeight<T> {
+  fn new(f: impl FnMut(GemmWeight) -> T) -> Self {
+    Self(GemmWeight::ALL.map(f))
+  }
+
+  const fn get(&self, w: GemmWeight) -> &T {
+    &self.0[w as usize]
+  }
+
+  #[cfg(test)]
+  const fn get_mut(&mut self, w: GemmWeight) -> &mut T {
+    &mut self.0[w as usize]
+  }
+
+  fn into_array(self) -> [T; 3] {
+    self.0
+  }
 }
 
 /// PCI hardware vendor reported by `wgpu::AdapterInfo::vendor`.
@@ -558,53 +709,65 @@ impl FastTier {
   }
 }
 
-/// Compiles the fast kernels for `tier`; `None` if any fails.
-fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> {
-  // Error scopes are per thread.
+/// Runs `build` inside wgpu's per-thread internal and validation error scopes; returns `None` if
+/// any error fired.
+fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Option<T> {
+  // Error scopes are per thread and pop in LIFO order.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
-  let size = tier.matrix_size();
-  let f = size.dim();
-  let source = format!("{}{}", tier.gemm_prelude(), include_str!("gemm_fast.wgsl"));
-  let packed_module = module(device, &source);
-  // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed view
-  // (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL forbids one
-  // entry point from statically referencing both bindings at the same slot, so compile a separate
-  // module calling `stage_wf16_tile` rather than duplicating the ~90-line `fn gemm` body.
-  let f16_module =
-    module(device, &source.replace("stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"));
-  let compile_row = |rows: u16| {
-    GemmWeight::ALL.map(|ty| {
-      let shader = match ty {
-        GemmWeight::F16 => &f16_module,
-        GemmWeight::F32 | GemmWeight::Q8_0 => &packed_module,
-      };
-      let mut constants = vec![("WTYPE", f64::from(ty as u8)), ("ROWS", f64::from(rows))];
-      constants.extend_from_slice(tier.gemm_overrides());
-      pipeline(device, shader, "gemm", &constants)
-    })
-  };
-  let gemm = FastGemm { size, short: compile_row(4 * f), tall: compile_row(8 * f) };
-  let (layer_norm, conv_glu, attention, relative) = match tier {
-    FastTier::Matrix8 => {
-      let ops = module(device, include_str!("ops_fast.wgsl"));
-      let relative = module(device, include_str!("attention_fast.wgsl"));
-      let flash = module(device, include_str!("flash.wgsl"));
-      (
-        Some(pipeline(device, &ops, "layer_norm", &[])),
-        Some(pipeline(device, &ops, "conv_glu", &[])),
-        Some(pipeline(device, &flash, "flash", &[])),
-        Some(pipeline(device, &relative, "attention", &[])),
-      )
-    }
-    FastTier::Matrix16(m16) => {
-      let source = format!("{}{}", m16.flash_f16_prelude(), include_str!("flash_f16.wgsl"));
-      let flash = module(device, &source);
-      (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
-    }
-  };
+  let out = build();
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some(FastPipelines { gemm, layer_norm, conv_glu, attention, relative })
+  (errors == 0).then_some(out)
+}
+
+/// Compiles the fast kernels for `tier`; `None` if any fails.
+fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> {
+  try_compile(device, || {
+    let size = tier.matrix_size();
+    let f = size.dim();
+    let source = format!("{}{}", tier.gemm_prelude(), include_str!("gemm_fast.wgsl"));
+    let packed_module = module(device, &source);
+    // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed
+    // view (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL
+    // forbids one entry point from statically referencing both bindings at the same slot, so
+    // compile a separate module calling `stage_wf16_tile` rather than duplicating the ~90-line `fn
+    // gemm` body.
+    let f16_module = module(
+      device,
+      &source.replace("stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"),
+    );
+    let compile_row = |rows: u16| {
+      ByWeight::new(|ty| {
+        let shader = match ty {
+          GemmWeight::F16 => &f16_module,
+          GemmWeight::F32 | GemmWeight::Q8_0 => &packed_module,
+        };
+        let mut constants = vec![("WTYPE", ty.wtype()), ("ROWS", f64::from(rows))];
+        constants.extend_from_slice(tier.gemm_overrides());
+        pipeline(device, shader, "gemm", &constants)
+      })
+    };
+    let gemm = FastGemm { size, short: compile_row(4 * f), tall: compile_row(8 * f) };
+    let (layer_norm, conv_glu, attention, relative) = match tier {
+      FastTier::Matrix8 => {
+        let ops = module(device, include_str!("ops_fast.wgsl"));
+        let relative = module(device, include_str!("attention_fast.wgsl"));
+        let flash = module(device, include_str!("flash.wgsl"));
+        (
+          Some(pipeline(device, &ops, "layer_norm", &[])),
+          Some(pipeline(device, &ops, "conv_glu", &[])),
+          Some(pipeline(device, &flash, "flash", &[])),
+          Some(pipeline(device, &relative, "attention", &[])),
+        )
+      }
+      FastTier::Matrix16(m16) => {
+        let source = format!("{}{}", m16.flash_f16_prelude(), include_str!("flash_f16.wgsl"));
+        let flash = module(device, &source);
+        (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
+      }
+    };
+    FastPipelines { gemm, layer_norm, conv_glu, attention, relative }
+  })
 }
 
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`
@@ -612,8 +775,8 @@ fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> 
 /// subgroup.wgsl's.
 struct Decoder {
   layer_norm: Option<Pipeline>,
-  gemv: Vec<Pipeline>,
-  embed: Vec<Pipeline>,
+  gemv: ByWeight<Pipeline>,
+  embed: ByWeight<Pipeline>,
   attend: Pipeline,
   combine: Pipeline,
   pack: Pipeline,
@@ -637,7 +800,37 @@ struct Fast {
 /// `gemm_tensor.metal`: `cast` and per weight type the GEMM.
 struct TensorGemm {
   cast: Pipeline,
-  gemm: Vec<Pipeline>,
+  gemm: ByWeight<Pipeline>,
+}
+
+/// Uploaded weights of a [`Linear`] layer, pairing `Q8_0` data with its required block scales.
+enum LinearWeight {
+  F32(Buffer),
+  F16(Buffer),
+  Q8_0 { data: Buffer, scales: Buffer },
+}
+
+impl LinearWeight {
+  const fn kind(&self) -> GemmWeight {
+    match self {
+      Self::F32(_) => GemmWeight::F32,
+      Self::F16(_) => GemmWeight::F16,
+      Self::Q8_0 { .. } => GemmWeight::Q8_0,
+    }
+  }
+
+  const fn buffer(&self) -> &Buffer {
+    match self {
+      Self::F32(b) | Self::F16(b) | Self::Q8_0 { data: b, .. } => b,
+    }
+  }
+
+  const fn scales(&self) -> Option<&Buffer> {
+    match self {
+      Self::Q8_0 { scales, .. } => Some(scales),
+      Self::F32(_) | Self::F16(_) => None,
+    }
+  }
 }
 
 /// A linear layer `y = x·Wᵀ + b` with `W` row-major `[n][k]`, kept in its GGUF type. Q8_0 is
@@ -650,10 +843,7 @@ pub struct Linear {
   k: usize,
   /// Outputs written a second time after the `cols` others, with their own bias.
   dual: usize,
-  /// GEMM pipeline index: 0: F32, 1: F16, 2: Q8_0
-  ty: usize,
-  weight: Buffer,
-  scales: Option<Buffer>,
+  weight: LinearWeight,
   bias: Buffer,
 }
 
@@ -722,30 +912,18 @@ impl Gpu {
     let value = std::env::var_os("WAVO_KERNELS").filter(|_| fast);
     let forced = Forced::parse(value.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
     let adapter = adapter_at(index)?;
+    let adapter_info = adapter.get_info();
+    let facts = AdapterFacts::from_adapter(&adapter, &adapter_info);
     if let Some(forced) = forced {
-      forced.check(&adapter)?;
+      forced.check(&facts, &adapter_info.name)?;
     }
 
-    let adapter_info = adapter.get_info();
     let info = Device::new(&adapter_info, Kernels::Portable);
-    let choice = choose_kernels(&AdapterFacts::from(&adapter));
-    let (tier, tensor) = match (fast, forced) {
-      (false, _) | (_, Some(Forced::Portable(_))) => (None, false),
-      (true, Some(Forced::Matrix8)) => (choice.fast_tier(), false),
-      (true, Some(Forced::Tensor) | None) => (choice.fast_tier(), choice.uses_tensor()),
-    };
-    let cpu = adapter_info.device_type == wgpu::DeviceType::Cpu;
-    let mappable = adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
-      && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-    let mut features = wgpu::Features::IMMEDIATES;
-    if tier.is_some() {
-      features |= COOP;
-    }
+    let plan = KernelPlan::choose(fast, forced, &facts);
+    let mappable = facts.mappable();
+    let mut features = plan.required_features();
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
-    }
-    if tensor {
-      features |= wgpu::Features::PASSTHROUGH_SHADERS;
     }
     let supported = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -758,7 +936,7 @@ impl Gpu {
         ..Default::default()
       },
       // SAFETY: cooperative matrices are only used by the bundled kernels, after a probe.
-      experimental_features: if tier.is_some() {
+      experimental_features: if plan.fast_tier().is_some() {
         unsafe { wgpu::ExperimentalFeatures::enabled() }
       } else {
         wgpu::ExperimentalFeatures::disabled()
@@ -775,18 +953,13 @@ impl Gpu {
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
     // The fast kernels compile on a second thread meanwhile.
+    let (tier, tensor) = (plan.fast_tier(), plan.uses_tensor());
     let (kernels, (compiled, tensor)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
         let fast = tier.and_then(|t| compile_fast(&device, t));
         (fast, if tensor { compile_tensor(&device) } else { None })
       });
-      let tile = match (forced, tier, cpu) {
-        (Some(Forced::Portable(tile)), ..) => tile,
-        (_, _, true) => [64, 64],
-        (_, Some(FastTier::Matrix16(_)), _) => [128, 32],
-        _ => [128, 64],
-      };
-      (Portable::new(&device, tile), compiled.join().unwrap())
+      (Portable::new(&device, plan.portable_gemm_mode()), compiled.join().unwrap())
     });
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
@@ -859,7 +1032,7 @@ impl Gpu {
     else {
       return false;
     };
-    let l = Linear { n, cols: n, k, dual: 0, ty: 1, weight, scales: None, bias };
+    let l = Linear { n, cols: n, k, dual: 0, weight: LinearWeight::F16(weight), bias };
     let (c, read) = (self.buffer(m * n), self.readback(m * n));
     let got =
       self.run(&mut Vec::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias));
@@ -884,8 +1057,13 @@ impl Gpu {
     let wave = f32::from(tier.wave());
     let FastPipelines { gemm, layer_norm, conv_glu, attention, relative } = compiled;
     // Per kernel: bindings, the output's, params and subgroups.
-    let mut probes: Vec<_> =
-      gemm.short.into_iter().chain(gemm.tall).map(|k| (Some(k), 5, 2, 6, 4.0)).collect();
+    let mut probes: Vec<_> = gemm
+      .short
+      .into_array()
+      .into_iter()
+      .chain(gemm.tall.into_array())
+      .map(|k| (Some(k), 5, 2, 6, 4.0))
+      .collect();
     probes.extend([
       (layer_norm, 6, 3, 4, 4.0),
       (conv_glu, 6, 5, 6, 4.0),
@@ -925,9 +1103,11 @@ impl Gpu {
     let short = [next(), next(), next()];
     let tall = [next(), next(), next()];
     let gemm = match (short, tall) {
-      ([Some(s0), Some(s1), Some(s2)], [Some(t0), Some(t1), Some(t2)]) => {
-        Some(FastGemm { size: gemm.size, short: [s0, s1, s2], tall: [t0, t1, t2] })
-      }
+      ([Some(s0), Some(s1), Some(s2)], [Some(t0), Some(t1), Some(t2)]) => Some(FastGemm {
+        size: gemm.size,
+        short: ByWeight([s0, s1, s2]),
+        tall: ByWeight([t0, t1, t2]),
+      }),
       _ => None,
     };
     let (layer_norm, conv_glu, attention, relative) = (next(), next(), next(), next());
@@ -1047,7 +1227,7 @@ impl Gpu {
     let kp = k.next_multiple_of(32);
     // The file is streamed in pieces of 8192 Q8_0 blocks straight into the mapped buffers.
     const PIECE: usize = 34 << 13;
-    let (ty, weight, scales) = match w0.ty {
+    let weight = match w0.ty {
       _ if kp != k => {
         let mut padded = vec![0f32; rows * kp];
         let w = weights.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?;
@@ -1056,17 +1236,18 @@ impl Gpu {
         }
         let mut f = self.fill(n * kp * 4, rows * kp * 4)?;
         f.slice(0..rows * kp * 4).copy_from_slice(bytemuck::cast_slice(&padded));
-        (0, self.filled(f), None)
+        LinearWeight::F32(self.filled(f))
       }
       Type::F32 | Type::F16 => {
-        let (ty, width) = if w0.ty == Type::F32 { (0, 4) } else { (1, 2) };
+        let width = if w0.ty == Type::F32 { 4 } else { 2 };
         let mut f = self.fill(n * k * width, rows * k * width)?;
         let mut at = 0;
         for w in weights {
           w.read(PIECE, |i, piece| f.slice(at + i..at + i + piece.len()).copy_from_slice(piece))?;
           at += w.len() * width;
         }
-        (ty, self.filled(f), None)
+        let buf = self.filled(f);
+        if w0.ty == Type::F32 { LinearWeight::F32(buf) } else { LinearWeight::F16(buf) }
       }
       Type::Q8_0 => {
         let (mut dv, mut sv) = (self.fill(n * k, rows * k)?, self.fill(n * k / 16, rows * k / 16)?);
@@ -1083,7 +1264,7 @@ impl Gpu {
           })?;
           block += w.len() / 32;
         }
-        (2, self.filled(dv), Some(self.filled(sv)))
+        LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
     };
     let dual = bias.len().saturating_sub(rows);
@@ -1094,7 +1275,7 @@ impl Gpu {
     let mut padded = vec![0.0; n.max(cols + dual)];
     padded[..own.len()].copy_from_slice(own);
     padded[cols..cols + dual].copy_from_slice(second);
-    Ok(Linear { n, cols, k: kp, dual, ty, weight, scales, bias: self.upload(&padded)? })
+    Ok(Linear { n, cols, k: kp, dual, weight, bias: self.upload(&padded)? })
   }
 
   pub fn channels(&self, w: &[f32], b: &[f32]) -> Result<Channels> {
@@ -1107,9 +1288,13 @@ impl Gpu {
       let fast = self.fast.gemm.is_some();
       let source =
         |s: &str| if fast { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
-      let gemm = match fast {
-        true => &module(device, &source(include_str!("gemm.wgsl"))),
-        false => &self.kernels.gemm_module,
+      let gemm_owned;
+      let gemm = match (fast, &self.kernels.gemm_module) {
+        (false, Some(m)) => m,
+        _ => {
+          gemm_owned = module(device, &source(include_str!("gemm.wgsl")));
+          &gemm_owned
+        }
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
       let ops = fast.then(|| module(device, &source(include_str!("ops.wgsl"))));
@@ -1167,11 +1352,12 @@ impl Gpu {
     if cols * m4 < min_wgs {
       return None;
     }
+    let ty = l.weight.kind();
     // 8F-row tiles unless they leave few workgroups or pad more rows than 4F-row ones.
     let (k, row_tiles) = if m8 * cols >= row_wgs && m8 * row_num <= m4 * row_den {
-      (&g.tall[l.ty], m8)
+      (g.tall.get(ty), m8)
     } else {
-      (&g.short[l.ty], m4)
+      (g.short.get(ty), m4)
     };
     Some((k, [cols, row_tiles, 1]))
   }
@@ -1447,17 +1633,107 @@ struct AdapterFacts {
 
 impl From<&wgpu::Adapter> for AdapterFacts {
   fn from(adapter: &wgpu::Adapter) -> Self {
-    let info = adapter.get_info();
+    Self::from_adapter(adapter, &adapter.get_info())
+  }
+}
+
+impl AdapterFacts {
+  fn from_adapter(adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo) -> Self {
     Self {
       backend: info.backend,
-      driver: Driver::from(&info),
+      driver: Driver::from(info),
       vendor: Vendor::from(info.vendor),
-      silicon: Silicon::from(&info),
+      silicon: Silicon::from(info),
       device_type: info.device_type,
       features: adapter.features(),
       subgroups: [info.subgroup_min_size, info.subgroup_max_size],
       matrices: adapter.cooperative_matrix_properties(),
     }
+  }
+
+  fn mappable(&self) -> bool {
+    self.device_type == wgpu::DeviceType::IntegratedGpu
+      && self.features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+  }
+}
+
+/// Mutually exclusive kernel execution plan chosen for an adapter before device creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelPlan {
+  /// Portable F32 GEMM only (CPU adapter, `fast == false`, or `WAVO_KERNELS=portable*`).
+  Portable(PortableTile),
+  /// Non-cooperative GPU: optional `gemm_f16.wgsl`.
+  NonCoop { f16_gemm: bool },
+  /// 8×8 cooperative matrices (Apple), optionally with the Metal 4 tensor GEMM.
+  Matrix8 { tensor: bool },
+  /// 16×16 cooperative matrices (NVIDIA / RADV Wave64), with 128×32 portable fallback GEMM.
+  Matrix16(Matrix16),
+}
+
+impl KernelPlan {
+  fn choose(fast: bool, forced: Option<Forced>, facts: &AdapterFacts) -> Self {
+    if let Some(Forced::Portable(tile)) = forced {
+      return Self::Portable(tile);
+    }
+    if facts.device_type == wgpu::DeviceType::Cpu {
+      return Self::Portable(PortableTile::Cpu);
+    }
+    if !fast {
+      return Self::Portable(PortableTile::Rows64);
+    }
+    match choose_kernels(facts) {
+      KernelChoice::Tensor => Self::Matrix8 { tensor: forced != Some(Forced::Matrix8) },
+      KernelChoice::Matrix8(_) => Self::Matrix8 { tensor: false },
+      KernelChoice::Matrix16(m16) => Self::Matrix16(m16),
+      KernelChoice::Portable(_) => {
+        Self::NonCoop { f16_gemm: facts.features.contains(wgpu::Features::SHADER_F16) }
+      }
+    }
+  }
+
+  const fn fast_tier(self) -> Option<FastTier> {
+    match self {
+      Self::Matrix8 { .. } => Some(FastTier::Matrix8),
+      Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
+      Self::Portable(_) | Self::NonCoop { .. } => None,
+    }
+  }
+
+  const fn uses_tensor(self) -> bool {
+    matches!(self, Self::Matrix8 { tensor: true })
+  }
+
+  const fn portable_gemm_mode(self) -> PortableGemmMode {
+    match self {
+      Self::Portable(tile) => PortableGemmMode::F32(tile),
+      Self::NonCoop { f16_gemm: true } => PortableGemmMode::F16,
+      Self::NonCoop { f16_gemm: false } | Self::Matrix8 { .. } => {
+        PortableGemmMode::F32(PortableTile::Rows64)
+      }
+      Self::Matrix16(_) => PortableGemmMode::F32(PortableTile::Rows32),
+    }
+  }
+
+  fn required_features(self) -> wgpu::Features {
+    let mut features = wgpu::Features::IMMEDIATES;
+    match self {
+      Self::Portable(_) => {}
+      Self::NonCoop { f16_gemm } => {
+        if f16_gemm {
+          features |= wgpu::Features::SHADER_F16;
+        }
+      }
+      Self::Matrix8 { tensor } => {
+        features |= COOP;
+        if tensor {
+          features |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
+      }
+      Self::Matrix16(_) => {
+        features |= COOP;
+      }
+    }
+    features
   }
 }
 
@@ -1536,13 +1812,6 @@ impl KernelChoice {
       Self::Tensor | Self::Matrix8(_) => Some(FastTier::Matrix8),
       Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
       Self::Portable(_) => None,
-    }
-  }
-
-  const fn uses_tensor(self) -> bool {
-    match self {
-      Self::Tensor => true,
-      Self::Matrix8(_) | Self::Matrix16(_) | Self::Portable(_) => false,
     }
   }
 
@@ -1625,11 +1894,6 @@ fn choose_kernels(f: &AdapterFacts) -> KernelChoice {
   KernelChoice::Portable(PortableReason::NoMatrixShapes)
 }
 
-/// Cooperative-matrix tier the fast kernels use on `adapter`.
-fn fast_tier(adapter: &wgpu::Adapter) -> Option<FastTier> {
-  choose_kernels(&AdapterFacts::from(adapter)).fast_tier()
-}
-
 /// The kernel tier `wavo debug` prints for `adapter`, and why it is not a faster tier.
 pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
   choose_kernels(&AdapterFacts::from(adapter)).describe()
@@ -1646,10 +1910,10 @@ fn tensor_chip(name: &str) -> bool {
 
 /// The tier `WAVO_KERNELS` forces, a test switch for running the fixtures on each tier a machine
 /// can execute. Getting less than the tier is an error: a green run would test the wrong one.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Forced {
-  /// Only the portable kernels, with this GEMM tile (`Portable::gemm_tile`).
-  Portable([usize; 2]),
+  /// Only the portable kernels, with this GEMM tile (`PortableGemm::F32`).
+  Portable(PortableTile),
   /// The 8×8 kernels without the tensor GEMM.
   Matrix8,
   /// The 8×8 kernels with the tensor GEMM.
@@ -1661,9 +1925,9 @@ impl Forced {
   fn parse(value: Option<&str>) -> Result<Option<Self>> {
     Ok(Some(match value.unwrap_or_default() {
       "" => return Ok(None),
-      "portable" => Self::Portable([128, 64]),
-      "portable-32" => Self::Portable([128, 32]),
-      "portable-cpu" => Self::Portable([64, 64]),
+      "portable" => Self::Portable(PortableTile::Rows64),
+      "portable-32" => Self::Portable(PortableTile::Rows32),
+      "portable-cpu" => Self::Portable(PortableTile::Cpu),
       "matrix8" => Self::Matrix8,
       "tensor" => Self::Tensor,
       value => {
@@ -1673,21 +1937,22 @@ impl Forced {
     }))
   }
 
-  /// Fails unless `adapter`'s features allow the tier. 128-wide tiles crashed WARP on an ARM64 VM,
-  /// which no error can report, so a CPU adapter takes only the 64-wide one.
-  fn check(self, adapter: &wgpu::Adapter) -> Result<()> {
-    let info = adapter.get_info();
+  /// Fails unless the adapter's features allow the tier. 128-wide tiles crashed WARP on an ARM64
+  /// VM, which no error can report, so a CPU adapter takes only the 64-wide one.
+  fn check(self, facts: &AdapterFacts, name: &str) -> Result<()> {
     let allowed = match self {
-      Self::Portable([128, _]) => info.device_type != wgpu::DeviceType::Cpu,
-      Self::Portable(_) => true,
-      Self::Matrix8 => fast_tier(adapter) == Some(FastTier::Matrix8),
-      Self::Tensor => kernels(adapter) == Kernels::Tensor,
+      Self::Portable(PortableTile::Rows64 | PortableTile::Rows32) => {
+        facts.device_type != wgpu::DeviceType::Cpu
+      }
+      Self::Portable(PortableTile::Cpu) => true,
+      Self::Matrix8 => choose_kernels(facts).fast_tier() == Some(FastTier::Matrix8),
+      Self::Tensor => choose_kernels(facts).kernels() == Kernels::Tensor,
     };
 
     if allowed {
       Ok(())
     } else {
-      Err(Error::Gpu(format!("WAVO_KERNELS: {self:?} can't run on {}", info.name)))
+      Err(Error::Gpu(format!("WAVO_KERNELS: {self:?} can't run on {name}")))
     }
   }
 
@@ -1709,55 +1974,54 @@ impl Forced {
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
 fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
-  let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
-    .map(|f| device.push_error_scope(f));
-  let names = ["cast", "gemm_f32", "gemm_f16", "gemm_q8"];
-  let entry_points = names.map(|n| wgpu::PassthroughShaderEntryPoint {
-    name: n.into(),
-    workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
-  });
-  let desc = wgpu::ShaderModuleDescriptorPassthrough {
-    entry_points: entry_points.to_vec().into(),
-    msl: Some(include_str!("gemm_tensor.metal").into()),
-    ..Default::default()
-  };
-  // SAFETY: the kernels index only inside the buffers `Pass::gemm` sizes for them, which sit in
-  // the Metal slots their layouts below give them.
-  let module = unsafe { device.create_shader_module_passthrough(desc) };
-  // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
-  let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
-    let entries: Vec<_> = (0..bindings)
-      .map(|binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-          ty: wgpu::BufferBindingType::Storage { read_only: binding != out },
-          has_dynamic_offset: false,
-          min_binding_size: None,
-        },
-        count: None,
-      })
-      .collect();
-    let desc = wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries };
-    let group = device.create_bind_group_layout(&desc);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-      label: None,
-      bind_group_layouts: &[Some(&group)],
-      immediate_size: immediates,
+  try_compile(device, || {
+    let names = ["cast", "gemm_f32", "gemm_f16", "gemm_q8"];
+    let entry_points = names.map(|n| wgpu::PassthroughShaderEntryPoint {
+      name: n.into(),
+      workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-      label: Some(entry),
-      layout: Some(&layout),
-      module: &module,
-      entry_point: Some(entry),
-      compilation_options: Default::default(),
-      cache: None,
-    })
-  };
-  let cast = pipeline("cast", 2, 1, 4);
-  let gemm = names[1..].iter().map(|n| pipeline(n, 5, 2, 24)).collect();
-  let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some(TensorGemm { cast, gemm })
+    let desc = wgpu::ShaderModuleDescriptorPassthrough {
+      entry_points: entry_points.to_vec().into(),
+      msl: Some(include_str!("gemm_tensor.metal").into()),
+      ..Default::default()
+    };
+    // SAFETY: the kernels index only inside the buffers `Pass::gemm` sizes for them, which sit in
+    // the Metal slots their layouts below give them.
+    let module = unsafe { device.create_shader_module_passthrough(desc) };
+    // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
+    let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
+      let entries: Vec<_> = (0..bindings)
+        .map(|binding| wgpu::BindGroupLayoutEntry {
+          binding,
+          visibility: wgpu::ShaderStages::COMPUTE,
+          ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: binding != out },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+          },
+          count: None,
+        })
+        .collect();
+      let desc = wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries };
+      let group = device.create_bind_group_layout(&desc);
+      let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: immediates,
+      });
+      device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+      })
+    };
+    let cast = pipeline("cast", 2, 1, 4);
+    let gemm = ByWeight::new(|w| pipeline(w.tensor_entry(), 5, 2, 24));
+    TensorGemm { cast, gemm }
+  })
 }
 
 fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
@@ -1787,8 +2051,8 @@ fn pipeline(
 }
 
 /// The `entry` specialized for each weight type.
-fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> Vec<Pipeline> {
-  (0..3).map(|ty| pipeline(device, module, entry, &[("WTYPE", ty as f64)])).collect()
+fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> ByWeight<Pipeline> {
+  ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype())]))
 }
 
 /// Records kernel dispatches into a compute pass.
@@ -1899,21 +2163,22 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let params = [m as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32];
     // Only Q8_0 reads scales; other types bind the bias in their place.
-    let scales = l.scales.as_ref().unwrap_or(&l.bias);
+    let weight = l.weight.buffer();
+    let scales = l.weight.scales().unwrap_or(&l.bias);
     if let Some(t) = &gpu.fast.tensor {
       // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
       let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
       self.run(&t.cast, &[a, &h], &[n4 as u32], [n4.div_ceil(256).min(65535), 1, 1]);
       let size = [l.n / 64, m.div_ceil(128), 1];
-      return self.run(&t.gemm[l.ty], &[&h, &l.bias, c, &l.weight, scales], &params, size);
+      let k = t.gemm.get(l.weight.kind());
+      return self.run(k, &[&h, &l.bias, c, weight, scales], &params, size);
     }
-    let buffers = [a, &l.bias, c, &l.weight, scales];
+    let buffers = [a, &l.bias, c, weight, scales];
     if let Some((k, grid)) = gpu.fast_gemm(l, m) {
       self.run(k, &buffers, &params, grid);
     } else {
-      let [cols, rows] = gpu.kernels.gemm_tile;
-      let size = [l.n.div_ceil(cols), m.div_ceil(rows), 1];
-      self.run(&gpu.kernels.gemm[l.ty], &buffers, &params, size);
+      let (pipe, bind, grid) = gpu.kernels.gemm.dispatch(l, m, &buffers);
+      self.run(pipe, bind, &params, grid);
     }
   }
 
@@ -1954,8 +2219,9 @@ impl<'a> Pass<'a> {
   pub fn gemv(&mut self, a: &Buffer, l: &Linear, c: &Buffer, epilogue: Epilogue, offset: usize) {
     let [mode, alpha] = epilogue.params();
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
-    let buffers = [a, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias)];
-    self.run(&self.gpu.decoder().gemv[l.ty], &buffers, &params, [l.cols / 32, 1, 1]);
+    let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let k = self.gpu.decoder().gemv.get(l.weight.kind());
+    self.run(k, &buffers, &params, [l.cols / 32, 1, 1]);
   }
 
   /// `c` = row `ids[i]` of the table `l` + `pos[offset..]` + the table's bias, `l.k` values. `ids`
@@ -1983,8 +2249,9 @@ impl<'a> Pass<'a> {
     offset: usize,
   ) {
     let params = [i, row * l.k, l.k, 0, 0, 0, offset].map(|v| v as u32);
-    let buffers = [pos, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias), ids];
-    self.run(&self.gpu.decoder().embed[l.ty], &buffers, &params, [l.k.div_ceil(256), rows, 1]);
+    let buffers = [pos, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias), ids];
+    let k = self.gpu.decoder().embed.get(l.weight.kind());
+    self.run(k, &buffers, &params, [l.k.div_ceil(256), rows, 1]);
   }
 
   /// Attention of one query per head, `q` `[heads · head_dim]`, over keys 0..n of an F16 cache of
@@ -2420,20 +2687,35 @@ mod tests {
     GPUS.get_or_init(|| {
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
-      // With 16×16 matrices only the GEMM and flash attention.
-      let adapter = adapter().unwrap();
-      let choice = choose_kernels(&AdapterFacts::from(&adapter));
-      if let Some(tier) = choice.fast_tier() {
-        let expect_m8 = tier == FastTier::Matrix8;
-        assert!(
-          f.gemm.is_some()
-            && f.layer_norm.is_some() == expect_m8
-            && f.conv_glu.is_some() == expect_m8
-            && f.attention.is_some()
-            && f.relative.is_some() == expect_m8,
-          "a fast kernel failed its probe"
-        );
-        assert_eq!(f.tensor.is_some(), choice.uses_tensor(), "the tensor GEMM failed its probe");
+      let facts = AdapterFacts::from(&adapter().unwrap());
+      match KernelPlan::choose(true, None, &facts) {
+        KernelPlan::Matrix8 { tensor } => {
+          assert!(
+            f.gemm.is_some()
+              && f.layer_norm.is_some()
+              && f.conv_glu.is_some()
+              && f.attention.is_some()
+              && f.relative.is_some(),
+            "a fast kernel failed its probe"
+          );
+          assert_eq!(f.tensor.is_some(), tensor, "the tensor GEMM failed its probe");
+        }
+        KernelPlan::Matrix16(_) => {
+          assert!(
+            f.gemm.is_some()
+              && f.layer_norm.is_none()
+              && f.conv_glu.is_none()
+              && f.attention.is_some()
+              && f.relative.is_none(),
+            "a fast kernel failed its probe"
+          );
+          assert!(f.tensor.is_none());
+        }
+        KernelPlan::NonCoop { f16_gemm } => {
+          assert_eq!(matches!(fast.kernels.gemm, PortableGemm::F16 { .. }), f16_gemm);
+          assert_eq!(fast.kernels.gemm_module.is_none(), f16_gemm);
+        }
+        KernelPlan::Portable(_) => {}
       }
       [Gpu::new(false, None).unwrap(), fast]
     })
@@ -2578,9 +2860,9 @@ mod tests {
     let parse = |value| Forced::parse(value).unwrap();
     assert_eq!(parse(None), None);
     assert_eq!(parse(Some("")), None);
-    assert_eq!(parse(Some("portable")), Some(Forced::Portable([128, 64])));
-    assert_eq!(parse(Some("portable-32")), Some(Forced::Portable([128, 32])));
-    assert_eq!(parse(Some("portable-cpu")), Some(Forced::Portable([64, 64])));
+    assert_eq!(parse(Some("portable")), Some(Forced::Portable(PortableTile::Rows64)));
+    assert_eq!(parse(Some("portable-32")), Some(Forced::Portable(PortableTile::Rows32)));
+    assert_eq!(parse(Some("portable-cpu")), Some(Forced::Portable(PortableTile::Cpu)));
     assert_eq!(parse(Some("matrix8")), Some(Forced::Matrix8));
     assert_eq!(parse(Some("tensor")), Some(Forced::Tensor));
 
@@ -2590,7 +2872,7 @@ mod tests {
 
     // Nothing kept: the portable tiers need nothing, the fast ones fail.
     let none = Fast::default();
-    assert!(Forced::Portable([128, 64]).kept(&none));
+    assert!(Forced::Portable(PortableTile::Rows64).kept(&none));
     assert!(!Forced::Matrix8.kept(&none) && !Forced::Tensor.kept(&none));
   }
 
@@ -2598,11 +2880,16 @@ mod tests {
   fn failed_gemm_probe() {
     // A GEMM that fails its probe turns the fast GEMM off and leaves the kernels after it in place.
     let gpu = &gpus()[1];
-    let Some(tier) = fast_tier(&adapter().unwrap()) else { return };
+    let Some(tier) = choose_kernels(&AdapterFacts::from(&adapter().unwrap())).fast_tier() else {
+      return;
+    };
     let mut compiled = compile_fast(&gpu.device, tier).unwrap();
     let expected = compiled.clone();
     // The portable GEMM writes nothing for m = 0.
-    compiled.gemm.short[0] = gpu.kernels.gemm[0].clone();
+    let PortableGemm::F32 { pipes, .. } = &gpu.kernels.gemm else {
+      panic!("cooperative adapter should use F32 fallback GEMM");
+    };
+    *compiled.gemm.short.get_mut(GemmWeight::F32) = pipes.get(GemmWeight::F32).clone();
     let fast = gpu.probe(tier, compiled);
     assert!(fast.gemm.is_none());
     // Flash attention keeps its own tile size, which picks its head sizes.

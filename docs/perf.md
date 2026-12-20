@@ -240,6 +240,49 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-12-20, all models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV PHOENIX,
+  portable `shader-f16`): in `gemm_f16.wgsl`, deferred prefetch conversions (`nav0`/`nav1` kept as
+  `vec4<f32>`, `scales_u32` unpack after the `kq` loop, `nw0`/`nw1` kept as `vec4<f32>` in
+  `gemm_w_f32`) and dropped redundant `if (n < p.n)` guards (weights and scales are zero-padded to
+  `rows.next_multiple_of(64)`). `wavo bench` A/B/A vs `3d4ff64` (warm median ms): RX 5700 XT
+  `gigaam-v3` `ru` `20.0 / 19.1 / 20.3` (−5.2%), `ru-long` `98.0 / 97.1 / 97.2` (−0.5%),
+  `parakeet-ultra` `jfk` `66.3 / 63.1 / 66.6` (−5.0%), `dots` `197.8 / 200.9 / 199.5` (+1.1%),
+  `whisper-turbo` `jfk` `367.4 / 362.2 / 367.2` (−1.4%); Radeon 760M `ru` `55.4 / 51.2 / 56.4`
+  (−8.4%), `ru-long` `320.5 / 300.0 / 323.7` (−6.9%), `jfk` `211.4 / 187.9 / 211.1` (−11.1%),
+  `dots` `506.9 / 482.5 / 499.8` (−4.1%), `whisper-turbo` `jfk` `1564.7 / 1468.9 / 1579.7`
+  (−6.6%). Layering paired odd-step `scales_u32` reload skipping in `gemm_q8` (`if ((s_idx & 1u)
+  == 0u)`) further improved RX 5700 XT `whisper-turbo` `jfk` `364.0 / 354.7 / 362.0` (−2.3%) and
+  `ru-long` `95.7 / 95.0 / 96.1` (−0.9%), within noise on 760M. Layering grid-aware
+  `use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64)` cut RX 5700 XT `gigaam-v3`
+  `ru-short` `37.7 / 34.8 / 38.6` (−8.8%), with +2.4% (`105.6 / 108.4 / 106.2`) on 8-CU 760M.
+  Kept. Rejected `override AT_LEN = 512u` for `ROWS = 32` (`16 → 12 KiB` LDS): flat on both GPUs
+  (`ru` `19.1 / 19.5 / 19.5`, `ru-short` `38.3 / 38.5 / 37.7` on 5700 XT) because `shaderstats`
+  stayed at `VGPRs: 64` (`Pre-Sched: 54`), capping occupancy before LDS.
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): peeled the final K step out of `gemm_q8`, `gemm_w_f16`, and `gemm_w_f32` in
+  `gemm_f16.wgsl` (with an early `total_steps == 0u` guard) to drop both `next_step < total_steps`
+  branches and the conditional trailing barrier inside the loop. `--profile` call 2 GPU timestamps
+  (unpeeled → peeled, ms, `gemm` sum): with `cswave32`, Parakeet Ultra
+  `dots` `89.973 → 88.889` (`gemm_q8` `78.680 → 77.939`, `gemm_w_f16` `10.515 → 10.170`), `jfk`
+  `41.559 → 41.367`, GigaAM v3 `ru-long` `55.260 → 54.574`; on Wave64, `dots` `98.651 → 96.670`
+  (−2.0%), `jfk` `43.220 → 42.911`, `ru-long` `61.237 → 60.060` (−1.9%). Kept. Rejected on the same
+  GPU (all regressed `gemm_q8` on `dots` with `cswave32` vs `78.6–79.0 ms`): double-buffered 64×128
+  tiles (`24 KiB` LDS, `100` VGPRs, `94.5 ms`, halved WGs/WGP and grid parallelism), single-buffered
+  64×128 tiles (`12 KiB` LDS, `93.3 ms`), `workgroup_size(128)` 4×8 tiling on 64×64 (`84.5 ms`,
+  halved wave occupancy, `7413` ACO instructions), and `wt` column XOR-swizzle `col ^ (kw << 3u)`
+  combined with peeling (`78.36` vs `77.94 ms` peel-only).
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): added `gemm_f16.wgsl` for portable adapters with `shader-f16` (double-
+  buffered `vec4<f16>` LDS, prefetch + one barrier per K step, `at` stride 8, streamed `b0..b3`,
+  `tile_origin` row-tile pairing at `ROWS = 64` for `n >= 1024 && k >= 1024`, and adaptive 32-row
+  tiles for `m <= 128 || (m <= 224 && m.div_ceil(32) * 32 < m.div_ceil(64) * 64)`). `wavo bench -n 10`
+  A/B/A vs `v0.10.0` (`7305df3`, `--device 0`, warm median ms): Parakeet Ultra `dots` `257.0 / 202.6 /
+  255.6` (−20.9%, with `cswave32` `250.9 / 196.3 / 250.7`, −21.7%), `jfk` `110.2 / 65.5 / 110.8`
+  (−40.7%); GigaAM v3 `ru-long` `143.0 / 102.8 / 143.4` (−28.2%). `gpu::tests` pass on RX 5700 XT
+  and Radeon 760M; smoke models + `parakeet_ultra` match fixtures exactly. Kept.
+
 - 2026-11-30, Radeon 760M (RADV PHOENIX): schedule two output row tiles together so adjacent
   workgroups read the same weights. Enable for cooperative GEMMs when N and K are both at least
   1024. `wavo bench -n 10` A/B/A against the Wave64 staging branch, Q8_0 warm medians in ms:
@@ -283,6 +326,12 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
     A/B/A 458.2 / 482.2 / 457.0 ms, +5.2%; `parakeet-v3` `jfk` 293.4 / 305.9 / 281.2 ms, min
     273.0 / 285.5 / 273.7 ms). Rejected on M1 Metal (`simdgroup_load` with transpose and padded
     shared-memory stride cost more than the pre-transposed fragment staging).
+
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0), portable GEMM (`gemm.wgsl`) on RX 5700 XT
+  (RADV NAVI10): staged the rounded weight tile as f16 pairs (`wt16`, 8 KiB vs 16 KiB LDS) for
+  every weight type. `wavo bench -n 10` A/B/A (warm median ms): Parakeet Ultra `jfk` `113.4 / 108.9 /
+  112.4`, GigaAM v3 `ru-long` `140.8 / 128.3 / 142.7`. Kept for portable adapters without
+  `shader-f16`.
 
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
