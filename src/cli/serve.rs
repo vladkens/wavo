@@ -37,6 +37,8 @@ pub const HOTWORDS_FIELD: &str = "hotwords";
 const MAX_HOTWORDS: usize = 64 << 10;
 /// Connections served at once; as many more get 503, and past that they are dropped.
 const MAX_CONNECTIONS: usize = 16;
+/// Inference requests executed at once per GPU/model until GPU batching lands.
+const MAX_CONCURRENCY: usize = 1;
 /// The largest request body: some 4.5 hours of 16 kHz 16-bit WAV.
 const MAX_BODY: usize = 512 << 20;
 /// The longest audio, in seconds, whatever its compression.
@@ -425,7 +427,8 @@ impl Server {
     }
   }
 
-  /// The GPU, the loaded models (not one still loading) and any warning about the GPU.
+  /// The GPU, the loaded models (not one still loading), any warning about the GPU, and the
+  /// inference concurrency limit.
   fn health(&self) -> Reply {
     let device = &self.device;
     let given = self.models.iter().filter_map(|(_, _, _, m)| m.try_lock().ok()?.clone());
@@ -434,13 +437,10 @@ impl Server {
     let speakers = self.speakers.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.name()));
     let detector =
       self.detector.as_ref().and_then(|d| d.try_lock().ok()?.as_ref().map(|d| d.name()));
-    let names = given.chain(extra).map(|m| m.info.name).chain(speakers).chain(detector);
-    let names: Vec<String> = names.map(quote).collect();
-    let warning = device.warning().map(|w| quote(&w)).unwrap_or_default();
-    let (device, names) = (quote(&device.to_string()), names.join(", "));
-    let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
-    let body = format!("{{\"status\": \"ok\", {fields}}}\n");
-    Reply { content_type: JSON, body, note: String::new() }
+    let names: Vec<&str> =
+      given.chain(extra).map(|m| m.info.name).chain(speakers).chain(detector).collect();
+    let warning = device.warning();
+    health(&device.to_string(), &names, warning.as_deref())
   }
 
   /// Whether `m` runs on the backend served.
@@ -995,6 +995,16 @@ fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
   token.len() == key.len() && diff == 0
 }
 
+/// Formats the `GET /health` response.
+fn health(device: &str, models: &[&str], warning: Option<&str>) -> Reply {
+  let names: Vec<String> = models.iter().copied().map(quote).collect();
+  let warning = warning.map(quote).unwrap_or_default();
+  let (device, names) = (quote(device), names.join(", "));
+  let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
+  let body = format!("{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}}}\n");
+  Reply { content_type: JSON, body, note: String::new() }
+}
+
 /// Writes `reply`, or the error in OpenAI's format: `{"error": {"message", "type"}}`.
 fn send(mut w: impl Write, reply: Res<Reply>) -> io::Result<()> {
   let e = match reply {
@@ -1021,6 +1031,22 @@ mod tests {
     assert_eq!(wanted("whisper-tiny").unwrap().name, "whisper-tiny");
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
     assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
+  }
+
+  #[test]
+  fn health_reports_max_concurrency() {
+    let reply = health("Test GPU", &["whisper-tiny"], None);
+    assert_eq!(reply.content_type, JSON);
+    assert_eq!(
+      reply.body,
+      "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1}\n"
+    );
+
+    let with_warning = health("llvmpipe", &[], Some("software GPU"));
+    assert_eq!(
+      with_warning.body,
+      "{\"status\": \"ok\", \"device\": \"llvmpipe\", \"models\": [], \"warnings\": [\"software GPU\"], \"max_concurrency\": 1}\n"
+    );
   }
 
   #[test]
