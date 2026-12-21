@@ -34,6 +34,12 @@ impl Frontend {
   pub fn new(g: &Gguf, mels: usize, len: usize) -> Result<Self> {
     let window = g.tensor("frontend.window", &[N_FFT])?.to_f32()?;
     let filters = g.tensor("frontend.mel_filterbank", &[BINS, mels])?.to_f32()?;
+    Ok(Self::from_parts(mels, len, window, filters))
+  }
+
+  /// Builds a frontend from an already-loaded periodic Hann `window` (`N_FFT`) and Slaney
+  /// `filters` (`[mels][BINS]`).
+  pub fn from_parts(mels: usize, len: usize, window: Vec<f32>, filters: Vec<f32>) -> Self {
     let groups = (filters.as_chunks::<BINS>().0.iter())
       .map(|f| {
         let lo = f.iter().position(|&w| w != 0.0).unwrap_or(0) / 4;
@@ -41,7 +47,7 @@ impl Frontend {
         lo..hi.clamp(lo, (BINS - 1) / 4)
       })
       .collect();
-    Ok(Self { mels, len, window, filters, groups, fft: Fft::new(N_FFT) })
+    Self { mels, len, window, filters, groups, fft: Fft::new(N_FFT) }
   }
 
   /// Features `[frames][mels]`, one per 160 samples after the padding to `len`: none for less.

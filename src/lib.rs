@@ -409,6 +409,7 @@ enum Family {
   Moonshine(Box<moonshine::Moonshine>),
   Cohere(Box<cohere::Cohere>),
   Qwen3(Box<qwen3::Qwen3>),
+  Moss(Box<moss::Moss>),
 }
 
 /// A piece of the audio that [`Model::transcribe_long`] has transcribed, passed to its callback.
@@ -731,6 +732,7 @@ impl Model {
       "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(g, target)?)),
       "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
       "cohere_v2" => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
+      "moss_transcribe_diarize" => Family::Moss(Box::new(moss::Moss::load(g, target)?)),
       _ => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
     };
     Ok(Self { family, languages })
@@ -797,7 +799,11 @@ impl Model {
     match &self.family {
       Family::Gigaam(m) => m.boost(hotwords),
       Family::Parakeet(m) => m.boost(hotwords),
-      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) | Family::Qwen3(_) => None,
+      Family::Whisper(_)
+      | Family::Moonshine(_)
+      | Family::Cohere(_)
+      | Family::Qwen3(_)
+      | Family::Moss(_) => None,
     }
   }
 
@@ -844,6 +850,7 @@ impl Model {
       Family::Qwen3(m) => {
         m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
       }
+      Family::Moss(m) => m.transcribe(pcm)?,
     };
 
     if let (None, [only]) = (&transcript.language, &self.languages[..]) {
@@ -935,7 +942,7 @@ impl Model {
       Family::Moonshine(_) => Some(30_000),
       // Its pieces of long audio; `transcribe` takes any length in such pieces.
       Family::Cohere(_) => Some(35_000),
-      Family::Parakeet(_) | Family::Qwen3(_) => None,
+      Family::Parakeet(_) | Family::Qwen3(_) | Family::Moss(_) => None,
     }
   }
 
@@ -1147,6 +1154,7 @@ impl Model {
       Family::Moonshine(m) => m.device(),
       Family::Cohere(m) => m.device(),
       Family::Qwen3(m) => m.device(),
+      Family::Moss(m) => m.device(),
     }
   }
 
@@ -1354,7 +1362,15 @@ impl Diarizer {
 }
 
 /// The `general.architecture` of each family [`Model::load`] takes.
-const ARCHS: &[&str] = &["gigaam", "parakeet", "whisper", "moonshine", "cohere_v2", "qwen3_asr"];
+const ARCHS: &[&str] = &[
+  "gigaam",
+  "parakeet",
+  "whisper",
+  "moonshine",
+  "cohere_v2",
+  "qwen3_asr",
+  "moss_transcribe_diarize",
+];
 
 /// The architecture of `g`, one of `ARCHS`; an error naming the loader of a diarization model or a
 /// voice activity detector, or the architectures wavo runs.
@@ -1376,8 +1392,8 @@ fn speech_to_text(g: &gguf::Gguf) -> Result<&str> {
 pub(crate) fn supported(arch: &str) -> Result<()> {
   if !ARCHS.contains(&arch) {
     bail!(
-      "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2 and \
-       qwen3_asr are supported"
+      "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
+       qwen3_asr and moss_transcribe_diarize are supported"
     );
   }
   Ok(())
@@ -1421,7 +1437,7 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
     hotwords: match &model.family {
       Family::Gigaam(m) => m.rnnt(),
       Family::Parakeet(_) | Family::Qwen3(_) => true,
-      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) => false,
+      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) | Family::Moss(_) => false,
     },
     word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
     neural_engine: program_of(&g)?.is_some(),

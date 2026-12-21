@@ -11,7 +11,7 @@
 
 mod cpu;
 mod encoder;
-mod lm;
+pub(crate) mod lm;
 
 use std::sync::{Mutex, PoisonError};
 
@@ -524,7 +524,7 @@ fn argmax(logits: &[f32]) -> u32 {
 /// When a block repeating at the tail counts as a loop (`RepeatBar`): `copies` copies spanning at
 /// least `min_tokens`, but once that span passes `max_tokens` only that many, in no fewer than
 /// `min_copies` copies; blocks of up to `max_block` tokens.
-struct Bar {
+pub(crate) struct Bar {
   max_block: usize,
   copies: usize,
   min_tokens: usize,
@@ -533,12 +533,14 @@ struct Bar {
 }
 
 /// Stops a decode: 8 copies of a block of up to 27 tokens, down to 4 of 48–128 tokens.
-const STOP: Bar = Bar { max_block: 128, copies: 8, min_tokens: 64, max_tokens: 192, min_copies: 4 };
+pub(crate) const STOP: Bar =
+  Bar { max_block: 128, copies: 8, min_tokens: 64, max_tokens: 192, min_copies: 4 };
 /// Trims a decode that reached its budget: 3 copies spanning at least 32 tokens.
-const TRIM: Bar = Bar { max_block: 256, copies: 3, min_tokens: 32, max_tokens: 768, min_copies: 3 };
+pub(crate) const TRIM: Bar =
+  Bar { max_block: 256, copies: 3, min_tokens: 32, max_tokens: 768, min_copies: 3 };
 
 /// The length of the shortest block repeating at the end of `ids` under `bar`.
-fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
+pub(crate) fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
   let n = ids.len();
   (1..=bar.max_block).find(|&block| {
     let span = (bar.copies * block).max(bar.min_tokens).min(bar.max_tokens);
@@ -549,7 +551,7 @@ fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
 }
 
 /// The length of `ids` with every copy of its tail `block` but the first dropped.
-fn trim(ids: &[u32], block: usize) -> usize {
+pub(crate) fn trim(ids: &[u32], block: usize) -> usize {
   let mut n = ids.len();
   while n >= 2 * block && ids[n - block..n] == ids[n - 2 * block..n - block] {
     n -= block;

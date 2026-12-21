@@ -159,6 +159,7 @@ impl StreamParser {
   }
 
   /// Resets the parser completely, including repetition-tracking state.
+  #[allow(dead_code)]
   pub fn reset(&mut self) {
     self.reset_segment();
     self.last_sig = None;
@@ -167,6 +168,7 @@ impl StreamParser {
   }
 
   /// Returns `true` if [`ParseOptions::max_repeats`] suppressed a repetition loop.
+  #[allow(dead_code)]
   pub fn loop_detected(&self) -> bool {
     self.loop_detected
   }
@@ -374,6 +376,7 @@ impl StreamParser {
 }
 
 /// Parses a complete MOSS transcript using [`ParseOptions::default`].
+#[allow(dead_code)]
 pub(crate) fn parse(text: &str) -> Vec<Segment> {
   parse_with(text, ParseOptions::default())
 }
@@ -391,6 +394,7 @@ pub(crate) fn parse_with(text: &str, opts: ParseOptions) -> Vec<Segment> {
 /// Segments with zero length (`start_ms == end_ms`) are skipped. When all speakers are 1-based
 /// (`S01`, `S02`, ...), `S01` maps to `0`, `S02` to `1`, and so on; if `S00` appears, speakers are
 /// assigned dense 0-based indices in order of first appearance so `S00` and `S01` do not collide.
+#[allow(dead_code)]
 pub(crate) fn to_turns(segments: &[Segment]) -> Vec<Turn> {
   let has_zero = segments.iter().any(|s| s.speaker.0 == 0);
   let mut map: HashMap<SpeakerId, u32> = HashMap::new();

@@ -1,6 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! MOSS-Transcribe-Diarize 0.9B foundation: transcript parser and pinned `mtd.*` GGUF loader
-//! scaffolding.
+//! MOSS-Transcribe-Diarize 0.9B: Whisper 24-layer audio encoder, 4× temporal merge + `VQAdaptor`
+//! MLP bridge (`Linear -> SiLU -> Linear -> LayerNorm(1e-6)`), and Qwen3-0.6B causal LM with
+//! interleaved numeric time markers, outputting timestamped speaker-labeled segments parsed by
+//! [`parse`].
 //!
 //! Targets the published Apache-2.0 weights converted to GGUF (MIT converter in
 //! `localai-org/moss-transcribe.cpp`):
@@ -8,17 +10,22 @@
 //! - revision: `54e4bbd17da3f84adf1c1bcf7791b9b9266f741e`
 //! - file: `moss-transcribe-q8_0.gguf` (986881024 bytes, F32 + Q8_0 tensors only)
 //! - sha256: `ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c`
-//!
-//! Model inference and `hub::MODELS` registration are not wired yet.
 
+use std::sync::{Mutex, PoisonError};
+
+use crate::ane::{Backend, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass};
+use crate::qwen3::lm::{Buffers as LmBuffers, Config as LmConfig, Lm};
+use crate::qwen3::{STOP, TRIM, repeating, trim};
+use crate::transformer::{self, Block, Encoder as Blocks, parallel, rope_table};
+use crate::whisper::frontend::{Frontend, HOP, N_FFT};
+use crate::whisper::tokenizer::{self, Merges, Tokenizer};
+use crate::{Device, Transcript};
 
-// Not yet wired into `Model::load`.
-#[allow(dead_code)]
 pub(crate) mod parse;
 
-#[allow(dead_code)]
 pub(crate) const ARCH: &str = "moss_transcribe_diarize";
 #[allow(dead_code)]
 pub(crate) const HUB_REPO: &str = "mudler/moss-transcribe.cpp-gguf";
@@ -31,6 +38,13 @@ pub(crate) const HUB_SHA256: &str =
   "ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c";
 #[allow(dead_code)]
 pub(crate) const HUB_SIZE: u64 = 986_881_024;
+
+/// Decoder steps in one GPU pass, each reading the token chosen by the one before it.
+const AHEAD: usize = 4;
+/// GPU KV-cache context cap (112 KiB/token => ~1.8 GiB at 16,384 tokens, fits 8 GiB VRAM).
+const MAX_GPU_CTX: usize = 16_384;
+/// Minimum tokens reserved for generation after the prompt.
+const MIN_GEN_RESERVE: usize = 128;
 
 /// Whisper audio encoder dimensions from `mtd.audio.*`.
 #[allow(dead_code)]
@@ -293,6 +307,554 @@ impl Config {
   }
 }
 
+/// Whisper-style 24-layer audio encoder in `mudler`'s `enc.*` tensor layout.
+struct AudioEncoder {
+  conv1: Linear,
+  conv2: Linear,
+  pos_embd: Vec<f32>,
+  blocks: Blocks,
+}
+
+impl AudioEncoder {
+  fn load(gpu: &Gpu, g: &Gguf, cfg: &AudioConfig) -> Result<Self> {
+    let (mels, d, f, src) = (cfg.mel_bins, cfg.d_model, cfg.ffn, cfg.max_src_pos);
+    let conv = |name: &str, ch: usize| {
+      let bias = g.tensor(&format!("{name}.b"), &[d])?.to_f32()?;
+      gpu.conv(g.tensor(&format!("{name}.w"), &[3, ch, d])?, &bias)
+    };
+    let ln = |name: &str| {
+      gpu.channels(
+        &g.tensor(&format!("{name}.w"), &[d])?.to_f32()?,
+        &g.tensor(&format!("{name}.b"), &[d])?.to_f32()?,
+      )
+    };
+    let block_cfg = transformer::Config {
+      d,
+      heads: cfg.heads,
+      layers: cfg.layers,
+      d_ff: f,
+      bias: true,
+      rot: 0,
+      neox: false,
+      gated: false,
+      kv_heads: cfg.heads,
+      rms: None,
+    };
+    let blocks = parallel(cfg.layers, |i| {
+      let p = |n: &str| format!("enc.blk.{i}.{n}");
+      let w = |n: &str, dims: &[usize]| g.tensor(&p(&format!("{n}.w")), dims);
+      let b = |n: &str, dim: usize| g.tensor(&p(&format!("{n}.b")), &[dim])?.to_f32();
+      let mut qkv_bias = Vec::with_capacity(3 * d);
+      qkv_bias.extend(b("attn_q", d)?);
+      qkv_bias.resize(2 * d, 0.0); // enc.blk.{i}.attn_k has no bias tensor.
+      qkv_bias.extend(b("attn_v", d)?);
+      Ok(Block {
+        norm_attn: ln(&p("attn_ln"))?,
+        qkv: gpu.linear(
+          &[w("attn_q", &[d, d])?, w("attn_k", &[d, d])?, w("attn_v", &[d, d])?],
+          &qkv_bias,
+        )?,
+        out: gpu.linear(&[w("attn_out", &[d, d])?], &b("attn_out", d)?)?,
+        norm_ffn: ln(&p("ffn_ln"))?,
+        fc1: gpu.linear(&[w("ffn_1", &[d, f])?], &b("ffn_1", f)?)?,
+        fc2: gpu.linear(&[w("ffn_2", &[f, d])?], &b("ffn_2", d)?)?,
+      })
+    })?;
+    Ok(Self {
+      conv1: conv("enc.conv1", mels)?,
+      conv2: conv("enc.conv2", d)?,
+      pos_embd: g.tensor("enc.pos_embd", &[d, src])?.to_f32()?,
+      blocks: Blocks { cfg: block_cfg, blocks, norm: ln("enc.ln_post")? },
+    })
+  }
+
+  fn record(
+    &self,
+    p: &mut Pass,
+    mel: &Buffer,
+    t: &transformer::Buffers,
+    mels: usize,
+    frames: usize,
+  ) {
+    let d = self.blocks.cfg.d;
+    p.im2col(mel, &t.qkv, 2 * frames, mels, [3, 1, 1]);
+    p.gemm(&t.qkv, &self.conv1, &t.h, 2 * frames, Epilogue::Gelu);
+    p.im2col(&t.h, &t.qkv, 2 * frames, d, [3, 2, 1]);
+    p.gemm(&t.qkv, &self.conv2, &t.x, frames, Epilogue::GeluResidual);
+    self.blocks.record(p, t, frames, None);
+  }
+}
+
+/// `VQAdaptor` bridge: `Linear(4*d -> h, SiLU) -> Linear(h -> h) -> LayerNorm(h, eps=1e-6)`.
+struct Adaptor {
+  fc1: Linear,
+  fc2: Linear,
+  ln: Channels,
+  eps: f32,
+}
+
+impl Adaptor {
+  fn load(gpu: &Gpu, g: &Gguf, cfg: &AdaptorConfig, hidden: usize) -> Result<Self> {
+    let w = |n: &str, dims: &[usize]| g.tensor(&format!("adaptor.{n}.w"), dims);
+    let b = |n: &str| g.tensor(&format!("adaptor.{n}.b"), &[hidden])?.to_f32();
+    Ok(Self {
+      fc1: gpu.linear(&[w("fc1", &[cfg.input_dim, hidden])?], &b("fc1")?)?,
+      fc2: gpu.linear(&[w("fc2", &[hidden, hidden])?], &b("fc2")?)?,
+      ln: gpu.channels(&w("ln", &[hidden])?.to_f32()?, &b("ln")?)?,
+      eps: cfg.norm_eps,
+    })
+  }
+
+  fn record(
+    &self,
+    p: &mut Pass,
+    input: &Buffer,
+    h: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    width: usize,
+  ) {
+    p.gemm(input, &self.fc1, h, rows, Epilogue::Silu);
+    p.gemm(h, &self.fc2, out, rows, Epilogue::Bias);
+    p.layer_norm_eps(out, &self.ln, h, (rows, width), None, self.eps);
+  }
+}
+
+struct OnGpu {
+  encoder: AudioEncoder,
+  pos_buf: Buffer,
+  adaptor: Adaptor,
+  lm: Lm,
+  arena: Mutex<Option<Arena>>,
+}
+
+struct Arena {
+  /// Encoder activations for a single 30 s chunk (`1500` frames).
+  enc_mel: Buffer,
+  enc_t: transformer::Buffers,
+  /// Stacked mel frames for all chunks (`chunks * 3000 * mels`).
+  enc_mels: Buffer,
+  enc_chunks: usize,
+  /// Trimmed encoder rows concatenated across chunks (`[total_audio * merge][d]`).
+  adaptor_in: Buffer,
+  adaptor_h: Buffer,
+  adaptor_out: Buffer,
+  max_audio: usize,
+  /// Qwen3 LM buffers and prompt/step IDs.
+  lm: LmBuffers,
+  ids: Buffer,
+  ids_len: usize,
+  read: Buffer,
+  steps_groups: Groups,
+}
+
+enum AudioPart {
+  Audio { start: usize, len: usize },
+  Digit(u32),
+}
+
+struct Plan {
+  text_ids: Vec<u32>,
+  /// `(ids_offset, lm_row, len)` for text/digit spans placed into `lm.x` before the last token.
+  text_spans: Vec<(usize, usize, usize)>,
+  /// `(adaptor_row, lm_row, len)` for audio slices copied into `lm.x`.
+  audio_copies: Vec<(usize, usize, usize)>,
+  prompt_len: usize,
+  last_token: u32,
+}
+
+pub struct Moss {
+  cfg: Config,
+  frontend: Frontend,
+  tok: Tokenizer,
+  prefix: Vec<u32>,
+  suffix: Vec<u32>,
+  max_ctx: usize,
+  backend: Backend<OnGpu, ()>,
+}
+
+impl Moss {
+  pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+    let cfg = Config::load(g)?;
+    cfg.check_top_tensors(g)?;
+    if matches!(target, Target::Ane(_)) {
+      bail!("MOSS has no Neural Engine program");
+    }
+    if matches!(target, Target::Cpu) {
+      bail!("MOSS currently requires a GPU");
+    }
+    let tokens = g.array::<&str>("tokenizer.tokens")?;
+    if tokens.len() > cfg.text.vocab_size {
+      bail!(
+        "tokenizer.tokens ({}) exceeds mtd.text.vocab_size ({})",
+        tokens.len(),
+        cfg.text.vocab_size
+      );
+    }
+    let merges_raw = g.array::<&str>("tokenizer.merges")?;
+    let tok = Tokenizer::from_tokens(&tokens)?;
+    let merges = Merges::from_raw(&tokens, &merges_raw)?;
+
+    let find = |piece: &str| match tok.find(piece) {
+      Some(id) => Ok(id as u32),
+      None => bail!("MOSS vocabulary lacks {piece:?}"),
+    };
+    let [im_start, im_end, audio_start, audio_end] =
+      ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>"].map(find);
+    let (im_start, im_end) = (im_start?, im_end?);
+
+    let mut prefix = vec![im_start];
+    prefix.extend(merges.encode("system\nYou are a helpful assistant."));
+    prefix.push(im_end);
+    prefix.extend(merges.encode("\n"));
+    prefix.push(im_start);
+    prefix.extend(merges.encode("user\n"));
+    prefix.push(audio_start?);
+
+    let mut suffix = vec![audio_end?];
+    suffix.extend(merges.encode(&format!("\n{}", cfg.default_prompt)));
+    suffix.push(im_end);
+    suffix.extend(merges.encode("\n"));
+    suffix.push(im_start);
+    suffix.extend(merges.encode("assistant\n"));
+
+    let bins = cfg.frontend.n_fft / 2 + 1;
+    let filters = g.tensor("mel_filters", &[bins, cfg.audio.mel_bins])?.to_f32()?;
+    let window = periodic_hann(N_FFT);
+    let frontend =
+      Frontend::from_parts(cfg.audio.mel_bins, cfg.frontend.n_samples, window, filters);
+    let max_ctx = cfg.text.max_pos.min(MAX_GPU_CTX);
+
+    let lm_cfg = LmConfig {
+      d: cfg.text.hidden,
+      heads: cfg.text.heads,
+      kv_heads: cfg.text.kv_heads,
+      hd: cfg.text.head_dim,
+      layers: cfg.text.layers,
+      d_ff: cfg.text.ffn,
+      eps: cfg.text.rms_eps,
+    };
+    let gpu = |gpu: &Gpu| {
+      let encoder = AudioEncoder::load(gpu, g, &cfg.audio)?;
+      let pos_buf = gpu.buffer(encoder.pos_embd.len());
+      gpu.write(&pos_buf, &encoder.pos_embd);
+      let adaptor = Adaptor::load(gpu, g, &cfg.adaptor, cfg.text.hidden)?;
+      let lm = Lm::load_with(
+        gpu,
+        g,
+        lm_cfg,
+        cfg.text.vocab_size,
+        "token_embd.weight",
+        "qwen3.output_norm.weight",
+        |i, n| {
+          let mapped = match n {
+            "norm_attn" => "attn_norm.weight",
+            "attn.q" => "attn_q.weight",
+            "attn.k" => "attn_k.weight",
+            "attn.v" => "attn_v.weight",
+            "attn.q_norm" => "attn_q_norm.weight",
+            "attn.k_norm" => "attn_k_norm.weight",
+            "attn.o" => "attn_o.weight",
+            "norm_ffn" => "ffn_norm.weight",
+            "ffn.up" => "ffn_up.weight",
+            "ffn.gate" => "ffn_gate.weight",
+            "ffn.down" => "ffn_down.weight",
+            other => other,
+          };
+          format!("qwen3.blk.{i}.{mapped}")
+        },
+      )?;
+      Ok(OnGpu { encoder, pos_buf, adaptor, lm, arena: Mutex::new(None) })
+    };
+    let backend = Backend::new(target, gpu, || bail!("MOSS currently requires a GPU"))?;
+    Ok(Self { cfg, frontend, tok, prefix, suffix, max_ctx, backend })
+  }
+
+  pub fn device(&self) -> &Device {
+    self.backend.device()
+  }
+
+  /// Transcribes 16 kHz mono PCM and returns parsed dialogue segments (plus raw text when
+  /// parsing yields no structured segments).
+  pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+    let (raw, segments) = self.transcribe_raw(pcm)?;
+    if segments.is_empty() && !raw.trim().is_empty() {
+      return Ok(Transcript { text: raw.trim().to_string(), ..Default::default() });
+    }
+    Ok(parse::to_transcript(&segments, None))
+  }
+
+  /// Runs inference and returns both the raw MOSS formatted output and its parsed segments.
+  pub(crate) fn transcribe_raw(&self, pcm: &[f32]) -> Result<(String, Vec<parse::Segment>)> {
+    if pcm.len() < HOP {
+      return Ok((String::new(), Vec::new()));
+    }
+    let chunk_samples = self.cfg.frontend.n_samples;
+    let mel_frames = self.cfg.frontend.nb_max_frames;
+    let mels = self.cfg.audio.mel_bins;
+    let merge = self.cfg.adaptor.merge_size;
+    let samples_per_tok = self.cfg.frontend.hop * 2 * merge;
+    let max_src = self.cfg.audio.max_src_pos;
+
+    let mut mel_all = Vec::new();
+    let mut chunk_toks = Vec::new();
+    for chunk in pcm.chunks(chunk_samples) {
+      let mut mel = self.frontend.compute(chunk);
+      mel.resize(mel_frames * mels, 0.0);
+      mel_all.extend_from_slice(&mel);
+      let toks = ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge);
+      chunk_toks.push(toks);
+    }
+    let total_audio: usize = chunk_toks.iter().sum();
+    let plan = build_plan(&self.cfg, &self.prefix, &self.suffix, total_audio);
+    if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx {
+      let ms = (pcm.len() as u64).div_ceil(16);
+      let approx_max_ms =
+        (self.max_ctx.saturating_sub(MIN_GEN_RESERVE + self.prefix.len() + self.suffix.len())
+          as f64
+          / self.cfg.audio_tokens_per_second as f64
+          * 1000.0) as u32;
+      return Err(Error::AudioTooLong { ms, max_ms: approx_max_ms });
+    }
+    let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
+    let ids = match &self.backend {
+      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel_all, &chunk_toks, &plan, budget)?,
+      _ => unreachable!("MOSS currently requires a GPU"),
+    };
+    let tok_ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+    let pieces =
+      tokenizer::pieces(|id| if id < self.tok.len() { self.tok.bytes(id) } else { &[] }, &tok_ids);
+    let raw = pieces.concat();
+    let max_duration_ms = Some((pcm.len() as u64).div_ceil(16) as u32 + 10_000);
+    let segments =
+      parse::parse_with(&raw, parse::ParseOptions { max_duration_ms, ..Default::default() });
+    Ok((raw, segments))
+  }
+
+  fn on_gpu(
+    &self,
+    gpu: &Gpu,
+    on: &OnGpu,
+    mel_all: &[f32],
+    chunk_toks: &[usize],
+    plan: &Plan,
+    budget: usize,
+  ) -> Result<Vec<u32>> {
+    let chunks = chunk_toks.len();
+    let total_audio: usize = chunk_toks.iter().sum();
+    let prefill = plan.prompt_len - 1;
+    let cols = (plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
+    let ids_len = plan.text_ids.len() + AHEAD;
+
+    let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+    let a = match guard.take() {
+      Some(a)
+        if a.enc_chunks >= chunks
+          && a.max_audio >= total_audio
+          && a.lm.rows >= prefill
+          && a.lm.cols >= cols
+          && a.ids_len >= ids_len =>
+      {
+        guard.insert(a)
+      }
+      old => {
+        let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
+        let enc_chunks = fit(chunks, old.as_ref().map(|a| a.enc_chunks));
+        let max_audio = fit(total_audio, old.as_ref().map(|a| a.max_audio));
+        let rows = fit(prefill, old.as_ref().map(|a| a.lm.rows));
+        let cols = fit(cols, old.as_ref().map(|a| a.lm.cols)).min(self.max_ctx);
+        let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
+        drop(old);
+
+        let (mels, d, src) =
+          (self.cfg.audio.mel_bins, self.cfg.audio.d_model, self.cfg.audio.max_src_pos);
+        let enc_rows = src.next_multiple_of(64);
+        let mel_frames = self.cfg.frontend.nb_max_frames;
+        let merge = self.cfg.adaptor.merge_size;
+        let h = self.cfg.text.hidden;
+        let enc_t = transformer::Buffers {
+          x: gpu.buffer(enc_rows * d),
+          y: gpu.buffer(enc_rows * d),
+          qkv: gpu.buffer((enc_rows * 3 * d).max(2 * src * (3 * mels).next_multiple_of(32))),
+          h: gpu.buffer(src * self.cfg.audio.ffn.max(2 * d)),
+          s: gpu.buffer(gpu.scores_len(src, self.cfg.audio.heads, d / self.cfg.audio.heads, false)),
+        };
+        let audio_rows = max_audio.next_multiple_of(64);
+        let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
+        guard.insert(Arena {
+          enc_mel: gpu.buffer(mel_frames * mels),
+          enc_t,
+          enc_mels: gpu.buffer(enc_chunks * mel_frames * mels),
+          enc_chunks,
+          adaptor_in: gpu.buffer((audio_rows * merge) * d),
+          adaptor_h: gpu.buffer(audio_rows * h),
+          adaptor_out: gpu.buffer(audio_rows * h),
+          max_audio,
+          lm: on.lm.buffers(gpu, rows, cols, &table),
+          ids: gpu.buffer(ids_len),
+          ids_len,
+          read: gpu.readback(ids_len),
+          steps_groups: Vec::new(),
+        })
+      }
+    };
+
+    gpu.write(&a.enc_mels, mel_all);
+    let bits: Vec<f32> = plan.text_ids.iter().map(|&id| f32::from_bits(id)).collect();
+    gpu.write(&a.ids, &bits);
+
+    let (mels, d, h) = (self.cfg.audio.mel_bins, self.cfg.audio.d_model, self.cfg.text.hidden);
+    let (src, mel_frames, merge) =
+      (self.cfg.audio.max_src_pos, self.cfg.frontend.nb_max_frames, self.cfg.adaptor.merge_size);
+    let vocab = on.lm.vocab;
+    let last_slot = plan.text_ids.len() - 1;
+    let eos = self.cfg.eos_token_id;
+    let mut first_groups = Vec::new();
+    let mut out = Vec::new();
+    let mut token = plan.last_token;
+    let start_pos = plan.prompt_len - 1;
+
+    loop {
+      let room = budget - out.len();
+      if room == 0 {
+        break;
+      }
+      let first_pass = out.is_empty();
+      let n = AHEAD.min(room);
+      let at = if first_pass { last_slot } else { 0 };
+      if !first_pass {
+        gpu.write(&a.ids, &[f32::from_bits(token)]);
+      }
+      let groups = if first_pass { &mut first_groups } else { &mut a.steps_groups };
+      let got = gpu.run(groups, &a.ids, &a.read, at + n + 1, |pass| {
+        if first_pass {
+          let mut dst_row = 0usize;
+          for (ci, &toks) in chunk_toks.iter().enumerate() {
+            pass.copy_rows(&a.enc_mels, &a.enc_mel, &[(ci * mel_frames, 0, mel_frames)], mels);
+            pass.copy_rows(&on.pos_buf, &a.enc_t.x, &[(0, 0, src)], d);
+            on.encoder.record(pass, &a.enc_mel, &a.enc_t, mels, src);
+            let enc_frames = toks * merge;
+            pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &[(0, dst_row, enc_frames)], d);
+            dst_row += enc_frames;
+          }
+          on.adaptor.record(pass, &a.adaptor_in, &a.adaptor_h, &a.adaptor_out, total_audio, h);
+          pass.copy_rows(&a.adaptor_h, &a.lm.x, &plan.audio_copies, h);
+          for &(ids_off, row, len) in &plan.text_spans {
+            on.lm.record_embed(pass, &a.lm, (&a.ids, ids_off), len, row);
+          }
+          on.lm.record_rows(pass, &a.lm, prefill, 0);
+        }
+        for i in 0..n {
+          on.lm.record_step(pass, &a.lm, (&a.ids, at + i), start_pos + out.len() + i);
+          pass.argmax(&a.lm.logits, (&a.ids, at + i + 1), vocab);
+        }
+      })?;
+      for &val in &got[at + 1..] {
+        let next = val.to_bits();
+        if next == eos {
+          return Ok(out);
+        }
+        out.push(next);
+        if let Some(block) = repeating(&out, STOP) {
+          out.truncate(trim(&out, block));
+          return Ok(out);
+        }
+        if out.len() >= budget {
+          if let Some(block) = repeating(&out, TRIM) {
+            out.truncate(trim(&out, block));
+          }
+          return Ok(out);
+        }
+      }
+      token = out[out.len() - 1];
+    }
+    Ok(out)
+  }
+}
+
+/// Periodic Hann window of length `n` (matches PyTorch `torch.hann_window(n, periodic=True)`).
+fn periodic_hann(n: usize) -> Vec<f32> {
+  (0..n)
+    .map(|i| (0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos())) as f32)
+    .collect()
+}
+
+/// Interleaves numeric time markers into the merged audio token stream (truncating
+/// `tokens_per_second * every_seconds` to an integer, matching `localai-org/moss-transcribe.cpp`).
+fn audio_segments(cfg: &Config, audio_tokens: usize) -> Vec<AudioPart> {
+  let mut parts = Vec::new();
+  if !cfg.enable_time_marker {
+    if audio_tokens > 0 {
+      parts.push(AudioPart::Audio { start: 0, len: audio_tokens });
+    }
+    return parts;
+  }
+  let per_marker = cfg.tokens_per_marker();
+  let every = cfg.time_marker_every_seconds as usize;
+  let duration_s = (audio_tokens as f64 / cfg.audio_tokens_per_second as f64) as usize;
+  let mut consumed = 0usize;
+  let mut sec = every;
+  while sec <= duration_s && per_marker > 0 {
+    let pos = (sec / every) * per_marker;
+    if pos > consumed && pos <= audio_tokens {
+      parts.push(AudioPart::Audio { start: consumed, len: pos - consumed });
+      consumed = pos;
+      for b in sec.to_string().bytes() {
+        parts.push(AudioPart::Digit(cfg.digit_token_ids[(b - b'0') as usize]));
+      }
+    }
+    sec += every;
+  }
+  if consumed < audio_tokens {
+    parts.push(AudioPart::Audio { start: consumed, len: audio_tokens - consumed });
+  }
+  parts
+}
+
+/// Lays out text/digit spans and audio slices across the prompt rows before `last_token`.
+fn build_plan(cfg: &Config, prefix: &[u32], suffix: &[u32], audio_tokens: usize) -> Plan {
+  let mut text_ids = Vec::with_capacity(prefix.len() + suffix.len() + 32);
+  let mut text_spans = Vec::new();
+  let mut audio_copies = Vec::new();
+  let mut row = 0usize;
+
+  let push_text =
+    |ids: &mut Vec<u32>, spans: &mut Vec<(usize, usize, usize)>, r: &mut usize, slice: &[u32]| {
+      if slice.is_empty() {
+        return;
+      }
+      let off = ids.len();
+      ids.extend_from_slice(slice);
+      spans.push((off, *r, slice.len()));
+      *r += slice.len();
+    };
+
+  push_text(&mut text_ids, &mut text_spans, &mut row, prefix);
+  let mut pending_digits = Vec::new();
+  for part in audio_segments(cfg, audio_tokens) {
+    match part {
+      AudioPart::Digit(d) => pending_digits.push(d),
+      AudioPart::Audio { start, len } => {
+        if !pending_digits.is_empty() {
+          push_text(&mut text_ids, &mut text_spans, &mut row, &pending_digits);
+          pending_digits.clear();
+        }
+        audio_copies.push((start, row, len));
+        row += len;
+      }
+    }
+  }
+  if !pending_digits.is_empty() {
+    push_text(&mut text_ids, &mut text_spans, &mut row, &pending_digits);
+  }
+  let (suf_head, suf_last) = suffix.split_at(suffix.len() - 1);
+  push_text(&mut text_ids, &mut text_spans, &mut row, suf_head);
+  let last_token = suf_last[0];
+  text_ids.push(last_token);
+  let prompt_len = row + 1;
+  Plan { text_ids, text_spans, audio_copies, prompt_len, last_token }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -437,5 +999,67 @@ mod tests {
       let g = parse(b.build()).unwrap();
       assert!(Config::load(&g).is_err());
     }
+  }
+
+  #[test]
+  fn periodic_hann_matches_expected_shape() {
+    let w = periodic_hann(400);
+    assert_eq!(w.len(), 400);
+    assert_eq!(w[0], 0.0);
+    assert!((w[200] - 1.0).abs() < 1e-6);
+    assert!((w[1] - w[399]).abs() < 1e-6);
+  }
+
+  #[test]
+  fn audio_segments_interleave_markers_every_62_tokens() {
+    let cfg = Config::load(&parse(valid_builder().build()).unwrap()).unwrap();
+    let parts = audio_segments(&cfg, 138);
+    let summary: Vec<_> = parts
+      .iter()
+      .map(|p| match *p {
+        AudioPart::Audio { start, len } => (true, start, len),
+        AudioPart::Digit(id) => (false, id as usize, 1),
+      })
+      .collect();
+    assert_eq!(
+      summary,
+      vec![
+        (true, 0, 62),
+        (false, 20, 1), // "5"
+        (true, 62, 62),
+        (false, 16, 1), // "1"
+        (false, 15, 1), // "0"
+        (true, 124, 14),
+      ]
+    );
+
+    let short = audio_segments(&cfg, 40);
+    assert!(matches!(short.as_slice(), [AudioPart::Audio { start: 0, len: 40 }]));
+  }
+
+  #[test]
+  fn build_plan_partitions_prefill_rows_without_gaps() {
+    let cfg = Config::load(&parse(valid_builder().build()).unwrap()).unwrap();
+    let plan = build_plan(&cfg, &[1, 2, 3], &[8, 9], 138);
+    // prefix(3) + audio(138) + digits("5","10" -> 3) + suffix head(1) + last(1)
+    assert_eq!(plan.prompt_len, 146);
+    assert_eq!(plan.last_token, 9);
+    assert_eq!(plan.text_ids.last(), Some(&9));
+
+    let mut covered = vec![false; plan.prompt_len - 1];
+    for &(off, row, len) in &plan.text_spans {
+      assert!(off + len < plan.text_ids.len());
+      for flag in &mut covered[row..row + len] {
+        assert!(!*flag, "overlapping span");
+        *flag = true;
+      }
+    }
+    for &(_src, row, len) in &plan.audio_copies {
+      for flag in &mut covered[row..row + len] {
+        assert!(!*flag, "overlapping audio copy");
+        *flag = true;
+      }
+    }
+    assert!(covered.into_iter().all(|c| c));
   }
 }

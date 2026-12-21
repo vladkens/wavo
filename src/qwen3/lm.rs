@@ -104,31 +104,53 @@ pub struct Buffers {
 
 impl Lm {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize) -> Result<Self> {
+    Self::load_with(
+      gpu,
+      g,
+      cfg,
+      vocab,
+      "dec.token_embd.weight",
+      "dec.output_norm.weight",
+      |i, n| format!("dec.blocks.{i}.{n}.weight"),
+    )
+  }
+
+  /// Loads a Qwen3 LM whose tensors follow custom names (`layer(i, key)` receives `norm_attn`,
+  /// `attn.q`, `attn.k`, `attn.v`, `attn.q_norm`, `attn.k_norm`, `attn.o`, `norm_ffn`, `ffn.up`,
+  /// `ffn.gate`, `ffn.down`).
+  pub fn load_with(
+    gpu: &Gpu,
+    g: &Gguf,
+    cfg: Config,
+    vocab: usize,
+    embed_name: &str,
+    norm_name: &str,
+    layer_name: impl Fn(usize, &str) -> String + Sync,
+  ) -> Result<Self> {
     cfg.check()?;
     let (d, f) = (cfg.d, cfg.d_ff);
     let channels = |name: &str| gpu.channels(&g.tensor(name, &[d])?.to_f32()?, &vec![0.0; d]);
     let layer = |i: usize| {
-      let p = |n: &str| format!("dec.blocks.{i}.{n}.weight");
-      let w = |n: &str, dims: &[usize]| g.tensor(&p(n), dims);
+      let w = |n: &str, dims: &[usize]| g.tensor(&layer_name(i, n), dims);
       let qkv =
         [w("attn.q", &[d, cfg.q()])?, w("attn.k", &[d, cfg.kv()])?, w("attn.v", &[d, cfg.kv()])?];
       let norms = [w("attn.q_norm", &[cfg.hd])?.to_f32()?, w("attn.k_norm", &[cfg.hd])?.to_f32()?];
       Ok(Layer {
-        norm_attn: channels(&p("norm_attn"))?,
+        norm_attn: channels(&layer_name(i, "norm_attn"))?,
         qkv: gpu.linear(&qkv, &[])?,
         heads: gpu.upload(&norms.concat())?,
         out: gpu.linear(&[w("attn.o", &[cfg.q(), d])?], &[])?,
-        norm_ffn: channels(&p("norm_ffn"))?,
+        norm_ffn: channels(&layer_name(i, "norm_ffn"))?,
         up: gpu.linear(&[w("ffn.up", &[d, f])?, w("ffn.gate", &[d, f])?], &[])?,
         down: gpu.linear(&[w("ffn.down", &[f, d])?], &[])?,
       })
     };
     let (layers, embed) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layer));
-      let embed = gpu.linear(&[g.tensor("dec.token_embd.weight", &[d, vocab])?], &[]);
+      let embed = gpu.linear(&[g.tensor(embed_name, &[d, vocab])?], &[]);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
-    Ok(Self { layers, norm: channels("dec.output_norm.weight")?, embed, vocab, cfg })
+    Ok(Self { layers, norm: channels(norm_name)?, embed, vocab, cfg })
   }
 
   /// Buffers for prompts of up to `rows` rows at a time and `cols` positions, with `table` the

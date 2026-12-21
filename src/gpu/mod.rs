@@ -1411,6 +1411,42 @@ impl<'a> Pass<'a> {
     self.marked += 1;
   }
 
+  /// Copies `(src_row, dst_row, count)` row ranges of `row_elems` floats from `src` to `dst`
+  /// between compute passes, preserving queue order without reading back to the CPU.
+  pub fn copy_rows(
+    &mut self,
+    src: &Buffer,
+    dst: &Buffer,
+    copies: &[(usize, usize, usize)],
+    row_elems: usize,
+  ) {
+    if copies.iter().all(|&(_, _, n)| n == 0) {
+      return;
+    }
+    let (next_encoder, next_pass) = self.gpu.begin();
+    drop(std::mem::replace(&mut self.pass, next_pass));
+    let done = std::mem::replace(&mut self.encoder, next_encoder);
+    let mut copy_enc = self.gpu.device.create_command_encoder(&Default::default());
+    let stride = (row_elems * 4) as u64;
+    for &(from, to, count) in copies {
+      if count == 0 {
+        continue;
+      }
+      copy_enc.copy_buffer_to_buffer(
+        src,
+        from as u64 * stride,
+        dst,
+        to as u64 * stride,
+        count as u64 * stride,
+      );
+    }
+    let index = self.gpu.queue.submit([done.finish(), copy_enc.finish()]);
+    if let Some(previous) = self.queued.replace(index) {
+      let wait = wgpu::PollType::Wait { submission_index: Some(previous), timeout: None };
+      let _ = self.gpu.device.poll(wait);
+    }
+  }
+
   /// Dispatches `kernel` with `buffers` bound in order and `params` as immediates.
   fn run(&mut self, kernel: &Pipeline, buffers: &[&Buffer], params: &[u32], size: [usize; 3]) {
     // A group fits only the pipeline and buffers it was made for (the GEMM picks its tile per

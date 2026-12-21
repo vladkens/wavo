@@ -12,7 +12,8 @@ pub enum Error {
   #[error(transparent)]
   Io(#[from] std::io::Error),
   /// The file is not a model wavo supports: not a GGUF, an architecture other than `gigaam`,
-  /// `parakeet`, `whisper`, `moonshine`, `cohere_v2` and `qwen3_asr` (parakeet.cpp's diarization
+  /// `parakeet`, `whisper`, `moonshine`, `cohere_v2`, `qwen3_asr` and `moss_transcribe_diarize`
+  /// (parakeet.cpp's diarization
   /// model for [`Diarizer::load`](crate::Diarizer::load)), a missing or mismatched tensor or
   /// metadata key, a tensor type wavo doesn't read, or a corrupt or truncated header.
   #[error("invalid model: {0}")]
