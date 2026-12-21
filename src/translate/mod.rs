@@ -6,8 +6,10 @@
 
 pub(crate) mod qwen35;
 
+use std::path::Path;
+
 use crate::Device;
-use crate::ane::{Backend, Target};
+use crate::ane::{Backend as DeviceBackend, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, Groups};
@@ -17,6 +19,183 @@ use crate::transformer::rope_table;
 use crate::whisper::tokenizer::{Merges, Tokenizer};
 
 const MAX_CTX: usize = 2048;
+const DEFAULT_MAX_TOKENS: usize = 256;
+
+/// Options for [`Translator::translate_with`].
+///
+/// Start from [`TranslateOptions::new`] or `TranslateOptions::default()` (`target: "en"`,
+/// `max_tokens: 256`) and set fields to override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TranslateOptions {
+  /// Optional source language code (ISO 639-1, such as `"ru"`, `"es"`, or `"ja"`).
+  pub source: Option<String>,
+  /// Target language code (ISO 639-1, such as `"en"`, `"ru"`, or `"es"`).
+  pub target: String,
+  /// Optional prior dialogue context used only for disambiguation (never translated).
+  pub context: Option<String>,
+  /// Optional terminology glossary entries as `(source, target)` pairs.
+  pub glossary: Vec<(String, String)>,
+  /// Maximum number of generated tokens; `0` uses the default (`256`).
+  pub max_tokens: usize,
+}
+
+impl Default for TranslateOptions {
+  fn default() -> Self {
+    Self {
+      source: None,
+      target: "en".into(),
+      context: None,
+      glossary: Vec::new(),
+      max_tokens: DEFAULT_MAX_TOKENS,
+    }
+  }
+}
+
+impl TranslateOptions {
+  /// Creates options targeting `target` (an ISO 639-1 code such as `"en"` or `"ru"`).
+  pub fn new(target: impl Into<String>) -> Self {
+    Self { target: target.into(), ..Self::default() }
+  }
+
+  /// Sets the optional source language code.
+  #[must_use]
+  pub fn source(mut self, source: impl Into<String>) -> Self {
+    self.source = Some(source.into());
+    self
+  }
+
+  /// Sets optional prior dialogue context used to disambiguate the segment.
+  #[must_use]
+  pub fn context(mut self, context: impl Into<String>) -> Self {
+    self.context = Some(context.into());
+    self
+  }
+
+  /// Sets terminology glossary entries as `(source, target)` pairs.
+  #[must_use]
+  pub fn glossary(mut self, glossary: Vec<(String, String)>) -> Self {
+    self.glossary = glossary;
+    self
+  }
+
+  /// Sets the maximum number of generated tokens (`0` uses `256`).
+  #[must_use]
+  pub fn max_tokens(mut self, max_tokens: usize) -> Self {
+    self.max_tokens = max_tokens;
+    self
+  }
+}
+
+/// An offline text-to-text translation model loaded on the GPU or CPU.
+///
+/// Supports `Index-Translate-2B` (`qwen35`), `Hy-MT3-1.8B` (`hunyuan-dense`), and
+/// `Qwen3-4B-Instruct-2507` (`qwen3`) GGUF models with F32, F16, or Q8_0 weights. Load once with
+/// [`Translator::load`] or [`Translator::load_with`], then call [`Translator::translate`] or
+/// [`Translator::translate_with`]. `Translator` is `Send` and `Sync`.
+pub struct Translator(Engine);
+
+impl Translator {
+  /// Loads a translation GGUF model on [`crate::Backend::Auto`] (GPU when a hardware GPU is
+  /// available, else CPU).
+  ///
+  /// # Errors
+  ///
+  /// - [`crate::Error::Io`]: the file can't be read.
+  /// - [`crate::Error::Model`]: not a valid `qwen35`, `hunyuan-dense`, or `qwen3` GGUF, or
+  ///   missing/unsupported metadata or tensors.
+  /// - [`crate::Error::Adapter`], [`crate::Error::Device`]: GPU initialization failed.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// let tr = wavo::Translator::load("Index-Translate-2B.Q8_0.gguf")?;
+  /// println!("{}", tr.translate("Привет, мир!", "en")?);
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+    Self::load_with(path, crate::Backend::Auto)
+  }
+
+  /// Loads a translation GGUF model on the specified [`crate::Backend`].
+  ///
+  /// # Errors
+  ///
+  /// Same as [`Translator::load`]; [`crate::Error::Model`] for
+  /// [`crate::Backend::NeuralEngine`], which translation models do not use;
+  /// [`crate::Error::Gpu`] for an out-of-range [`crate::Backend::GpuAt`] index.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// let tr = wavo::Translator::load_with("Index-Translate-2B.Q8_0.gguf", wavo::Backend::Cpu)?;
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn load_with(path: impl AsRef<Path>, backend: crate::Backend) -> Result<Self> {
+    let g = Gguf::open(path.as_ref())?;
+    let target = match backend {
+      crate::Backend::Auto if !crate::hardware_gpu() => Target::Cpu,
+      crate::Backend::Auto | crate::Backend::Gpu => Target::Gpu(None),
+      crate::Backend::GpuAt(i) => Target::Gpu(Some(i)),
+      crate::Backend::Cpu => Target::Cpu,
+      crate::Backend::NeuralEngine => {
+        bail!("translation models run on the GPU or the CPU, not the Neural Engine")
+      }
+    };
+    Ok(Self(Engine::load(&g, target)?))
+  }
+
+  /// The GPU or CPU device the model runs on.
+  pub fn device(&self) -> &Device {
+    self.0.device()
+  }
+
+  /// Translates `text` into `target` (an ISO 639-1 code such as `"en"`, `"ru"`, or `"es"`)
+  /// using default options. Empty or whitespace-only input returns an empty string.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::Error::Model`] if `target` is empty or the prompt exceeds the context
+  /// limit, or a GPU error if GPU execution fails.
+  pub fn translate(&self, text: &str, target: &str) -> Result<String> {
+    self.translate_with(text, &TranslateOptions::new(target))
+  }
+
+  /// Translates `text` using `options` (source hint, prior context, terminology glossary, and
+  /// token budget). Empty or whitespace-only input returns an empty string.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::Error::Model`] if `options.target` is empty or the prompt exceeds the
+  /// context limit, or a GPU error if GPU execution fails.
+  pub fn translate_with(&self, text: &str, options: &TranslateOptions) -> Result<String> {
+    if text.trim().is_empty() {
+      return Ok(String::new());
+    }
+    let target = options.target.trim();
+    if target.is_empty() {
+      bail!("translation target language must not be empty");
+    }
+    let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
+    let prompt = match self.0.cfg.arch {
+      Arch::Qwen35 => format_inst_trans(
+        text,
+        options.source.as_deref(),
+        target,
+        options.context.as_deref(),
+        &options.glossary,
+      ),
+      Arch::HunyuanDense | Arch::Qwen3 => format_prompt_with(
+        text,
+        options.source.as_deref().unwrap_or(""),
+        target,
+        options.context.as_deref(),
+        &options.glossary,
+      ),
+    };
+    self.0.translate_prompt(&prompt, max_new)
+  }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Arch {
@@ -595,6 +774,78 @@ pub(crate) fn format_prompt(
   }
 }
 
+/// Formats a Hy-MT3 / Qwen3 prompt with an optional terminology glossary.
+pub(crate) fn format_prompt_with(
+  text: &str,
+  source: &str,
+  target: &str,
+  context: Option<&str>,
+  glossary: &[(String, String)],
+) -> String {
+  let uses_zh = source == "zh" || target == "zh";
+  let ctx = context.map(str::trim).filter(|c| !c.is_empty());
+  let mut out = format_prompt(text, source, target, ctx);
+  if !glossary.is_empty() {
+    let list = glossary
+      .iter()
+      .map(|(k, v)| format!("{} -> {}", k.trim(), v.trim()))
+      .collect::<Vec<_>>()
+      .join("\n");
+    if uses_zh {
+      out = format!("参考下面的术语表（不要额外解释）：\n{list}\n\n{out}");
+    } else {
+      out =
+        format!("Use the following glossary (without additional explanation):\n{list}\n\n{out}");
+    }
+  }
+  out
+}
+
+/// Formats an Index-Translate-2B prompt, upgrading to its `instTrans` constraint template when
+/// prior context or terminology glossary entries are supplied.
+pub(crate) fn format_inst_trans(
+  text: &str,
+  source: Option<&str>,
+  target: &str,
+  context: Option<&str>,
+  glossary: &[(String, String)],
+) -> String {
+  let ctx = context.map(str::trim).filter(|s| !s.is_empty());
+  if ctx.is_none() && glossary.is_empty() {
+    return format!(
+      "Translate the following segment into {}, without additional explanation.\n{text}",
+      lang_name_en(target)
+    );
+  }
+  let src_label = source
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(|s| format!("{} ", lang_name_en(s)))
+    .unwrap_or_default();
+  let mut out = format!(
+    "Please translate the following {src_label}subtitle into {} and strictly follow all constraints.\n\
+     【Source Text】\n{text}\n\n【Constraints】\n",
+    lang_name_en(target)
+  );
+  let mut n = 1;
+  if let Some(ctx) = ctx {
+    out.push_str(&format!(
+      "{n}. 【Context】Prior dialogue (for disambiguation only, do not translate):\n{ctx}\n"
+    ));
+    n += 1;
+  }
+  if !glossary.is_empty() {
+    let terms = glossary
+      .iter()
+      .map(|(k, v)| format!("{}→{}", k.trim(), v.trim()))
+      .collect::<Vec<_>>()
+      .join(", ");
+    out.push_str(&format!("{n}. 【Hard Constraints】Terminology glossary: {terms}.\n"));
+  }
+  out.push_str("Output the translation directly, without any extra explanation.");
+  out
+}
+
 enum OnGpu {
   Dense(Box<GpuLm>),
   Qwen35(Box<qwen35::GpuModel>),
@@ -605,14 +856,14 @@ enum OnCpu {
   Qwen35(qwen35::CpuModel),
 }
 
-pub(crate) struct Translator {
+pub(crate) struct Engine {
   pub cfg: Config,
   tok: HunyuanTokenizer,
   rope: Vec<f32>,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: DeviceBackend<OnGpu, OnCpu>,
 }
 
-impl Translator {
+impl Engine {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let cfg = Config::load(g)?;
     let max_ctx = cfg.max_pos.min(MAX_CTX);
@@ -621,7 +872,7 @@ impl Translator {
       let arch = cfg.arch;
       let special_from = cfg.special_from;
       let tok = s.spawn(move || HunyuanTokenizer::load(g, arch, special_from));
-      let backend = Backend::new(
+      let backend = DeviceBackend::new(
         target,
         |gpu| match &cfg.qwen35 {
           Some(qcfg) => Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?))),
@@ -709,9 +960,9 @@ impl Translator {
     }
     let limit = max_new.min(cols - ids.len());
     let out_ids = match &self.backend {
-      Backend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit)?,
-      Backend::Cpu(on) => self.run_cpu(on, &ids, limit),
-      Backend::Ane(..) => bail!("translator does not run on ANE"),
+      DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit)?,
+      DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit),
+      DeviceBackend::Ane(..) => bail!("translator does not run on ANE"),
     };
     Ok(self.tok.decode(&out_ids).trim().to_string())
   }
@@ -844,6 +1095,16 @@ mod tests {
     assert!(zh_en.contains("翻译为英语"));
     let ctx = format_prompt("Он прав.", "ru", "en", Some("John left."));
     assert!(ctx.contains("John left.\nBased on the context above"));
+    let inst = format_inst_trans(
+      "Резидентура.",
+      Some("ru"),
+      "en",
+      Some("Earlier line."),
+      &[("Резидентура".into(), "Rezidentura".into())],
+    );
+    assert!(inst.contains("【Context】") && inst.contains("Резидентура→Rezidentura"));
+    let plain = format_inst_trans("Привет.", Some("ru"), "en", None, &[]);
+    assert!(!plain.contains("【Constraints】"));
   }
 
   #[test]
@@ -862,7 +1123,7 @@ mod tests {
 
     // GPU eval on all 12 RU<->EN smoke pairs + Americans-style dialogue lines.
     let t0 = Instant::now();
-    let gpu = Translator::load(&g, Target::Gpu(None)).unwrap();
+    let gpu = Engine::load(&g, Target::Gpu(None)).unwrap();
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("Hy-MT3 GPU device={} load={load_ms:.1} ms", gpu.device().name);
 
@@ -918,7 +1179,7 @@ mod tests {
 
     // CPU parity check on first 2 pairs.
     let tc = Instant::now();
-    let cpu = Translator::load(&g, Target::Cpu).unwrap();
+    let cpu = Engine::load(&g, Target::Cpu).unwrap();
     println!("Hy-MT3 CPU load={:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
     let t = Instant::now();
     let c_en = cpu.translate("Здравствуйте.", "ru", "en", None, 64).unwrap();
@@ -942,7 +1203,7 @@ mod tests {
     let path = dir.join("snapshots").join(commit.trim()).join("Qwen3-4B-Instruct-2507-Q8_0.gguf");
     let g = Gguf::open(&path).unwrap();
     let t0 = Instant::now();
-    let gpu = Translator::load(&g, Target::Gpu(None)).unwrap();
+    let gpu = Engine::load(&g, Target::Gpu(None)).unwrap();
     println!(
       "Qwen3-4B GPU device={} load={:.1} ms",
       gpu.device().name,
@@ -1025,7 +1286,7 @@ mod tests {
 
     let vram_before = amd_vram_used_bytes();
     let t0 = Instant::now();
-    let gpu = Translator::load(&g, Target::Gpu(None)).unwrap();
+    let gpu = Engine::load(&g, Target::Gpu(None)).unwrap();
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let vram_loaded = amd_vram_used_bytes();
     let mut vram_peak = vram_loaded.unwrap_or(0);
@@ -1128,7 +1389,7 @@ mod tests {
 
     // CPU parity check on 2 lines.
     let tc = Instant::now();
-    let cpu = Translator::load(&g, Target::Cpu).unwrap();
+    let cpu = Engine::load(&g, Target::Cpu).unwrap();
     println!("Index-Translate-2B CPU load={:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
     let t = Instant::now();
     let c_en = cpu.translate("Здравствуйте.", "ru", "en", None, 64).unwrap();

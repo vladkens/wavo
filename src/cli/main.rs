@@ -17,6 +17,7 @@ mod output;
 mod serve;
 mod split;
 mod subtitles;
+mod translate;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -34,11 +35,13 @@ Usage: wavo COMMAND ...
 
 Commands:
   run [MODEL] AUDIO [OPTIONS]  transcribe AUDIO with MODEL (parakeet-ultra)
+  translate [TEXT...] [OPTS]   translate text or stdin offline
   pull MODEL...                download models, by name or Hugging Face link
   list                         list downloaded models
   rm MODEL                     delete a downloaded model
   bench MODEL AUDIO [OPTIONS]  time loading MODEL and transcribing AUDIO
   serve [MODEL...] [OPTIONS]   serve models over OpenAI's transcription API
+  eval-translation [PRED]      validate or score the RU-EN smoke fixture
   devices                      list the GPUs, numbered for --device
   debug                        print the system and its GPUs for a bug report
   help COMMAND                 a command's options, such as wavo help run
@@ -105,6 +108,13 @@ Options:
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
                                for meetings and recordings with long pauses
+  --translate-to CODE          translate non-target utterances/cues into CODE
+                               (en, ru, es, ...) after transcribing, keeping
+                               speaker IDs, timings and acoustic events
+  --translate-model MODEL      translation model for --translate-to
+                               (index-translate-2b)
+  --glossary TERMS|@FILE       terminology pairs (SRC=DST or SRC->DST) for
+                               --translate-to; repeatable
   -y, --yes                    download a missing model without asking
   --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes
                                the Neural Engine for Parakeet, GigaAM and
@@ -114,6 +124,29 @@ Options:
                                part of its name, ignoring case (the first that
                                matches); auto: wavo's default GPU (0 in wavo
                                devices), or the Neural Engine as --backend picks";
+
+const TRANSLATE_HELP: &str = "\
+Usage: wavo translate [TEXT...] [OPTIONS]
+
+Translates TEXT (or stdin when omitted) offline with a local GGUF translation
+model (index-translate-2b by default).
+
+Options:
+  --to CODE                    target language code (en)
+  --from CODE                  optional source language code (ru, es, ja, ...)
+  --model MODEL                model name or .gguf path (index-translate-2b)
+  --context TEXT               prior dialogue context for disambiguation
+  --glossary TERMS|@FILE       terminology pairs (SRC=DST or SRC->DST);
+                               repeatable
+  -y, --yes                    download a missing model without asking
+  --backend auto|gpu|cpu       where the translator runs (auto)
+  --device auto|N|NAME         the GPU to run on, as in wavo run";
+
+const EVAL_TRANSLATION_HELP: &str = "\
+Usage: wavo eval-translation [PREDICTIONS] [--fixture PATH]
+
+Validates scripts/translation/eval-v1.tsv (or --fixture PATH), or scores a
+prediction TSV (columns id, ru, en) with pure-Rust corpus chrF.";
 
 const SERVE_HELP: &str = "\
 Usage: wavo serve [MODEL...] [OPTIONS]
@@ -134,6 +167,8 @@ Options:
                                request without a clean field
   --vad                        cut every request's audio with gigaam-vad, as
                                wavo run --vad does
+  --translate-model MODEL      translator for POST /asr?task=translate
+                               (index-translate-2b; loaded on first request)
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
   --device auto|N|NAME         the GPU every model runs on, as in wavo run,
                                chosen at start
@@ -158,8 +193,9 @@ diarized_json or diarize=true, unless listed (then it is downloaded as the
 others are), and gigaam-vad for vad=true. POST /asr, POST /detect-language and
 GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
 --hotwords, --clean and --vad by default; POST /asr also accepts
+task=translate (target in to=en, keeping language= as the ASR hint),
 output=verbose_json|diarized_json and query params model, {field}, clean, vad,
-diarize, window_ms and segment.";
+diarize, glossary, window_ms and segment.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...
@@ -199,6 +235,8 @@ fn help(topic: Option<&str>) -> Result<String> {
   Ok(match topic {
     None => USAGE.into(),
     Some("run") => hotwords(RUN_HELP),
+    Some("translate") => TRANSLATE_HELP.into(),
+    Some("eval-translation") => EVAL_TRANSLATION_HELP.into(),
     Some("serve") => hotwords(SERVE_HELP).replace("{field}", serve::HOTWORDS_FIELD),
     Some("bench") => BENCH_HELP.into(),
     Some("models") => models(),
@@ -209,7 +247,9 @@ fn help(topic: Option<&str>) -> Result<String> {
       let (usage, about) = line.trim().split_once("  ").unwrap_or_default();
       format!("Usage: wavo {usage}\n\n{}", about.trim())
     }
-    Some(topic) => bail!("no help for {topic}: try wavo help run, serve, pull, bench or models"),
+    Some(topic) => {
+      bail!("no help for {topic}: try wavo help run, translate, serve, pull, bench or models")
+    }
   })
 }
 
@@ -253,8 +293,20 @@ fn broken_pipe(e: &anyhow::Error) -> bool {
 }
 
 /// Win over a file of the same name in `wavo FILE`.
-const COMMANDS: &[&str] =
-  &["help", "run", "pull", "list", "ls", "rm", "bench", "serve", "devices", "debug"];
+const COMMANDS: &[&str] = &[
+  "help",
+  "run",
+  "translate",
+  "eval-translation",
+  "pull",
+  "list",
+  "ls",
+  "rm",
+  "bench",
+  "serve",
+  "devices",
+  "debug",
+];
 
 fn cli(args: &[&str]) -> Result<()> {
   // `wavo help run` and `wavo run --help`; `wavo AUDIO --help` is the overview.
@@ -271,6 +323,8 @@ fn cli(args: &[&str]) -> Result<()> {
     _ if let Some(topic) = topic => out!("{}", help(topic)?)?,
     ["-V" | "--version"] => out!("wavo {}", env!("CARGO_PKG_VERSION"))?,
     ["run", args @ ..] => run(args)?,
+    ["translate", args @ ..] => translate_cmd(args)?,
+    ["eval-translation", args @ ..] => eval_translation_cmd(args)?,
     ["pull", names @ ..] if !names.is_empty() => pull(names)?,
     ["list" | "ls"] => list()?,
     ["rm", name] => rm(name)?,
@@ -516,15 +570,109 @@ const DIARIZER: &str = "nemotron-diarization";
 /// The voice activity detector of `--vad`.
 const DETECTOR: &str = "gigaam-vad";
 
+fn load_translator(path: &Path, backend: Backend) -> Result<wavo::Translator> {
+  let on = if backend == Backend::NeuralEngine { Backend::Gpu } else { backend };
+  wavo::Translator::load_with(path, on).with_context(|| format!("loading {}", path.display()))
+}
+
+fn translate_cmd(args: &[&str]) -> Result<()> {
+  const USAGE: &str = "usage: wavo translate [TEXT...] [--to CODE] [--from CODE] [--model MODEL] \
+                       [--context TEXT] [--glossary TERMS|@FILE] [--backend B] [--device D] [-y]";
+  wavo::cli_user_initiated_qos();
+  let (mut model, mut from, mut to, mut context) = (models::DEFAULT_TRANSLATOR, None, "en", None);
+  let (mut glossary, mut download, mut on, mut gpu) =
+    (Vec::new(), Download::Ask, Backend::Auto, None);
+  let mut parts = Vec::new();
+  let mut args = args.iter();
+  while let Some(&arg) = args.next() {
+    match arg {
+      "--model" => model = args.next().context("--model takes a name or .gguf path")?,
+      "--from" => from = Some(*args.next().context("--from takes a language code")?),
+      "--to" => to = args.next().context("--to takes a language code")?,
+      "--context" => context = Some(*args.next().context("--context takes text")?),
+      "--glossary" => {
+        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
+        translate::parse_glossary(raw, &mut glossary)?;
+      }
+      "--backend" => on = backend(args.next())?,
+      "--device" => gpu = Some(device(args.next())?),
+      "-y" | "--yes" => download = Download::Yes,
+      _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
+      _ => parts.push(arg),
+    }
+  }
+  let text = if parts.is_empty() {
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    buf
+  } else {
+    parts.join(" ")
+  };
+  let on = target(on, gpu)?;
+  ensure!(
+    on != Backend::NeuralEngine,
+    "translation models run on the GPU or CPU, not --backend ane"
+  );
+  if text.trim().is_empty() {
+    return Ok(());
+  }
+  let path = model_path(model, download, on)?;
+  let tr = load_translator(&path, on)?;
+  let mut opts = wavo::TranslateOptions::new(to).glossary(glossary);
+  if let Some(s) = from {
+    opts = opts.source(s);
+  }
+  if let Some(c) = context {
+    opts = opts.context(c);
+  }
+  let translated = tr.translate_with(&text, &opts)?;
+  out!("{translated}")?;
+  Ok(())
+}
+
+fn eval_translation_cmd(args: &[&str]) -> Result<()> {
+  const DEFAULT_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/translation/eval-v1.tsv");
+  let mut fixture = PathBuf::from(DEFAULT_FIXTURE);
+  let mut predictions = None;
+  let mut args = args.iter();
+  while let Some(&arg) = args.next() {
+    match arg {
+      "--fixture" => fixture = PathBuf::from(args.next().context("--fixture takes a path")?),
+      _ if arg.starts_with('-') => {
+        bail!("unknown option {arg}\nusage: wavo eval-translation [PREDICTIONS] [--fixture PATH]")
+      }
+      _ if predictions.is_none() => predictions = Some(PathBuf::from(arg)),
+      _ => bail!("usage: wavo eval-translation [PREDICTIONS] [--fixture PATH]"),
+    }
+  }
+  match predictions {
+    None => {
+      let n = translate::check_fixture(&fixture)?;
+      out!("{}: {n} examples valid", fixture.display())?;
+    }
+    Some(pred) => {
+      let s = translate::score_chrf(&fixture, &pred)?;
+      out!("ru→en chrF: {:.2}", s.ru_en)?;
+      out!("en→ru chrF: {:.2}", s.en_ru)?;
+      out!("combined chrF: {:.2}", s.combined)?;
+    }
+  }
+  Ok(())
+}
+
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
-                       [--vad] [--backend B] [--device D] [-y]";
+                       [--vad] [--translate-to CODE] [--translate-model MODEL] \
+                       [--glossary TERMS|@FILE] [--backend B] [--device D] [-y]";
 
   wavo::cli_user_initiated_qos();
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let (mut diarize, mut vad) = (false, false);
+  let (mut translate_to, mut translate_model, mut glossary) =
+    (None::<String>, models::DEFAULT_TRANSLATOR.to_string(), Vec::new());
   let mut options = wavo::Options::default();
   let (mut on, mut gpu) = (Backend::Auto, None);
 
@@ -532,6 +680,18 @@ fn run(args: &[&str]) -> Result<()> {
   while let Some(&arg) = args.next() {
     match arg {
       HOTWORDS => hotwords(args.next(), &mut options.hotwords)?,
+      "--glossary" => {
+        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
+        translate::parse_glossary(raw, &mut glossary)?;
+      }
+      "--translate-to" if translate_to.is_none() => {
+        let code = args.next().context("--translate-to takes a code such as en or ru")?;
+        translate_to = Some(code.to_string());
+      }
+      "--translate-model" => {
+        let m = args.next().context("--translate-model takes a model name or .gguf path")?;
+        translate_model = m.to_string();
+      }
       "--backend" => on = backend(args.next())?,
       "--device" => gpu = Some(device(args.next())?),
 
@@ -590,14 +750,22 @@ fn run(args: &[&str]) -> Result<()> {
     Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR"),
     None => !untimed(models::architecture(Path::new(model))),
   };
-  let (diarizer, detector) = match known {
-    Some(m) => (m.diarization(), m.vad()),
-    None => (models::diarization(Path::new(model)), models::detector(Path::new(model))),
+  let (diarizer, detector, translator_model) = match known {
+    Some(m) => (m.diarization(), m.vad(), m.translation()),
+    None => (
+      models::diarization(Path::new(model)),
+      models::detector(Path::new(model)),
+      models::translation(Path::new(model)),
+    ),
   };
   ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
+  ensure!(
+    !translator_model,
+    "{model} is a text translation model: use wavo translate or --translate-to"
+  );
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
-    let plain = !diarize && !vad && segment.is_none();
+    let plain = !diarize && !vad && segment.is_none() && translate_to.is_none();
     ensure!(
       plain && options.language.is_none() && options.hotwords.is_empty(),
       "--diarize, --vad, --segment, --language and {HOTWORDS} are for speech-to-text models; \
@@ -622,6 +790,14 @@ fn run(args: &[&str]) -> Result<()> {
   };
   let detector = match vad {
     true => Some(model_path(DETECTOR, download, Backend::Gpu)?),
+    false => None,
+  };
+  let translator_path = match translate_to.is_some() {
+    true => Some(model_path(
+      &translate_model,
+      download,
+      if on == Backend::NeuralEngine { Backend::Gpu } else { on },
+    )?),
     false => None,
   };
   let bar = spinner(); // cleared on errors too
@@ -677,20 +853,59 @@ fn run(args: &[&str]) -> Result<()> {
     output::stretch(u, ms);
   }
 
-  let text = match (format, &utterances) {
-    (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
-    (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
-    (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
-      subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
+  let text = if let Some(target_lang) = translate_to.as_deref() {
+    let tr_path = translator_path.as_deref().unwrap();
+    let bar = spinner();
+    bar.set_message("loading the translation model");
+    let tr = load_translator(tr_path, on)?;
+    bar.set_message(format!("translating to {target_lang}"));
+    let mut t_in = transcript.clone();
+    if let Some(u) = &utterances {
+      t_in.utterances = u.clone();
     }
-    (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
-    (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
-    (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
-      format!("{}\n", transcript.text)
+    let input_cues = if !t_in.utterances.is_empty() {
+      Vec::new()
+    } else if let Some(u) = &utterances {
+      subtitles::speaker_cues(tokens, &starts, u, ms, timed)
+    } else {
+      subtitles::cues(tokens, &starts, ms, timed)
+    };
+    let translated = translate::transcript(
+      &t_in,
+      &input_cues,
+      &tr,
+      target_lang,
+      options.language.as_deref(),
+      &glossary,
+    )?;
+    bar.finish_and_clear();
+    let mut t_out = transcript.clone();
+    t_out.text = translated.text.clone();
+    t_out.utterances = translated.utterances.clone();
+    let out_utts = (!translated.utterances.is_empty()).then_some(translated.utterances.as_slice());
+    match (format, out_utts) {
+      (Some("--json"), _) => output::json(&t_out, out_utts) + "\n",
+      (Some(_), _) => subtitles::srt(&translated.cues),
+      (None, Some(u)) if diarize => output::by_speaker(u),
+      (None, _) if translated.text.is_empty() => String::new(),
+      (None, _) => format!("{}\n", translated.text),
     }
-    (None, Some(u)) => output::by_speaker(u),
-    (None, None) if transcript.text.is_empty() => String::new(),
-    (None, None) => format!("{}\n", transcript.text),
+  } else {
+    match (format, &utterances) {
+      (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
+      (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
+      (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
+        subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
+      }
+      (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
+      (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
+      (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
+        format!("{}\n", transcript.text)
+      }
+      (None, Some(u)) => output::by_speaker(u),
+      (None, None) if transcript.text.is_empty() => String::new(),
+      (None, None) => format!("{}\n", transcript.text),
+    }
   };
   Ok(std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes())?)
 }
@@ -958,6 +1173,12 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
       // The longest segment costs nothing next to the detector itself.
       (Box::new(move || vad.speech(pcm, 30_000).map(drop)), device)
     }
+    path if models::translation(path) => {
+      ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or CPU, not --backend ane");
+      let tr = load_translator(path, on)?;
+      let device = tr.device().to_string();
+      (Box::new(move || tr.translate("Здравствуйте, мир.", "en").map(drop)), device)
+    }
     _ => {
       let m = load(&path, on)?;
       let device = m.device().to_string();
@@ -1034,7 +1255,7 @@ mod tests {
     assert_eq!(error("run gigaam-v3 Cargo.toml --vad --segment 0"), one);
     assert_eq!(
       error("help frob"),
-      "no help for frob: try wavo help run, serve, pull, bench or models"
+      "no help for frob: try wavo help run, translate, serve, pull, bench or models"
     );
 
     let srt = "nemotron-diarization prints its turns as text or --json, not --srt";
@@ -1090,7 +1311,16 @@ mod tests {
   #[test]
   fn help_fits() {
     assert!(help(None).unwrap().lines().count() <= 30);
-    for topic in [None, Some("run"), Some("serve"), Some("bench"), Some("pull"), Some("rm")] {
+    for topic in [
+      None,
+      Some("run"),
+      Some("translate"),
+      Some("eval-translation"),
+      Some("serve"),
+      Some("bench"),
+      Some("pull"),
+      Some("rm"),
+    ] {
       let text = help(topic).unwrap();
       assert!(!text.contains('{'), "{topic:?}: a placeholder left");
       for line in text.lines() {

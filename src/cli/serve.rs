@@ -28,11 +28,11 @@ use wavo::hub::{self, Hub, ModelInfo};
 
 use crate::http::{self, Head, Part, Res, fail};
 use crate::output::{self, quote};
-use crate::{Download, audio, lid, models, split, subtitles};
+use crate::{Download, audio, lid, models, split, subtitles, translate};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
-                     [--hotwords TERMS|@FILE] [--clean] [--vad] [--backend B] [--device D] \
-                     [--unload-after DURATION] [-y]";
+                     [--hotwords TERMS|@FILE] [--clean] [--vad] [--translate-model MODEL] \
+                     [--backend B] [--device D] [--unload-after DURATION] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.
@@ -143,6 +143,10 @@ struct Server {
   speakers: Slot<wavo::Diarizer>,
   /// The voice activity detector, loaded at start with `--vad` or on demand for `vad=true`.
   detector: Slot<wavo::Vad>,
+  /// The translation model, loaded on demand for `POST /asr?task=translate`.
+  translator: Slot<wavo::Translator>,
+  /// Model name or `.gguf` path for `translator`.
+  translate_model: String,
   /// `--vad`: default VAD setting for requests without a `vad` field.
   vad_default: bool,
   /// Where every model runs.
@@ -170,11 +174,16 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
   let (mut given, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
+  let mut translate_model = models::DEFAULT_TRANSLATOR.to_string();
 
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
     match arg {
       crate::HOTWORDS => crate::hotwords(args.next().as_ref(), &mut hotwords)?,
+      "--translate-model" => {
+        translate_model =
+          args.next().context("--translate-model takes a model name or .gguf path")?.to_string();
+      }
       "--host" => host = args.next().context("--host takes an address, such as 0.0.0.0")?,
       "--port" => port = args.next().and_then(|p| p.parse().ok()).context("--port takes a port")?,
       "--api-key" => key = Some(args.next().context("--api-key takes a key")?.to_string()),
@@ -202,6 +211,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
 
   if let Some((m, _)) = names.iter().find(|(m, _)| m.vad()) {
     bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
+  }
+  if let Some((m, _)) = names.iter().find(|(m, _)| m.translation()) {
+    bail!("{} is a text translation model: pass it with --translate-model {}", m.name, m.name);
   }
 
   // The diarization model given loads with the others, for `diarized_json`.
@@ -269,12 +281,19 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let extra = Mutex::new(Extra { last: None, used: Vec::new() });
   let speakers = Slot::new(crate::DIARIZER, speakers);
   let detector = Slot::new(crate::DETECTOR, detector);
+  let tr_name: &'static str = match hub::lookup(&translate_model) {
+    Ok(m) => m.name,
+    Err(_) => Box::leak(translate_model.clone().into_boxed_str()),
+  };
+  let translator = Slot::new(tr_name, None);
   let open = AtomicUsize::new(0);
   let server = Server {
     models,
     extra,
     speakers,
     detector,
+    translator,
+    translate_model,
     vad_default: vad,
     backend: on,
     device,
@@ -301,6 +320,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
           drop(extra);
           server.speakers.free_idle(after);
           server.detector.free_idle(after);
+          server.translator.free_idle(after);
         }
       });
     }
@@ -466,7 +486,9 @@ impl Server {
     let extra_names = extra.iter().map(|m| m.info.name);
     let speakers = self.speakers.loaded_name();
     let detector = self.detector.loaded_name();
-    let names: Vec<&str> = given.chain(extra_names).chain(speakers).chain(detector).collect();
+    let translator = self.translator.loaded_name();
+    let names: Vec<&str> =
+      given.chain(extra_names).chain(speakers).chain(detector).chain(translator).collect();
     let warning = device.warning();
     health(&device.to_string(), &names, warning.as_deref())
   }
@@ -481,7 +503,7 @@ impl Server {
   fn downloaded(&self) -> Vec<&'static ModelInfo> {
     let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
     let mut found: Vec<_> = found
-      .filter(|m| !m.diarization() && !m.vad())
+      .filter(|m| !m.diarization() && !m.vad() && !m.translation())
       .map(|m| self.models.iter().find(|x| x.info.name == m.name).map_or(m, |x| x.info))
       .collect();
     let given = |m: &ModelInfo| self.models.iter().position(|x| x.info.name == m.name);
@@ -564,14 +586,21 @@ impl Server {
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
-  /// in the query `language`, `output` (txt, srt, vtt, json, verbose_json or diarized_json),
-  /// `encode` (`false` for raw 16 kHz mono 16-bit PCM), and optional `channel`, `model`,
-  /// `hotwords`, `clean`, `vad`, `diarize`, `window_ms`, `segment`. `task=translate` fails.
+  /// in the query `task` (`transcribe` or `translate`), `language` (ASR source hint), `to`
+  /// (translation target, default `en`), `output` (txt, srt, vtt, json, verbose_json or
+  /// diarized_json), `encode` (`false` for raw 16 kHz mono 16-bit PCM), and optional `channel`,
+  /// `model`, `hotwords`, `clean`, `vad`, `diarize`, `glossary`, `window_ms`, `segment`.
   fn asr(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
     let raw_query = |key| http::query(&head.query, key).map(unescape_query);
     let query = |key| raw_query(key).filter(|v| !v.is_empty());
-    if query("task").is_some_and(|t| t != "transcribe") {
-      return Err(fail(400, "only task=transcribe is supported: wavo doesn't translate"));
+    let task = query("task").unwrap_or_else(|| "transcribe".to_string());
+    if !matches!(task.as_str(), "transcribe" | "translate") {
+      return Err(fail(400, format!("task {task:?} is not transcribe or translate")));
+    }
+    let translate_to = (task == "translate").then(|| query("to").unwrap_or_else(|| "en".into()));
+    let mut glossary = Vec::new();
+    if let Some(raw) = query("glossary") {
+      translate::parse_glossary(&raw, &mut glossary).map_err(|e| fail(400, format!("{e:#}")))?;
     }
 
     let output = query("output").unwrap_or_else(|| "txt".to_string());
@@ -609,6 +638,10 @@ impl Server {
     let speakers =
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
     options.vad = self.vad(use_vad)?;
+    let translator = match translate_to.is_some() {
+      true => Some(self.translator()?),
+      false => None,
+    };
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
     let pcm =
@@ -617,7 +650,21 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    reply(&model, &pcm, &options, segment_ms, format, diarize, turns.as_deref())
+    match (translate_to.as_deref(), translator) {
+      (Some(target), Some(tr)) => reply_translate(
+        &model,
+        &pcm,
+        &options,
+        segment_ms,
+        format,
+        diarize,
+        turns.as_deref(),
+        &tr,
+        target,
+        &glossary,
+      ),
+      _ => reply(&model, &pcm, &options, segment_ms, format, diarize, turns.as_deref()),
+    }
   }
 
   /// `POST /detect-language` of whisper-asr-webservice, as Bazarr calls it: the form field
@@ -768,6 +815,22 @@ impl Server {
       .map(Some)
   }
 
+  /// Loads the translation model on demand; 404 when it is not downloaded.
+  fn translator(&self) -> Res<Arc<wavo::Translator>> {
+    let name = &self.translate_model;
+    self.translator.get_or_load(|| {
+      let path = match Hub::new().resolve(name) {
+        Ok(p) => p,
+        Err(_) => {
+          return Err(fail(404, format!("{name} is not downloaded; run: wavo pull {name}")));
+        }
+      };
+      crate::load_translator(&path, self.backend)
+        .map(Arc::new)
+        .map_err(|e| fail(500, format!("{e:#}")))
+    })
+  }
+
   /// Loads a downloaded model from the cache by the `name` a request gave, which `Hub::find` takes
   /// to the file of `m`, a link's at its commit; 404 for one not downloaded.
   fn fetch(&self, m: &'static ModelInfo, name: &str) -> Res<Arc<Loaded>> {
@@ -819,7 +882,7 @@ fn wanted(name: &str) -> Option<&'static ModelInfo> {
     Err(_) if name.contains('/') => Hub::new().lookup(name).ok()?,
     Err(_) => return None,
   };
-  (!m.diarization() && !m.vad()).then_some(m)
+  (!m.diarization() && !m.vad() && !m.translation()).then_some(m)
 }
 
 /// Parses the optional `channel` query parameter (`mix`, `center`, or `auto-center`).
@@ -976,6 +1039,76 @@ fn reply(
   Ok(Reply { content_type, body, note })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reply_translate(
+  m: &Loaded,
+  pcm: &[f32],
+  o: &wavo::Options,
+  segment_ms: Option<u32>,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  translator: &wavo::Translator,
+  target: &str,
+  glossary: &[(String, String)],
+) -> Res<Reply> {
+  let transcript = if o.language.is_some() && !m.model.takes_language() {
+    let mut o = o.clone();
+    o.language = None;
+    split::transcribe(&m.model, pcm, segment_ms, &o, |_, _| ())
+  } else {
+    split::transcribe(&m.model, pcm, segment_ms, o, |_, _| ())
+  };
+  let (t, starts) = transcript.map_err(|e| match e {
+    wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
+    e => fail(500, format!("transcribing: {e}")),
+  })?;
+  let ms = (pcm.len() / 16) as u32;
+  let mut t_in = t.clone();
+  if t_in.utterances.is_empty() && diarize {
+    let mut utterances = t.utterances(turns.unwrap_or_default());
+    if !m.timed && !m.model.has_speakers() {
+      output::stretch(&mut utterances, ms);
+    }
+    t_in.utterances = utterances;
+  }
+  let input_cues = if !t_in.utterances.is_empty() {
+    Vec::new()
+  } else {
+    subtitles::cues(&t.tokens, &starts, ms, m.timed)
+  };
+  let translated =
+    translate::transcript(&t_in, &input_cues, translator, target, o.language.as_deref(), glossary)
+      .map_err(|e| fail(500, format!("translating: {e:#}")))?;
+
+  let mut t_out = t.clone();
+  t_out.text = translated.text.clone();
+  t_out.utterances = translated.utterances.clone();
+  let (content_type, body) = match format {
+    "text" if diarize && !translated.utterances.is_empty() => {
+      (TEXT, output::by_speaker(&translated.utterances))
+    }
+    "text" => (TEXT, format!("{}\n", translated.text)),
+    "srt" => (TEXT, subtitles::srt(&translated.cues)),
+    "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&translated.cues)),
+    "diarized_json" => (
+      JSON,
+      output::diarized_json_task(
+        &translated.text,
+        &translated.utterances,
+        &t.events,
+        ms,
+        "translate",
+      ) + "\n",
+    ),
+    _ => {
+      (JSON, output::verbose_json_task(&t_out, &translated.cues, target, ms, "translate") + "\n")
+    }
+  };
+  let note = format!("{} -> {target}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
+  Ok(Reply { content_type, body, note })
+}
+
 /// Serializes `found` into OpenAI's strict `/v1/models` list JSON (`id`, `object`, `created`,
 /// `owned_by` only).
 fn openai_models_json(found: &[&ModelInfo]) -> String {
@@ -1004,7 +1137,7 @@ fn wavo_models_json(found: &[&ModelInfo], default: Option<&str>) -> String {
       "{{\"id\": {id}, \"family\": {family}, \"languages\": [{langs}], \
        \"takes_language\": {takes_lang}, \"word_times\": {word_times}, \
        \"hotwords\": {hotwords}, \"speakers\": {speakers}, \
-       \"punctuated\": {punctuated}, \"default\": {is_default}}}"
+       \"translation\": false, \"punctuated\": {punctuated}, \"default\": {is_default}}}"
     )
   };
   let models: Vec<String> = found.iter().map(model).collect();
@@ -1049,7 +1182,11 @@ fn choose_by_language(
   prefer_given: bool,
 ) -> Option<&'static ModelInfo> {
   let ok = |m: &&&ModelInfo| {
-    !m.diarization() && !m.vad() && (!diarize || supports_diarize(m)) && m.langs.contains(&code)
+    !m.diarization()
+      && !m.vad()
+      && !m.translation()
+      && (!diarize || supports_diarize(m))
+      && m.langs.contains(&code)
   };
   if prefer_given && let Some(&m) = given.iter().find(ok) {
     return Some(m);
@@ -1178,6 +1315,7 @@ mod tests {
     assert_eq!(wanted("whisper-tiny").unwrap().name, "whisper-tiny");
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
     assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
+    assert_eq!(wanted("index-translate-2b"), None, "not a speech-to-text model");
   }
 
   #[test]
@@ -1412,6 +1550,7 @@ mod tests {
     assert_eq!(moss["word_times"], false);
     assert_eq!(moss["hotwords"], true);
     assert_eq!(moss["speakers"], true);
+    assert_eq!(moss["translation"], false);
   }
 
   #[test]

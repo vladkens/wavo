@@ -104,9 +104,21 @@ pub fn quote(s: &str) -> String {
 /// OpenAI's `verbose_json`: the text, the cues as segments and, from token times, the words, with
 /// times in seconds. `language` is the code asked for, or empty.
 pub fn verbose_json(t: &Transcript, cues: &[Cue], language: &str, audio_ms: u32) -> String {
-  let (language, duration, text) = (quote(language), secs(audio_ms), quote(&t.text));
+  verbose_json_task(t, cues, language, audio_ms, "transcribe")
+}
+
+/// Like [`verbose_json`], with an explicit `"task"` field (`"transcribe"` or `"translate"`).
+pub fn verbose_json_task(
+  t: &Transcript,
+  cues: &[Cue],
+  language: &str,
+  audio_ms: u32,
+  task: &str,
+) -> String {
+  let (task, language, duration, text) =
+    (quote(task), quote(language), secs(audio_ms), quote(&t.text));
   let mut out = format!(
-    "{{\"task\": \"transcribe\", \"language\": {language}, \"duration\": {duration}, \
+    "{{\"task\": {task}, \"language\": {language}, \"duration\": {duration}, \
      \"text\": {text}, \"segments\": ["
   );
   for (i, c) in cues.iter().enumerate() {
@@ -159,10 +171,20 @@ pub fn diarized_json(
   events: &[AcousticEvent],
   audio_ms: u32,
 ) -> String {
-  let (duration, text) = (secs(audio_ms), quote(text));
-  let mut out = format!(
-    "{{\"task\": \"transcribe\", \"duration\": {duration}, \"text\": {text}, \"segments\": ["
-  );
+  diarized_json_task(text, utterances, events, audio_ms, "transcribe")
+}
+
+/// Like [`diarized_json`], with an explicit `"task"` field (`"transcribe"` or `"translate"`).
+pub fn diarized_json_task(
+  text: &str,
+  utterances: &[Utterance],
+  events: &[AcousticEvent],
+  audio_ms: u32,
+  task: &str,
+) -> String {
+  let (task, duration, text) = (quote(task), secs(audio_ms), quote(text));
+  let mut out =
+    format!("{{\"task\": {task}, \"duration\": {duration}, \"text\": {text}, \"segments\": [");
   for (i, u) in utterances.iter().enumerate() {
     let speaker = speaker_tag(u.speaker);
     let (sep, start, end, text) =

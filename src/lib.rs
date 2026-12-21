@@ -75,6 +75,9 @@
 //! | `qwen3-asr-0.6b` | `Qwen3-ASR-0.6B` | 0.85 GB | 30 languages | cased, punctuated |
 //! | `qwen3-asr-1.7b` | `Qwen3-ASR-1.7B` | 2.19 GB | 30 languages | cased, punctuated |
 //! | `moss-transcribe` | `moss-transcribe` | 0.99 GB | 32 languages | cased, punctuated |
+//! | `index-translate-2b` | `Index-Translate-2B` | 2.08 GB | multilingual text translation | text translation |
+//! | `hy-mt3-1.8b` | `Hy-MT3-1.8B` | 1.91 GB | multilingual text translation | text translation |
+//! | `qwen3-4b-translate` | `Qwen3-4B-Instruct-2507` | 4.28 GB | multilingual text translation | text translation |
 //! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
 //!
@@ -336,6 +339,7 @@ pub use error::{Error, Result};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
+pub use translate::{TranslateOptions, Translator};
 pub use vad::Vad;
 pub use words::Word;
 
@@ -1680,6 +1684,8 @@ mod tests {
     fn check<T: Send + Sync>() {}
     check::<super::Model>();
     check::<super::Diarizer>();
+    check::<super::Translator>();
+    check::<super::TranslateOptions>();
     check::<super::Vad>();
     check::<super::Device>();
   }
