@@ -141,7 +141,7 @@ impl Lm {
         heads: gpu.upload(&norms.concat())?,
         out: gpu.linear(&[w("attn.o", &[cfg.q(), d])?], &[])?,
         norm_ffn: channels(&layer_name(i, "norm_ffn"))?,
-        up: gpu.linear(&[w("ffn.up", &[d, f])?, w("ffn.gate", &[d, f])?], &[])?,
+        up: gpu.linear_interleaved(&w("ffn.up", &[d, f])?, &w("ffn.gate", &[d, f])?)?,
         down: gpu.linear(&[w("ffn.down", &[f, d])?], &[])?,
       })
     };
@@ -211,7 +211,7 @@ impl Lm {
       p.gemm(&b.att, &l.out, &b.x, rows, Epilogue::Residual(1.0));
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
-      p.swiglu_rows(&b.h, &b.f, rows, c.d_ff);
+      p.swiglu_rows_layout(&b.h, &b.f, rows, c.d_ff, true);
       p.gemm(&b.f, &l.down, &b.x, rows, Epilogue::Residual(1.0));
       &b.x
     });
@@ -224,8 +224,7 @@ impl Lm {
     let d = c.d;
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, 1, d, c.eps);
-      p.gemv(&b.y, &l.qkv, &b.qkv, Epilogue::Bias, 0);
+      p.gemv_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps, false, 0);
       p.qkv_norm_pack(
         &b.qkv,
         &l.heads,
@@ -238,9 +237,7 @@ impl Lm {
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);
       p.gemv(&b.att, &l.out, &b.x, Epilogue::Residual(1.0), 0);
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, 1, d, c.eps);
-      p.gemv(&b.y, &l.up, &b.h, Epilogue::Bias, 0);
-      p.swiglu(&b.h, c.d_ff);
+      p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.h, c.eps, true, 0);
       p.gemv(&b.h, &l.down, &b.x, Epilogue::Residual(1.0), 0);
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.eps);

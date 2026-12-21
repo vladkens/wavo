@@ -845,6 +845,8 @@ struct Decoder {
   layer_norm: Option<Pipeline>,
   gemv: ByWeight<Pipeline>,
   gemv_wide: ByWeight<Pipeline>,
+  gemv_wide_rms: ByWeight<Pipeline>,
+  gemv_wide_rms_swiglu: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
   attend: Pipeline,
   combine: Pipeline,
@@ -1489,6 +1491,78 @@ impl Gpu {
     self.upload_linear(weights, bias, false)
   }
 
+  /// Uploads two biasless `[k, rows]` weights row-interleaved as `[a_0, b_0, a_1, b_1, ...]` so a
+  /// fused SwiGLU matvec reads each paired `up`/`gate` row contiguously.
+  pub fn linear_interleaved(&self, a: &Tensor, b: &Tensor) -> Result<Linear> {
+    let k = a.len() / a.dims.last().unwrap();
+    let half_rows = *a.dims.last().unwrap();
+    let k_b = b.len() / b.dims.last().unwrap();
+    if a.ty != b.ty || k != k_b || *b.dims.last().unwrap() != half_rows {
+      bail!("interleaved weights differ in type or shape");
+    }
+    if !k.is_multiple_of(32) {
+      bail!("linear layer {k}→{}: needs k % 32 == 0", 2 * half_rows);
+    }
+    let rows = 2 * half_rows;
+    let n = rows.next_multiple_of(64);
+    let cols = if rows.is_multiple_of(32) { rows } else { n };
+    let mut fits_f16 = true;
+    let weight = match a.ty {
+      Type::F32 | Type::F16 => {
+        let width = if a.ty == Type::F32 { 4 } else { 2 };
+        let row_bytes = k * width;
+        let chunk = row_bytes * (262_144 / row_bytes).max(1);
+        let mut f = self.fill(n * row_bytes, rows * row_bytes)?;
+        for (side, w) in [(0, a), (1, b)] {
+          w.read(chunk, |off, piece| {
+            if a.ty == Type::F32 {
+              let max_bits = piece
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .fold(0u32, |m, &x| m.max(u32::from_le_bytes(x) & 0x7fff_ffff));
+              fits_f16 &= max_bits <= F32_MAX_F16_BITS;
+            }
+            let base_row = off / row_bytes;
+            for (j, row_data) in piece.chunks_exact(row_bytes).enumerate() {
+              let dst = (2 * (base_row + j) + side) * row_bytes;
+              f.slice(dst..dst + row_bytes).copy_from_slice(row_data);
+            }
+          })?;
+        }
+        let buf = self.filled(f);
+        if a.ty == Type::F32 { LinearWeight::F32(buf) } else { LinearWeight::F16(buf) }
+      }
+      Type::Q8_0 => {
+        let bpr = k / 32;
+        let row_bytes = bpr * 34;
+        let chunk = row_bytes * (262_144 / row_bytes).max(1);
+        let (mut dv, mut sv) = (self.fill(n * k, rows * k)?, self.fill(n * k / 16, rows * k / 16)?);
+        for (side, w) in [(0, a), (1, b)] {
+          w.read(chunk, |off, piece| {
+            let base_row = off / row_bytes;
+            for (j, row_data) in piece.chunks_exact(row_bytes).enumerate() {
+              let dst_block = (2 * (base_row + j) + side) * bpr;
+              let blocks = row_data.as_chunks::<34>().0;
+              let d = dv.slice(dst_block * 32..(dst_block + bpr) * 32).into_chunks::<32>().0;
+              d.write_iter(blocks.iter().map(|q| <[u8; 32]>::try_from(&q[2..]).unwrap()));
+              let s = sv.slice(dst_block * 2..(dst_block + bpr) * 2).into_chunks::<2>().0;
+              let mut max_scale = 0u16;
+              s.write_iter(blocks.iter().map(|q| {
+                let factor = [q[0], q[1]];
+                max_scale = max_scale.max(q8_scale_abs(factor));
+                factor
+              }));
+              fits_f16 &= max_scale <= Q8_MAX_F16_SCALE;
+            }
+          })?;
+        }
+        LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
+      }
+    };
+    Ok(Linear { n, cols, k, dual: 0, fits_f16, weight, bias: self.upload(&vec![0.0; n])? })
+  }
+
   /// A conv1d weight `[kernel, ch, out]` as a linear layer over the columns of `Pass::im2col`,
   /// whose rows are padded with zeros to a multiple of 32, the GEMM's k step. W's rows get the
   /// same zero columns (an 80-mel conv: 240 → 256) in F32, which is exact as the GEMM rounds W to
@@ -1610,6 +1684,8 @@ impl Gpu {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
         gemv_wide: gemms(device, gemm, "gemv_wide"),
+        gemv_wide_rms: gemms(device, gemm, "gemv_wide_rms"),
+        gemv_wide_rms_swiglu: gemms(device, gemm, "gemv_wide_rms_swiglu"),
         embed: gemms(device, gemm, "embed"),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
@@ -2437,7 +2513,7 @@ fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> ByW
 pub struct Pass<'a> {
   gpu: &'a Gpu,
   encoder: wgpu::CommandEncoder,
-  pass: wgpu::ComputePass<'static>,
+  pass: Option<wgpu::ComputePass<'static>>,
   groups: &'a mut Groups,
   next: usize,
   /// The call's number and the submissions marked so far (see `Gpu::marks`).
@@ -2450,7 +2526,7 @@ pub struct Pass<'a> {
 impl<'a> Pass<'a> {
   fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
     let (encoder, pass) = gpu.begin();
-    Self { gpu, encoder, pass, groups, next: 0, call, marked: 0, queued: None }
+    Self { gpu, encoder, pass: Some(pass), groups, next: 0, call, marked: 0, queued: None }
   }
 
   /// Records an encoder's layers, `layer(pass, item)` for each item, each returning the buffer it
@@ -2473,7 +2549,7 @@ impl<'a> Pass<'a> {
     }
     self.mark(after);
     let (encoder, pass) = self.gpu.begin();
-    drop(std::mem::replace(&mut self.pass, pass));
+    self.pass = Some(pass);
     let done = std::mem::replace(&mut self.encoder, encoder);
     let index = self.gpu.queue.submit([done.finish()]);
     if let Some(previous) = self.queued.replace(index) {
@@ -2504,16 +2580,13 @@ impl<'a> Pass<'a> {
     if copies.iter().all(|&(_, _, n)| n == 0) {
       return;
     }
-    let (next_encoder, next_pass) = self.gpu.begin();
-    drop(std::mem::replace(&mut self.pass, next_pass));
-    let done = std::mem::replace(&mut self.encoder, next_encoder);
-    let mut copy_enc = self.gpu.device.create_command_encoder(&Default::default());
     let stride = (row_elems * 4) as u64;
+    self.pass.take();
     for &(from, to, count) in copies {
       if count == 0 {
         continue;
       }
-      copy_enc.copy_buffer_to_buffer(
+      self.encoder.copy_buffer_to_buffer(
         src,
         from as u64 * stride,
         dst,
@@ -2521,11 +2594,7 @@ impl<'a> Pass<'a> {
         count as u64 * stride,
       );
     }
-    let index = self.gpu.queue.submit([done.finish(), copy_enc.finish()]);
-    if let Some(previous) = self.queued.replace(index) {
-      let wait = wgpu::PollType::Wait { submission_index: Some(previous), timeout: None };
-      let _ = self.gpu.device.poll(wait);
-    }
+    self.pass = Some(self.encoder.begin_compute_pass(&Default::default()).forget_lifetime());
   }
 
   /// Dispatches `kernel` with `buffers` bound in order and `params` as immediates.
@@ -2565,10 +2634,11 @@ impl<'a> Pass<'a> {
     params: &[u32],
     [x, y, z]: [usize; 3],
   ) {
-    self.pass.set_pipeline(kernel);
-    self.pass.set_bind_group(0, group, &[]);
-    self.pass.set_immediates(0, bytemuck::cast_slice(params));
-    self.pass.dispatch_workgroups(x as u32, y as u32, z as u32);
+    let pass = self.pass.as_mut().unwrap();
+    pass.set_pipeline(kernel);
+    pass.set_bind_group(0, group, &[]);
+    pass.set_immediates(0, bytemuck::cast_slice(params));
+    pass.dispatch_workgroups(x as u32, y as u32, z as u32);
   }
 
   /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a`.
@@ -2660,6 +2730,32 @@ impl<'a> Pass<'a> {
     } else {
       let k = dec.gemv.get(l.weight.kind());
       self.run(k, &buffers, &params, [l.cols / 8, 1, 1]);
+    }
+  }
+
+  /// Fused `RMSNorm(x, n, eps) · Wᵀ` into `c[offset..]` for one row `x` and a biasless `Linear`
+  /// (two rows per 64-thread workgroup). With `swiglu`, `l` is row-interleaved `[up_0, gate_0,
+  /// ...]` and `c[offset + i] = SiLU(gate_i) · up_i`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn gemv_rms(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &Linear,
+    c: &Buffer,
+    eps: f32,
+    swiglu: bool,
+    offset: usize,
+  ) {
+    let params = [1, l.cols as u32, l.k as u32, swiglu as u32, eps.to_bits(), 0, offset as u32];
+    let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let dec = self.gpu.decoder();
+    if swiglu {
+      let k = dec.gemv_wide_rms_swiglu.get(l.weight.kind());
+      self.run(k, &buffers, &params, [l.cols / 2, 1, 1]);
+    } else {
+      let k = dec.gemv_wide_rms.get(l.weight.kind());
+      self.run(k, &buffers, &params, [l.cols, 1, 1]);
     }
   }
 
@@ -3169,8 +3265,20 @@ impl<'a> Pass<'a> {
 
   /// SwiGLU over `rows` rows of `h` `[x | gate]` 2·`ch` wide: `y` `[rows][ch]` = SiLU(gate) · x.
   pub fn swiglu_rows(&mut self, h: &Buffer, y: &Buffer, rows: usize, ch: usize) {
+    self.swiglu_rows_layout(h, y, rows, ch, false);
+  }
+
+  /// Like [`swiglu_rows`](Self::swiglu_rows), with `interleaved = true` for `[x0, gate0, ...]` rows.
+  pub fn swiglu_rows_layout(
+    &mut self,
+    h: &Buffer,
+    y: &Buffer,
+    rows: usize,
+    ch: usize,
+    interleaved: bool,
+  ) {
     let k = &self.gpu.cohere().swiglu_rows;
-    self.run(k, &[h, y], &[ch as u32], [ch.div_ceil(256), rows, 1]);
+    self.run(k, &[h, y], &[ch as u32, interleaved as u32], [ch.div_ceil(256), rows, 1]);
   }
 
   /// `x` `[t][f][ch]` to `y` `[t][ch · f]` from row `row` on, channel-major.
@@ -3837,6 +3945,62 @@ mod tests {
           assert_close(&got, &want);
         }
       }
+    }
+  }
+
+  #[test]
+  fn gemv_rms_and_interleaved_swiglu() {
+    let eps = 1e-6f32;
+    for k in [96, 1024] {
+      let half = 64;
+      let x = random(k, 11 + k as u32);
+      let nw = random(k, 12 + k as u32);
+      let rms = (x.iter().map(|v| v * v).sum::<f32>() / k as f32 + eps).sqrt();
+      let xn: Vec<f32> = x.iter().zip(&nw).map(|(v, w)| v / rms * w).collect();
+      for ((ty, bu), (_, bg)) in weights(half, k).into_iter().zip(weights(half, k)) {
+        let f_u = Gguf::with_tensors(&[("u", &[k, half], ty, &bu)]);
+        let f_g = Gguf::with_tensors(&[("g", &[k, half], ty, &bg)]);
+        let wu = f_u.tensor("u", &[k, half]).unwrap().to_f32().unwrap();
+        let wg = f_g.tensor("g", &[k, half]).unwrap().to_f32().unwrap();
+        let dot_row = |w: &[f32], r: usize| (0..k).map(|i| xn[i] * w[r * k + i]).sum::<f32>();
+        let want_rms: Vec<f32> = (0..half).map(|r| dot_row(&wu, r)).collect();
+        let want_glu: Vec<f32> =
+          (0..half).map(|r| silu(dot_row(&wg, r)) * dot_row(&wu, r)).collect();
+        for gpu in gpus() {
+          let nc = gpu.channels(&nw, &vec![0.0; k]).unwrap();
+          let xb = up(gpu, &x);
+          let lu = gpu.linear(&[f_u.tensor("u", &[k, half]).unwrap()], &[]).unwrap();
+          let got =
+            run(gpu, &vec![0.0; half], |p, out| p.gemv_rms(&xb, &nc, &lu, out, eps, false, 0));
+          assert_close(&got, &want_rms);
+
+          let lug = gpu
+            .linear_interleaved(
+              &f_u.tensor("u", &[k, half]).unwrap(),
+              &f_g.tensor("g", &[k, half]).unwrap(),
+            )
+            .unwrap();
+          let got =
+            run(gpu, &vec![0.0; half], |p, out| p.gemv_rms(&xb, &nc, &lug, out, eps, true, 0));
+          assert_close(&got, &want_glu);
+        }
+      }
+    }
+    // Interleaved swiglu_rows_layout over 3 rows of 300 pairs.
+    let (rows, ch) = (3, 300);
+    let h = random(rows * 2 * ch, 19);
+    let want: Vec<f32> = (0..rows * ch)
+      .map(|i| {
+        let (r, c) = (i / ch, i % ch);
+        let base = r * 2 * ch + 2 * c;
+        silu(h[base + 1]) * h[base]
+      })
+      .collect();
+    for gpu in gpus() {
+      let hb = up(gpu, &h);
+      let got =
+        run(gpu, &vec![0.0; rows * ch], |p, out| p.swiglu_rows_layout(&hb, out, rows, ch, true));
+      assert_close(&got, &want);
     }
   }
 
