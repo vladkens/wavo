@@ -1162,12 +1162,23 @@ impl Gpu {
       halves: Mutex::new(None),
     };
     match compiled {
-      CompiledFast::Subgroup { relative, flash } if relative.is_some() || flash.is_some() => {
-        let (rel, fl) = gpu.probe_subgroup(relative, flash);
-        gpu.fast.relative = rel.map(|k| (AttentionTier::Subgroup, k));
-        gpu.fast.attention = fl.map(|k| (AttentionTier::Subgroup, k));
+      CompiledFast::None | CompiledFast::Subgroup { .. } => {
+        let (relative, flash) = match compiled {
+          CompiledFast::Subgroup { relative, flash } => (relative, flash),
+          _ => (None, None),
+        };
+        let has_f16 = matches!(gpu.kernels.gemm, PortableGemm::F16 { .. });
+        if has_f16 || relative.is_some() || flash.is_some() {
+          let (f16_ok, rel, fl) = gpu.probe_non_coop(relative, flash);
+          if has_f16 && !f16_ok {
+            let (m, g) = Portable::compile_f32_gemm(&gpu.device, PortableTile::Rows64);
+            gpu.kernels.gemm_module = Some(m);
+            gpu.kernels.gemm = g;
+          }
+          gpu.fast.relative = rel.map(|k| (AttentionTier::Subgroup, k));
+          gpu.fast.attention = fl.map(|k| (AttentionTier::Subgroup, k));
+        }
       }
-      CompiledFast::None | CompiledFast::Subgroup { .. } => {}
       CompiledFast::Coop { tier, fast, tensor } => {
         if let Some(fast) = fast {
           gpu.fast = gpu.probe(tier, fast);
@@ -1236,20 +1247,74 @@ impl Gpu {
     VALID_LAYOUTS.contains(&got)
   }
 
-  /// Keeps `relative_f16.wgsl` and `flash_sg.wgsl` on a non-cooperative adapter in one submission
-  /// when their probes report a row-aligned subgroup layout of at least 8 lanes covering the
-  /// 128-thread workgroup.
-  fn probe_subgroup(
+  /// Keeps `gemm_f16.wgsl`, `relative_f16.wgsl`, and `flash_sg.wgsl` on a non-cooperative adapter
+  /// in one submission: the attention probes check for a row-aligned >= 8-lane subgroup layout,
+  /// and the `gemm_f16` probe checks that binary16 activation overflow (`>= 65520`) yields `±inf`
+  /// and triggers the exact fallback (`65520 → 65536`, and `inf * 0 + 1 * 2 = 2`).
+  fn probe_non_coop(
     &self,
     relative: Option<Pipeline>,
     flash: Option<Pipeline>,
-  ) -> (Option<Pipeline>, Option<Pipeline>) {
-    let Some([rel, fl]) =
-      self.run_probes(&[ProbeSpec::relative(relative.as_ref()), ProbeSpec::flash(flash.as_ref())])
-    else {
-      return (None, None);
+  ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
+    let f16_pipe = match &self.kernels.gemm {
+      PortableGemm::F16 { rows32, .. } => Some(rows32.get(GemmWeight::F16)),
+      PortableGemm::F32 { .. } => None,
     };
-    (relative.filter(|_| Self::subgroup_aligned(rel)), flash.filter(|_| Self::subgroup_aligned(fl)))
+    let read = self.readback(6);
+    let mut groups = Vec::new();
+    let mut p = Pass::new(self, &mut groups, 0);
+    let mut run_zero = |spec: ProbeSpec<'_>| -> Buffer {
+      let mut buffers: Vec<Buffer> = (0..spec.bindings).map(|_| self.buffer(16)).collect();
+      if let Some(k) = spec.pipeline {
+        p.run(k, &buffers.iter().collect::<Vec<_>>(), &[0; 8][..spec.params], [1, 1, 1]);
+      }
+      buffers.swap_remove(spec.output)
+    };
+    let rel_out = run_zero(ProbeSpec::relative(relative.as_ref()));
+    let fl_out = run_zero(ProbeSpec::flash(flash.as_ref()));
+    let f16_out = if let Some(pipe) = f16_pipe {
+      // 1 × 64 × 32 probe: a = [65520, 1, 0..], W col 0 = [1, 0..], W col 1 = [0, 2, 0..].
+      let mut a_data = [0.0f32; 32];
+      a_data[0] = 65520.0;
+      a_data[1] = 1.0;
+      let mut w_data = vec![0.0f32; 64 * 16];
+      // F16 pairs packed into f32 bits: 1.0 = 0x3c00, 2.0 = 0x4000.
+      w_data[0] = f32::from_bits(0x3c00);
+      w_data[16] = f32::from_bits(0x4000 << 16);
+      let (Ok(a), Ok(w)) = (self.upload(&a_data), self.upload(&w_data)) else {
+        return (false, None, None);
+      };
+      let bias = self.buffer(64);
+      let c = self.buffer(64);
+      p.run(pipe, &[&a, &bias, &c, &w], &[1, 64, 32, 0, 0, 0], [1, 1, 1]);
+      Some(c)
+    } else {
+      None
+    };
+    let Pass { mut encoder, pass, .. } = p;
+    drop(pass);
+    encoder.copy_buffer_to_buffer(&rel_out, 0, &read, 0, 8);
+    encoder.copy_buffer_to_buffer(&fl_out, 0, &read, 8, 8);
+    if let Some(c) = &f16_out {
+      encoder.copy_buffer_to_buffer(c, 0, &read, 16, 8);
+    }
+    self.queue.submit([encoder.finish()]);
+    let (tx, rx) = mpsc::channel();
+    read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    let mapped = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
+      && rx.recv().unwrap().is_ok()
+      && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
+    let Some(range) = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten() else {
+      return (false, None, None);
+    };
+    let [rel, fl, f16] = *bytemuck::cast_slice::<u8, [f32; 2]>(&range) else {
+      return (false, None, None);
+    };
+    (
+      f16_pipe.is_some() && f16 == [65536.0, 2.0],
+      relative.filter(|_| Self::subgroup_aligned(rel)),
+      flash.filter(|_| Self::subgroup_aligned(fl)),
+    )
   }
 
   /// Whether the tensor GEMM computes a small product right, over two tiles of rows: c[r][j] =
@@ -1456,8 +1521,12 @@ impl Gpu {
         for w in weights {
           w.read(PIECE, |i, piece| {
             if w0.ty == Type::F32 {
-              fits_f16 &=
-                piece.as_chunks::<4>().0.iter().all(|&b| f32_fits_f16(f32::from_le_bytes(b)));
+              let max_bits = piece
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .fold(0u32, |m, &b| m.max(u32::from_le_bytes(b) & 0x7fff_ffff));
+              fits_f16 &= max_bits <= F32_MAX_F16_BITS;
             }
             f.slice(at + i..at + i + piece.len()).copy_from_slice(piece);
           })?;
@@ -1473,12 +1542,17 @@ impl Gpu {
           w.read(PIECE, |i, piece| {
             // Each block's scale and data go straight into the mappings.
             let blocks = piece.as_chunks::<34>().0;
-            fits_f16 &= blocks.iter().all(|q| q8_scale_fits_f16([q[0], q[1]]));
             let (a, b) = (block + i / 34, block + i / 34 + blocks.len());
             let d = dv.slice(a * 32..b * 32).into_chunks::<32>().0;
             d.write_iter(blocks.iter().map(|q| <[u8; 32]>::try_from(&q[2..]).unwrap()));
             let s = sv.slice(a * 2..b * 2).into_chunks::<2>().0;
-            s.write_iter(blocks.iter().map(|q| [q[0], q[1]]));
+            let mut max_scale = 0u16;
+            s.write_iter(blocks.iter().map(|q| {
+              let factor = [q[0], q[1]];
+              max_scale = max_scale.max(q8_scale_abs(factor));
+              factor
+            }));
+            fits_f16 &= max_scale <= Q8_MAX_F16_SCALE;
           })?;
           block += w.len() / 32;
         }
@@ -1736,18 +1810,24 @@ impl Fill {
   }
 }
 
+/// Bit pattern of `65504.0f32` (binary16's largest finite value); unsigned magnitude comparison
+/// also rejects `±Inf` and `NaN`.
+const F32_MAX_F16_BITS: u32 = 0x477f_e000;
+
+/// Magnitude bit pattern of `511.75f16` (`65504 / 128`), the largest Q8_0 block scale whose
+/// dequantized weights (`q * scale`, `q` in `-128..=127`) are guaranteed to fit binary16.
+const Q8_MAX_F16_SCALE: u16 = 0x5fff;
+
 /// Whether `x` is finite and within binary16's exact finite range (`|x| <= 65504`).
 #[inline]
 const fn f32_fits_f16(x: f32) -> bool {
-  // 65504.0f32 has bit pattern 0x477f_e000; masking the sign bit also rejects Inf and NaN.
-  (x.to_bits() & 0x7fff_ffff) <= 0x477f_e000
+  (x.to_bits() & 0x7fff_ffff) <= F32_MAX_F16_BITS
 }
 
-/// Whether a Q8_0 block's f16 scale guarantees every `q * scale` (`q` in `-128..=127`) fits
-/// binary16 (`|scale| <= 65504 / 128 == 511.75`, bit pattern `0x5fff` in binary16).
+/// Unsigned magnitude bits of a little-endian binary16 Q8_0 block scale.
 #[inline]
-const fn q8_scale_fits_f16(scale_le: [u8; 2]) -> bool {
-  (u16::from_le_bytes(scale_le) & 0x7fff) <= 0x5fff
+const fn q8_scale_abs(scale_le: [u8; 2]) -> u16 {
+  u16::from_le_bytes(scale_le) & 0x7fff
 }
 
 /// `gemm.wgsl` with `wt` stored as full `vec4<f32>` instead of `wt16` f16 pairs so weights
@@ -3179,18 +3259,19 @@ mod tests {
     assert!(!f32_fits_f16(f32::NEG_INFINITY));
     assert!(!f32_fits_f16(f32::NAN));
 
-    assert_eq!(f16::from_bits(0x5fff).to_f32(), 511.75);
+    assert_eq!(f16::from_bits(Q8_MAX_F16_SCALE).to_f32(), 511.75);
     assert_eq!(511.75 * 128.0, 65504.0);
-    assert!(q8_scale_fits_f16(f16::from_f32(0.0).to_le_bytes()));
-    assert!(q8_scale_fits_f16(f16::from_f32(-0.0).to_le_bytes()));
-    assert!(q8_scale_fits_f16(f16::from_f32(511.75).to_le_bytes()));
-    assert!(q8_scale_fits_f16(f16::from_f32(-511.75).to_le_bytes()));
-    assert!(!q8_scale_fits_f16(f16::from_f32(512.0).to_le_bytes()));
-    assert!(!q8_scale_fits_f16(f16::from_f32(-512.0).to_le_bytes()));
-    assert!(!q8_scale_fits_f16(f16::from_f32(1024.0).to_le_bytes()));
-    assert!(!q8_scale_fits_f16(f16::INFINITY.to_le_bytes()));
-    assert!(!q8_scale_fits_f16(f16::NEG_INFINITY.to_le_bytes()));
-    assert!(!q8_scale_fits_f16(f16::NAN.to_le_bytes()));
+    let q8_fits = |x: f16| q8_scale_abs(x.to_le_bytes()) <= Q8_MAX_F16_SCALE;
+    assert!(q8_fits(f16::from_f32(0.0)));
+    assert!(q8_fits(f16::from_f32(-0.0)));
+    assert!(q8_fits(f16::from_f32(511.75)));
+    assert!(q8_fits(f16::from_f32(-511.75)));
+    assert!(!q8_fits(f16::from_f32(512.0)));
+    assert!(!q8_fits(f16::from_f32(-512.0)));
+    assert!(!q8_fits(f16::from_f32(1024.0)));
+    assert!(!q8_fits(f16::INFINITY));
+    assert!(!q8_fits(f16::NEG_INFINITY));
+    assert!(!q8_fits(f16::NAN));
 
     let src = gemm_f32_wt_source();
     let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
@@ -3266,11 +3347,14 @@ mod tests {
     }
 
     // 3. Activation overflow with in-range weights across F32, F16, and Q8_0 (k=32 and k=96,
-    // with overflow in the final K step), plus Residual epilogue verifying no double write.
+    // with overflow in the final K step): col 0 multiplies the overflowed activation (1.0), col 1
+    // has 0.0 at the overflowed slot and 2.0 at another slot (checks `inf * 0 = NaN` recovery),
+    // plus Residual epilogue verifying no double write.
     for kk in [32usize, 96] {
       let ovf_k = kk - 32;
       let mut wf = vec![0.0f32; n * kk];
       wf[ovf_k] = 1.0;
+      wf[kk + ovf_k + 1] = 2.0;
       let wf16: Vec<u8> = wf.iter().flat_map(|x| f16::from_f32(*x).to_le_bytes()).collect();
       let wq8: Vec<u8> = wf
         .chunks(32)
@@ -3281,7 +3365,8 @@ mod tests {
         })
         .collect();
       let mut a = vec![0.0f32; kk];
-      a[ovf_k] = 65536.0;
+      a[ovf_k] = 65520.0;
+      a[ovf_k + 1] = 1.0;
       let ab = up(gpu, &a);
       for (ty, bytes) in [
         (Type::F32, bytemuck::cast_slice(&wf)),
@@ -3294,22 +3379,29 @@ mod tests {
         if gpu.fast_gemm(&l, 1).is_none() && gpu.fast.tensor.is_none() {
           let got = run(gpu, &vec![0.0; n], |p, out| p.gemm(&ab, &l, out, 1, Epilogue::Bias));
           assert_eq!(got[0], 65536.0, "{ty:?} k={kk} {:?}", gpu.info());
-          assert!(got[1..].iter().all(|&x| x == 0.0));
+          assert_eq!(got[1], 2.0, "{ty:?} k={kk} inf*0 recovery {:?}", gpu.info());
+          assert!(got[2..].iter().all(|&x| x == 0.0));
           let got =
             run(gpu, &vec![10.0; n], |p, out| p.gemm(&ab, &l, out, 1, Epilogue::Residual(0.5)));
           assert_eq!(got[0], 10.0 + 0.5 * 65536.0, "{ty:?} k={kk} residual {:?}", gpu.info());
+          assert_eq!(got[1], 11.0, "{ty:?} k={kk} residual col 1 {:?}", gpu.info());
         }
       }
     }
 
-    // 4. ROWS=64 activation overflow in both a0 (row 0) and a1 (row 63) halves on gemm_f16.wgsl.
-    // For m=64, n=4096: m8*cols=64 and m4*32==m8*64, so PortableGemm::F16 picks ROWS=64.
+    // 4. ROWS=64 activation overflow in a0 (row 0 = +65520, row 16 = -65520 on the same thread so
+    // `c0 + c1` sums `+inf + -inf = NaN`) and a1 (row 63 = +65536, row 1 = 65519 in-range -> 65504)
+    // on gemm_f16.wgsl. For m=64, n=4096: m8*cols=64 and m4*32==m8*64, so F16 picks ROWS=64.
     if matches!(gpu.kernels.gemm, PortableGemm::F16 { .. }) {
       let (m, n, k) = (64, 4096, 32);
       let mut wf = vec![0.0f32; n * k];
       wf[0] = 1.0;
+      wf[k + 1] = 2.0;
       let mut a = vec![0.0f32; m * k];
-      a[0] = -65536.0;
+      a[0] = 65520.0;
+      a[1] = 1.0;
+      a[k] = 65519.0;
+      a[16 * k] = -65520.0;
       a[63 * k] = 65536.0;
       let ab = up(gpu, &a);
       let wf16: Vec<u8> = wf.iter().flat_map(|x| f16::from_f32(*x).to_le_bytes()).collect();
@@ -3330,9 +3422,12 @@ mod tests {
         let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &[]).unwrap();
         assert!(l.fits_f16);
         let got = run(gpu, &vec![0.0; m * n], |p, out| p.gemm(&ab, &l, out, m, Epilogue::Bias));
-        assert_eq!(got[0], -65536.0, "ROWS=64 {ty:?} row 0");
+        assert_eq!(got[0], 65536.0, "ROWS=64 {ty:?} row 0");
+        assert_eq!(got[1], 2.0, "ROWS=64 {ty:?} row 0 col 1");
+        assert_eq!(got[n], 65504.0, "ROWS=64 {ty:?} row 1 (in-range 65519 -> 65504)");
+        assert_eq!(got[16 * n], -65536.0, "ROWS=64 {ty:?} row 16 (+inf + -inf)");
         assert_eq!(got[63 * n], 65536.0, "ROWS=64 {ty:?} row 63");
-        assert_eq!(got[n], 0.0, "ROWS=64 {ty:?} row 1");
+        assert_eq!(got[2 * n], 0.0, "ROWS=64 {ty:?} row 2");
       }
     }
   }
