@@ -186,6 +186,7 @@ impl Config {
   pub fn load(g: &Gguf) -> Result<Self> {
     g.check("general.architecture", &[ARCH])?;
     g.check("mtd.audio.act", &["gelu"])?;
+    g.check("mtd.audio.scale_embed", &[false])?;
     g.check("mtd.text.tied", &[true])?;
 
     let u = |key: &str| g.get::<u32>(key).map(|v| v as usize);
@@ -234,12 +235,19 @@ impl Config {
         frontend.hop
       );
     }
-    if frontend.n_samples == 0 || frontend.nb_max_frames == 0 {
+    if frontend.n_samples == 0
+      || frontend.nb_max_frames == 0
+      || frontend.n_samples != frontend.nb_max_frames.saturating_mul(frontend.hop)
+    {
       bail!(
-        "invalid mtd.feat window: n_samples={}, nb_max_frames={}",
+        "invalid mtd.feat window: n_samples={}, nb_max_frames={}, hop={}",
         frontend.n_samples,
-        frontend.nb_max_frames
+        frontend.nb_max_frames,
+        frontend.hop
       );
+    }
+    if !frontend.dither.is_finite() || frontend.dither != 0.0 {
+      bail!("unsupported mtd.feat.dither: {}", frontend.dither);
     }
     if audio.max_src_pos == 0 || frontend.nb_max_frames != audio.max_src_pos.saturating_mul(2) {
       bail!(
@@ -255,23 +263,35 @@ impl Config {
         frontend.feature_size
       );
     }
-    if audio.d_model == 0 || audio.heads == 0 || !audio.d_model.is_multiple_of(audio.heads) {
+    if audio.d_model == 0
+      || !audio.d_model.is_multiple_of(32)
+      || audio.heads == 0
+      || !audio.d_model.is_multiple_of(audio.heads)
+    {
       bail!("unsupported mtd.audio shape: d_model={}, heads={}", audio.d_model, audio.heads);
     }
-    if adaptor.merge_size == 0 || adaptor.input_dim != audio.d_model * adaptor.merge_size {
+    if adaptor.merge_size == 0
+      || audio.max_src_pos < adaptor.merge_size
+      || audio.d_model.checked_mul(adaptor.merge_size) != Some(adaptor.input_dim)
+    {
       bail!(
-        "mtd.adaptor_input_dim ({}) != d_model * audio_merge_size ({})",
+        "mtd.adaptor_input_dim ({}) != d_model * audio_merge_size ({}) or max_src_pos ({}) < merge_size ({})",
         adaptor.input_dim,
-        audio.d_model.saturating_mul(adaptor.merge_size)
+        audio.d_model.saturating_mul(adaptor.merge_size),
+        audio.max_src_pos,
+        adaptor.merge_size
       );
     }
     if !adaptor.norm_eps.is_finite() || adaptor.norm_eps <= 0.0 {
       bail!("invalid mtd.adaptor_norm_eps: {}", adaptor.norm_eps);
     }
     if text.hidden == 0
+      || !text.hidden.is_multiple_of(32)
       || text.heads == 0
       || text.kv_heads == 0
       || text.head_dim == 0
+      || text.head_dim > 128
+      || !text.head_dim.is_multiple_of(2)
       || !text.heads.is_multiple_of(text.kv_heads)
     {
       bail!(
@@ -680,7 +700,7 @@ pub struct Moss {
   cfg: Config,
   frontend: Frontend,
   tok: Tokenizer,
-  merges: Merges,
+  merges: Option<Merges>,
   im_start: u32,
   im_end: u32,
   audio_end: u32,
@@ -730,7 +750,6 @@ impl Moss {
       }
       let merges_raw = g.array::<&str>("tokenizer.merges")?;
       let tok = Tokenizer::from_tokens(&tokens)?;
-      let merges = Merges::from_raw(&tokens, &merges_raw)?;
 
       let find = |piece: &str| match tok.find(piece) {
         Some(id) => Ok(id as u32),
@@ -738,7 +757,13 @@ impl Moss {
       };
       let [im_start, im_end, audio_start, audio_end] =
         ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>"].map(find);
-      let (im_start, im_end, audio_end) = (im_start?, im_end?, audio_end?);
+      let (im_start, im_end, audio_start, audio_end) =
+        (im_start?, im_end?, audio_start?, audio_end?);
+
+      if header_only {
+        return Ok((tok, None, im_start, im_end, audio_end, Vec::new(), Vec::new()));
+      }
+      let merges = Merges::from_raw(&tokens, &merges_raw)?;
 
       let mut prefix = vec![im_start];
       prefix.extend(merges.encode("system\nYou are a helpful assistant."));
@@ -746,10 +771,10 @@ impl Moss {
       prefix.extend(merges.encode("\n"));
       prefix.push(im_start);
       prefix.extend(merges.encode("user\n"));
-      prefix.push(audio_start?);
+      prefix.push(audio_start);
 
       let suffix = encode_suffix(&merges, audio_end, im_end, im_start, &cfg.default_prompt);
-      Ok((tok, merges, im_start, im_end, audio_end, prefix, suffix))
+      Ok((tok, Some(merges), im_start, im_end, audio_end, prefix, suffix))
     };
     let gpu = |gpu: &Gpu| {
       let (enc_res, adaptor, lm) = std::thread::scope(|s| {
@@ -867,8 +892,11 @@ impl Moss {
     if language.is_none() && terms.is_empty() {
       return Cow::Borrowed(&self.suffix);
     }
+    let Some(merges) = &self.merges else {
+      return Cow::Borrowed(&self.suffix);
+    };
     let prompt = format_prompt(&self.cfg.default_prompt, language, &terms);
-    Cow::Owned(encode_suffix(&self.merges, self.audio_end, self.im_end, self.im_start, &prompt))
+    Cow::Owned(encode_suffix(merges, self.audio_end, self.im_end, self.im_start, &prompt))
   }
 
   /// Runs inference on one window, returning `(raw_text, parsed_segments, mel_all)`.
@@ -896,13 +924,13 @@ impl Moss {
     let total_audio: usize = chunk_toks.iter().sum();
     let suffix = self.prompt_suffix(language, hotwords);
     let plan = build_plan(&self.cfg, &self.prefix, &suffix, total_audio);
-    if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx {
+    if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx || chunks_pcm.len() > 16 {
       let ms = (pcm.len() as u64).div_ceil(16);
       let approx_max_ms =
         (self.max_ctx.saturating_sub(MIN_GEN_RESERVE + self.prefix.len() + suffix.len()) as f64
           / self.cfg.audio_tokens_per_second as f64
           * 1000.0) as u32;
-      return Err(Error::AudioTooLong { ms, max_ms: approx_max_ms });
+      return Err(Error::AudioTooLong { ms, max_ms: approx_max_ms.min(16 * 30_000) });
     }
     let mels_per_chunk: Vec<Vec<f32>> = if chunks_pcm.len() > 1 {
       let workers = chunks_pcm.len().min(4);
@@ -943,7 +971,8 @@ impl Moss {
       mel_all.extend_from_slice(&mel);
     }
     let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
-    let max_duration_ms = Some((pcm.len() as u64).div_ceil(16) as u32 + 10_000);
+    let clip_ms = (pcm.len() as u64).div_ceil(16) as u32;
+    let max_duration_ms = Some(clip_ms.saturating_add(10_000));
     let mut guard = DecodeGuard::new(&self.tok, self.cfg.eos_token_id, budget, max_duration_ms);
     let ids = match &self.backend {
       Backend::Gpu(b) => {
@@ -956,7 +985,11 @@ impl Moss {
     let pieces =
       tokenizer::pieces(|id| if id < self.tok.len() { self.tok.bytes(id) } else { &[] }, &tok_ids);
     let raw = pieces.concat();
-    let segments = parse_window_output(&raw, max_duration_ms);
+    let mut segments = parse_window_output(&raw, max_duration_ms);
+    for seg in &mut segments {
+      seg.start_ms = seg.start_ms.min(clip_ms);
+      seg.end_ms = seg.end_ms.min(clip_ms).max(seg.start_ms);
+    }
     Ok((raw, segments, mel_all))
   }
 
@@ -1239,12 +1272,6 @@ fn is_unstructured_artifact(raw: &str) -> bool {
   lower.contains("i'm sorry") && lower.contains("assist")
 }
 
-/// True when `text` contains only ellipsis/dot punctuation and whitespace.
-fn is_ellipsis_only(text: &str) -> bool {
-  let t = text.trim();
-  !t.is_empty() && t.chars().all(|c| matches!(c, '.' | '…' | '。' | ' ' | '\t'))
-}
-
 /// Parses one window's decoded MOSS output with repetition suppression, trimming trailing
 /// pure-ellipsis segments when a repetition loop triggered.
 fn parse_window_output(raw: &str, max_duration_ms: Option<u32>) -> Vec<parse::Segment> {
@@ -1256,7 +1283,7 @@ fn parse_window_output(raw: &str, max_duration_ms: Option<u32>) -> Vec<parse::Se
   let mut segments = parser.feed(raw);
   segments.extend(parser.close());
   if parser.loop_detected() {
-    while segments.last().is_some_and(|s| s.events.is_empty() && is_ellipsis_only(&s.text)) {
+    while segments.last().is_some_and(|s| s.events.is_empty() && parse::is_ellipsis_only(&s.text)) {
       segments.pop();
     }
   }

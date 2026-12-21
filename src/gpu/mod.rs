@@ -18,7 +18,7 @@ type Pipeline = wgpu::ComputePipeline;
 pub type Groups = Vec<(Pipeline, Vec<Buffer>, BindGroup)>;
 
 /// Submissions a call may make (slots in `Gpu::marks`).
-const MARKS: u64 = 256;
+const MARKS: u64 = 512;
 
 /// The GPU a [`Model`](crate::Model) runs on, and the graphics API it reaches it through, as the
 /// driver reports them when the model loads; or the Neural Engine. See
@@ -232,6 +232,8 @@ pub struct Gpu {
   failure: Arc<Mutex<Option<String>>>,
   /// The tensor GEMM's input as f16, grown to the largest so far (bind groups keep older ones).
   halves: Mutex<Option<Buffer>>,
+  /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
+  subgroups: [u32; 2],
 }
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
@@ -1174,6 +1176,7 @@ impl Gpu {
       busy: Mutex::new(()),
       failure,
       halves: Mutex::new(None),
+      subgroups: facts.subgroups,
     };
     match compiled {
       CompiledFast::None | CompiledFast::Subgroup { .. } => {
@@ -1664,8 +1667,9 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.gemm.is_some();
-      let sg = fast
-        || device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg_feat =
+        device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg = (fast || sg_feat) && self.subgroups[0] >= 32;
       let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
       let gemm_owned;
       let gemm = match (sg, &self.kernels.gemm_module) {
@@ -1676,9 +1680,13 @@ impl Gpu {
         }
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
-      let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
-        .then(|| compile_pipeline(device, include_str!("flash_causal.wgsl"), "flash_causal"))
-        .flatten();
+      let flash_causal = (sg_feat
+        && self.subgroups[0] >= 8
+        && self.subgroups[0].is_multiple_of(8)
+        && self.subgroups[1] <= 128
+        && (self.fast.attention.is_some() || self.fast.relative.is_some()))
+      .then(|| compile_pipeline(device, include_str!("flash_causal.wgsl"), "flash_causal"))
+      .flatten();
       let ops = sg.then(|| module(device, &source(include_str!("ops.wgsl"))));
       Decoder {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
@@ -1728,7 +1736,7 @@ impl Gpu {
       let sg =
         self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
       let src = if sg {
-        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  let t = red[0] + red[1];\n  workgroupBarrier();\n  return t;\n}";
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("cohere.wgsl"), rep)
       } else {
         include_str!("cohere.wgsl").into()
@@ -1856,6 +1864,7 @@ impl Gpu {
     p.mark(out);
     let Pass { mut encoder, pass, marked, .. } = p;
     drop(pass);
+    assert!(marked as u64 <= MARKS, "submission exceeded {MARKS} completion marks");
     let (size, marks) = ((len * 4) as u64, marked as u64 * 4);
     encoder.copy_buffer_to_buffer(out, 0, read, 0, size);
     encoder.copy_buffer_to_buffer(&self.marks, 0, &self.marks_read, 0, marks);

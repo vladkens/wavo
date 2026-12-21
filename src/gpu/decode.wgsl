@@ -198,8 +198,8 @@ fn combine(
   let base = head * parts * (hd + 2u);
   let stride = hd + 2u;
   if (parts == 1u) {
-    if (lid < hd) {
-      cb_o[(p.src * num_workgroups.x + head) * hd + lid] = cb_part[base + lid] / cb_part[base + hd + 1u];
+    for (var i = lid; i < hd; i += 128u) {
+      cb_o[(p.src * num_workgroups.x + head) * hd + i] = cb_part[base + i] / cb_part[base + hd + 1u];
     }
     return;
   }
@@ -215,12 +215,12 @@ fn combine(
     let w = select(0.0, exp(mc - m), lid < parts);
     cb_w[lid] = w;
     let inv = 1.0 / reduce128(w * lc, lid, false);
-    if (lid < hd) {
+    for (var i = lid; i < hd; i += 128u) {
       var o = 0.0;
       for (var c = 0u; c < parts; c++) {
-        o += cb_w[c] * cb_part[base + c * stride + lid];
+        o += cb_w[c] * cb_part[base + c * stride + i];
       }
-      cb_o[(p.src * num_workgroups.x + head) * hd + lid] = o * inv;
+      cb_o[(p.src * num_workgroups.x + head) * hd + i] = o * inv;
     }
     return;
   }
@@ -239,15 +239,15 @@ fn combine(
       cb_w[1] = 1.0 / l;
     }
     workgroupBarrier();
-    if (lid < hd) {
-      let m = cb_w[0];
-      let inv = cb_w[1];
+    let m = cb_w[0];
+    let inv = cb_w[1];
+    for (var i = lid; i < hd; i += 128u) {
       var o = 0.0;
       for (var c = 0u; c < parts; c++) {
         let w = exp(cb_part[base + c * stride + hd] - m) * inv;
-        o += w * cb_part[base + c * stride + lid];
+        o += w * cb_part[base + c * stride + i];
       }
-      cb_o[(p.src * num_workgroups.x + head) * hd + lid] = o;
+      cb_o[(p.src * num_workgroups.x + head) * hd + i] = o;
     }
     return;
   }
@@ -269,12 +269,12 @@ fn combine(
     }
   }
   workgroupBarrier();
-  if (lid < hd) {
+  for (var i = lid; i < hd; i += 128u) {
     var o = 0.0;
     for (var c = 0u; c < parts; c++) {
-      o += cb_w[c] * cb_part[base + c * stride + lid];
+      o += cb_w[c] * cb_part[base + c * stride + i];
     }
-    cb_o[(p.src * num_workgroups.x + head) * hd + lid] = o;
+    cb_o[(p.src * num_workgroups.x + head) * hd + i] = o;
   }
 }
 

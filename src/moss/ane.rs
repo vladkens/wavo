@@ -15,12 +15,21 @@ const MAX_ENC_PARAMS: u64 = 800_000_000;
 /// Whether this MOSS GGUF fits the Neural Engine encoder program.
 pub fn neural_engine(g: &Gguf) -> bool {
   let Ok(cfg) = Config::load(g) else { return false };
-  let mel_ok = cfg.frontend.nb_max_frames == cfg.audio.max_src_pos * 2;
-  let merge_ok = cfg.audio.max_src_pos.is_multiple_of(cfg.adaptor.merge_size);
-  let enc_params = cfg.audio.layers as u64
-    * (4 * cfg.audio.d_model as u64 * cfg.audio.d_model as u64
-      + 2 * cfg.audio.d_model as u64 * cfg.audio.ffn as u64);
-  mel_ok && merge_ok && enc_params <= MAX_ENC_PARAMS
+  let mel_ok = cfg.frontend.nb_max_frames == cfg.audio.max_src_pos.saturating_mul(2);
+  let merge_ok = cfg.adaptor.merge_size > 0
+    && cfg.audio.max_src_pos >= cfg.adaptor.merge_size
+    && cfg.audio.max_src_pos.is_multiple_of(cfg.adaptor.merge_size);
+  let d = cfg.audio.d_model as u64;
+  let f = cfg.audio.ffn as u64;
+  let h = cfg.text.hidden as u64;
+  let inp = cfg.adaptor.input_dim as u64;
+  let per_layer = d.checked_mul(d).and_then(|dd| dd.checked_mul(4)).and_then(|attn| {
+    d.checked_mul(f).and_then(|df| df.checked_mul(2)).and_then(|ffn| attn.checked_add(ffn))
+  });
+  let enc = per_layer.and_then(|l| (cfg.audio.layers as u64).checked_mul(l));
+  let adp = inp.checked_mul(h).and_then(|a| h.checked_mul(h).and_then(|b| a.checked_add(b)));
+  let total = enc.and_then(|e| adp.and_then(|a| e.checked_add(a)));
+  mel_ok && merge_ok && total.is_some_and(|n| n <= MAX_ENC_PARAMS)
 }
 
 /// Builds the MOSS encoder + 4× merge + VQAdaptor MIL program.

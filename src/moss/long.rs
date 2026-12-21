@@ -17,6 +17,9 @@ const OVERLAP_MS: u32 = 10_000;
 const MIN_OVERLAP_SCORE: f64 = 150.0;
 /// Minimum non-overlapping mel frames (10 ms each) required for voice-profile fallback matching.
 const MIN_PROFILE_FRAMES: usize = 50;
+/// Maximum silence gap (ms) packed together in a single VAD piece for MOSS so utterances do not
+/// stretch across long removed pauses.
+const MAX_VAD_GAP_MS: usize = 5_000;
 /// Minimum cosine similarity between zero-mean mel centroids for cross-gap speaker linking.
 const MIN_PROFILE_COS: f64 = 0.90;
 /// Minimum Pearson correlation across mel bins when a sole speaker centroid matches the global
@@ -239,8 +242,8 @@ fn text_similarity(a: &str, b: &str) -> f64 {
       common += 1;
     }
   }
-  let denom = ta.len().min(tb.len()) as f64;
-  common as f64 / denom
+  let denom = (ta.len() + tb.len()) as f64;
+  (2 * common) as f64 / denom
 }
 
 /// Tracks global 1-based speaker IDs across windows using overlap alignment and mel centroids.
@@ -297,7 +300,9 @@ impl SpeakerTracker {
         }
       }
       let mut ranked: Vec<((SpeakerId, SpeakerId), f64)> = pair_scores.into_iter().collect();
-      ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+      ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| (a.0.0.0, a.0.1.0).cmp(&(b.0.0.0, b.0.1.0)))
+      });
       for ((g_spk, l_spk), score) in ranked {
         if score < MIN_OVERLAP_SCORE {
           break;
@@ -317,9 +322,19 @@ impl SpeakerTracker {
         .iter()
         .map(|gp| (gp.frames >= MIN_PROFILE_FRAMES).then(|| gp.mean()))
         .collect();
-      let active_count = means.iter().filter(|m| m.is_some()).count();
-      let single_degenerate = active_count == 1
-        && means.iter().flatten().next().is_some_and(|gm| centered_norm_sq(gm, &bg) <= 1e-6);
+      let active: Vec<(usize, &[f64])> =
+        means.iter().enumerate().filter_map(|(i, m)| m.as_deref().map(|v| (i, v))).collect();
+      let bg_var: f64 = {
+        let m = bg.iter().sum::<f64>() / bg.len().max(1) as f64;
+        bg.iter().map(|&v| (v - m) * (v - m)).sum()
+      };
+      let single_degenerate = match active.as_slice() {
+        [] => false,
+        [(_, gm)] => centered_norm_sq(gm, &bg) <= 0.05 * bg_var.max(1e-6),
+        _ => active.iter().all(|&(_, a)| {
+          active.iter().all(|&(_, b)| bin_centered_cosine(a, b) >= SAME_CLUSTER_COS)
+        }),
+      };
       let min_cos = if single_degenerate { MIN_SINGLE_COS } else { MIN_PROFILE_COS };
       let mut candidates: Vec<(f64, SpeakerId, SpeakerId)> = Vec::new();
       for &l_spk in &local_speakers {
@@ -334,19 +349,17 @@ impl SpeakerTracker {
         }
         let lm = lp.mean();
         let mut scored: Vec<(usize, f64)> = Vec::new();
-        for (idx, gm) in means.iter().enumerate() {
+        for &(idx, gm) in &active {
           let g_spk = SpeakerId(idx as u32 + 1);
           if used_globals.contains(&g_spk) {
             continue;
           }
-          if let Some(gm) = gm {
-            let cos = if single_degenerate {
-              bin_centered_cosine(&lm, gm)
-            } else {
-              centered_cosine(&lm, gm, &bg)
-            };
-            scored.push((idx, cos));
-          }
+          let cos = if single_degenerate {
+            bin_centered_cosine(&lm, gm)
+          } else {
+            centered_cosine(&lm, gm, &bg)
+          };
+          scored.push((idx, cos));
         }
         let Some(&(best_idx, best_cos)) =
           scored.iter().max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
@@ -357,15 +370,15 @@ impl SpeakerTracker {
           continue;
         }
         let best_mean = means[best_idx].as_deref().unwrap();
-        // Consolidate onto the earliest canonical global ID within the same voice cluster so a
-        // prior false split does not deadlock margin checks and spawn new IDs on every window.
+        // Consolidate onto the earliest canonical global ID within the same voice cluster using
+        // `bin_centered_cosine` so a 2-way split defining `bg` never collapses to -1.0.
         let (chosen_idx, chosen_cos) = scored
           .iter()
           .copied()
           .filter(|&(idx, cos)| {
             cos >= best_cos - CLUSTER_TIE_SLACK
               && (idx == best_idx
-                || centered_cosine(best_mean, means[idx].as_deref().unwrap(), &bg)
+                || bin_centered_cosine(best_mean, means[idx].as_deref().unwrap())
                   >= SAME_CLUSTER_COS)
           })
           .min_by_key(|&(idx, _)| idx)
@@ -375,8 +388,7 @@ impl SpeakerTracker {
           .iter()
           .filter(|&&(idx, _)| {
             idx != chosen_idx
-              && centered_cosine(chosen_mean, means[idx].as_deref().unwrap(), &bg)
-                < SAME_CLUSTER_COS
+              && bin_centered_cosine(chosen_mean, means[idx].as_deref().unwrap()) < SAME_CLUSTER_COS
           })
           .map(|&(_, cos)| cos)
           .fold(f64::NEG_INFINITY, f64::max);
@@ -386,7 +398,8 @@ impl SpeakerTracker {
           candidates.push((chosen_cos, SpeakerId(chosen_idx as u32 + 1), l_spk));
         }
       }
-      candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+      candidates
+        .sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1.0, a.2.0).cmp(&(b.1.0, b.2.0))));
       for (_cos, g_spk, l_spk) in candidates {
         if !mapping.contains_key(&l_spk) && !used_globals.contains(&g_spk) {
           mapping.insert(l_spk, g_spk);
@@ -433,18 +446,6 @@ fn select_kept_segments(
   let mut kept = Vec::new();
   let mut deferred = Vec::new();
 
-  // Rescue any segment held back from the previous window if this window either missed it or
-  // jittered its midpoint back below `cut_left_ms`.
-  for def in deferred_prev {
-    let owned_here = cur_global.iter().any(|c| {
-      let mid = c.start_ms / 2 + c.end_ms / 2;
-      cut_left_ms.is_none_or(|cut| mid >= cut) && is_same_occurrence(c, def)
-    });
-    if !owned_here {
-      kept.push(def.clone());
-    }
-  }
-
   for seg in cur_global {
     let mid = seg.start_ms / 2 + seg.end_ms / 2;
     if cut_left_ms.is_some_and(|c| mid < c) {
@@ -453,7 +454,7 @@ fn select_kept_segments(
     if let Some(cut) = cut_right_ms
       && mid >= cut
     {
-      if seg.start_ms < cut {
+      if seg.start_ms <= cut {
         deferred.push(seg.clone());
       }
       continue;
@@ -465,6 +466,14 @@ fn select_kept_segments(
       continue;
     }
     kept.push(seg.clone());
+  }
+
+  // Rescue any segment held back from the previous window if the final retained set of this
+  // window does not already cover it (missed or jittered back below `cut_left_ms`).
+  for def in deferred_prev {
+    if !kept.iter().any(|c| is_same_occurrence(c, def)) {
+      kept.push(def.clone());
+    }
   }
   kept.sort_by_key(|s| (s.start_ms, s.end_ms));
   (kept, deferred)
@@ -577,7 +586,7 @@ pub(super) fn transcribe_long(
       win.cut_right_ms,
     );
     let mut piece_transcript = to_transcript(&kept, lang_owned.clone());
-    if global_segs.is_empty() && kept.is_empty() {
+    if global_segs.is_empty() {
       let trimmed = raw.trim();
       if !trimmed.is_empty() && !super::is_unstructured_artifact(trimmed) {
         let text = match last_fallback.as_deref() {
@@ -585,7 +594,10 @@ pub(super) fn transcribe_long(
           None => trimmed.to_string(),
         };
         if !text.is_empty() {
-          piece_transcript.text = text;
+          if !piece_transcript.text.is_empty() {
+            piece_transcript.text.push(' ');
+          }
+          piece_transcript.text.push_str(&text);
         }
         last_fallback = Some(trimmed.to_string());
       } else {
@@ -621,14 +633,32 @@ pub(super) fn transcribe_pieces(
   hotwords: &[String],
   mut on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
 ) -> Result<Transcript> {
-  let count = pieces.len();
+  // Avoid packing disjoint VAD ranges across large silence gaps (> 5 s) so segments cannot
+  // stretch across long removed pauses.
+  let max_gap_samples = MAX_VAD_GAP_MS * 16;
+  let mut split_pieces: Vec<Vec<Range<usize>>> = Vec::new();
+  for group in pieces {
+    let mut cur: Vec<Range<usize>> = Vec::new();
+    for r in group {
+      if let Some(prev) = cur.last()
+        && r.start.saturating_sub(prev.end) > max_gap_samples
+      {
+        split_pieces.push(std::mem::take(&mut cur));
+      }
+      cur.push(r.clone());
+    }
+    if !cur.is_empty() {
+      split_pieces.push(cur);
+    }
+  }
+  let count = split_pieces.len();
   let lang_owned = language.map(str::to_string);
   let mels = moss.cfg.audio.mel_bins;
   let mel_frames = moss.cfg.frontend.nb_max_frames;
   let mut tracker = SpeakerTracker::new(mels);
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
-  for (index, ranges) in pieces.iter().enumerate() {
+  for (index, ranges) in split_pieces.iter().enumerate() {
     let start_ms = (ranges[0].start / 16) as u32;
     let audio: std::borrow::Cow<'_, [f32]> = match &ranges[..] {
       [r] => std::borrow::Cow::Borrowed(&pcm[r.clone()]),
@@ -816,7 +846,20 @@ mod tests {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].speaker, SpeakerId(2));
 
+    // A segment starting exactly at `cut_right_ms` must be deferred so backward jitter or a miss
+    // in the next window rescues it instead of dropping it from both windows.
+    let at_cut = [seg(45_000, 46_200, 1, "Starts on the cut.")];
+    let (kept_c0, def_c0) = select_kept_segments(&at_cut, &[], &[], None, Some(45_000));
+    assert!(kept_c0.is_empty());
+    assert_eq!(def_c0.len(), 1);
+    let jitter_back = [seg(43_600, 44_800, 1, "Starts on the cut.")];
+    let (kept_c1, _) = select_kept_segments(&jitter_back, &kept_c0, &def_c0, Some(45_000), None);
+    assert_eq!(kept_c1.len(), 1);
+    assert_eq!(kept_c1[0].text, "Starts on the cut.");
+
     assert_eq!(dedup_plain_overlap("hello world again", "world again next"), "next");
+    // Asymmetric shorter/longer sentences must not be treated as duplicates.
+    assert!(text_similarity("Yes", "Yes we should leave") < DEDUP_TEXT_SIM);
   }
 
   #[test]

@@ -109,6 +109,20 @@ enum State {
   AfterEnd,
 }
 
+/// Maximum consecutive identical `(speaker, text, events)` segments for ordinary spaced speech
+/// before flagging a repetition loop.
+const MAX_SPOKEN_REPEATS: usize = 8;
+/// Maximum duration (ms) of a segment treated as a rapid-fire degenerate repeat.
+const RAPID_REPEAT_DUR_MS: u32 = 500;
+/// Maximum gap (ms) between consecutive identical segments treated as a rapid-fire loop.
+const RAPID_REPEAT_GAP_MS: u32 = 500;
+
+/// True when `text` contains only ellipsis/dot punctuation and whitespace.
+pub(crate) fn is_ellipsis_only(text: &str) -> bool {
+  let t = text.trim();
+  !t.is_empty() && t.chars().all(|c| matches!(c, '.' | '…' | '。' | ' ' | '\t'))
+}
+
 /// Streaming character-by-character parser for `[start][Sxx]text[end]` output.
 ///
 /// Mirrors the 7-state machine of OpenMOSS's `TranscriptStreamParser`: a segment is emitted only
@@ -124,7 +138,9 @@ pub(crate) struct StreamParser {
   end_token: String,
   speaker: Option<SpeakerId>,
   last_sig: Option<(SpeakerId, String, Vec<String>)>,
+  last_end_ms: Option<u32>,
   repeat_run: usize,
+  rapid_run: bool,
   loop_detected: bool,
 }
 
@@ -141,7 +157,9 @@ impl StreamParser {
       end_token: String::new(),
       speaker: None,
       last_sig: None,
+      last_end_ms: None,
       repeat_run: 0,
+      rapid_run: false,
       loop_detected: false,
     }
   }
@@ -163,7 +181,9 @@ impl StreamParser {
   pub fn reset(&mut self) {
     self.reset_segment();
     self.last_sig = None;
+    self.last_end_ms = None;
     self.repeat_run = 0;
+    self.rapid_run = false;
     self.loop_detected = false;
   }
 
@@ -352,15 +372,25 @@ impl StreamParser {
     }
     if let Some(limit) = self.opts.max_repeats {
       let sig = (speaker, text.clone(), events.iter().map(|e| e.label.clone()).collect());
+      let degenerate = is_ellipsis_only(&text) || text.is_empty();
+      let dur = end_ms.saturating_sub(start_ms);
       if self.last_sig.as_ref() == Some(&sig) {
+        let gap = self.last_end_ms.map_or(u32::MAX, |prev| start_ms.saturating_sub(prev));
+        let rapid_step = dur <= RAPID_REPEAT_DUR_MS && gap <= RAPID_REPEAT_GAP_MS;
+        self.rapid_run = self.rapid_run && rapid_step;
         self.repeat_run += 1;
-        if self.repeat_run > limit {
+        self.last_end_ms = Some(end_ms);
+        let effective_limit =
+          if degenerate || self.rapid_run { limit } else { limit.max(MAX_SPOKEN_REPEATS) };
+        if self.repeat_run > effective_limit {
           self.loop_detected = true;
           return;
         }
       } else {
         self.last_sig = Some(sig);
         self.repeat_run = 1;
+        self.rapid_run = dur <= RAPID_REPEAT_DUR_MS;
+        self.last_end_ms = Some(end_ms);
       }
     }
     out.push(Segment {
@@ -993,5 +1023,15 @@ mod tests {
     lsegs.extend(lp.close());
     assert!(lp.loop_detected());
     assert_eq!(lsegs.len(), 3);
+
+    // Four genuine spaced "Yes." utterances followed by novel speech must all be kept.
+    let natural = "[0.0][S01]Yes.[0.4][3.0][S01]Yes.[3.4][6.0][S01]Yes.[6.4]\
+                   [9.0][S01]Yes.[9.4][12.0][S01]Okay let us move on.[13.5]";
+    let mut np = StreamParser::new(ParseOptions { max_repeats: Some(3), ..Default::default() });
+    let mut nsegs = np.feed(natural);
+    nsegs.extend(np.close());
+    assert!(!np.loop_detected());
+    assert_eq!(nsegs.len(), 5);
+    assert_eq!(nsegs[4].text, "Okay let us move on.");
   }
 }

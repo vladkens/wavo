@@ -87,7 +87,8 @@ Options:
                                SECS (25 for GigaAM, 30 for Whisper and
                                Moonshine, 35 for Cohere, 120 for MOSS, else 60;
                                0 for one pass, up to 37.5 s for GigaAM and 45 s
-                               for Moonshine; at most 15 on the Neural Engine)
+                               for Moonshine; at most 15 on the Neural Engine,
+                               or 120 in 30 s chunks for MOSS)
   --language CODE              the language of the speech (en, he, ...) for
                                multilingual Whisper, Cohere, Qwen3-ASR and MOSS
                                models, instead of detecting it

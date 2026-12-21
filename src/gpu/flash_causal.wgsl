@@ -159,9 +159,11 @@ fn score_chunk(qc: vec4<u32>, col_base: u32, row_base: u32, lx: u32) -> array<ve
 @compute @workgroup_size(128)
 fn flash_causal(
   @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
+  @builtin(subgroup_id) sg_id: u32,
   @builtin(subgroup_invocation_id) sg_lane: u32,
+  @builtin(subgroup_size) sg_size: u32,
 ) {
+  let lid = sg_id * sg_size + sg_lane;
   let hd = p.hd;
   let pairs = hd / 2u;
   let h4 = hd / 4u;

@@ -538,30 +538,31 @@ impl Server {
   /// `encode` (`false` for raw 16 kHz mono 16-bit PCM), and optional wavo params (`model`,
   /// `hotwords`, `clean`, `vad`, `diarize`, `window_ms`, `segment`). `task=translate` fails.
   fn asr(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
-    let query = |key| http::query(&head.query, key).filter(|v| !v.is_empty());
+    let raw_query = |key| http::query(&head.query, key).map(unescape_query);
+    let query = |key| raw_query(key).filter(|v| !v.is_empty());
     if query("task").is_some_and(|t| t != "transcribe") {
       return Err(fail(400, "only task=transcribe is supported: wavo doesn't translate"));
     }
 
-    let output = query("output").unwrap_or("txt");
+    let output = query("output").unwrap_or_else(|| "txt".to_string());
     let Some(&(_, format)) = ASR_FORMATS.iter().find(|f| f.0 == output) else {
       return Err(fail(
         400,
         format!("output {output:?} is not one of txt, srt, vtt, json, verbose_json, diarized_json"),
       ));
     };
-    let use_vad = parse_bool("vad", query("vad"))?.unwrap_or(self.vad_default);
-    let segment_ms = parse_window(query("window_ms"), query("segment"))?;
+    let use_vad = parse_bool("vad", query("vad").as_deref())?.unwrap_or(self.vad_default);
+    let segment_ms = parse_window(query("window_ms").as_deref(), query("segment").as_deref())?;
     if use_vad && segment_ms == Some(0) {
       return Err(fail(
         400,
         "window_ms=0 runs one pass, and vad=true cuts the audio: drop one of them",
       ));
     }
-    let diarize =
-      parse_bool("diarize", query("diarize"))?.unwrap_or(false) || format == "diarized_json";
+    let diarize = parse_bool("diarize", query("diarize").as_deref())?.unwrap_or(false)
+      || format == "diarized_json";
 
-    let model_name = query("model").map(unescape_query).unwrap_or_default();
+    let model_name = query("model").unwrap_or_default();
     let info = wanted(&model_name).unwrap_or(self.models[0].0);
     if diarize && matches!(info.family, "Moonshine" | "Cohere" | "Qwen3-ASR") {
       let name = info.name;
@@ -570,7 +571,7 @@ impl Server {
     }
 
     let model = if model_name.is_empty() { self.given(0)? } else { self.pick(&model_name)? };
-    let listed = |c: &&str| model.model.languages().iter().any(|l| l == c);
+    let listed = |c: &str| model.model.languages().iter().any(|l| l == c);
     if let Some(code) = query("language").filter(|c| !listed(c)) {
       let name = model.info.name;
       return Err(fail(
@@ -580,8 +581,8 @@ impl Server {
     }
 
     let mut options = wavo::Options::default();
-    options.language = query("language").map(str::to_string);
-    options.hotwords = match http::query(&head.query, HOTWORDS_FIELD).map(unescape_query) {
+    options.language = query("language");
+    options.hotwords = match raw_query(HOTWORDS_FIELD) {
       Some(terms) => {
         let mut list = Vec::new();
         crate::add_terms(&mut list, &terms.replace(',', "\n"));
@@ -589,13 +590,13 @@ impl Server {
       }
       None => self.hotwords.clone(),
     };
-    options.clean = parse_bool("clean", query("clean"))?.unwrap_or(self.clean);
+    options.clean = parse_bool("clean", query("clean").as_deref())?.unwrap_or(self.clean);
     let speakers =
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
     let _detector = self.vad(use_vad, &mut options)?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"))?;
+    let pcm = decode(body, &parts, "audio_file", query("encode").as_deref() == Some("false"))?;
     let turns = match speakers {
       Some(s) => Some(s.diarizer.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
@@ -851,7 +852,7 @@ fn reply(
     transcript => transcript,
   };
   let (t, starts) = transcript.map_err(|e| match e {
-    wavo::Error::Language(_) => fail(400, e.to_string()),
+    wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
     e => fail(500, format!("transcribing: {e}")),
   })?;
 

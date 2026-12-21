@@ -157,9 +157,14 @@ impl Linear {
 /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`.
 pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) {
   let k = l.k;
+  // Transformer `fc2` down-projections (`k > 2n` into `Residual(1.0)`) follow GELU with large
+  // activation outliers, where per-32 i16 quantization pushes `ivrit he-long` across its
+  // near-tie; leave them to the f16-rounded f32 tile while keeping Conformer `Residual(0.5)`
+  // down-projections on VNNI.
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
+    && !(k > 2 * l.n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
   {
     // Pad row stride by 1 cache line (32 i16 = 64 B) so power-of-2 `k` rows never alias L1d sets.
     let k_stride = k + 32;
@@ -260,6 +265,7 @@ fn gemv_q8_rows(q8: &Q8, r0: usize, x: &[f32], vnni: &GemvVnni<'_>, out: &mut [f
 /// weights, matching `gemm`): blocks of rows on pooled threads when there is enough work for them.
 pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
   let k = l.k;
+  assert!(x.len() >= k && c.len() >= l.n);
   #[cfg(target_arch = "x86_64")]
   let (mut xq_stack, mut xd_stack) = ([0i16; 4096], [0.0f32; 128]);
   #[cfg(target_arch = "x86_64")]
@@ -365,6 +371,7 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
 /// output vector.
 pub fn gemv_argmax(x: &[f32], l: &Linear) -> u32 {
   let k = l.k;
+  assert!(x.len() >= k);
   #[cfg(target_arch = "x86_64")]
   let (mut xq_stack, mut xd_stack) = ([0i16; 4096], [0.0f32; 128]);
   #[cfg(target_arch = "x86_64")]

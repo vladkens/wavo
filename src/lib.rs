@@ -947,8 +947,9 @@ impl Model {
   }
 
   /// The longest audio, in milliseconds, the model takes in one piece: 15 000 on the Neural
-  /// Engine, its fixed window; else the length it was trained on, 25 000 for GigaAM, 30 000 for
-  /// Whisper and Moonshine, 35 000 for Cohere Transcribe.
+  /// Engine for Parakeet, GigaAM and Cohere (their fixed window); else the length it was trained
+  /// on, 25 000 for GigaAM, 30 000 for Whisper and Moonshine, 35 000 for Cohere Transcribe,
+  /// 120 000 for MOSS (which encodes 30 s chunks on GPU, CPU and ANE).
   /// [`transcribe_long`](Self::transcribe_long) splits long audio into pieces of up to this length:
   /// Whisper and Cohere Transcribe run longer audio in pieces of it, the Neural Engine splits it at
   /// pauses, GigaAM and Moonshine on the GPU lose text past it and [`transcribe`](Self::transcribe)

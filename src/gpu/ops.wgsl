@@ -353,7 +353,7 @@ fn argmax_merge(@builtin(local_invocation_index) lid: u32) {
     workgroupBarrier();
   }
   if (lid == 0u) {
-    am_out[p.ch] = am_i[0];
+    am_out[p.ch] = select(0u, am_i[0], am_i[0] != 0xffffffffu);
   }
 }
 
