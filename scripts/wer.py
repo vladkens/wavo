@@ -155,6 +155,12 @@ def models() -> dict[str, dict]:
         name: re.findall(r'"([^"]+)"', body)
         for name, body in re.findall(r"static (\w+): &\[&str\] =\s*&\[(.*?)\];", source, re.S)
     }
+    for name, mod, const in re.findall(
+        r"static (\w+): &\[&str\] = &crate::(\w+)::(\w+);", source
+    ):
+        other = (REPO / "src" / mod / "mod.rs").read_text()
+        if m := re.search(rf"const {const}: \[&str; \d+\] = \[(.*?)\];", other, re.S):
+            lists[name] = re.findall(r'"([^"]+)"', m.group(1))
     found = re.findall(r'ModelInfo \{ name: "([^"]+)".*?langs: (\w+),.*?family: "([^"]+)"', source)
     return {name: {"langs": lists[langs], "family": family} for name, langs, family in found}
 

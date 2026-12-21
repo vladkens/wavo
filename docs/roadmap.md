@@ -18,6 +18,10 @@ Open:
   `docs/perf.md`), a decode step over the time to read its weights, the 1.7B's load (265
   against 149 ms), word times from Qwen3-ForcedAligner, the Neural Engine.
   [Plan](plans/completed/20261211-qwen3-asr.md)
+- **MOSS-Transcribe-Diarize** (`moss-transcribe`, 0.9B, 32 languages, joint transcription, native
+  speakers and non-speech events, GPU and CPU, 120 s overlapping windows): decouple from the F16
+  subgroup encoder branch, measure FLEURS WER and speed scores (`results/` and `src/hub/scores.rs`),
+  word times from Qwen3-ForcedAligner, and ZTSS/EAGLE speculative decoding.
 - **Fast kernels beyond Apple.** The GEMM on F16 16×16 cooperative matrices runs on NVIDIA
   (#28, [plan](plans/completed/20261011-nvidia-fast.md)): 10–40% faster on an RTX 4060, Parakeet ahead of
   transcribe.cpp; flash attention on them and a portable one (#36) put Whisper ahead too, and the
