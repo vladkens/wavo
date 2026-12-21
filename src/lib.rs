@@ -311,6 +311,7 @@ mod hotwords;
 #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
 pub mod hub;
 mod moonshine;
+mod moss;
 mod parakeet;
 mod qwen3;
 mod sentencepiece;
