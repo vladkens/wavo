@@ -483,41 +483,6 @@ impl Moss {
     if matches!(target, Target::Cpu) {
       bail!("MOSS currently requires a GPU");
     }
-    let tokens = g.array::<&str>("tokenizer.tokens")?;
-    if tokens.len() > cfg.text.vocab_size {
-      bail!(
-        "tokenizer.tokens ({}) exceeds mtd.text.vocab_size ({})",
-        tokens.len(),
-        cfg.text.vocab_size
-      );
-    }
-    let merges_raw = g.array::<&str>("tokenizer.merges")?;
-    let tok = Tokenizer::from_tokens(&tokens)?;
-    let merges = Merges::from_raw(&tokens, &merges_raw)?;
-
-    let find = |piece: &str| match tok.find(piece) {
-      Some(id) => Ok(id as u32),
-      None => bail!("MOSS vocabulary lacks {piece:?}"),
-    };
-    let [im_start, im_end, audio_start, audio_end] =
-      ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>"].map(find);
-    let (im_start, im_end) = (im_start?, im_end?);
-
-    let mut prefix = vec![im_start];
-    prefix.extend(merges.encode("system\nYou are a helpful assistant."));
-    prefix.push(im_end);
-    prefix.extend(merges.encode("\n"));
-    prefix.push(im_start);
-    prefix.extend(merges.encode("user\n"));
-    prefix.push(audio_start?);
-
-    let mut suffix = vec![audio_end?];
-    suffix.extend(merges.encode(&format!("\n{}", cfg.default_prompt)));
-    suffix.push(im_end);
-    suffix.extend(merges.encode("\n"));
-    suffix.push(im_start);
-    suffix.extend(merges.encode("assistant\n"));
-
     let bins = cfg.frontend.n_fft / 2 + 1;
     let filters = g.tensor("mel_filters", &[bins, cfg.audio.mel_bins])?.to_f32()?;
     let window = periodic_hann(N_FFT);
@@ -534,40 +499,89 @@ impl Moss {
       d_ff: cfg.text.ffn,
       eps: cfg.text.rms_eps,
     };
-    let gpu = |gpu: &Gpu| {
-      let encoder = AudioEncoder::load(gpu, g, &cfg.audio)?;
-      let pos_buf = gpu.buffer(encoder.pos_embd.len());
-      gpu.write(&pos_buf, &encoder.pos_embd);
-      let adaptor = Adaptor::load(gpu, g, &cfg.adaptor, cfg.text.hidden)?;
-      let lm = Lm::load_with(
-        gpu,
-        g,
-        lm_cfg,
-        cfg.text.vocab_size,
-        "token_embd.weight",
-        "qwen3.output_norm.weight",
-        |i, n| {
-          let mapped = match n {
-            "norm_attn" => "attn_norm.weight",
-            "attn.q" => "attn_q.weight",
-            "attn.k" => "attn_k.weight",
-            "attn.v" => "attn_v.weight",
-            "attn.q_norm" => "attn_q_norm.weight",
-            "attn.k_norm" => "attn_k_norm.weight",
-            "attn.o" => "attn_o.weight",
-            "norm_ffn" => "ffn_norm.weight",
-            "ffn.up" => "ffn_up.weight",
-            "ffn.gate" => "ffn_gate.weight",
-            "ffn.down" => "ffn_down.weight",
-            other => other,
-          };
-          format!("qwen3.blk.{i}.{mapped}")
-        },
-      )?;
-      Ok(OnGpu { encoder, pos_buf, adaptor, lm, arena: Mutex::new(None) })
+    let load_tok = || {
+      let tokens = g.array::<&str>("tokenizer.tokens")?;
+      if tokens.len() > cfg.text.vocab_size {
+        bail!(
+          "tokenizer.tokens ({}) exceeds mtd.text.vocab_size ({})",
+          tokens.len(),
+          cfg.text.vocab_size
+        );
+      }
+      let merges_raw = g.array::<&str>("tokenizer.merges")?;
+      let tok = Tokenizer::from_tokens(&tokens)?;
+      let merges = Merges::from_raw(&tokens, &merges_raw)?;
+
+      let find = |piece: &str| match tok.find(piece) {
+        Some(id) => Ok(id as u32),
+        None => bail!("MOSS vocabulary lacks {piece:?}"),
+      };
+      let [im_start, im_end, audio_start, audio_end] =
+        ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>"].map(find);
+      let (im_start, im_end) = (im_start?, im_end?);
+
+      let mut prefix = vec![im_start];
+      prefix.extend(merges.encode("system\nYou are a helpful assistant."));
+      prefix.push(im_end);
+      prefix.extend(merges.encode("\n"));
+      prefix.push(im_start);
+      prefix.extend(merges.encode("user\n"));
+      prefix.push(audio_start?);
+
+      let mut suffix = vec![audio_end?];
+      suffix.extend(merges.encode(&format!("\n{}", cfg.default_prompt)));
+      suffix.push(im_end);
+      suffix.extend(merges.encode("\n"));
+      suffix.push(im_start);
+      suffix.extend(merges.encode("assistant\n"));
+      Ok((tok, prefix, suffix))
     };
-    let backend = Backend::new(target, gpu, || bail!("MOSS currently requires a GPU"))?;
-    Ok(Self { cfg, frontend, tok, prefix, suffix, max_ctx, backend })
+    let gpu = |gpu: &Gpu| {
+      let (enc_res, adaptor, lm) = std::thread::scope(|s| {
+        let enc = s.spawn(|| {
+          let encoder = AudioEncoder::load(gpu, g, &cfg.audio)?;
+          let pos_buf = gpu.buffer(encoder.pos_embd.len());
+          gpu.write(&pos_buf, &encoder.pos_embd);
+          Ok::<_, Error>((encoder, pos_buf))
+        });
+        let adp = s.spawn(|| Adaptor::load(gpu, g, &cfg.adaptor, cfg.text.hidden));
+        let lm = Lm::load_with(
+          gpu,
+          g,
+          lm_cfg,
+          cfg.text.vocab_size,
+          "token_embd.weight",
+          "qwen3.output_norm.weight",
+          |i, n| {
+            let mapped = match n {
+              "norm_attn" => "attn_norm.weight",
+              "attn.q" => "attn_q.weight",
+              "attn.k" => "attn_k.weight",
+              "attn.v" => "attn_v.weight",
+              "attn.q_norm" => "attn_q_norm.weight",
+              "attn.k_norm" => "attn_k_norm.weight",
+              "attn.o" => "attn_o.weight",
+              "norm_ffn" => "ffn_norm.weight",
+              "ffn.up" => "ffn_up.weight",
+              "ffn.gate" => "ffn_gate.weight",
+              "ffn.down" => "ffn_down.weight",
+              other => other,
+            };
+            format!("qwen3.blk.{i}.{mapped}")
+          },
+        );
+        (enc.join().unwrap(), adp.join().unwrap(), lm)
+      });
+      let (encoder, pos_buf) = enc_res?;
+      Ok(OnGpu { encoder, pos_buf, adaptor: adaptor?, lm: lm?, arena: Mutex::new(None) })
+    };
+    let (tok_res, backend) = std::thread::scope(|s| {
+      let tok = s.spawn(load_tok);
+      let backend = Backend::new(target, gpu, || bail!("MOSS currently requires a GPU"));
+      (tok.join().unwrap(), backend)
+    });
+    let (tok, prefix, suffix) = tok_res?;
+    Ok(Self { cfg, frontend, tok, prefix, suffix, max_ctx, backend: backend? })
   }
 
   pub fn device(&self) -> &Device {

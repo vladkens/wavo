@@ -300,21 +300,38 @@ fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
   return vec4(red[o - lane], red[o - lane + 32u], red[o - lane + 64u], red[o - lane + 96u]);
 }
 
-// c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 4 rows of W
+// c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 1 row of W
 // per group, each thread over 8 weights at a time (8 contiguous words per 4 threads and row).
 @compute @workgroup_size(256)
 fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = lid % 32u;
-  let row = (wg.x * 8u + lid / 32u) * 4u;
-  var s = vec4(0.0);
-  for (var j = lane; j < p.k / 8u; j += 32u) {
+  let row = wg.x * 8u + lid / 32u;
+  var s = 0.0;
+  let nj = p.k / 8u;
+  var j = lane;
+  for (; j + 96u < nj; j += 128u) {
+    let j0 = j;
+    let j1 = j + 32u;
+    let j2 = j + 64u;
+    let j3 = j + 96u;
+    let a00 = vec4(a[8u * j0], a[8u * j0 + 1u], a[8u * j0 + 2u], a[8u * j0 + 3u]);
+    let a01 = vec4(a[8u * j0 + 4u], a[8u * j0 + 5u], a[8u * j0 + 6u], a[8u * j0 + 7u]);
+    let a10 = vec4(a[8u * j1], a[8u * j1 + 1u], a[8u * j1 + 2u], a[8u * j1 + 3u]);
+    let a11 = vec4(a[8u * j1 + 4u], a[8u * j1 + 5u], a[8u * j1 + 6u], a[8u * j1 + 7u]);
+    let a20 = vec4(a[8u * j2], a[8u * j2 + 1u], a[8u * j2 + 2u], a[8u * j2 + 3u]);
+    let a21 = vec4(a[8u * j2 + 4u], a[8u * j2 + 5u], a[8u * j2 + 6u], a[8u * j2 + 7u]);
+    let a30 = vec4(a[8u * j3], a[8u * j3 + 1u], a[8u * j3 + 2u], a[8u * j3 + 3u]);
+    let a31 = vec4(a[8u * j3 + 4u], a[8u * j3 + 5u], a[8u * j3 + 6u], a[8u * j3 + 7u]);
+    s += dot8(row, j0, a00, a01) + dot8(row, j1, a10, a11) + dot8(row, j2, a20, a21) + dot8(row, j3, a30, a31);
+  }
+  for (; j < nj; j += 32u) {
     let a0 = vec4(a[8u * j], a[8u * j + 1u], a[8u * j + 2u], a[8u * j + 3u]);
     let a1 = vec4(a[8u * j + 4u], a[8u * j + 5u], a[8u * j + 6u], a[8u * j + 7u]);
-    s += vec4(dot8(row, j, a0, a1), dot8(row + 1u, j, a0, a1), dot8(row + 2u, j, a0, a1), dot8(row + 3u, j, a0, a1));
+    s += dot8(row, j, a0, a1);
   }
-  let t = group_sums(s, lid);
-  if (lane < 4u) {
-    store_one(p.offset + row + lane, t[lane] + bias[row + lane]);
+  let t = group_sums(vec4(s, 0.0, 0.0, 0.0), lid);
+  if (lane == 0u) {
+    store_one(p.offset + row, t.x + bias[row]);
   }
 }
 

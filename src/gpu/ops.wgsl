@@ -293,6 +293,70 @@ fn argmax(@builtin(local_invocation_index) lid: u32) {
   }
 }
 
+// Two-stage parallel argmax for large vocabularies (n > 4096): 64 workgroups read x once in
+// parallel and emit (max_value_bits, lowest_index) pairs; argmax_merge reduces the 64 pairs.
+
+var<workgroup> am_v: array<f32, 256>;
+var<workgroup> am_i: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  var best_v = -3.0e38;
+  var best_i = 0xffffffffu;
+  for (var i = wg.x * 256u + lid; i < p.t; i += 64u * 256u) {
+    let v = am_x[i];
+    if (v > best_v || (v == best_v && i < best_i)) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  am_v[lid] = best_v;
+  am_i[lid] = best_i;
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      let rv = am_v[lid + h];
+      let ri = am_i[lid + h];
+      let lv = am_v[lid];
+      let li = am_i[lid];
+      if (rv > lv || (rv == lv && ri < li)) {
+        am_v[lid] = rv;
+        am_i[lid] = ri;
+      }
+    }
+    workgroupBarrier();
+  }
+  if (lid == 0u) {
+    am_out[2u * wg.x] = bitcast<u32>(am_v[0]);
+    am_out[2u * wg.x + 1u] = am_i[0];
+  }
+}
+
+@group(0) @binding(0) var<storage, read> amm_part: array<u32>;
+
+@compute @workgroup_size(64)
+fn argmax_merge(@builtin(local_invocation_index) lid: u32) {
+  am_v[lid] = bitcast<f32>(amm_part[2u * lid]);
+  am_i[lid] = amm_part[2u * lid + 1u];
+  workgroupBarrier();
+  for (var h = 32u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      let rv = am_v[lid + h];
+      let ri = am_i[lid + h];
+      let lv = am_v[lid];
+      let li = am_i[lid];
+      if (rv > lv || (rv == lv && ri < li)) {
+        am_v[lid] = rv;
+        am_i[lid] = ri;
+      }
+    }
+    workgroupBarrier();
+  }
+  if (lid == 0u) {
+    am_out[p.ch] = am_i[0];
+  }
+}
+
 // Writes the call's number p.ch to slot p.t of mk_marks once mk_after (bound only to order this
 // after its last writer) is written: proof that a submission ran to its end.
 

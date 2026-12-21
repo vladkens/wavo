@@ -90,8 +90,28 @@ fn attend(
   var x = -3.0e38;
   if (lid < n) {
     var acc = 0.0;
-    for (var i = 0u; i < pairs; i++) {
-      let k = unpack2x16float(at_kv[k0 + i * p.cols + j0 + lid]);
+    let kp = k0 + j0 + lid;
+    var i = 0u;
+    for (; i + 7u < pairs; i += 8u) {
+      let kv0 = unpack2x16float(at_kv[kp + i * p.cols]);
+      let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * p.cols]);
+      let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * p.cols]);
+      let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * p.cols]);
+      let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * p.cols]);
+      let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * p.cols]);
+      let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * p.cols]);
+      let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * p.cols]);
+      acc += q[2u * i] * kv0.x + q[2u * i + 1u] * kv0.y;
+      acc += q[2u * i + 2u] * kv1.x + q[2u * i + 3u] * kv1.y;
+      acc += q[2u * i + 4u] * kv2.x + q[2u * i + 5u] * kv2.y;
+      acc += q[2u * i + 6u] * kv3.x + q[2u * i + 7u] * kv3.y;
+      acc += q[2u * i + 8u] * kv4.x + q[2u * i + 9u] * kv4.y;
+      acc += q[2u * i + 10u] * kv5.x + q[2u * i + 11u] * kv5.y;
+      acc += q[2u * i + 12u] * kv6.x + q[2u * i + 13u] * kv6.y;
+      acc += q[2u * i + 14u] * kv7.x + q[2u * i + 15u] * kv7.y;
+    }
+    for (; i < pairs; i++) {
+      let k = unpack2x16float(at_kv[kp + i * p.cols]);
       acc += q[2u * i] * k.x + q[2u * i + 1u] * k.y;
     }
     x = acc * p.scale;
@@ -109,8 +129,18 @@ fn attend(
   let g = lid / pairs;
   var o = vec2(0.0);
   if (g < groups) {
-    for (var j = g; j < n; j += groups) {
-      o += s[j] * unpack2x16float(at_kv[v0 + (j0 + j) * v_stride + c]);
+    let vp = v0 + j0 * v_stride + c;
+    var j = g;
+    let step = groups;
+    for (; j + 3u * step < n; j += 4u * step) {
+      let w0 = unpack2x16float(at_kv[vp + j * v_stride]);
+      let w1 = unpack2x16float(at_kv[vp + (j + step) * v_stride]);
+      let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * v_stride]);
+      let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * v_stride]);
+      o += s[j] * w0 + s[j + step] * w1 + s[j + 2u * step] * w2 + s[j + 3u * step] * w3;
+    }
+    for (; j < n; j += step) {
+      o += s[j] * unpack2x16float(at_kv[vp + j * v_stride]);
     }
   }
   rv[lid] = o;

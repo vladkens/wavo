@@ -220,6 +220,8 @@ pub struct Gpu {
   fast: Fast,
   /// Bound for a writable output a dispatch doesn't use, so no writable binding aliases another.
   spare: Buffer,
+  /// Partial (value_bits, index) pairs for two-stage `Pass::argmax`.
+  argmax_part: Buffer,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
@@ -261,6 +263,8 @@ struct Portable {
   swiglu: Pipeline,
   relu: Pipeline,
   argmax: Pipeline,
+  argmax_part: Pipeline,
+  argmax_merge: Pipeline,
   mark: Pipeline,
   gemm_module: wgpu::ShaderModule,
   /// Compiled on first use: only encoder–decoder models need them.
@@ -328,6 +332,8 @@ impl Portable {
       swiglu: pipeline(device, &ops, "swiglu", &[]),
       relu: pipeline(device, &ops, "relu", &[]),
       argmax: pipeline(device, &ops, "argmax", &[]),
+      argmax_part: pipeline(device, &ops, "argmax_part", &[]),
+      argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
       gemm_module: gemm,
       decoder: OnceLock::new(),
@@ -507,9 +513,16 @@ impl Gpu {
     let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
     let mappable = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+    let ainfo = adapter.get_info();
+    let subgroup_ops = !portable
+      && adapter.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER)
+      && matches!(ainfo.subgroup_min_size, 32 | 64)
+      && matches!(ainfo.subgroup_max_size, 32 | 64);
     let mut features = wgpu::Features::IMMEDIATES;
     if fast {
       features |= COOP;
+    } else if subgroup_ops {
+      features |= wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER;
     }
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
@@ -571,6 +584,7 @@ impl Gpu {
     let spare = buffer(4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
     let mut gpu = Self {
       info,
       device,
@@ -579,6 +593,7 @@ impl Gpu {
       kernels,
       fast: Fast::default(),
       spare,
+      argmax_part,
       marks,
       marks_read,
       calls: AtomicU32::new(0),
@@ -874,9 +889,10 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.size != 0;
-      let source =
-        |s: &str| if fast { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
-      let gemm = match fast {
+      let sg = fast
+        || device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
+      let gemm = match sg {
         true => &module(device, &source(include_str!("gemm.wgsl"))),
         false => &self.kernels.gemm_module,
       };
@@ -1578,7 +1594,7 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
     let buffers = [a, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias)];
-    self.run(&self.gpu.decoder().gemv[l.ty], &buffers, &params, [l.cols / 32, 1, 1]);
+    self.run(&self.gpu.decoder().gemv[l.ty], &buffers, &params, [l.cols / 8, 1, 1]);
   }
 
   /// `c` = row `ids[i]` of the table `l` + `pos[offset..]` + the table's bias, `l.k` values. `ids`
@@ -1842,7 +1858,13 @@ impl<'a> Pass<'a> {
 
   /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
   pub fn argmax(&mut self, x: &Buffer, (out, i): (&Buffer, usize), n: usize) {
-    self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+    if n > 4096 {
+      let part = &self.gpu.argmax_part;
+      self.run(&self.gpu.kernels.argmax_part, &[x, part], &[n as u32, 0], [64, 1, 1]);
+      self.run(&self.gpu.kernels.argmax_merge, &[part, out], &[0, i as u32], [1, 1, 1]);
+    } else {
+      self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+    }
   }
 
   /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
@@ -2809,6 +2831,13 @@ mod tests {
       assert_eq!(got[0].to_bits(), 300);
       let got = run(gpu, &[0.0; 3], |p, out| p.argmax(&lb, (out, 2), 500));
       assert_eq!((got[0], got[1], got[2].to_bits()), (0.0, 0.0, 300));
+      // Two-stage parallel argmax (n > 4096): lowest index wins across workgroups.
+      let mut big = random(20_000, 36);
+      big[19_123] = 5.0;
+      big[4_097] = 5.0;
+      let bb = up(gpu, &big);
+      let got = run(gpu, &[0.0; 2], |p, out| p.argmax(&bb, (out, 1), big.len()));
+      assert_eq!((got[0], got[1].to_bits()), (0.0, 4_097));
     }
   }
 }
