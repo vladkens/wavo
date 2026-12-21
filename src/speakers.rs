@@ -36,6 +36,21 @@ pub struct Utterance {
   pub tokens: Range<usize>,
 }
 
+/// A non-speech acoustic event annotation in a [`Transcript`], such as laughter, applause, or
+/// music, separated from spoken [`Transcript::text`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AcousticEvent {
+  /// Start of the enclosing segment, in milliseconds from the start of the audio.
+  pub start_ms: u32,
+  /// End of the enclosing segment, in milliseconds from the start of the audio.
+  pub end_ms: u32,
+  /// Speaker index (0-based, as in [`Utterance::speaker`]), when attributed to a speaker.
+  pub speaker: Option<u32>,
+  /// Event label without delimiters (for example `"laughter"` or `"music"`).
+  pub label: String,
+}
+
 impl Transcript {
   /// The transcript cut into utterances by speaker, given the [`Turn`]s of the same audio: each
   /// of its [`words`](Transcript::words) goes to the speaker whose turns overlap the word's span
@@ -44,7 +59,9 @@ impl Transcript {
   ///
   /// The attribution is only as fine as the words' times: per word for Parakeet and GigaAM; per
   /// segment for Whisper; none for Moonshine. An utterance's text is its tokens' pieces, `▁` as a
-  /// space, trimmed.
+  /// space, trimmed. When `turns` is empty and the transcript already carries speaker-attributed
+  /// [`Transcript::utterances`] from a joint model such as MOSS, those utterances are returned as
+  /// they are.
   ///
   /// # Examples
   ///
@@ -59,6 +76,10 @@ impl Transcript {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub fn utterances(&self, turns: &[Turn]) -> Vec<Utterance> {
+    if turns.is_empty() && !self.utterances.is_empty() {
+      return self.utterances.clone();
+    }
+
     let mut out: Vec<Utterance> = Vec::new();
     for w in self.words() {
       let speaker = speaker(turns, w.start_ms, w.end_ms);
@@ -189,5 +210,24 @@ mod tests {
     let turns = [turn(0, 0, 1500), turn(1, 1900, 3000)];
     let got: Vec<_> = said(&t, &turns).into_iter().map(|u| (u.0, u.1)).collect();
     assert_eq!(got, [(Some(0), "我们走吧。".into()), (Some(1), "好".into())]);
+  }
+
+  #[test]
+  fn native_utterances_returned_when_turns_empty() {
+    let mut t = transcript(&[("▁Hi.", 100), ("▁Bye.", 900)]);
+    t.utterances = vec![
+      Utterance { speaker: Some(0), start_ms: 100, end_ms: 600, text: "Hi.".into(), tokens: 0..1 },
+      Utterance {
+        speaker: Some(1),
+        start_ms: 900,
+        end_ms: 1400,
+        text: "Bye.".into(),
+        tokens: 1..2,
+      },
+    ];
+    assert_eq!(t.utterances(&[]), t.utterances);
+    // Explicit external turns still override native utterances.
+    let got = said(&t, &[turn(0, 0, 2000)]);
+    assert_eq!(got, [(Some(0), "Hi. Bye.".into(), 100, 1100)]);
   }
 }

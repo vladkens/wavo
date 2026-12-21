@@ -165,6 +165,9 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.repo.into();
     }
+    if self.family == "MOSS" {
+      return format!("{}/{}.cpp-gguf", self.owner, self.full_name);
+    }
     let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
     format!("{}/{}-{suffix}", self.owner, self.full_name)
   }
@@ -241,7 +244,7 @@ impl ModelInfo {
   }
 
   /// Whether [`Options::hotwords`](crate::Options::hotwords) steer it: Parakeet, GigaAM's RNN-T
-  /// models and Qwen3-ASR.
+  /// models, Qwen3-ASR and MOSS.
   ///
   /// ```
   /// use wavo::hub::lookup;
@@ -255,10 +258,27 @@ impl ModelInfo {
       return c.hotwords;
     }
     match self.family {
-      "Parakeet" | "Qwen3-ASR" => true,
+      "Parakeet" | "Qwen3-ASR" | "MOSS" => true,
       "GigaAM" => self.full_name.ends_with("rnnt"),
       _ => false,
     }
+  }
+
+  /// Whether the model emits speaker-attributed utterances directly without a separate
+  /// [`Diarizer`](crate::Diarizer): true for MOSS.
+  ///
+  /// ```
+  /// use wavo::hub::lookup;
+  ///
+  /// assert!(lookup("moss-transcribe")?.speakers());
+  /// assert!(!lookup("parakeet-v3")?.speakers());
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn speakers(&self) -> bool {
+    if let Some(c) = self.custom {
+      return c.speakers;
+    }
+    self.family == "MOSS"
   }
 
   /// Whether each word of its transcripts has its own time
@@ -278,6 +298,7 @@ impl ModelInfo {
     match self.family {
       "Cohere" => "cohere_v2".into(),
       "Qwen3-ASR" => "qwen3_asr".into(),
+      "MOSS" => "moss_transcribe_diarize".into(),
       family => family.to_lowercase(),
     }
   }
@@ -377,6 +398,7 @@ static QWEN3_ASR: &[&str] = &[
   "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja", "tr",
   "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk",
 ];
+static MOSS: &[&str] = &crate::moss::LANGUAGES;
 /// [`WHISPER`] and Cantonese, which large-v3 added.
 static WHISPER_V3: &[&str] = &[
   "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
@@ -424,6 +446,7 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "cohere-v2", owner: HC, full_name: "cohere-transcribe-2.0", size: 2_352_361_856, languages: "14 languages", langs: COHERE, punctuated: true, family: "Cohere", maker: "Cohere", card: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", commit: "c5ee570b152bafdede71a08da15a10526d889209", sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca", custom: None },
   ModelInfo { name: "qwen3-asr-0.6b", owner: HC, full_name: "Qwen3-ASR-0.6B", size: 850_423_456, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B", commit: "7e7c69a577fa2725dfedbe34b5e999336e30a19b", sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8", custom: None },
   ModelInfo { name: "qwen3-asr-1.7b", owner: HC, full_name: "Qwen3-ASR-1.7B", size: 2_185_030_624, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B", commit: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f", sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7", custom: None },
+  ModelInfo { name: "moss-transcribe", owner: MU, full_name: "moss-transcribe", size: 986_881_024, languages: "32 languages", langs: MOSS, punctuated: true, family: "MOSS", maker: "OpenMOSS", card: "https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize", commit: "54e4bbd17da3f84adf1c1bcf7791b9b9266f741e", sha256: "ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c", custom: None },
   ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00", custom: None },
   ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9", custom: None },
 ];
@@ -1047,6 +1070,10 @@ mod tests {
     let m = lookup("nemotron-diarization").unwrap();
     assert_eq!(m.repo(), "mudler/Nemotron-3-Diarization-GGUF");
     assert_eq!(m.file(), "nemotron-3-diarization-q8_0.gguf");
+    let m = lookup("moss-transcribe").unwrap();
+    assert_eq!(m.repo(), "mudler/moss-transcribe.cpp-gguf");
+    assert_eq!(m.file(), "moss-transcribe-q8_0.gguf");
+    assert!(m.speakers() && m.hotwords() && !m.word_times());
     let m = lookup("gigaam-vad").unwrap();
     assert_eq!(m.repo(), "vladkens/gigaam-vad-gguf");
     assert_eq!(m.file(), "gigaam-vad-F16.gguf");
@@ -1087,7 +1114,7 @@ mod tests {
   fn catalog_fields() {
     for m in MODELS {
       let families =
-        ["Parakeet", "GigaAM", "Whisper", "Moonshine", "Cohere", "Qwen3-ASR", "Sortformer"];
+        ["Parakeet", "GigaAM", "Whisper", "Moonshine", "Cohere", "Qwen3-ASR", "MOSS", "Sortformer"];
       assert!(families.contains(&m.family), "{}", m.name);
       assert!(!m.maker.is_empty() && !m.languages.is_empty(), "{}", m.name);
       let repo: Vec<&str> =

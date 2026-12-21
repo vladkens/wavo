@@ -374,3 +374,49 @@ fn hotwords() {
   std::fs::remove_file(&pcm).unwrap();
   assert_eq!(asr.trim_end(), boosted.trim_end(), "/asr");
 }
+
+/// Request-scoped HTTP controls: `diarize`, `vad`, `window_ms`/`segment`, `model`, `hotwords`,
+/// and `diarized_json` on both `/v1/audio/transcriptions` and `/asr`.
+#[test]
+fn http_request_options() {
+  let jfk = sample("jfk");
+  let (_server, url) = serve(&["whisper-tiny"]);
+  let file = format!("file=@{}", jfk.display());
+  let audio_file = format!("audio_file=@{}", jfk.display());
+
+  let post = |path: &str, fields: &[&str]| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "--fail-with-body"]).args(fields.iter().flat_map(|f| ["-F", f]));
+    output(curl.arg(format!("{url}{path}")))
+  };
+  let status = |path: &str, fields: &[&str]| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"]);
+    curl.args(fields.iter().flat_map(|f| ["-F", f]));
+    output(curl.arg(format!("{url}{path}")))
+  };
+
+  // Single-pass `window_ms=0` + `vad=false` succeeds; `window_ms=0` + `vad=true` is rejected.
+  let single = post("/v1/audio/transcriptions", &[&file, "window_ms=0", "vad=false"]);
+  assert!(single.contains("country"), "{single}");
+  assert_eq!(status("/v1/audio/transcriptions", &[&file, "window_ms=0", "vad=true"]), "400");
+  assert_eq!(status("/v1/audio/transcriptions", &[&file, "vad=maybe"]), "400");
+  assert_eq!(status("/v1/audio/transcriptions", &[&file, "segment=abc"]), "400");
+
+  // `diarize=true` with `response_format=text` and `json` returns speaker-attributed output.
+  let by_spk = post(
+    "/v1/audio/transcriptions",
+    &[&file, "diarize=true", "response_format=text", "segment=15"],
+  );
+  assert!(by_spk.contains("Speaker 1:"), "{by_spk}");
+  let json_diar =
+    post("/v1/audio/transcriptions", &[&file, "diarize=true", "response_format=json"]);
+  assert!(json_diar.contains("\"utterances\":"), "{json_diar}");
+
+  // `/asr` accepts `model`, `output=diarized_json`, `vad=false`, and `window_ms=0`.
+  let asr_diar = post(
+    "/asr?model=whisper-tiny&language=en&output=diarized_json&vad=false&window_ms=0",
+    &[&audio_file],
+  );
+  assert!(asr_diar.contains("\"speaker\": \"A\""), "{asr_diar}");
+}

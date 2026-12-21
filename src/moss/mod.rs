@@ -11,6 +11,8 @@
 //! - file: `moss-transcribe-q8_0.gguf` (986881024 bytes, F32 + Q8_0 tensors only)
 //! - sha256: `ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c`
 
+use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
 
 use crate::ane::{Backend, Target};
@@ -22,22 +24,61 @@ use crate::qwen3::{STOP, TRIM, repeating, trim};
 use crate::transformer::{self, Block, Encoder as Blocks, parallel, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
-use crate::{Device, Transcript};
+use crate::{Device, Piece, Transcript};
 
+mod long;
 pub(crate) mod parse;
 
 pub(crate) const ARCH: &str = "moss_transcribe_diarize";
-#[allow(dead_code)]
-pub(crate) const HUB_REPO: &str = "mudler/moss-transcribe.cpp-gguf";
-#[allow(dead_code)]
-pub(crate) const HUB_REV: &str = "54e4bbd17da3f84adf1c1bcf7791b9b9266f741e";
-#[allow(dead_code)]
-pub(crate) const HUB_FILE: &str = "moss-transcribe-q8_0.gguf";
-#[allow(dead_code)]
-pub(crate) const HUB_SHA256: &str =
-  "ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c";
-#[allow(dead_code)]
-pub(crate) const HUB_SIZE: u64 = 986_881_024;
+/// Default window for [`crate::Model::transcribe_long`] (2 min: 4 encoder chunks, ~1.6 GiB VRAM).
+pub(crate) const WINDOW_MS: u32 = 120_000;
+/// Peak amplitude below which a recording is treated as digital silence (~-80 dBFS).
+const SILENCE_PEAK: f32 = 1e-4;
+
+/// Languages MOSS-Transcribe-Diarize supports and their English names for prompt hints.
+const LANGUAGE_NAMES: [(&str, &str); 32] = [
+  ("zh", "Chinese"),
+  ("en", "English"),
+  ("yue", "Cantonese"),
+  ("ar", "Arabic"),
+  ("de", "German"),
+  ("fr", "French"),
+  ("es", "Spanish"),
+  ("pt", "Portuguese"),
+  ("id", "Indonesian"),
+  ("it", "Italian"),
+  ("ko", "Korean"),
+  ("ru", "Russian"),
+  ("th", "Thai"),
+  ("vi", "Vietnamese"),
+  ("ja", "Japanese"),
+  ("tr", "Turkish"),
+  ("hi", "Hindi"),
+  ("ms", "Malay"),
+  ("nl", "Dutch"),
+  ("sv", "Swedish"),
+  ("da", "Danish"),
+  ("fi", "Finnish"),
+  ("pl", "Polish"),
+  ("cs", "Czech"),
+  ("fil", "Filipino"),
+  ("tl", "Tagalog"),
+  ("fa", "Persian"),
+  ("el", "Greek"),
+  ("ro", "Romanian"),
+  ("hu", "Hungarian"),
+  ("mk", "Macedonian"),
+  ("ur", "Urdu"),
+];
+
+pub(crate) const LANGUAGES: [&str; 32] = [
+  "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja", "tr",
+  "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "tl", "fa", "el", "ro", "hu", "mk", "ur",
+];
+
+fn language_name(code: &str) -> &str {
+  LANGUAGE_NAMES.iter().find(|&&(c, _)| c == code).map_or(code, |&(_, name)| name)
+}
 
 /// Decoder steps in one GPU pass, each reading the token chosen by the one before it.
 const AHEAD: usize = 8;
@@ -301,6 +342,59 @@ impl Config {
     Ok(())
   }
 
+  /// Checks the per-layer encoder and LM tensor names and shapes (used by header-only checks).
+  pub fn check_layer_tensors(&self, g: &Gguf) -> Result<()> {
+    let (d, f) = (self.audio.d_model, self.audio.ffn);
+    for i in 0..self.audio.layers {
+      let p = |n: &str| format!("enc.blk.{i}.{n}");
+      for (n, dims) in [
+        ("attn_ln.w", &[d][..]),
+        ("attn_ln.b", &[d]),
+        ("attn_q.w", &[d, d]),
+        ("attn_q.b", &[d]),
+        ("attn_k.w", &[d, d]),
+        ("attn_v.w", &[d, d]),
+        ("attn_v.b", &[d]),
+        ("attn_out.w", &[d, d]),
+        ("attn_out.b", &[d]),
+        ("ffn_ln.w", &[d]),
+        ("ffn_ln.b", &[d]),
+        ("ffn_1.w", &[d, f]),
+        ("ffn_1.b", &[f]),
+        ("ffn_2.w", &[f, d]),
+        ("ffn_2.b", &[d]),
+      ] {
+        g.tensor(&p(n), dims)?;
+      }
+    }
+    let (h, q, kv, hd, lf) = (
+      self.text.hidden,
+      self.text.heads * self.text.head_dim,
+      self.text.kv_heads * self.text.head_dim,
+      self.text.head_dim,
+      self.text.ffn,
+    );
+    for i in 0..self.text.layers {
+      let p = |n: &str| format!("qwen3.blk.{i}.{n}");
+      for (n, dims) in [
+        ("attn_norm.weight", &[h][..]),
+        ("attn_q.weight", &[h, q]),
+        ("attn_k.weight", &[h, kv]),
+        ("attn_v.weight", &[h, kv]),
+        ("attn_q_norm.weight", &[hd]),
+        ("attn_k_norm.weight", &[hd]),
+        ("attn_o.weight", &[q, h]),
+        ("ffn_norm.weight", &[h]),
+        ("ffn_up.weight", &[h, lf]),
+        ("ffn_gate.weight", &[h, lf]),
+        ("ffn_down.weight", &[lf, h]),
+      ] {
+        g.tensor(&p(n), dims)?;
+      }
+    }
+    Ok(())
+  }
+
   /// Number of merged audio tokens emitted between consecutive numeric time markers.
   pub fn tokens_per_marker(&self) -> usize {
     (self.audio_tokens_per_second * self.time_marker_every_seconds as f32) as usize
@@ -478,6 +572,10 @@ pub struct Moss {
   cfg: Config,
   frontend: Frontend,
   tok: Tokenizer,
+  merges: Merges,
+  im_start: u32,
+  im_end: u32,
+  audio_end: u32,
   prefix: Vec<u32>,
   suffix: Vec<u32>,
   max_ctx: usize,
@@ -491,11 +589,13 @@ impl Moss {
     if matches!(target, Target::Ane(_)) {
       bail!("MOSS has no Neural Engine program");
     }
-    if matches!(target, Target::Cpu) {
+    let bins = cfg.frontend.n_fft / 2 + 1;
+    let mel_tensor = g.tensor("mel_filters", &[bins, cfg.audio.mel_bins])?;
+    let header_only = !mel_tensor.has_data();
+    if matches!(target, Target::Cpu) && !header_only {
       bail!("MOSS currently requires a GPU");
     }
-    let bins = cfg.frontend.n_fft / 2 + 1;
-    let filters = g.tensor("mel_filters", &[bins, cfg.audio.mel_bins])?.to_f32()?;
+    let filters = mel_tensor.to_f32()?;
     let window = periodic_hann(N_FFT);
     let frontend =
       Frontend::from_parts(cfg.audio.mel_bins, cfg.frontend.n_samples, window, filters);
@@ -529,7 +629,7 @@ impl Moss {
       };
       let [im_start, im_end, audio_start, audio_end] =
         ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>"].map(find);
-      let (im_start, im_end) = (im_start?, im_end?);
+      let (im_start, im_end, audio_end) = (im_start?, im_end?, audio_end?);
 
       let mut prefix = vec![im_start];
       prefix.extend(merges.encode("system\nYou are a helpful assistant."));
@@ -539,13 +639,8 @@ impl Moss {
       prefix.extend(merges.encode("user\n"));
       prefix.push(audio_start?);
 
-      let mut suffix = vec![audio_end?];
-      suffix.extend(merges.encode(&format!("\n{}", cfg.default_prompt)));
-      suffix.push(im_end);
-      suffix.extend(merges.encode("\n"));
-      suffix.push(im_start);
-      suffix.extend(merges.encode("assistant\n"));
-      Ok((tok, prefix, suffix))
+      let suffix = encode_suffix(&merges, audio_end, im_end, im_start, &cfg.default_prompt);
+      Ok((tok, merges, im_start, im_end, audio_end, prefix, suffix))
     };
     let gpu = |gpu: &Gpu| {
       let (enc_res, adaptor, lm) = std::thread::scope(|s| {
@@ -588,31 +683,85 @@ impl Moss {
     };
     let (tok_res, backend) = std::thread::scope(|s| {
       let tok = s.spawn(load_tok);
-      let backend = Backend::new(target, gpu, || bail!("MOSS currently requires a GPU"));
+      let backend = Backend::new(target, gpu, || {
+        cfg.check_layer_tensors(g)?;
+        Ok(())
+      });
       (tok.join().unwrap(), backend)
     });
-    let (tok, prefix, suffix) = tok_res?;
-    Ok(Self { cfg, frontend, tok, prefix, suffix, max_ctx, backend: backend? })
+    let (tok, merges, im_start, im_end, audio_end, prefix, suffix) = tok_res?;
+    Ok(Self {
+      cfg,
+      frontend,
+      tok,
+      merges,
+      im_start,
+      im_end,
+      audio_end,
+      prefix,
+      suffix,
+      max_ctx,
+      backend: backend?,
+    })
   }
 
   pub fn device(&self) -> &Device {
     self.backend.device()
   }
 
-  /// Transcribes 16 kHz mono PCM and returns parsed dialogue segments (plus raw text when
-  /// parsing yields no structured segments).
-  pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
-    let (raw, segments) = self.transcribe_raw(pcm)?;
-    if segments.is_empty() && !raw.trim().is_empty() {
-      return Ok(Transcript { text: raw.trim().to_string(), ..Default::default() });
+  /// Transcribes 16 kHz mono PCM in one pass, returning speaker-attributed utterances and
+  /// separated acoustic events.
+  pub fn transcribe(
+    &self,
+    pcm: &[f32],
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> Result<Transcript> {
+    let (raw, segments, _) = self.infer_window(pcm, language, hotwords)?;
+    let lang = language.map(str::to_string);
+    if segments.is_empty() {
+      let trimmed = raw.trim();
+      if !trimmed.is_empty() && !is_unstructured_artifact(trimmed) {
+        return Ok(Transcript { text: trimmed.to_string(), language: lang, ..Default::default() });
+      }
+      return Ok(Transcript { language: lang, ..Default::default() });
     }
-    Ok(parse::to_transcript(&segments, None))
+    Ok(parse::to_transcript(&segments, lang))
   }
 
-  /// Runs inference and returns both the raw MOSS formatted output and its parsed segments.
-  pub(crate) fn transcribe_raw(&self, pcm: &[f32]) -> Result<(String, Vec<parse::Segment>)> {
-    if pcm.len() < HOP {
-      return Ok((String::new(), Vec::new()));
+  /// Transcribes audio of any length in overlapping windows centered on quiet pauses, stitching
+  /// speaker IDs across window boundaries.
+  pub fn transcribe_long(
+    &self,
+    pcm: &[f32],
+    window_ms: u32,
+    language: Option<&str>,
+    hotwords: &[String],
+    on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
+  ) -> Result<Transcript> {
+    long::transcribe_long(self, pcm, window_ms, language, hotwords, on_piece)
+  }
+
+  /// Builds the prompt suffix for `language` and `hotwords`, borrowing the cached default when
+  /// neither hint is set.
+  fn prompt_suffix(&self, language: Option<&str>, hotwords: &[String]) -> Cow<'_, [u32]> {
+    let terms: Vec<&str> = hotwords.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if language.is_none() && terms.is_empty() {
+      return Cow::Borrowed(&self.suffix);
+    }
+    let prompt = format_prompt(&self.cfg.default_prompt, language, &terms);
+    Cow::Owned(encode_suffix(&self.merges, self.audio_end, self.im_end, self.im_start, &prompt))
+  }
+
+  /// Runs inference on one window, returning `(raw_text, parsed_segments, mel_all)`.
+  pub(crate) fn infer_window(
+    &self,
+    pcm: &[f32],
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> Result<(String, Vec<parse::Segment>, Vec<f32>)> {
+    if pcm.len() < HOP || is_silent(pcm) {
+      return Ok((String::new(), Vec::new(), Vec::new()));
     }
     let chunk_samples = self.cfg.frontend.n_samples;
     let mel_frames = self.cfg.frontend.nb_max_frames;
@@ -655,12 +804,12 @@ impl Moss {
       chunk_toks.push(toks);
     }
     let total_audio: usize = chunk_toks.iter().sum();
-    let plan = build_plan(&self.cfg, &self.prefix, &self.suffix, total_audio);
+    let suffix = self.prompt_suffix(language, hotwords);
+    let plan = build_plan(&self.cfg, &self.prefix, &suffix, total_audio);
     if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx {
       let ms = (pcm.len() as u64).div_ceil(16);
       let approx_max_ms =
-        (self.max_ctx.saturating_sub(MIN_GEN_RESERVE + self.prefix.len() + self.suffix.len())
-          as f64
+        (self.max_ctx.saturating_sub(MIN_GEN_RESERVE + self.prefix.len() + suffix.len()) as f64
           / self.cfg.audio_tokens_per_second as f64
           * 1000.0) as u32;
       return Err(Error::AudioTooLong { ms, max_ms: approx_max_ms });
@@ -668,7 +817,7 @@ impl Moss {
     let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
     let ids = match &self.backend {
       Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel_all, &chunk_toks, &plan, budget)?,
-      _ => unreachable!("MOSS currently requires a GPU"),
+      _ => bail!("MOSS currently requires a GPU"),
     };
     let tok_ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
     let pieces =
@@ -677,7 +826,7 @@ impl Moss {
     let max_duration_ms = Some((pcm.len() as u64).div_ceil(16) as u32 + 10_000);
     let segments =
       parse::parse_with(&raw, parse::ParseOptions { max_duration_ms, ..Default::default() });
-    Ok((raw, segments))
+    Ok((raw, segments, mel_all))
   }
 
   fn on_gpu(
@@ -901,6 +1050,54 @@ fn periodic_hann(n: usize) -> Vec<f32> {
   (0..n)
     .map(|i| (0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos())) as f32)
     .collect()
+}
+
+/// Encodes the chat turn suffix after `<|audio_end|>` for `prompt`.
+fn encode_suffix(
+  merges: &Merges,
+  audio_end: u32,
+  im_end: u32,
+  im_start: u32,
+  prompt: &str,
+) -> Vec<u32> {
+  let mut suffix = vec![audio_end];
+  suffix.extend(merges.encode(&format!("\n{prompt}")));
+  suffix.push(im_end);
+  suffix.extend(merges.encode("\n"));
+  suffix.push(im_start);
+  suffix.extend(merges.encode("assistant\n"));
+  suffix
+}
+
+/// Appends optional language and hotword hints to `base` using OpenMOSS's prompt conventions.
+fn format_prompt(base: &str, language: Option<&str>, hotwords: &[&str]) -> String {
+  let mut prompt = base.to_string();
+  if let Some(code) = language {
+    prompt.push_str("主要语言：");
+    prompt.push_str(language_name(code));
+    prompt.push('。');
+  }
+  if !hotwords.is_empty() {
+    prompt.push_str("热词提示：");
+    prompt.push_str(&hotwords.join(", "));
+    prompt.push('。');
+  }
+  prompt
+}
+
+/// True when `pcm` has no sample reaching [`SILENCE_PEAK`].
+fn is_silent(pcm: &[f32]) -> bool {
+  !pcm.iter().any(|&x| x.abs() >= SILENCE_PEAK)
+}
+
+/// Filters unstructured LLM refusal or truncated `[start][Sxx]...` fragments when parsing yields
+/// zero valid segments.
+fn is_unstructured_artifact(raw: &str) -> bool {
+  if raw.starts_with('[') {
+    return true;
+  }
+  let lower = raw.to_ascii_lowercase();
+  lower.contains("i'm sorry") && lower.contains("assist")
 }
 
 /// Interleaves numeric time markers into the merged audio token stream (truncating
@@ -1184,5 +1381,20 @@ mod tests {
       }
     }
     assert!(covered.into_iter().all(|c| c));
+  }
+
+  #[test]
+  fn prompt_formatting_and_silence_guard() {
+    assert_eq!(format_prompt("Base.", None, &[]), "Base.");
+    assert_eq!(format_prompt("Base.", Some("en"), &[]), "Base.主要语言：English。");
+    assert_eq!(
+      format_prompt("Base.", Some("tl"), &["QuirkQuid", "Wavo"]),
+      "Base.主要语言：Tagalog。热词提示：QuirkQuid, Wavo。"
+    );
+    assert!(is_silent(&[0.0; 1600]));
+    assert!(!is_silent(&[0.0, 0.01, 0.0]));
+    assert!(is_unstructured_artifact("[8.00][S01]I'm sorry, I can't assist with that request."));
+    assert!(is_unstructured_artifact("I'm sorry, I can't assist with that request."));
+    assert!(!is_unstructured_artifact("Plain spoken fallback"));
   }
 }

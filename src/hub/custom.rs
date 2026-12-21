@@ -24,6 +24,7 @@ pub(super) struct Custom {
   pub(super) hotwords: bool,
   pub(super) word_times: bool,
   pub(super) neural_engine: bool,
+  pub(super) speakers: bool,
 }
 
 /// The custom models made in this process, each once: a `ModelInfo` is `&'static`, so a custom
@@ -76,6 +77,7 @@ pub(super) fn model(pin: &Pin, facts: Facts) -> &'static ModelInfo {
     hotwords: facts.hotwords,
     word_times: facts.word_times,
     neural_engine: facts.neural_engine,
+    speakers: facts.speakers,
   };
   let m = Box::leak(Box::new(ModelInfo {
     name,
@@ -104,6 +106,7 @@ fn family(arch: &str) -> &'static str {
     "whisper" => "Whisper",
     "moonshine" => "Moonshine",
     "cohere_v2" => "Cohere",
+    "moss_transcribe_diarize" => "MOSS",
     _ => "Qwen3-ASR",
   }
 }

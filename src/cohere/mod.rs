@@ -316,7 +316,7 @@ impl Cohere {
       None => chinese_or_japanese(&texts.concat()),
     };
     let text = texts.join(if no_space { "" } else { " " });
-    Ok(Transcript { text, tokens, language: language.map(str::to_string) })
+    Ok(Transcript { text, tokens, language: language.map(str::to_string), ..Default::default() })
   }
 
   /// The tokens of one piece after `prompt`, up to `<|endoftext|>`; none for audio too short for

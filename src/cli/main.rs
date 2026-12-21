@@ -602,7 +602,8 @@ fn run(args: &[&str]) -> Result<()> {
   );
   let path = model_path(model, download, on)?;
   ensure!(!diarize || !untimed(models::architecture(&path)), "{timed}");
-  let speakers = match diarize && !diarizer {
+  let native_speakers = known.is_some_and(hub::ModelInfo::speakers) || models::speakers(&path);
+  let speakers = match diarize && !diarizer && !native_speakers {
     true => Some(model_path(DIARIZER, download, Backend::Gpu)?),
     false => None,
   };
@@ -652,16 +653,23 @@ fn run(args: &[&str]) -> Result<()> {
       let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
       Some(transcript.utterances(&diarize_with(&diarizer, on, &pcm, &bar)?))
     }
+    None if model.has_speakers() && (diarize || format == Some("--json")) => {
+      Some(transcript.utterances.clone())
+    }
     None => None,
   };
 
   let (tokens, ms, timed) = (&transcript.tokens, (pcm.len() / 16) as u32, models::timed(&path));
-  if let Some(u) = utterances.as_mut().filter(|_| !timed) {
+  if let Some(u) = utterances.as_mut().filter(|_| !timed && !model.has_speakers()) {
     output::stretch(u, ms);
   }
 
   let text = match (format, &utterances) {
     (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
+    (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
+    (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
+      subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
+    }
     (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
     (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
     (None, Some(u)) => output::by_speaker(u),

@@ -410,7 +410,7 @@ impl Qwen3 {
     }
     let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms: 0 };
     let tokens = ids.iter().zip(pieces).map(token).collect();
-    Transcript { text, tokens, language }
+    Transcript { text, tokens, language, ..Default::default() }
   }
 
   fn on_gpu(
