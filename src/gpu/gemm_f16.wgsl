@@ -25,6 +25,103 @@ var<immediate> p: Params;
 
 var<workgroup> at: array<vec4<f16>, 1024>;
 var<workgroup> wt: array<vec4<f16>, 1024>;
+// Set to 1 if any activation loaded for this workgroup falls outside binary16's finite range.
+var<workgroup> a_ovf: atomic<u32>;
+
+const F16_MAX: f32 = 65504.0;
+
+// Rounds to the nearest f16, ties to even, keeping the f32 exponent past binary16's range.
+fn to_half(x: f32) -> f32 {
+  let b = bitcast<u32>(x);
+  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
+  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
+}
+
+fn half4(v: vec4<f32>) -> vec4<f32> {
+  return vec4(to_half(v.x), to_half(v.y), to_half(v.z), to_half(v.w));
+}
+
+fn overflows_f16(v: ActPair) -> bool {
+  let lim = vec4<f32>(F16_MAX);
+  return any(!(abs(v.a0) <= lim)) || (ROWS == 64u && any(!(abs(v.a1) <= lim)));
+}
+
+fn exact_w_q8(col: u32, q: u32) -> vec4<f32> {
+  let wb = w2[col * (p.k >> 3u) + (q >> 1u)];
+  let word = select(wb.x, wb.y, (q & 1u) != 0u);
+  let s_idx = col * (p.k >> 5u) + (q >> 3u);
+  let sp = unpack2x16float(scales_u32[s_idx >> 1u]);
+  let s = select(sp.x, sp.y, (s_idx & 1u) != 0u);
+  return half4(vec4<f32>(unpack4xI8(word)) * s);
+}
+
+fn exact_tile_q8(m0: u32, n0: u32, tx: u32, ty: u32) {
+  let k4 = p.k >> 2u;
+  let row_stride = p.n + p.dual;
+  for (var ri = 0u; ri < ROWS; ri += 16u) {
+    let row = m0 + ty + ri;
+    if (row < p.m) {
+      let a_off = row * k4;
+      let out_off = row * row_stride;
+      for (var ci = 0u; ci < 64u; ci += 16u) {
+        let col = n0 + tx + ci;
+        if (col < p.n) {
+          var sum = 0.0;
+          for (var q = 0u; q < k4; q++) {
+            sum += dot(half4(a4[a_off + q]), exact_w_q8(col, q));
+          }
+          epilogue(out_off, col, sum);
+        }
+      }
+    }
+  }
+}
+
+fn exact_tile_f16(m0: u32, n0: u32, tx: u32, ty: u32) {
+  let k4 = p.k >> 2u;
+  let row_stride = p.n + p.dual;
+  for (var ri = 0u; ri < ROWS; ri += 16u) {
+    let row = m0 + ty + ri;
+    if (row < p.m) {
+      let a_off = row * k4;
+      let out_off = row * row_stride;
+      for (var ci = 0u; ci < 64u; ci += 16u) {
+        let col = n0 + tx + ci;
+        if (col < p.n) {
+          let w_off = col * k4;
+          var sum = 0.0;
+          for (var q = 0u; q < k4; q++) {
+            sum += dot(half4(a4[a_off + q]), vec4<f32>(wf16[w_off + q]));
+          }
+          epilogue(out_off, col, sum);
+        }
+      }
+    }
+  }
+}
+
+fn exact_tile_f32(m0: u32, n0: u32, tx: u32, ty: u32) {
+  let k4 = p.k >> 2u;
+  let row_stride = p.n + p.dual;
+  for (var ri = 0u; ri < ROWS; ri += 16u) {
+    let row = m0 + ty + ri;
+    if (row < p.m) {
+      let a_off = row * k4;
+      let out_off = row * row_stride;
+      for (var ci = 0u; ci < 64u; ci += 16u) {
+        let col = n0 + tx + ci;
+        if (col < p.n) {
+          let w_off = col * k4;
+          var sum = 0.0;
+          for (var q = 0u; q < k4; q++) {
+            sum += dot(half4(a4[a_off + q]), half4(wf32[w_off + q]));
+          }
+          epilogue(out_off, col, sum);
+        }
+      }
+    }
+  }
+}
 
 fn gelu(x: f32) -> f32 {
   let z = abs(0.70710678118654752440 * x);
@@ -197,7 +294,12 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   let s_base = (n0 + col) * (p.k >> 5u);
   let at_row = ty << 3u;
   // Prefetch step 0 into buffer 0 before the loop so each iteration runs one barrier.
-  stage_a(0u, ar, ak, load_a(r, a_row0, a_row1, 0u));
+  let av0 = load_a(r, a_row0, a_row1, 0u);
+  var ovf = overflows_f16(av0);
+  if (lid == 0u) {
+    atomicStore(&a_ovf, 0u);
+  }
+  stage_a(0u, ar, ak, av0);
   let wb0 = w2[w_base];
   var sp_raw = scales_u32[s_base >> 1u];
   let sp0 = unpack2x16float(sp_raw);
@@ -218,6 +320,7 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       sp_raw = scales_u32[s_idx >> 1u];
     }
     acc = fma_tile(cur, at_row, tx, acc);
+    ovf = ovf || overflows_f16(nav);
     stage_a(nxt, ar, ak, nav);
     let sp = unpack2x16float(sp_raw);
     let ns = select(sp.x, sp.y, (s_idx & 1u) != 0u);
@@ -225,6 +328,14 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     workgroupBarrier();
   }
   acc = fma_tile((last_step & 1u) << 9u, at_row, tx, acc);
+  if (ovf) {
+    atomicStore(&a_ovf, 1u);
+  }
+  workgroupBarrier();
+  if (atomicLoad(&a_ovf) != 0u) {
+    exact_tile_q8(m0, n0, tx, ty);
+    return;
+  }
   store_tile(m0, n0, tx, ty, acc);
 }
 
@@ -248,7 +359,12 @@ fn gemm_w_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let kw = lid % 4u;
   let w_base = (n0 + col) * (p.k >> 2u) + (kw << 1u);
   let at_row = ty << 3u;
-  stage_a(0u, ar, ak, load_a(r, a_row0, a_row1, 0u));
+  let av0 = load_a(r, a_row0, a_row1, 0u);
+  var ovf = overflows_f16(av0);
+  if (lid == 0u) {
+    atomicStore(&a_ovf, 0u);
+  }
+  stage_a(0u, ar, ak, av0);
   stage_w(0u, kw, col, wf16[w_base], wf16[w_base + 1u]);
   workgroupBarrier();
   var acc: Acc;
@@ -261,11 +377,20 @@ fn gemm_w_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     let nw0 = wf16[w_base + a_off];
     let nw1 = wf16[w_base + a_off + 1u];
     acc = fma_tile(cur, at_row, tx, acc);
+    ovf = ovf || overflows_f16(nav);
     stage_a(nxt, ar, ak, nav);
     stage_w(nxt, kw, col, nw0, nw1);
     workgroupBarrier();
   }
   acc = fma_tile((last_step & 1u) << 9u, at_row, tx, acc);
+  if (ovf) {
+    atomicStore(&a_ovf, 1u);
+  }
+  workgroupBarrier();
+  if (atomicLoad(&a_ovf) != 0u) {
+    exact_tile_f16(m0, n0, tx, ty);
+    return;
+  }
   store_tile(m0, n0, tx, ty, acc);
 }
 
@@ -289,7 +414,12 @@ fn gemm_w_f32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let kw = lid % 4u;
   let w_base = (n0 + col) * (p.k >> 2u) + (kw << 1u);
   let at_row = ty << 3u;
-  stage_a(0u, ar, ak, load_a(r, a_row0, a_row1, 0u));
+  let av0 = load_a(r, a_row0, a_row1, 0u);
+  var ovf = overflows_f16(av0);
+  if (lid == 0u) {
+    atomicStore(&a_ovf, 0u);
+  }
+  stage_a(0u, ar, ak, av0);
   stage_w(0u, kw, col, vec4<f16>(wf32[w_base]), vec4<f16>(wf32[w_base + 1u]));
   workgroupBarrier();
   var acc: Acc;
@@ -302,10 +432,19 @@ fn gemm_w_f32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     let nw0 = wf32[w_base + a_off];
     let nw1 = wf32[w_base + a_off + 1u];
     acc = fma_tile(cur, at_row, tx, acc);
+    ovf = ovf || overflows_f16(nav);
     stage_a(nxt, ar, ak, nav);
     stage_w(nxt, kw, col, vec4<f16>(nw0), vec4<f16>(nw1));
     workgroupBarrier();
   }
   acc = fma_tile((last_step & 1u) << 9u, at_row, tx, acc);
+  if (ovf) {
+    atomicStore(&a_ovf, 1u);
+  }
+  workgroupBarrier();
+  if (atomicLoad(&a_ovf) != 0u) {
+    exact_tile_f32(m0, n0, tx, ty);
+    return;
+  }
   store_tile(m0, n0, tx, ty, acc);
 }
