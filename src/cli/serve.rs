@@ -487,9 +487,11 @@ impl Server {
 
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
   /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, and `clean`, `true` or
-  /// `false`, which replaces `--clean`. The rest is ignored,
+  /// `false`, which replaces `--clean`. Optional query param `channel=mix|center|auto-center`
+  /// selects multichannel input handling before downmix (default `mix`). The rest is ignored,
   /// `prompt` too: free text for Whisper, split into terms it would boost arbitrary words.
   fn transcribe(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
+    let channel = channel_mode(head)?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
     let field = |name| field(&body, &parts, name);
@@ -526,7 +528,7 @@ impl Server {
     let speakers = if diarize { Some(self.speakers()?) } else { None };
     // Holding `Arc<Vad>` inside `options.vad` keeps it alive against `--unload-after` eviction.
     options.vad = self.vad()?;
-    let pcm = decode(body, &parts, "file", false)?;
+    let pcm = decode(body, &parts, "file", false, channel)?;
     let turns = match speakers {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
@@ -535,9 +537,10 @@ impl Server {
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
-  /// in the query `language`, `output` (txt, srt, vtt or json) and `encode` (`false` for raw
-  /// 16 kHz mono 16-bit PCM). The first model that lists `language` answers (else the best
-  /// downloaded one); `task=translate` fails, the rest is ignored.
+  /// in the query `language`, `output` (txt, srt, vtt or json), `encode` (`false` for raw
+  /// 16 kHz mono 16-bit PCM), and optional `channel` (`mix`, `center`, or `auto-center`). The
+  /// first model that lists `language` answers (else the best downloaded one); `task=translate`
+  /// fails, the rest is ignored.
   fn asr(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
     let query = |key| http::query(&head.query, key).filter(|v| !v.is_empty());
     if query("task").is_some_and(|t| t != "transcribe") {
@@ -548,6 +551,7 @@ impl Server {
     let Some(&(_, format)) = ASR_FORMATS.iter().find(|f| f.0 == output) else {
       return Err(fail(400, format!("output {output:?} is not one of txt, srt, vtt, json")));
     };
+    let channel = channel_mode(head)?;
     let model = self.select("", query("language"), false)?;
 
     let mut options = wavo::Options::default();
@@ -557,7 +561,7 @@ impl Server {
     options.vad = self.vad()?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"))?;
+    let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"), channel)?;
     reply(&model, &pcm, &options, format, None)
   }
 
@@ -572,7 +576,7 @@ impl Server {
     let raw = http::query(&head.query, "encode") == Some("false");
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm = decode(body, &parts, "audio_file", raw)?;
+    let pcm = decode(body, &parts, "audio_file", raw, audio::ChannelMode::Mix)?;
     let failed = |e: wavo::Error| fail(500, format!("detecting the language: {e}"));
     let detect = |m: &Loaded| m.model.detect_language(&pcm);
     let by = &self.given(0)?;
@@ -760,9 +764,27 @@ fn wanted(name: &str) -> Option<&'static ModelInfo> {
   (!m.diarization() && !m.vad()).then_some(m)
 }
 
+/// Parses the optional `channel` query parameter (`mix`, `center`, or `auto-center`).
+fn channel_mode(head: &Head) -> Res<audio::ChannelMode> {
+  match http::query(&head.query, "channel").filter(|v| !v.is_empty()) {
+    None | Some("mix") => Ok(audio::ChannelMode::Mix),
+    Some("center") => Ok(audio::ChannelMode::Center),
+    Some("auto-center") => Ok(audio::ChannelMode::AutoCenter),
+    Some(other) => {
+      Err(fail(400, format!("channel {other:?} is not one of mix, center, auto-center")))
+    }
+  }
+}
+
 /// The audio of the form field `name`: a file, or with `raw` 16 kHz mono 16-bit PCM. Takes the
 /// body to decode it without a copy.
-fn decode(mut body: Vec<u8>, parts: &[Part], name: &str, raw: bool) -> Res<Vec<f32>> {
+fn decode(
+  mut body: Vec<u8>,
+  parts: &[Part],
+  name: &str,
+  raw: bool,
+  channel: audio::ChannelMode,
+) -> Res<Vec<f32>> {
   let file = parts.iter().find(|p| p.name == name);
   let file = file.ok_or_else(|| fail(400, format!("send the audio in the form field {name}")))?;
   if raw {
@@ -778,11 +800,13 @@ fn decode(mut body: Vec<u8>, parts: &[Part], name: &str, raw: bool) -> Res<Vec<f
   let ext = name.and_then(Path::extension).and_then(|e| e.to_str()).map(str::to_string);
   body.truncate(file.data.end);
   body.drain(..file.data.start);
-  audio::decode_bytes(body, ext.as_deref(), MAX_AUDIO).map_err(|e| {
-    match e.is::<audio::Unsupported>() {
-      true => fail(415, "the audio is not wav, mp3, m4a, flac or ogg (Vorbis): convert it first"),
-      false => fail(400, format!("decoding the audio: {e:#}")),
-    }
+  let decoded = match channel {
+    audio::ChannelMode::Mix => audio::decode_bytes(body, ext.as_deref(), MAX_AUDIO),
+    mode => audio::decode_bytes_with_mode(body, ext.as_deref(), MAX_AUDIO, mode).map(|s| s.pcm),
+  };
+  decoded.map_err(|e| match e.is::<audio::Unsupported>() {
+    true => fail(415, "the audio is not wav, mp3, m4a, flac or ogg (Vorbis): convert it first"),
+    false => fail(400, format!("decoding the audio: {e:#}")),
   })
 }
 
@@ -1048,9 +1072,13 @@ mod tests {
     let body = b"xx\x00\x80\xff\x7f\x01\x00\x07--".to_vec();
     let parts = [Part { name: "audio_file".into(), filename: None, data: 2..9 }];
     let pcm = vec![-1.0, 32767.0 / 32768.0, 1.0 / 32768.0];
-    assert_eq!(decode(body.clone(), &parts, "audio_file", true), Ok(pcm), "an odd byte dropped");
+    assert_eq!(
+      decode(body.clone(), &parts, "audio_file", true, audio::ChannelMode::Mix),
+      Ok(pcm),
+      "an odd byte dropped"
+    );
     let e = fail(400, "send the audio in the form field file");
-    assert_eq!(decode(body, &parts, "file", true), Err(e));
+    assert_eq!(decode(body, &parts, "file", true, audio::ChannelMode::Mix), Err(e));
     assert!(ASR_FORMATS.iter().all(|f| FORMATS.contains(&f.1)));
   }
 
@@ -1291,5 +1319,26 @@ mod tests {
     let err = check_language("m", &empty, Some("en")).unwrap_err();
     assert_eq!(err.status, 400);
     assert!(err.message.contains("no languages"), "{}", err.message);
+  }
+
+  #[test]
+  fn parses_channel_query_param() {
+    let head = |query: &str| Head {
+      method: "POST".into(),
+      path: "/v1/audio/transcriptions".into(),
+      query: query.into(),
+      headers: Vec::new(),
+    };
+    assert_eq!(channel_mode(&head("")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel_mode(&head("channel=")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel_mode(&head("channel=mix")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel_mode(&head("channel=center")).unwrap(), audio::ChannelMode::Center);
+    assert_eq!(
+      channel_mode(&head("language=en&channel=auto-center")).unwrap(),
+      audio::ChannelMode::AutoCenter
+    );
+    let err = channel_mode(&head("channel=bogus")).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("mix, center, auto-center"), "{}", err.message);
   }
 }
