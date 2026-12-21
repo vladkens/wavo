@@ -637,15 +637,15 @@ impl Server {
     options.clean = parse_bool("clean", query("clean").as_deref())?.unwrap_or(self.clean);
     let speakers =
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
+    let body = http::body(r, w, head, MAX_BODY)?;
+    let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
+    let pcm =
+      decode(body, &parts, "audio_file", query("encode").as_deref() == Some("false"), channel)?;
     options.vad = self.vad(use_vad)?;
     let translator = match translate_to.is_some() {
       true => Some(self.translator()?),
       false => None,
     };
-    let body = http::body(r, w, head, MAX_BODY)?;
-    let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm =
-      decode(body, &parts, "audio_file", query("encode").as_deref() == Some("false"), channel)?;
     let turns = match speakers {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,

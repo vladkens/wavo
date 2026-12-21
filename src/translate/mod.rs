@@ -4,6 +4,10 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod dialogue;
+#[cfg(test)]
+mod goldens;
+pub(crate) mod prefix;
 pub(crate) mod qwen35;
 
 use std::path::Path;

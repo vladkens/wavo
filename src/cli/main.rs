@@ -9,9 +9,12 @@ macro_rules! out {
 }
 
 mod audio;
+#[cfg(test)]
+mod cue_check;
 mod debug;
 mod http;
 mod lid;
+mod metrics;
 mod models;
 mod output;
 mod serve;
