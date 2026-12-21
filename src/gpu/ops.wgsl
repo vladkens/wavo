@@ -276,18 +276,25 @@ fn relu(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(0) var<storage, read> am_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> am_out: array<u32>;
 
+// One pass: each thread keeps the first of its largest, over 4 loads at a time in index order.
 @compute @workgroup_size(256)
 fn argmax(@builtin(local_invocation_index) lid: u32) {
   var mx = -3.0e38;
-  for (var i = lid; i < p.t; i += 256u) {
-    mx = max(mx, am_x[i]);
+  var at = 0u;
+  for (var i = lid; i < p.t; i += 1024u) {
+    // Loads past the end read the last value, skipped below.
+    let e = p.t - 1u;
+    let v = vec4(am_x[i], am_x[min(i + 256u, e)], am_x[min(i + 512u, e)], am_x[min(i + 768u, e)]);
+    for (var k = 0u; k < 4u; k++) {
+      let j = i + 256u * k;
+      if (j < p.t && v[k] > mx) {
+        mx = v[k];
+        at = j;
+      }
+    }
   }
-  mx = reduce(mx, lid, true);
-  var first = -3.0e38;
-  for (var i = lid; i < p.t; i += 256u) {
-    first = select(first, max(first, -f32(i)), am_x[i] == mx);
-  }
-  first = reduce(first, lid, true);
+  let m = reduce(mx, lid, true);
+  let first = reduce(select(-3.0e38, -f32(at), mx == m), lid, true);
   if (lid == 0u) {
     am_out[p.ch] = u32(-first);
   }

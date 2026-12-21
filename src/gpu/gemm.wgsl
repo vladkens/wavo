@@ -310,21 +310,33 @@ fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
   return vec4(red[o - lane], red[o - lane + 32u], red[o - lane + 64u], red[o - lane + 96u]);
 }
 
-// c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 4 rows of W
-// per group, each thread over 8 weights at a time (8 contiguous words per 4 threads and row).
+// Each group's sums of its 4 rows in `gemv`.
+var<workgroup> parts: array<vec4<f32>, 8>;
+
+// c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 4 rows of W per workgroup, its 8
+// groups of 32 threads splitting k, each thread over 8 weights at a time (8 contiguous words per 4
+// threads and row).
 @compute @workgroup_size(256)
 fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = lid % 32u;
-  let row = (wg.x * 8u + lid / 32u) * 4u;
+  let row = wg.x * 4u;
   var s = vec4(0.0);
-  for (var j = lane; j < p.k / 8u; j += 32u) {
+  for (var j = lid; j < p.k / 8u; j += 256u) {
     let a0 = vec4(a[8u * j], a[8u * j + 1u], a[8u * j + 2u], a[8u * j + 3u]);
     let a1 = vec4(a[8u * j + 4u], a[8u * j + 5u], a[8u * j + 6u], a[8u * j + 7u]);
     s += vec4(dot8(row, j, a0, a1), dot8(row + 1u, j, a0, a1), dot8(row + 2u, j, a0, a1), dot8(row + 3u, j, a0, a1));
   }
   let t = group_sums(s, lid);
-  if (lane < 4u) {
-    store_one(p.offset + row + lane, t[lane] + bias[row + lane]);
+  if (lane == 0u) {
+    parts[lid / 32u] = t;
+  }
+  workgroupBarrier();
+  if (lid < 4u) {
+    var v = 0.0;
+    for (var g = 0u; g < 8u; g++) {
+      v += parts[g][lid];
+    }
+    store_one(p.offset + row + lid, v + bias[row + lid]);
   }
 }
 

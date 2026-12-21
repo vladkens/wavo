@@ -28,7 +28,7 @@ use crate::whisper::tokenizer::{self, Merges, Tokenizer};
 use crate::{Token, Transcript};
 
 const ARCH: &str = "qwen3_asr";
-/// Decoder steps in one GPU pass, each on the token the one before chose.
+/// Decoder steps in the first GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
 /// The longest encoder chunk a file may set, in mel frames (30 s); Qwen3-ASR's are 100.
 const MAX_CHUNK: usize = 3000;
@@ -107,7 +107,7 @@ struct OnCpu {
 struct Arena {
   enc: encoder::Buffers,
   lm: lm::Buffers,
-  /// The prompt's tokens, then a pass's steps', as the bits of floats.
+  /// The prompt's tokens, then the first pass's steps', as the bits of floats.
   ids: Buffer,
   len: usize,
   read: Buffer,
@@ -423,7 +423,7 @@ impl Qwen3 {
     budget: usize,
   ) -> Result<Vec<u32>> {
     let (p, t, s) = (prompt.prefix.len(), prompt.audio, prompt.suffix.len());
-    let rows = p.max(t + s - 1);
+    let rows = p + t + s - 1;
     let cols = prompt.len() + budget;
     let len = p + s + AHEAD;
     let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
@@ -469,31 +469,52 @@ impl Qwen3 {
     let vocab = on.lm.vocab;
     // The last token of the prompt is a step's.
     let last = p + s - 1;
-    // The encoder and the prompt with its first steps in one pass, the steps after in passes of
-    // their own. A step reads its token from `ids` and leaves the next in the slot after.
+    // The encoder and the prompt with the first AHEAD steps in one pass, then a pass a step, each
+    // recorded while the GPU runs the one before, as Whisper's: on short clips passes of several
+    // steps waste more past the end than a pass of its own costs. A step reads its token from `ids`
+    // and leaves the next in the slot after.
+    let record = |steps: &mut Groups, pos: usize| {
+      gpu.record(steps, ids, read, 2, |pass| {
+        on.lm.record_step(pass, lm, (ids, 0), pos);
+        pass.argmax(&lm.logits, (ids, 1), vocab);
+      })
+    };
+    let mut next = None;
     let out = self.greedy(prompt.suffix[s - 1], prompt.len() - 1, budget, |token, pos, room| {
-      let first_pass = pos == prompt.len() - 1;
-      let (n, at) = (AHEAD.min(room), if first_pass { last } else { 0 });
-      if !first_pass {
-        gpu.write(ids, &[f32::from_bits(token)]);
-      }
-      let groups = if first_pass { &mut *first } else { &mut *steps };
-      let got = gpu.run(groups, ids, read, at + n + 1, |pass| {
-        if first_pass {
+      if pos == prompt.len() - 1 {
+        let n = AHEAD.min(room);
+        let got = gpu.run(first, ids, read, last + n + 1, |pass| {
           if fresh {
+            // The prefix's rows go first, in the same pass of the weights: the encoder writes
+            // into `lm.y`, moved behind them.
+            on.encoder.record(pass, enc, chunks, t, &lm.y);
+            pass.flatten(&lm.y, (&lm.x, p), t, 1, on.lm.cfg.d);
             on.lm.record_embed(pass, lm, (ids, 0), p, 0);
-            on.lm.record_rows(pass, lm, p, 0);
+            on.lm.record_embed(pass, lm, (ids, p), s - 1, p + t);
+            on.lm.record_rows(pass, lm, p + t + s - 1, 0);
+          } else {
+            on.encoder.record(pass, enc, chunks, t, &lm.x);
+            on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
+            on.lm.record_rows(pass, lm, t + s - 1, p);
           }
-          on.encoder.record(pass, enc, chunks, t, &lm.x);
-          on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
-          on.lm.record_rows(pass, lm, t + s - 1, p);
-        }
-        for i in 0..n {
-          on.lm.record_step(pass, lm, (ids, at + i), pos + i);
-          pass.argmax(&lm.logits, (ids, at + i + 1), vocab);
+          for i in 0..n {
+            on.lm.record_step(pass, lm, (ids, last + i), pos + i);
+            pass.argmax(&lm.logits, (ids, last + i + 1), vocab);
+          }
+        })?;
+        return Ok(got[last + 1..].iter().map(|x| x.to_bits()).collect());
+      }
+      let r = match next.take() {
+        Some((at, r)) if at == pos => r,
+        _ => record(steps, pos),
+      };
+      gpu.write(ids, &[f32::from_bits(token)]);
+      let got = gpu.finish(r, read, || {
+        if room > 1 {
+          next = Some((pos + 1, record(steps, pos + 1)));
         }
       })?;
-      Ok(got[at + 1..].iter().map(|x| x.to_bits()).collect())
+      Ok(vec![got[1].to_bits()])
     })?;
     held.clone_from(&prompt.prefix);
     Ok(out)
