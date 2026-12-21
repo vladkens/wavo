@@ -1133,6 +1133,7 @@ mod tests {
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
     assert!(lookup("gigaam-v4").unwrap().neural_engine());
     assert!(lookup("cohere-v2-nano").unwrap().neural_engine());
+    assert!(lookup("moss-transcribe").unwrap().neural_engine());
     assert!(!lookup("cohere-v2").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());
     assert!(!lookup("gigaam-vad").unwrap().neural_engine());

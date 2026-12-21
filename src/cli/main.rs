@@ -87,7 +87,8 @@ Options:
                                SECS (25 for GigaAM, 30 for Whisper and
                                Moonshine, 35 for Cohere, 120 for MOSS, else 60;
                                0 for one pass, up to 37.5 s for GigaAM and 45 s
-                               for Moonshine; at most 15 on the Neural Engine)
+                               for Moonshine; at most 15 on the Neural Engine,
+                               or 120 in 30 s chunks for MOSS)
   --language CODE              the language of the speech (en, he, ...) for
                                multilingual Whisper, Cohere, Qwen3-ASR and MOSS
                                models, instead of detecting it
@@ -684,6 +685,9 @@ fn run(args: &[&str]) -> Result<()> {
     }
     (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
     (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
+    (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
+      format!("{}\n", transcript.text)
+    }
     (None, Some(u)) => output::by_speaker(u),
     (None, None) if transcript.text.is_empty() => String::new(),
     (None, None) => format!("{}\n", transcript.text),

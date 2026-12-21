@@ -568,12 +568,13 @@ impl Server {
   /// `encode` (`false` for raw 16 kHz mono 16-bit PCM), and optional `channel`, `model`,
   /// `hotwords`, `clean`, `vad`, `diarize`, `window_ms`, `segment`. `task=translate` fails.
   fn asr(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
-    let query = |key| http::query(&head.query, key).filter(|v| !v.is_empty());
+    let raw_query = |key| http::query(&head.query, key).map(unescape_query);
+    let query = |key| raw_query(key).filter(|v| !v.is_empty());
     if query("task").is_some_and(|t| t != "transcribe") {
       return Err(fail(400, "only task=transcribe is supported: wavo doesn't translate"));
     }
 
-    let output = query("output").unwrap_or("txt");
+    let output = query("output").unwrap_or_else(|| "txt".to_string());
     let Some(&(_, format)) = ASR_FORMATS.iter().find(|f| f.0 == output) else {
       return Err(fail(
         400,
@@ -581,22 +582,22 @@ impl Server {
       ));
     };
     let channel = channel_mode(head)?;
-    let use_vad = parse_bool("vad", query("vad"))?.unwrap_or(self.vad_default);
-    let segment_ms = parse_window(query("window_ms"), query("segment"))?;
+    let use_vad = parse_bool("vad", query("vad").as_deref())?.unwrap_or(self.vad_default);
+    let segment_ms = parse_window(query("window_ms").as_deref(), query("segment").as_deref())?;
     if use_vad && segment_ms == Some(0) {
       return Err(fail(
         400,
         "window_ms=0 runs one pass, and vad=true cuts the audio: drop one of them",
       ));
     }
-    let diarize =
-      parse_bool("diarize", query("diarize"))?.unwrap_or(false) || format == "diarized_json";
+    let diarize = parse_bool("diarize", query("diarize").as_deref())?.unwrap_or(false)
+      || format == "diarized_json";
     let model_name = query("model").unwrap_or_default();
-    let model = self.select(model_name, query("language"), diarize)?;
+    let model = self.select(&model_name, query("language").as_deref(), diarize)?;
 
     let mut options = wavo::Options::default();
-    options.language = query("language").map(str::to_string);
-    options.hotwords = match http::query(&head.query, HOTWORDS_FIELD) {
+    options.language = query("language");
+    options.hotwords = match raw_query(HOTWORDS_FIELD) {
       Some(terms) => {
         let mut list = Vec::new();
         crate::add_terms(&mut list, &terms.replace(',', "\n"));
@@ -604,13 +605,14 @@ impl Server {
       }
       None => self.hotwords.clone(),
     };
-    options.clean = parse_bool("clean", query("clean"))?.unwrap_or(self.clean);
+    options.clean = parse_bool("clean", query("clean").as_deref())?.unwrap_or(self.clean);
     let speakers =
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
     options.vad = self.vad(use_vad)?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"), channel)?;
+    let pcm =
+      decode(body, &parts, "audio_file", query("encode").as_deref() == Some("false"), channel)?;
     let turns = match speakers {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
@@ -920,7 +922,7 @@ fn reply(
     split::transcribe(&m.model, pcm, segment_ms, o, |_, _| ())
   };
   let (t, starts) = transcript.map_err(|e| match e {
-    wavo::Error::Language(_) => fail(400, e.to_string()),
+    wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
     e => fail(500, format!("transcribing: {e}")),
   })?;
 
@@ -948,7 +950,15 @@ fn reply(
       (JSON, output::json(&t, Some(&utterances)) + "\n")
     }
     "json" => (JSON, format!("{{\"text\": {}}}\n", quote(&t.text))),
-    "text" if diarize => (TEXT, output::by_speaker(&speaker_utterances())),
+    "text" if diarize => {
+      let utterances = speaker_utterances();
+      let body = if utterances.is_empty() {
+        format!("{}\n", t.text)
+      } else {
+        output::by_speaker(&utterances)
+      };
+      (TEXT, body)
+    }
     "text" => (TEXT, format!("{}\n", t.text)),
     "srt" => (TEXT, subtitles::srt(&cues())),
     "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
@@ -1076,6 +1086,28 @@ fn check_language(name: &str, languages: &[String], code: Option<&str>) -> Res<(
     ),
   };
   Err(fail(400, msg))
+}
+
+/// Decodes a form-encoded query value: `+` becomes a space, `%XX` becomes a byte.
+fn unescape_query(raw: &str) -> String {
+  let bytes = raw.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    match (bytes[i], bytes.get(i + 1..i + 3)) {
+      (b'+', _) => out.push(b' '),
+      (b'%', Some(hex)) => match u8::from_str_radix(std::str::from_utf8(hex).unwrap_or(""), 16) {
+        Ok(b) => {
+          out.push(b);
+          i += 2;
+        }
+        Err(_) => out.push(b'%'),
+      },
+      (b, _) => out.push(b),
+    }
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
 }
 
 /// wavo's version, for Bazarr's Test Connection (whisper-asr-webservice's `GET /status`).
@@ -1471,5 +1503,12 @@ mod tests {
     let err = channel_mode(&head("channel=bogus")).unwrap_err();
     assert_eq!(err.status, 400);
     assert!(err.message.contains("mix, center, auto-center"), "{}", err.message);
+  }
+
+  #[test]
+  fn unescapes_form_encoded_query_values() {
+    assert_eq!(unescape_query("mjc%2Fmodel.gguf"), "mjc/model.gguf");
+    assert_eq!(unescape_query("New+York,Quirk%20Quid"), "New York,Quirk Quid");
+    assert_eq!(unescape_query("100%+ok%ZZ"), "100% ok%ZZ");
   }
 }

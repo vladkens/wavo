@@ -780,7 +780,7 @@ mod x86 {
   }
 
   pub fn avx512f() -> bool {
-    avx2() && is_x86_feature_detected!("avx512f")
+    avx2() && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq")
   }
 
   /// Converts `src` f32 values to IEEE f16 in `dst` using F16C.
@@ -898,7 +898,9 @@ mod x86 {
         return Some(Vnni::Avx);
       }
 
-      let avx512 = is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl");
+      let avx512 = is_x86_feature_detected!("avx512vnni")
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("avx512dq");
       avx512.then_some(Vnni::Avx512)
     })
   }
@@ -966,7 +968,7 @@ mod x86 {
 
   /// Single-head attention over f16 K/V cache `[n][128]` with `qh` and `out` kept in 8 ZMM
   /// registers across the entire key/value loops. Bit-exact with `dot_f32_f16` + `axpy_f16`.
-  #[target_feature(enable = "avx512f,avx2,fma")]
+  #[target_feature(enable = "avx512f,avx512dq,avx2,fma")]
   pub fn attend_head_f16_128_avx512(
     q: &[f32],
     k: &[half::f16],
@@ -1018,7 +1020,7 @@ mod x86 {
 
   /// Exact 16-lane Q8_0 matvec with AVX-512F: processes 4 rows per pass over `x`, stepping by 32
   /// elements so each block's scale is loaded once, matching `dot` bit-for-bit.
-  #[target_feature(enable = "avx512f,avx2,fma")]
+  #[target_feature(enable = "avx512f,avx512dq,avx2,fma")]
   pub fn rows_avx512(q8: &Q8, r0: usize, x: &[f32], out: &mut [f32]) {
     let k = q8.k;
     let blocks = k / 32;
@@ -1078,7 +1080,7 @@ mod x86 {
 
   /// AVX512-VNNI + AVX512BW Q8_0 matvec over pre-quantized `x` (`xq` i16 + `xd` f32 per 32),
   /// 4 rows at a time.
-  #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
+  #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
   pub fn rows_vnni_avx512(q8: &Q8, r0: usize, xq: &[i16], xd: &[f32], out: &mut [f32]) {
     let k = q8.k;
     let blocks = k / 32;
@@ -1137,6 +1139,7 @@ mod x86 {
     vnni() == Some(Vnni::Avx512)
       && is_x86_feature_detected!("avx512f")
       && is_x86_feature_detected!("avx512bw")
+      && is_x86_feature_detected!("avx512dq")
   }
 
   /// AVX-VNNI (256-bit) Q8_0 matvec over pre-quantized `x` (`xq` i16 + `xd` f32 per 32),
@@ -1443,9 +1446,11 @@ pub fn attend_head_f16(
   scores: &mut [f32],
   out: &mut [f32],
 ) {
+  assert!(q.len() >= hd && out.len() >= hd);
+  assert!(k.len() >= n * hd && v.len() >= n * hd && scores.len() >= n);
   #[cfg(target_arch = "x86_64")]
   if hd == 128 && x86::avx512f() {
-    // SAFETY: CPU has AVX-512F, AVX2, FMA, and `hd == 128`.
+    // SAFETY: CPU has AVX-512F, AVX-512DQ, AVX2, FMA, and `hd == 128`; bounds asserted above.
     return unsafe { x86::attend_head_f16_128_avx512(q, k, v, n, scale, scores, out) };
   }
   #[cfg(target_arch = "x86_64")]

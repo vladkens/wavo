@@ -1049,12 +1049,22 @@ fn moss_transcribe() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wavo"))
-      .args(["serve", "moss-transcribe", "--backend", "gpu", "--port", "0"])
-      .stderr(Stdio::piped())
-      .spawn()
-      .unwrap();
-    let stderr = child.stderr.take().unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+      fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+      }
+    }
+
+    let mut child = KillOnDrop(
+      Command::new(env!("CARGO_BIN_EXE_wavo"))
+        .args(["serve", "moss-transcribe", "--backend", "gpu", "--port", "0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let stderr = child.0.stderr.take().unwrap();
     let mut lines = BufReader::new(stderr).lines();
     let url = lines
       .by_ref()
@@ -1104,8 +1114,7 @@ fn moss_transcribe() {
     );
     assert!(asr_diar.contains("\"speaker\": \"A\""), "{asr_diar}");
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
   }
 }
 

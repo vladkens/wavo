@@ -109,6 +109,20 @@ enum State {
   AfterEnd,
 }
 
+/// Maximum consecutive identical `(speaker, text, events)` segments for ordinary spaced speech
+/// before flagging a repetition loop.
+const MAX_SPOKEN_REPEATS: usize = 8;
+/// Maximum duration (ms) of a segment treated as a rapid-fire degenerate repeat.
+const RAPID_REPEAT_DUR_MS: u32 = 500;
+/// Maximum gap (ms) between consecutive identical segments treated as a rapid-fire loop.
+const RAPID_REPEAT_GAP_MS: u32 = 500;
+
+/// True when `text` contains only ellipsis/dot punctuation and whitespace.
+pub(crate) fn is_ellipsis_only(text: &str) -> bool {
+  let t = text.trim();
+  !t.is_empty() && t.chars().all(|c| matches!(c, '.' | '…' | '。' | ' ' | '\t'))
+}
+
 /// Streaming character-by-character parser for `[start][Sxx]text[end]` output.
 ///
 /// Mirrors the 7-state machine of OpenMOSS's `TranscriptStreamParser`: a segment is emitted only
@@ -123,8 +137,10 @@ pub(crate) struct StreamParser {
   end_ms: Option<u32>,
   end_token: String,
   speaker: Option<SpeakerId>,
-  last_sig: Option<(SpeakerId, String)>,
+  last_sig: Option<(SpeakerId, String, Vec<String>)>,
+  last_end_ms: Option<u32>,
   repeat_run: usize,
+  rapid_run: bool,
   loop_detected: bool,
 }
 
@@ -141,7 +157,9 @@ impl StreamParser {
       end_token: String::new(),
       speaker: None,
       last_sig: None,
+      last_end_ms: None,
       repeat_run: 0,
+      rapid_run: false,
       loop_detected: false,
     }
   }
@@ -163,7 +181,9 @@ impl StreamParser {
   pub fn reset(&mut self) {
     self.reset_segment();
     self.last_sig = None;
+    self.last_end_ms = None;
     self.repeat_run = 0;
+    self.rapid_run = false;
     self.loop_detected = false;
   }
 
@@ -351,16 +371,26 @@ impl StreamParser {
       return;
     }
     if let Some(limit) = self.opts.max_repeats {
-      let sig = (speaker, text.clone());
+      let sig = (speaker, text.clone(), events.iter().map(|e| e.label.clone()).collect());
+      let degenerate = is_ellipsis_only(&text) || text.is_empty();
+      let dur = end_ms.saturating_sub(start_ms);
       if self.last_sig.as_ref() == Some(&sig) {
+        let gap = self.last_end_ms.map_or(u32::MAX, |prev| start_ms.saturating_sub(prev));
+        let rapid_step = dur <= RAPID_REPEAT_DUR_MS && gap <= RAPID_REPEAT_GAP_MS;
+        self.rapid_run = self.rapid_run && rapid_step;
         self.repeat_run += 1;
-        if self.repeat_run > limit {
+        self.last_end_ms = Some(end_ms);
+        let effective_limit =
+          if degenerate || self.rapid_run { limit } else { limit.max(MAX_SPOKEN_REPEATS) };
+        if self.repeat_run > effective_limit {
           self.loop_detected = true;
           return;
         }
       } else {
         self.last_sig = Some(sig);
         self.repeat_run = 1;
+        self.rapid_run = dur <= RAPID_REPEAT_DUR_MS;
+        self.last_end_ms = Some(end_ms);
       }
     }
     out.push(Segment {
@@ -425,11 +455,20 @@ pub(crate) fn to_turns(segments: &[Segment]) -> Vec<Turn> {
 ///
 /// Spoken dialogue text is joined with spaces while acoustic events stay out of
 /// [`Transcript::text`] and are returned in [`Transcript::events`]. Each non-empty dialogue
-/// segment becomes one [`Token`] (at segment `start_ms`) and one [`Utterance`] carrying the
-/// segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are never
-/// invented.
-pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> Transcript {
-  let has_zero = segments.iter().any(|s| s.speaker.0 == 0);
+/// segment becomes one [`Token`] (at segment `start_ms`, with a leading space after the first
+/// segment so [`Transcript::words`] preserves segment boundaries) and one [`Utterance`] carrying
+/// the segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are
+/// never invented.
+///
+/// When `renumber_first_seen` is `true`, speakers are assigned dense 0-based indices in order of
+/// first appearance (single-window output). Pass `false` when speaker IDs have already been
+/// reconciled across windows.
+pub(crate) fn to_transcript_with(
+  segments: &[Segment],
+  language: Option<String>,
+  renumber_first_seen: bool,
+) -> Transcript {
+  let has_zero = renumber_first_seen || segments.iter().any(|s| s.speaker.0 == 0);
   let mut map: HashMap<SpeakerId, u32> = HashMap::new();
   let mut text = String::new();
   let mut tokens = Vec::new();
@@ -448,12 +487,15 @@ pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> T
     if seg.text.is_empty() {
       continue;
     }
-    if !text.is_empty() {
+    let piece = if text.is_empty() {
+      seg.text.clone()
+    } else {
       text.push(' ');
-    }
+      format!(" {}", seg.text)
+    };
     text.push_str(&seg.text);
     let idx = tokens.len();
-    tokens.push(Token { id: 0, piece: seg.text.clone(), start_ms: seg.start_ms });
+    tokens.push(Token { id: 0, piece, start_ms: seg.start_ms });
     utterances.push(Utterance {
       speaker,
       start_ms: seg.start_ms,
@@ -463,6 +505,12 @@ pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> T
     });
   }
   Transcript { text, tokens, language, utterances, events }
+}
+
+/// Converts parsed segments into a [`Transcript`], keeping reconciled 1-based global speaker IDs
+/// (`S01` -> `0`, `S02` -> `1`, or dense first-seen indices when `S00` appears).
+pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> Transcript {
+  to_transcript_with(segments, language, false)
 }
 
 fn is_timestamp_char(ch: char) -> bool {
@@ -823,7 +871,7 @@ mod tests {
       tr.tokens,
       [
         Token { id: 0, piece: "Hello world, thanks!".into(), start_ms: 0 },
-        Token { id: 0, piece: "Quoted [S02] stays".into(), start_ms: 5500 },
+        Token { id: 0, piece: " Quoted [S02] stays".into(), start_ms: 5500 },
       ]
     );
     assert_eq!(
@@ -933,5 +981,57 @@ mod tests {
       got.extend(parser.close());
       assert_eq!(got, expected, "mismatch with char chunk width {width}");
     }
+  }
+
+  #[test]
+  fn transcript_preserves_separators_and_first_seen_order() {
+    let segs = parse("[0.0][S02]Hello[0.4][0.5][S01]world[0.9]");
+    let ordered = to_transcript_with(&segs, None, true);
+    assert_eq!(ordered.text, "Hello world");
+    assert_eq!(ordered.tokens[0].piece, "Hello");
+    assert_eq!(ordered.tokens[1].piece, " world");
+    assert_eq!(ordered.utterances[0].speaker, Some(0));
+    assert_eq!(ordered.utterances[1].speaker, Some(1));
+    assert_eq!(
+      ordered.words().into_iter().map(|w| w.text).collect::<Vec<_>>(),
+      vec!["Hello", "world"]
+    );
+
+    // Reconciled global IDs stay unchanged when `renumber_first_seen` is false.
+    let global = to_transcript(&segs, None);
+    assert_eq!(global.utterances[0].speaker, Some(1));
+    assert_eq!(global.utterances[1].speaker, Some(0));
+  }
+
+  #[test]
+  fn distinct_events_do_not_trigger_repetition_limit() {
+    let raw = "[0.0][S01][music][0.5][0.6][S01][laughter][1.0]\
+               [1.1][S01][applause][1.5][1.6][S01][cough][2.0]\
+               [2.1][S01]Still speaking.[3.0]";
+    let mut parser = StreamParser::new(ParseOptions { max_repeats: Some(3), ..Default::default() });
+    let mut segs = parser.feed(raw);
+    segs.extend(parser.close());
+    assert!(!parser.loop_detected());
+    assert_eq!(segs.len(), 5);
+    assert_eq!(segs[4].text, "Still speaking.");
+
+    // Identical repeated events still trigger the repetition guard.
+    let loop_raw = "[0.0][S01][laughter][0.2][0.3][S01][laughter][0.5]\
+                    [0.6][S01][laughter][0.8][0.9][S01][laughter][1.1]";
+    let mut lp = StreamParser::new(ParseOptions { max_repeats: Some(3), ..Default::default() });
+    let mut lsegs = lp.feed(loop_raw);
+    lsegs.extend(lp.close());
+    assert!(lp.loop_detected());
+    assert_eq!(lsegs.len(), 3);
+
+    // Four genuine spaced "Yes." utterances followed by novel speech must all be kept.
+    let natural = "[0.0][S01]Yes.[0.4][3.0][S01]Yes.[3.4][6.0][S01]Yes.[6.4]\
+                   [9.0][S01]Yes.[9.4][12.0][S01]Okay let us move on.[13.5]";
+    let mut np = StreamParser::new(ParseOptions { max_repeats: Some(3), ..Default::default() });
+    let mut nsegs = np.feed(natural);
+    nsegs.extend(np.close());
+    assert!(!np.loop_detected());
+    assert_eq!(nsegs.len(), 5);
+    assert_eq!(nsegs[4].text, "Okay let us move on.");
   }
 }

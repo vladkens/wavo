@@ -640,6 +640,7 @@ const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
   ("parakeet", parakeet::ane::build),
   ("gigaam", gigaam::ane::build),
   ("cohere_v2", cohere::ane::build),
+  ("moss_transcribe_diarize", moss::ane::build),
 ];
 
 /// Whether the GPU wavo picks first is a hardware one.
@@ -654,11 +655,13 @@ fn program(arch: &str) -> Option<ane::Build> {
 
 /// The Neural Engine program of a GGUF's model, if it has one: none for the diarization model,
 /// whose GGUF names its architecture `parakeet` too, nor for the voice activity detector
-/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]).
+/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]), nor for MOSS variants
+/// that exceed the Neural Engine's encoder budget ([`moss::ane::neural_engine`]).
 fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
   let arch = g.get::<&str>("general.architecture")?;
   let cohere = arch != "cohere_v2" || cohere::neural_engine(g);
-  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere))
+  let moss = arch != moss::ARCH || moss::ane::neural_engine(g);
+  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere && moss))
 }
 
 /// What [`Model::prepare`] is doing, passed to its callback when each step starts.
@@ -849,7 +852,7 @@ impl Model {
       None => None,
     };
 
-    if self.on_ane() && pcm.len() > ane::WINDOW {
+    if self.ane_window_clamped() && pcm.len() > ane::WINDOW {
       let pieces = split(pcm, (ane::WINDOW / 16) as u32).into_iter().map(|r| vec![r]).collect();
       return self.pieces(pcm, pieces, options, boost, |_| ControlFlow::Continue(()));
     }
@@ -954,14 +957,15 @@ impl Model {
   }
 
   /// The longest audio, in milliseconds, the model takes in one piece: 15 000 on the Neural
-  /// Engine, its fixed window; else the length it was trained on, 25 000 for GigaAM, 30 000 for
-  /// Whisper and Moonshine, 35 000 for Cohere Transcribe.
+  /// Engine for Parakeet, GigaAM and Cohere (their fixed window); else the length it was trained
+  /// on, 25 000 for GigaAM, 30 000 for Whisper and Moonshine, 35 000 for Cohere Transcribe,
+  /// 120 000 for MOSS (which encodes 30 s chunks on GPU, CPU and ANE).
   /// [`transcribe_long`](Self::transcribe_long) splits long audio into pieces of up to this length:
   /// Whisper and Cohere Transcribe run longer audio in pieces of it, the Neural Engine splits it at
   /// pauses, GigaAM and Moonshine on the GPU lose text past it and [`transcribe`](Self::transcribe)
   /// rejects 1.5 times it. `None` for Parakeet on the GPU and Qwen3-ASR, which have no such window.
   pub fn max_audio_ms(&self) -> Option<u32> {
-    if self.on_ane() {
+    if self.ane_window_clamped() {
       return Some((ane::WINDOW / 16) as u32);
     }
 
@@ -1029,18 +1033,25 @@ impl Model {
     on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
     let mut window = options.window_ms.or(self.max_audio_ms()).unwrap_or(WINDOW_MS);
-    if self.on_ane() {
+    if self.ane_window_clamped() {
       // Within its window, so that no piece is split again out of `on_piece`'s sight.
       window = window.min((ane::WINDOW / 16) as u32);
     }
 
-    if let (Family::Moss(m), None) = (&self.family, &options.vad) {
+    if let Family::Moss(m) = &self.family {
       let lang = match &options.language {
         Some(code) => language(code, &self.languages, self.language_tokens())?
           .map(|i| self.languages[i].as_str()),
         None => None,
       };
-      return m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece);
+      return match &options.vad {
+        None => m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece),
+        Some(vad) => {
+          let speech = vad.speech(pcm, window)?;
+          let pieces = vad::pack(speech, (window as usize).saturating_mul(16));
+          m.transcribe_pieces(pcm, &pieces, lang, &options.hotwords, on_piece)
+        }
+      };
     }
 
     let pieces = match &options.vad {
@@ -1179,6 +1190,12 @@ impl Model {
     self.device().kind == DeviceKind::NeuralEngine
   }
 
+  /// True for families whose Neural Engine program uses the fixed 15 s [`ane::WINDOW`]. MOSS
+  /// chunks internally into 30 s encoder chunks inside its own window.
+  fn ane_window_clamped(&self) -> bool {
+    self.on_ane() && !matches!(self.family, Family::Moss(_))
+  }
+
   /// Where the model's encoder runs, as chosen at load: a GPU and the API it reaches it through,
   /// or the Neural Engine ([`DeviceKind::NeuralEngine`], through [`Api::CoreMl`]).
   ///
@@ -1296,7 +1313,8 @@ impl Model {
 }
 
 /// Time `ms` in audio made of `ranges` of the whole, from the start of the whole: a time past
-/// the audio counts in the last range.
+/// the audio counts in the last range. Start times map a seam to the following range; end times
+/// use [`shift_ms_end`].
 fn shift_ms(ms: u32, ranges: &[Range<usize>]) -> u32 {
   let mut at = ms as usize * 16;
   for (i, r) in ranges.iter().enumerate() {
@@ -1306,6 +1324,27 @@ fn shift_ms(ms: u32, ranges: &[Range<usize>]) -> u32 {
     at -= r.len();
   }
   ms
+}
+
+/// End time `ms` in audio made of `ranges` of the whole, left-biased at seams so an endpoint at
+/// the end of one range stays at that range's end instead of jumping across removed silence.
+fn shift_ms_end(ms: u32, ranges: &[Range<usize>]) -> u32 {
+  let mut at = ms as usize * 16;
+  for (i, r) in ranges.iter().enumerate() {
+    if at <= r.len() || i + 1 == ranges.len() {
+      return ((r.start + at) / 16) as u32;
+    }
+    at -= r.len();
+  }
+  ms
+}
+
+/// Maps `[start_ms, end_ms]` from joined `ranges` back to the whole audio, keeping zero-duration
+/// annotations ordered at seams and positive-duration ends left-biased.
+pub(crate) fn shift_span(start_ms: u32, end_ms: u32, ranges: &[Range<usize>]) -> (u32, u32) {
+  let start = shift_ms(start_ms, ranges);
+  let end = if end_ms <= start_ms { start } else { shift_ms_end(end_ms, ranges).max(start) };
+  (start, end)
 }
 
 /// Token times in audio made of `ranges` of the whole, from the start of the whole.
@@ -1318,16 +1357,14 @@ fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
 /// Utterance times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift_utterances(utterances: &mut [Utterance], ranges: &[Range<usize>]) {
   for u in utterances {
-    u.start_ms = shift_ms(u.start_ms, ranges);
-    u.end_ms = shift_ms(u.end_ms, ranges);
+    (u.start_ms, u.end_ms) = shift_span(u.start_ms, u.end_ms, ranges);
   }
 }
 
 /// Acoustic event times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift_events(events: &mut [AcousticEvent], ranges: &[Range<usize>]) {
   for e in events {
-    e.start_ms = shift_ms(e.start_ms, ranges);
-    e.end_ms = shift_ms(e.end_ms, ranges);
+    (e.start_ms, e.end_ms) = shift_span(e.start_ms, e.end_ms, ranges);
   }
 }
 
@@ -1655,5 +1692,16 @@ mod tests {
     shift(&mut tokens, &[16_000..32_000, 48_000..64_000]);
     let starts: Vec<u32> = tokens.iter().map(|t| t.start_ms).collect();
     assert_eq!(starts, [1000, 1500, 3000, 3999, 4500]);
+
+    let ranges = [16_000..32_000, 48_000..64_000];
+    let mut utts = vec![
+      Utterance { speaker: Some(0), start_ms: 0, end_ms: 1000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1000, end_ms: 2000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1000, end_ms: 1000, ..Default::default() },
+    ];
+    shift_utterances(&mut utts, &ranges);
+    assert_eq!((utts[0].start_ms, utts[0].end_ms), (1000, 2000));
+    assert_eq!((utts[1].start_ms, utts[1].end_ms), (3000, 4000));
+    assert_eq!((utts[2].start_ms, utts[2].end_ms), (3000, 3000));
   }
 }

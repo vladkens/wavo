@@ -265,6 +265,7 @@ fn gemv_q8_rows(q8: &Q8, r0: usize, x: &[f32], vnni: &GemvVnni<'_>, out: &mut [f
 /// weights, matching `gemm`): blocks of rows on pooled threads when there is enough work for them.
 pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
   let k = l.k;
+  assert!(x.len() >= k && c.len() >= l.n);
   #[cfg(target_arch = "x86_64")]
   let (mut xq_stack, mut xd_stack) = ([0i16; 4096], [0.0f32; 128]);
   #[cfg(target_arch = "x86_64")]
@@ -370,6 +371,7 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
 /// output vector.
 pub fn gemv_argmax(x: &[f32], l: &Linear) -> u32 {
   let k = l.k;
+  assert!(x.len() >= k);
   #[cfg(target_arch = "x86_64")]
   let (mut xq_stack, mut xd_stack) = ([0i16; 4096], [0.0f32; 128]);
   #[cfg(target_arch = "x86_64")]
