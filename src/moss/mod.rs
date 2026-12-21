@@ -53,6 +53,8 @@ pub(crate) const ARCH: &str = "moss_transcribe_diarize";
 pub(crate) const WINDOW_MS: u32 = 120_000;
 /// Peak amplitude below which a recording is treated as digital silence (~-80 dBFS).
 const SILENCE_PEAK: f32 = 1e-4;
+/// Maximum consecutive identical `(speaker, text)` segments kept before breaking a decode loop.
+const MAX_REPEAT_SEGMENTS: usize = 3;
 
 /// Languages MOSS-Transcribe-Diarize supports and their English names for prompt hints.
 const LANGUAGE_NAMES: [(&str, &str); 32] = [
@@ -587,6 +589,73 @@ struct Plan {
   prompt_len: usize,
 }
 
+/// Shared token- and segment-level decode stopping guard for GPU and CPU MOSS loops.
+pub(super) struct DecodeGuard<'a> {
+  tok: &'a Tokenizer,
+  eos: u32,
+  budget: usize,
+  pending: Vec<u8>,
+  parser: parse::StreamParser,
+}
+
+impl<'a> DecodeGuard<'a> {
+  fn new(tok: &'a Tokenizer, eos: u32, budget: usize, max_duration_ms: Option<u32>) -> Self {
+    let opts = parse::ParseOptions {
+      max_duration_ms,
+      max_repeats: Some(MAX_REPEAT_SEGMENTS),
+      ..Default::default()
+    };
+    Self { tok, eos, budget, pending: Vec::new(), parser: parse::StreamParser::new(opts) }
+  }
+
+  /// Appends `next` to `out` and returns `true` when decoding should stop.
+  pub(super) fn push(&mut self, out: &mut Vec<u32>, next: u32) -> bool {
+    if next == self.eos {
+      return true;
+    }
+    out.push(next);
+    if let Some(block) = repeating(out, STOP) {
+      out.truncate(trim(out, block));
+      return true;
+    }
+    if (next as usize) < self.tok.len() {
+      self.pending.extend_from_slice(self.tok.bytes(next as usize));
+      loop {
+        match std::str::from_utf8(&self.pending) {
+          Ok(s) => {
+            self.parser.feed(s);
+            self.pending.clear();
+            break;
+          }
+          Err(e) => {
+            let valid = e.valid_up_to();
+            if valid > 0 {
+              let s = std::str::from_utf8(&self.pending[..valid]).unwrap();
+              self.parser.feed(s);
+              self.pending.drain(..valid);
+            }
+            if let Some(bad) = e.error_len() {
+              self.pending.drain(..bad);
+            } else {
+              break;
+            }
+          }
+        }
+      }
+      if self.parser.loop_detected() {
+        return true;
+      }
+    }
+    if out.len() >= self.budget {
+      if let Some(block) = repeating(out, TRIM) {
+        out.truncate(trim(out, block));
+      }
+      return true;
+    }
+    false
+  }
+}
+
 pub struct Moss {
   cfg: Config,
   frontend: Frontend,
@@ -812,21 +881,24 @@ impl Moss {
       return Err(Error::AudioTooLong { ms, max_ms: approx_max_ms });
     }
     let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
+    let max_duration_ms = Some((pcm.len() as u64).div_ceil(16) as u32 + 10_000);
+    let mut guard = DecodeGuard::new(&self.tok, self.cfg.eos_token_id, budget, max_duration_ms);
     let ids = match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel_all, &chunk_toks, &plan, budget)?,
-      Backend::Cpu(on) => on.run(&self.cfg, &mel_all, &chunk_toks, &plan, budget)?,
+      Backend::Gpu(b) => {
+        self.on_gpu(&b.0, &b.1, &mel_all, &chunk_toks, &plan, budget, &mut guard)?
+      }
+      Backend::Cpu(on) => on.run(&self.cfg, &mel_all, &chunk_toks, &plan, budget, &mut guard)?,
       Backend::Ane(_) => unreachable!("MOSS has no Neural Engine program"),
     };
     let tok_ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
     let pieces =
       tokenizer::pieces(|id| if id < self.tok.len() { self.tok.bytes(id) } else { &[] }, &tok_ids);
     let raw = pieces.concat();
-    let max_duration_ms = Some((pcm.len() as u64).div_ceil(16) as u32 + 10_000);
-    let segments =
-      parse::parse_with(&raw, parse::ParseOptions { max_duration_ms, ..Default::default() });
+    let segments = parse_window_output(&raw, max_duration_ms);
     Ok((raw, segments, mel_all))
   }
 
+  #[allow(clippy::too_many_arguments)]
   fn on_gpu(
     &self,
     gpu: &Gpu,
@@ -835,6 +907,7 @@ impl Moss {
     chunk_toks: &[usize],
     plan: &Plan,
     budget: usize,
+    decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
     let chunks = chunk_toks.len();
     let total_audio: usize = chunk_toks.iter().sum();
@@ -906,29 +979,11 @@ impl Moss {
       (self.cfg.audio.max_src_pos, self.cfg.frontend.nb_max_frames, self.cfg.adaptor.merge_size);
     let vocab = on.lm.vocab;
     let last_slot = plan.text_ids.len() - 1;
-    let eos = self.cfg.eos_token_id;
     let mut first_groups = Vec::new();
     let mut out = Vec::new();
     let start_pos = plan.prompt_len - 1;
-    let push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
-      for &val in vals {
-        let next = val.to_bits();
-        if next == eos {
-          return true;
-        }
-        out.push(next);
-        if let Some(block) = repeating(out, STOP) {
-          out.truncate(trim(out, block));
-          return true;
-        }
-        if out.len() >= budget {
-          if let Some(block) = repeating(out, TRIM) {
-            out.truncate(trim(out, block));
-          }
-          return true;
-        }
-      }
-      false
+    let mut push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
+      vals.iter().any(|&val| decode_guard.push(out, val.to_bits()))
     };
 
     if budget == 0 {
@@ -1096,6 +1151,30 @@ fn is_unstructured_artifact(raw: &str) -> bool {
   }
   let lower = raw.to_ascii_lowercase();
   lower.contains("i'm sorry") && lower.contains("assist")
+}
+
+/// True when `text` contains only ellipsis/dot punctuation and whitespace.
+fn is_ellipsis_only(text: &str) -> bool {
+  let t = text.trim();
+  !t.is_empty() && t.chars().all(|c| matches!(c, '.' | '…' | '。' | ' ' | '\t'))
+}
+
+/// Parses one window's decoded MOSS output with repetition suppression, trimming trailing
+/// pure-ellipsis segments when a repetition loop triggered.
+fn parse_window_output(raw: &str, max_duration_ms: Option<u32>) -> Vec<parse::Segment> {
+  let mut parser = parse::StreamParser::new(parse::ParseOptions {
+    max_duration_ms,
+    max_repeats: Some(MAX_REPEAT_SEGMENTS),
+    ..Default::default()
+  });
+  let mut segments = parser.feed(raw);
+  segments.extend(parser.close());
+  if parser.loop_detected() {
+    while segments.last().is_some_and(|s| s.events.is_empty() && is_ellipsis_only(&s.text)) {
+      segments.pop();
+    }
+  }
+  segments
 }
 
 /// Interleaves numeric time markers into the merged audio token stream (truncating
@@ -1394,5 +1473,40 @@ mod tests {
     assert!(is_unstructured_artifact("[8.00][S01]I'm sorry, I can't assist with that request."));
     assert!(is_unstructured_artifact("I'm sorry, I can't assist with that request."));
     assert!(!is_unstructured_artifact("Plain spoken fallback"));
+  }
+
+  #[test]
+  fn decode_guard_stops_incrementing_timestamp_ellipsis_loop() {
+    let vocab: Vec<&str> = vec![
+      "[0.10][S01]Hello.[1.00]",
+      "[1.10][S01]...[1.12]",
+      "[1.12][S01]...[1.14]",
+      "[1.14][S01]...[1.16]",
+      "[1.16][S01]...[1.18]",
+      "[1.18][S01]...[1.20]",
+    ];
+    let tok = Tokenizer::from_tokens(&vocab).unwrap();
+    let mut guard = DecodeGuard::new(&tok, 99, 64, Some(30_000));
+    let mut out = Vec::new();
+    let mut stopped_at = None;
+    for id in 0..vocab.len() as u32 {
+      if guard.push(&mut out, id) {
+        stopped_at = Some(id);
+        break;
+      }
+    }
+    // 4th `...` segment (id 4) is confirmed when id 5 opens `[`, breaking decode immediately.
+    assert_eq!(stopped_at, Some(5));
+    let raw: String = out.iter().map(|&id| vocab[id as usize]).collect();
+    let segs = parse_window_output(&raw, Some(30_000));
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].text, "Hello.");
+
+    // Non-ellipsis repeated words keep the first MAX_REPEAT_SEGMENTS and suppress the rest.
+    let words = "[0.10][S01]Yes.[0.50][0.60][S01]Yes.[1.00][1.10][S01]Yes.[1.50]\
+                 [1.60][S01]Yes.[2.00][2.10][S01]Yes.[2.50]";
+    let kept = parse_window_output(words, Some(30_000));
+    assert_eq!(kept.len(), MAX_REPEAT_SEGMENTS);
+    assert!(kept.iter().all(|s| s.text == "Yes."));
   }
 }

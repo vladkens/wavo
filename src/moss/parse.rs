@@ -168,7 +168,6 @@ impl StreamParser {
   }
 
   /// Returns `true` if [`ParseOptions::max_repeats`] suppressed a repetition loop.
-  #[allow(dead_code)]
   pub fn loop_detected(&self) -> bool {
     self.loop_detected
   }
@@ -382,6 +381,7 @@ pub(crate) fn parse(text: &str) -> Vec<Segment> {
 }
 
 /// Parses a complete MOSS transcript using `opts`.
+#[allow(dead_code)]
 pub(crate) fn parse_with(text: &str, opts: ParseOptions) -> Vec<Segment> {
   let mut parser = StreamParser::new(opts);
   let mut out = parser.feed(text);

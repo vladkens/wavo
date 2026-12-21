@@ -61,8 +61,8 @@ const HOTWORDS: &str = "--hotwords";
 const HOTWORDS_HELP: &str =
   "  --hotwords TERMS|@FILE       nudge the decoder toward TERMS (comma-separated)
                                or FILE's lines: names, jargon; repeatable.
-                               Parakeet, GigaAM's RNN-T models and Qwen3-ASR
-                               take them, the others ignore them";
+                               Parakeet, GigaAM's RNN-T models, Qwen3-ASR and
+                               MOSS take them, the others ignore them";
 /// `--clean`'s lines in the help of `run`.
 const CLEAN_HELP: &str =
   "  --clean                      a clean transcript, without fillers (um, uh),
@@ -85,16 +85,17 @@ Options:
   --srt                        print subtitles
   --segment SECS               split longer audio at pauses into parts of up to
                                SECS (25 for GigaAM, 30 for Whisper and
-                               Moonshine, 35 for Cohere, else 60; 0 for one
-                               pass, up to 37.5 s for GigaAM and 45 s for
-                               Moonshine; at most 15 on the Neural Engine)
+                               Moonshine, 35 for Cohere, 120 for MOSS, else 60;
+                               0 for one pass, up to 37.5 s for GigaAM and 45 s
+                               for Moonshine; at most 15 on the Neural Engine)
   --language CODE              the language of the speech (en, he, ...) for
-                               multilingual Whisper, Cohere and Qwen3-ASR
+                               multilingual Whisper, Cohere, Qwen3-ASR and MOSS
                                models, instead of detecting it
 {hotwords}
 {clean}
   --diarize                    tell who speaks with nemotron-diarization
-                               (downloaded as MODEL is): Speaker 1: ... lines,
+                               (downloaded as MODEL is; MOSS reports its own
+                               speakers without it): Speaker 1: ... lines,
                                the utterances in --json, cues split where the
                                speaker changes in --srt; not with Moonshine,
                                Cohere or Qwen3-ASR, which don't time their
@@ -144,14 +145,20 @@ Options:
 POST /v1/audio/transcriptions takes OpenAI's fields file, model, language and
 response_format (json, text, srt, vtt, verbose_json, diarized_json), {field}:
 terms separated by commas or line breaks, which replace --hotwords (empty for
-none), and clean, true or false, which replaces --clean. With language and no
+none), clean, true or false, which replaces --clean, vad, true or false, which
+replaces --vad, diarize, true or false (also implied by diarized_json; MOSS
+uses its own speakers without nemotron-diarization), and window_ms (in
+milliseconds) or segment (in seconds; 0 for one pass). With language and no
 model (or model=auto), wavo picks a downloaded model that transcribes it. GET
 /v1/models lists the downloaded models in OpenAI's format, GET /models their
 capabilities, GET /health the GPU and the loaded models. A downloaded model not
 listed loads on first use, one at a time; so does nemotron-diarization for
-diarized_json, unless listed (then it is downloaded as the others are). POST
-/asr, POST /detect-language and GET /status answer as whisper-asr-webservice
-does, for Bazarr's subtitles, with --hotwords and --clean.";
+diarized_json or diarize=true, unless listed (then it is downloaded as the
+others are), and gigaam-vad for vad=true. POST /asr, POST /detect-language and
+GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
+--hotwords, --clean and --vad by default; POST /asr also accepts
+output=verbose_json|diarized_json and query params model, {field}, clean, vad,
+diarize, window_ms and segment.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...
@@ -599,7 +606,7 @@ fn run(args: &[&str]) -> Result<()> {
   }
 
   let timed = "--diarize needs the time of each word, which";
-  let timed = format!("{timed} {model} doesn't give: use Parakeet, GigaAM or Whisper");
+  let timed = format!("{timed} {model} doesn't give: use Parakeet, GigaAM, Whisper or MOSS");
   ensure!(!diarize || words, "{timed}");
   ensure!(
     !vad || segment != Some(0),

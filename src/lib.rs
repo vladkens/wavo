@@ -1156,6 +1156,12 @@ impl Model {
 
   /// Whether the model emits speaker-attributed [`Transcript::utterances`] directly without a
   /// separate [`Diarizer`]: true for MOSS, false for the other families.
+  ///
+  /// ```no_run
+  /// let model = wavo::Model::load("moss-transcribe-q8_0.gguf")?;
+  /// assert!(model.has_speakers());
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
   pub fn has_speakers(&self) -> bool {
     matches!(self.family, Family::Moss(_))
   }

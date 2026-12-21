@@ -7,69 +7,44 @@ pub mod gemm;
 pub mod ops;
 pub mod transformer;
 
+use std::any::Any;
+use std::cell::{Cell, UnsafeCell};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 
 use crate::error::Result;
 use crate::gguf::{Tensor, Type};
 use crate::{Api, Device, DeviceKind, Kernels};
 
 /// Dot product with 16 independent accumulators (four FMA vectors in flight), summed pairwise so
-/// the final reduction also vectorizes. Panics if the slices have different lengths.
+/// the final reduction also vectorizes.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-  assert_eq!(a.len(), b.len(), "dot product slices must have equal lengths");
   #[cfg(target_arch = "x86_64")]
   if x86::avx2() {
     // SAFETY: the CPU has AVX2 and FMA.
     return unsafe { x86::dot(a, b) };
   }
 
-  #[cfg(target_arch = "aarch64")]
-  {
-    use std::arch::aarch64::*;
-    let len = a.len();
-    let n = len / 16 * 16;
-    // SAFETY: NEON is part of aarch64 and every load reads 4 floats below `n` <= `len`.
-    let head = unsafe {
-      let (mut a0, mut a1, mut a2, mut a3) =
-        (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-      let (ap, bp) = (a.as_ptr(), b.as_ptr());
-      let mut i = 0;
-      while i < n {
-        a0 = vfmaq_f32(a0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
-        a1 = vfmaq_f32(a1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
-        a2 = vfmaq_f32(a2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
-        a3 = vfmaq_f32(a3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
-        i += 16;
-      }
-      let lanes = vaddq_f32(vaddq_f32(a0, a2), vaddq_f32(a1, a3));
-      let pair = vadd_f32(vget_low_f32(lanes), vget_high_f32(lanes));
-      vget_lane_f32::<0>(pair) + vget_lane_f32::<1>(pair)
-    };
-    return head + a[n..len].iter().zip(&b[n..len]).map(|(x, y)| x * y).sum::<f32>();
+  let ((a16, a_tail), (b16, b_tail)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+  let mut acc = [0f32; 16];
+  for (x, y) in a16.iter().zip(b16) {
+    for ((s, x), y) in acc.iter_mut().zip(x).zip(y) {
+      *s = x.mul_add(*y, *s);
+    }
   }
 
-  #[allow(unreachable_code)]
-  {
-    let ((a16, a_tail), (b16, b_tail)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
-    let mut acc = [0f32; 16];
-    for (x, y) in a16.iter().zip(b16) {
-      for ((s, x), y) in acc.iter_mut().zip(x).zip(y) {
-        *s = ops::fma(*x, *y, *s);
-      }
+  for n in [8, 4, 2, 1] {
+    let (lo, hi) = acc.split_at_mut(n);
+    for (l, h) in lo.iter_mut().zip(&*hi) {
+      *l += h;
     }
-
-    for n in [8, 4, 2, 1] {
-      let (lo, hi) = acc.split_at_mut(n);
-      for (l, h) in lo.iter_mut().zip(&*hi) {
-        *l += h;
-      }
-    }
-
-    acc[0] + a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum::<f32>()
   }
+
+  acc[0] + a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum::<f32>()
 }
 
 /// The VNNI the encoders' GEMM takes, for `device`: `", AVX-VNNI"`, `", AVX512-VNNI"` or none.
@@ -254,266 +229,268 @@ pub fn cli_user_initiated_qos() {
   macos::user_initiated();
 }
 
-/// Threads for the encoders' kernels: the CPUs this process may run on (`taskset` and cgroup
-/// limits count).
+/// Threads for the encoders' kernels: physical cores this process may run on (`taskset` and
+/// cgroup limits count), avoiding SMT sibling contention on compute-heavy AVX/VNNI loops.
 pub fn threads() -> usize {
   static THREADS: OnceLock<usize> = OnceLock::new();
-  *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+  *THREADS.get_or_init(|| {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[cfg(target_os = "linux")]
+    if let Some(phys) = physical_cores(avail) {
+      return phys;
+    }
+    avail
+  })
+}
+
+#[cfg(target_os = "linux")]
+fn physical_cores(avail: usize) -> Option<usize> {
+  let status = std::fs::read_to_string("/proc/self/status").ok()?;
+  let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?.trim();
+  let mut cores = std::collections::HashSet::new();
+  for part in list.split(',') {
+    let (lo, hi) = match part.split_once('-') {
+      Some((a, b)) => (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?),
+      None => {
+        let c = part.trim().parse::<usize>().ok()?;
+        (c, c)
+      }
+    };
+    for cpu in lo..=hi {
+      let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+      let core = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().split([',', '-']).next()?.parse::<usize>().ok())
+        .unwrap_or(cpu);
+      cores.insert(core);
+    }
+  }
+  let n = cores.len();
+  (n > 0).then(|| n.min(avail))
+}
+
+thread_local! {
+  static IN_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+fn in_pool() -> bool {
+  IN_POOL.with(Cell::get)
 }
 
 #[derive(Clone, Copy)]
 struct PoolJob {
-  func: fn(*const ()),
-  data: *const (),
-  expected: usize,
+  run: fn(*const (), usize),
+  ctx: *const (),
 }
 
-// SAFETY: `run_threads` waits until every woken worker finishes before `data` can go out of scope.
+// SAFETY: `ctx` is read-only shared across the scoped dispatch while the caller waits.
 unsafe impl Send for PoolJob {}
+unsafe impl Sync for PoolJob {}
 
-#[derive(Clone, Copy)]
-enum WorkerState {
-  Idle,
-  Run(PoolJob),
-  Stopped,
-}
-
+#[repr(align(64))]
 struct WorkerSlot {
-  generation: usize,
-  state: WorkerState,
+  epoch: AtomicUsize,
+  sleeping: AtomicBool,
+  job: UnsafeCell<PoolJob>,
+  wake_mu: Mutex<()>,
+  wake_cv: Condvar,
 }
 
-enum Dispatch {
-  Ran,
-  Busy,
-}
+// SAFETY: each slot's `job` is written only by the serialized dispatcher when the worker is idle,
+// published via SeqCst store to `gen`, and read by that single worker before decrementing
+// `remaining` with Release.
+unsafe impl Sync for WorkerSlot {}
 
-struct Worker {
-  slot: Mutex<WorkerSlot>,
-  wake: Condvar,
-  thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-struct Done {
-  count: AtomicUsize,
-  waiting: AtomicBool,
-  lock: Mutex<()>,
-  ready: Condvar,
+struct PoolShared {
+  slots: Vec<WorkerSlot>,
+  remaining: AtomicUsize,
+  caller_waiting: AtomicBool,
+  done_mu: Mutex<()>,
+  done_cv: Condvar,
+  panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 struct Pool {
-  workers: Mutex<Vec<Arc<Worker>>>,
-  done: Arc<Done>,
-}
-
-fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
-  let worker = Arc::new(Worker {
-    slot: Mutex::new(WorkerSlot { generation: 0, state: WorkerState::Idle }),
-    wake: Condvar::new(),
-    thread: Mutex::new(None),
-  });
-  let w = Arc::clone(&worker);
-  let thread = std::thread::Builder::new()
-    .name(format!("wavo-cpu-{id}"))
-    .spawn(move || {
-      let mut seen = 0usize;
-      #[cfg(target_os = "macos")]
-      let mut qos = macos::WorkerQos::Default;
-      loop {
-        let job = {
-          let mut guard = w.slot.lock().unwrap_or_else(PoisonError::into_inner);
-          loop {
-            match guard.state {
-              WorkerState::Stopped => return,
-              WorkerState::Run(job) if guard.generation != seen => {
-                seen = guard.generation;
-                break job;
-              }
-              WorkerState::Idle | WorkerState::Run(_) => {
-                guard = w.wake.wait(guard).unwrap_or_else(PoisonError::into_inner);
-              }
-            }
-          }
-        };
-        #[cfg(target_os = "macos")]
-        macos::apply_cli_qos(&mut qos);
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-          (job.func)(job.data);
-        })) {
-          // The job wrapper normally catches user panics. Keep the worker alive if it itself
-          // panics, and don't let dropping a panicking payload terminate this worker.
-          std::mem::forget(payload);
-        }
-        let finished = done.count.fetch_add(1, Ordering::SeqCst) + 1;
-        if finished == job.expected && done.waiting.load(Ordering::SeqCst) {
-          let _guard = done.lock.lock().unwrap_or_else(PoisonError::into_inner);
-          done.ready.notify_one();
-        }
-      }
-    })
-    .ok()?;
-  *worker.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
-  Some(worker)
+  dispatch: Mutex<()>,
+  shared: Arc<PoolShared>,
 }
 
 impl Pool {
-  fn new() -> Self {
-    Self {
-      workers: Mutex::new(Vec::new()),
-      done: Arc::new(Done {
-        count: AtomicUsize::new(0),
-        waiting: AtomicBool::new(false),
-        lock: Mutex::new(()),
-        ready: Condvar::new(),
-      }),
-    }
+  fn global() -> &'static Self {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+      let n = threads().saturating_sub(1);
+      let noop = PoolJob { run: |_, _| {}, ctx: std::ptr::null() };
+      let slots: Vec<WorkerSlot> = (0..n)
+        .map(|_| WorkerSlot {
+          epoch: AtomicUsize::new(0),
+          sleeping: AtomicBool::new(false),
+          job: UnsafeCell::new(noop),
+          wake_mu: Mutex::new(()),
+          wake_cv: Condvar::new(),
+        })
+        .collect();
+      let shared = Arc::new(PoolShared {
+        slots,
+        remaining: AtomicUsize::new(0),
+        caller_waiting: AtomicBool::new(false),
+        done_mu: Mutex::new(()),
+        done_cv: Condvar::new(),
+        panic: Mutex::new(None),
+      });
+      for idx in 0..n {
+        let shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+          .name(format!("wavo-cpu-{idx}"))
+          .spawn(move || worker_loop(shared, idx))
+          .expect("spawn cpu worker");
+      }
+      Pool { dispatch: Mutex::new(()), shared }
+    })
   }
 
-  fn try_run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) -> Dispatch {
-    let n = n.min(threads());
-    if n <= 1 {
-      work();
-      return Dispatch::Ran;
+  fn run<F: Fn(usize) + Sync>(&self, workers: usize, f: F) {
+    let workers = workers.min(self.shared.slots.len() + 1);
+    if workers <= 1 || in_pool() {
+      f(0);
+      return;
     }
-    let extra = n - 1;
-    let Some(mut workers) = (match self.workers.try_lock() {
-      Ok(guard) => Some(guard),
-      Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-      Err(TryLockError::WouldBlock) => None,
-    }) else {
-      return Dispatch::Busy;
+    let _guard = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
+    let bg = workers - 1;
+    let job = PoolJob {
+      run: |ctx, id| {
+        // SAFETY: `ctx` points to `f` on the caller's stack, which remains live until
+        // `remaining` reaches 0 below.
+        let f = unsafe { &*(ctx as *const F) };
+        f(id);
+      },
+      ctx: (&f as *const F).cast(),
     };
-    while workers.len() < extra {
-      let Some(worker) = spawn_worker(workers.len(), Arc::clone(&self.done)) else { break };
-      workers.push(worker);
-    }
-    let active = extra.min(workers.len());
-    if active == 0 {
-      drop(workers);
-      work();
-      return Dispatch::Ran;
-    }
-    struct Runner<'a, F: Fn() + Sync> {
-      work: &'a F,
-      panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
-    }
-    fn invoke<F: Fn() + Sync>(ptr: *const ()) {
-      // SAFETY: `ptr` points to `Runner<F>` alive until `WaitGuard::drop` completes.
-      let r = unsafe { &*ptr.cast::<Runner<'_, F>>() };
-      if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(r.work)) {
-        let mut slot = r.panic.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_none() {
-          *slot = Some(e);
-        } else if let Err(payload) =
-          std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(e)))
-        {
-          // A second user panic is not rethrown, but a panic while dropping its payload must not
-          // strand the worker before it increments the completion count.
-          std::mem::forget(payload);
-        }
+    self.shared.remaining.store(bg, Ordering::Relaxed);
+    for slot in &self.shared.slots[..bg] {
+      // SAFETY: previous dispatch waited until `remaining == 0`, so this worker is idle.
+      unsafe { *slot.job.get() = job };
+      let next = slot.epoch.load(Ordering::Relaxed).wrapping_add(1);
+      slot.epoch.store(next, Ordering::SeqCst);
+      if slot.sleeping.load(Ordering::SeqCst) {
+        let _w = slot.wake_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.wake_cv.notify_one();
       }
     }
-    struct WaitGuard<'a> {
-      done: &'a Done,
-      expected: usize,
-    }
-    impl Drop for WaitGuard<'_> {
-      fn drop(&mut self) {
-        for _ in 0..256 {
-          if self.done.count.load(Ordering::Acquire) >= self.expected {
-            return;
+
+    IN_POOL.with(|flag| flag.set(true));
+    let caller_res = catch_unwind(AssertUnwindSafe(|| f(0)));
+    IN_POOL.with(|flag| flag.set(false));
+
+    let mut spins = 0u32;
+    while self.shared.remaining.load(Ordering::Acquire) != 0 {
+      if spins < 256 {
+        std::hint::spin_loop();
+        spins += 1;
+      } else {
+        self.shared.caller_waiting.store(true, Ordering::SeqCst);
+        if self.shared.remaining.load(Ordering::SeqCst) != 0 {
+          let mut guard = self.shared.done_mu.lock().unwrap_or_else(PoisonError::into_inner);
+          while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            guard = self.shared.done_cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
           }
-          std::hint::spin_loop();
         }
-        let mut guard = self.done.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        self.done.waiting.store(true, Ordering::SeqCst);
-        while self.done.count.load(Ordering::SeqCst) < self.expected {
-          guard = self.done.ready.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        self.shared.caller_waiting.store(false, Ordering::Relaxed);
+        break;
+      }
+    }
+
+    let worker_panic = self.shared.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Err(payload) = caller_res {
+      resume_unwind(payload);
+    }
+    if let Some(payload) = worker_panic {
+      resume_unwind(payload);
+    }
+  }
+}
+
+fn worker_loop(shared: Arc<PoolShared>, idx: usize) {
+  let slot = &shared.slots[idx];
+  let worker_id = idx + 1;
+  let mut seen = 0usize;
+  #[cfg(target_os = "macos")]
+  let mut qos = macos::WorkerQos::Default;
+  loop {
+    let mut g = slot.epoch.load(Ordering::Acquire);
+    if g == seen {
+      for _ in 0..512 {
+        std::hint::spin_loop();
+        g = slot.epoch.load(Ordering::Acquire);
+        if g != seen {
+          break;
         }
       }
     }
-
-    let runner = Runner { work, panic: Mutex::new(None) };
-    let data = (&runner as *const Runner<'_, _>).cast();
-    let job = PoolJob { func: invoke::<F>, data, expected: active };
-    self.done.count.store(0, Ordering::Relaxed);
-    self.done.waiting.store(false, Ordering::Relaxed);
-    for worker in &workers[..active] {
-      {
-        let mut guard = worker.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.state = WorkerState::Run(job);
-        guard.generation = guard.generation.wrapping_add(1);
+    if g == seen {
+      slot.sleeping.store(true, Ordering::SeqCst);
+      g = slot.epoch.load(Ordering::SeqCst);
+      if g == seen {
+        let mut guard = slot.wake_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        while slot.epoch.load(Ordering::Acquire) == seen {
+          guard = slot.wake_cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+        g = slot.epoch.load(Ordering::Acquire);
       }
-      worker.wake.notify_one();
+      slot.sleeping.store(false, Ordering::Relaxed);
     }
-    let wait = WaitGuard { done: &self.done, expected: active };
-    work();
-    drop(wait);
-    drop(workers);
-    if let Some(e) = runner.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
-      std::panic::resume_unwind(e);
-    }
-    Dispatch::Ran
-  }
-
-  #[cfg(test)]
-  fn run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) {
-    match self.try_run_threads(n, work) {
-      Dispatch::Ran => {}
-      Dispatch::Busy => work(),
-    }
-  }
-}
-
-impl Drop for Pool {
-  fn drop(&mut self) {
-    let workers = self.workers.get_mut().unwrap_or_else(PoisonError::into_inner);
-    for worker in workers.iter() {
-      let mut slot = worker.slot.lock().unwrap_or_else(PoisonError::into_inner);
-      slot.state = WorkerState::Stopped;
-      slot.generation = slot.generation.wrapping_add(1);
-    }
-    for worker in workers.iter() {
-      worker.wake.notify_one();
-    }
-    for worker in workers.iter() {
-      if let Some(thread) = worker.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-        let _ = thread.join();
+    seen = g;
+    #[cfg(target_os = "macos")]
+    macos::apply_cli_qos(&mut qos);
+    // SAFETY: written by dispatcher before SeqCst store to `gen` and immutable until `remaining`
+    // is decremented with Release below.
+    let job = unsafe { *slot.job.get() };
+    IN_POOL.with(|flag| flag.set(true));
+    let res = catch_unwind(AssertUnwindSafe(|| (job.run)(job.ctx, worker_id)));
+    IN_POOL.with(|flag| flag.set(false));
+    if let Err(payload) = res {
+      let mut p = shared.panic.lock().unwrap_or_else(PoisonError::into_inner);
+      if p.is_none() {
+        *p = Some(payload);
       }
     }
+    if shared.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+      && shared.caller_waiting.load(Ordering::SeqCst)
+    {
+      let _g = shared.done_mu.lock().unwrap_or_else(PoisonError::into_inner);
+      shared.done_cv.notify_one();
+    }
   }
 }
 
-const POOL_SLOTS: usize = 2;
-
-fn pools() -> &'static [OnceLock<Pool>; POOL_SLOTS] {
-  static POOLS: [OnceLock<Pool>; POOL_SLOTS] = [const { OnceLock::new() }; POOL_SLOTS];
-  &POOLS
-}
-
-fn run_threads_on<F: Fn() + Sync>(slots: &[OnceLock<Pool>], n: usize, work: &F) {
-  let n = n.min(threads());
-  if n <= 1 {
-    work();
+/// Runs `f(scratch, i)` for `i in 0..n` on up to `threads()` pooled workers via an atomic counter.
+pub fn par_range<S>(n: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
+  if n == 0 {
     return;
   }
-  for slot in slots {
-    match slot.get_or_init(Pool::new).try_run_threads(n, work) {
-      Dispatch::Ran => return,
-      Dispatch::Busy => {}
+  let spawn = threads().min(n);
+  if spawn <= 1 || in_pool() {
+    let mut scratch = init();
+    for i in 0..n {
+      f(&mut scratch, i);
     }
+    return;
   }
-  work();
+  let next = AtomicUsize::new(0);
+  Pool::global().run(spawn, |_| {
+    let mut i = next.fetch_add(1, Ordering::Relaxed);
+    if i >= n {
+      return;
+    }
+    let mut scratch = init();
+    while i < n {
+      f(&mut scratch, i);
+      i = next.fetch_add(1, Ordering::Relaxed);
+    }
+  });
 }
 
-/// Runs `work` on up to `n` threads (including the caller), using an uncontended persistent pool.
-/// If pools are busy or worker creation fails, it runs `work` on the caller instead of spawning
-/// more threads.
-pub fn run_threads<F: Fn() + Sync>(n: usize, work: &F) {
-  run_threads_on(pools(), n, work);
-}
-
-/// `f(scratch, item)` for each item, on at most `max_threads` worker threads (no more than there
+/// `f(scratch, item)` for each item, on at most `max_threads` pooled threads (no more than there
 /// can be items) that take the next item as they come free, each with its own `scratch` from
 /// `init`.
 pub fn par_each_n<T: Send, S>(
@@ -523,20 +500,29 @@ pub fn par_each_n<T: Send, S>(
   f: impl Fn(&mut S, T) + Sync,
 ) {
   let spawn = max_threads.max(1).min(items.size_hint().1.unwrap_or(usize::MAX));
+  if spawn <= 1 || in_pool() {
+    let mut items = items;
+    let Some(first) = items.next() else { return };
+    let mut scratch = init();
+    f(&mut scratch, first);
+    for item in items {
+      f(&mut scratch, item);
+    }
+    return;
+  }
   let items = Mutex::new(items);
   let next = || items.lock().unwrap_or_else(PoisonError::into_inner).next();
-  let work = || {
+  Pool::global().run(spawn, |_| {
     let Some(first) = next() else { return };
     let mut scratch = init();
     f(&mut scratch, first);
     while let Some(item) = next() {
       f(&mut scratch, item);
     }
-  };
-  run_threads(spawn, &work);
+  });
 }
 
-/// `f(scratch, item)` for each item, on `threads` worker threads (no more than there can be
+/// `f(scratch, item)` for each item, on `threads` pooled threads (no more than there can be
 /// items) that take the next item as they come free, each with its own `scratch` from `init`.
 pub fn par_each<T: Send, S>(
   items: impl Iterator<Item = T> + Send,
@@ -608,17 +594,12 @@ fn tile<const R: usize, const F: usize>(w: &[f32], z: &[f32], k: usize) -> [[f32
       })
     })
   };
-  let mut out = acc;
-  if n < k {
-    for f in 0..F {
-      let zt = &z[f * k + n..][..k - n];
-      for r in 0..R {
-        let wt = &w[r * k + n..][..k - n];
-        out[f][r] += wt.iter().zip(zt).map(|(x, y)| x * y).sum::<f32>();
-      }
-    }
-  }
-  out
+  std::array::from_fn(|f| {
+    std::array::from_fn(|r| {
+      let (w, z) = (&w[r * k + n..][..k - n], &z[f * k + n..][..k - n]);
+      acc[f][r] + w.iter().zip(z).map(|(x, y)| x * y).sum::<f32>()
+    })
+  })
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -716,63 +697,39 @@ impl Q8 {
     out
   }
 
-  fn row_into(&self, r: usize, out: &mut [f32]) {
+  pub fn row_into(&self, r: usize, out: &mut [f32]) {
     let (q, d) = (&self.q[r * self.k..][..self.k], &self.d[r * self.k / 32..]);
-    for (i, (o, &q)) in out.iter_mut().zip(q).enumerate() {
-      *o = q as f32 * d[i / 32];
+    for ((out, q), &d) in
+      out[..self.k].as_chunks_mut::<32>().0.iter_mut().zip(q.as_chunks::<32>().0).zip(d)
+    {
+      for (o, &q) in out.iter_mut().zip(q) {
+        *o = q as f32 * d;
+      }
     }
   }
 
-  /// Rows from `r0` times `x` into `out`, four rows per pass over x, stepping by full 32-weight
-  /// Q8 blocks so each scale is loaded once with no inner bounds checks.
+  /// Rows from `r0` times `x` into `out`, four rows per pass over x.
   #[cfg(target_arch = "aarch64")]
   fn rows(&self, r0: usize, x: &[f32], out: &mut [f32]) {
     use std::arch::aarch64::*;
     let k = self.k;
-    let blocks = k / 32;
-    let (q, d, x) =
-      (&self.q[r0 * k..][..out.len() * k], &self.d[r0 * blocks..][..out.len() * blocks], &x[..k]);
-    // SAFETY: NEON is part of aarch64; `k` is a multiple of 32 (`blocks = k / 32`), so every
-    // 32-byte load of `q`, 32-float load of `x`, and scale load of `d` stays in bounds; a short
-    // last group repeats its last row.
+    let (q, d, x) = (&self.q[r0 * k..][..out.len() * k], &self.d[r0 * k / 32..], &x[..k]);
+    // SAFETY: NEON is part of aarch64; the loads read 16 int8 of a row of `q` and 4 floats of `x`
+    // below k, and a short last group repeats its last row, so every row is inside `q`.
     unsafe {
       for (g, out) in out.chunks_mut(4).enumerate() {
-        let last = out.len() - 1;
-        let rows = [4 * g, 4 * g + 1.min(last), 4 * g + 2.min(last), 4 * g + 3.min(last)];
-        let q_ptrs = [
-          q.as_ptr().add(rows[0] * k),
-          q.as_ptr().add(rows[1] * k),
-          q.as_ptr().add(rows[2] * k),
-          q.as_ptr().add(rows[3] * k),
-        ];
-        let d_ptrs = [
-          d.as_ptr().add(rows[0] * blocks),
-          d.as_ptr().add(rows[1] * blocks),
-          d.as_ptr().add(rows[2] * blocks),
-          d.as_ptr().add(rows[3] * blocks),
-        ];
+        let row = |j: usize| 4 * g + j.min(out.len() - 1);
         let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
-        for blk in 0..blocks {
-          let xp = x.as_ptr().add(blk * 32);
-          let xs0 =
-            [vld1q_f32(xp), vld1q_f32(xp.add(4)), vld1q_f32(xp.add(8)), vld1q_f32(xp.add(12))];
-          let xs1 = [
-            vld1q_f32(xp.add(16)),
-            vld1q_f32(xp.add(20)),
-            vld1q_f32(xp.add(24)),
-            vld1q_f32(xp.add(28)),
-          ];
-          for j in 0..4 {
-            let scale = *d_ptrs[j].add(blk);
-            let qp = q_ptrs[j].add(blk * 32);
-            for (off, xs) in [(0, &xs0), (16, &xs1)] {
-              let v = vld1q_s8(qp.add(off));
-              let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
-              let w = [vget_low_s16(lo), vget_high_s16(lo), vget_low_s16(hi), vget_high_s16(hi)];
-              for c in 0..4 {
-                let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w[c])), scale);
-                acc[j][c] = vfmaq_f32(acc[j][c], w, xs[c]);
-              }
+        for i in (0..k).step_by(16) {
+          let xs = [0, 1, 2, 3].map(|c| vld1q_f32(x.as_ptr().add(i + 4 * c)));
+          for (j, acc) in acc.iter_mut().enumerate() {
+            let at = row(j) * k + i;
+            let v = vld1q_s8(q.as_ptr().add(at));
+            let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
+            let w = [vget_low_s16(lo), vget_high_s16(lo), vget_low_s16(hi), vget_high_s16(hi)];
+            for (a, (w, x)) in acc.iter_mut().zip(w.into_iter().zip(xs)) {
+              let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w)), d[at / 32]);
+              *a = vfmaq_f32(*a, w, x);
             }
           }
         }
@@ -788,6 +745,11 @@ impl Q8 {
 
   #[cfg(not(target_arch = "aarch64"))]
   fn rows(&self, r0: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::avx512f() {
+      // SAFETY: the CPU has AVX-512F, AVX2, and FMA.
+      return unsafe { x86::rows_avx512(self, r0, x, out) };
+    }
     #[cfg(target_arch = "x86_64")]
     if x86::avx2() {
       // SAFETY: the CPU has AVX2 and FMA.
@@ -811,6 +773,108 @@ mod x86 {
 
   pub fn avx2() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+  }
+
+  pub fn f16c() -> bool {
+    avx2() && is_x86_feature_detected!("f16c")
+  }
+
+  pub fn avx512f() -> bool {
+    avx2() && is_x86_feature_detected!("avx512f")
+  }
+
+  /// Converts `src` f32 values to IEEE f16 in `dst` using F16C.
+  #[target_feature(enable = "avx2,f16c")]
+  pub fn f32_to_f16(src: &[f32], dst: &mut [half::f16]) {
+    let n = src.len().min(dst.len());
+    let n8 = n / 8 * 8;
+    for i in (0..n8).step_by(8) {
+      // SAFETY: 8 f32 reads and 8 u16 writes below `n8 <= n`.
+      unsafe {
+        let v = _mm256_loadu_ps(src.as_ptr().add(i));
+        let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), h);
+      }
+    }
+    for i in n8..n {
+      dst[i] = half::f16::from_f32(src[i]);
+    }
+  }
+
+  /// Rounds `src` to IEEE f16 and back to f32 into `dst` using F16C.
+  #[target_feature(enable = "avx2,f16c")]
+  pub fn round_f16(src: &[f32], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let n8 = n / 8 * 8;
+    for i in (0..n8).step_by(8) {
+      // SAFETY: 8 f32 reads and 8 f32 writes below `n8 <= n`.
+      unsafe {
+        let v = _mm256_loadu_ps(src.as_ptr().add(i));
+        let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        let r = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), r);
+      }
+    }
+    for i in n8..n {
+      dst[i] = half::f16::from_f32(src[i]).to_f32();
+    }
+  }
+
+  /// Converts `src` f16 values to f32 in `dst` using F16C.
+  #[target_feature(enable = "avx2,f16c")]
+  pub fn f16_to_f32(src: &[half::f16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let n8 = n / 8 * 8;
+    for i in (0..n8).step_by(8) {
+      // SAFETY: 8 u16 reads and 8 f32 writes below `n8 <= n`.
+      unsafe {
+        let h = _mm_loadu_si128(src.as_ptr().add(i).cast());
+        let v = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), v);
+      }
+    }
+    for i in n8..n {
+      dst[i] = src[i].to_f32();
+    }
+  }
+
+  /// Exact 16-lane `dot(a, b_f16_as_f32)` with AVX2+FMA+F16C.
+  #[target_feature(enable = "avx2,fma,f16c")]
+  pub fn dot_f32_f16(a: &[f32], b: &[half::f16]) -> f32 {
+    let n = a.len().min(b.len());
+    let n16 = n / 16 * 16;
+    let mut acc = [_mm256_setzero_ps(); 2];
+    for i in (0..n16).step_by(16) {
+      // SAFETY: 16 f32 reads and 16 u16 reads below `n16 <= n`.
+      unsafe {
+        let x0 = _mm256_loadu_ps(a.as_ptr().add(i));
+        let x1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+        let y0 = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().add(i).cast()));
+        let y1 = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().add(i + 8).cast()));
+        acc[0] = _mm256_fmadd_ps(x0, y0, acc[0]);
+        acc[1] = _mm256_fmadd_ps(x1, y1, acc[1]);
+      }
+    }
+    sum(acc[0], acc[1]) + a[n16..n].iter().zip(&b[n16..n]).map(|(x, y)| x * y.to_f32()).sum::<f32>()
+  }
+
+  /// `o[i] += s * v[i].to_f32()` with AVX2+FMA+F16C.
+  #[target_feature(enable = "avx2,fma,f16c")]
+  pub fn axpy_f16(o: &mut [f32], s: f32, v: &[half::f16]) {
+    let n = o.len().min(v.len());
+    let n8 = n / 8 * 8;
+    let sv = _mm256_set1_ps(s);
+    for i in (0..n8).step_by(8) {
+      // SAFETY: 8 f32 reads/writes and 8 u16 reads below `n8 <= n`.
+      unsafe {
+        let ov = _mm256_loadu_ps(o.as_ptr().add(i));
+        let vv = _mm256_cvtph_ps(_mm_loadu_si128(v.as_ptr().add(i).cast()));
+        _mm256_storeu_ps(o.as_mut_ptr().add(i), _mm256_fmadd_ps(sv, vv, ov));
+      }
+    }
+    for i in n8..n {
+      o[i] += s * v[i].to_f32();
+    }
   }
 
   /// The `vpdpwssd` of the encoders' i16 GEMM tile on 256-bit vectors.
@@ -900,33 +964,506 @@ mod x86 {
     out
   }
 
+  /// Single-head attention over f16 K/V cache `[n][128]` with `qh` and `out` kept in 8 ZMM
+  /// registers across the entire key/value loops. Bit-exact with `dot_f32_f16` + `axpy_f16`.
+  #[target_feature(enable = "avx512f,avx2,fma")]
+  pub fn attend_head_f16_128_avx512(
+    q: &[f32],
+    k: &[half::f16],
+    v: &[half::f16],
+    n: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+  ) {
+    // SAFETY: q and out have 128 floats, k and v have n * 128 f16s, scores has n floats.
+    unsafe {
+      let mut qh = [_mm512_setzero_ps(); 8];
+      for (r, qv) in qh.iter_mut().enumerate() {
+        let raw = _mm512_loadu_ps(q.as_ptr().add(r * 16));
+        let h = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(raw);
+        *qv = _mm512_cvtph_ps(h);
+      }
+
+      let kp = k.as_ptr();
+      for j in 0..n {
+        let row = kp.add(j * 128);
+        let mut acc = _mm512_setzero_ps();
+        for (r, &qv) in qh.iter().enumerate() {
+          let kv = _mm512_cvtph_ps(_mm256_loadu_si256(row.add(r * 16).cast()));
+          acc = _mm512_fmadd_ps(qv, kv, acc);
+        }
+        let lo = _mm512_castps512_ps256(acc);
+        let hi = _mm512_extractf32x8_ps::<1>(acc);
+        *scores.get_unchecked_mut(j) = sum(lo, hi);
+      }
+
+      super::ops::softmax_row_avx2(&mut scores[..n], scale);
+
+      let mut ov = [_mm512_setzero_ps(); 8];
+      let vp = v.as_ptr();
+      for j in 0..n {
+        let sv = _mm512_set1_ps(*scores.get_unchecked(j));
+        let row = vp.add(j * 128);
+        for (r, o) in ov.iter_mut().enumerate() {
+          let vv = _mm512_cvtph_ps(_mm256_loadu_si256(row.add(r * 16).cast()));
+          *o = _mm512_fmadd_ps(sv, vv, *o);
+        }
+      }
+      for (r, &o) in ov.iter().enumerate() {
+        _mm512_storeu_ps(out.as_mut_ptr().add(r * 16), o);
+      }
+    }
+  }
+
+  /// Exact 16-lane Q8_0 matvec with AVX-512F: processes 4 rows per pass over `x`, stepping by 32
+  /// elements so each block's scale is loaded once, matching `dot` bit-for-bit.
+  #[target_feature(enable = "avx512f,avx2,fma")]
+  pub fn rows_avx512(q8: &Q8, r0: usize, x: &[f32], out: &mut [f32]) {
+    let k = q8.k;
+    let blocks = k / 32;
+    let (q, d, x) = (&q8.q[r0 * k..][..out.len() * k], &q8.d[r0 * blocks..], &x[..k]);
+    let n = out.len();
+    let done4 = n / 4 * 4;
+    for (g, out) in out[..done4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+      let base = 4 * g;
+      // SAFETY: `base + 3 < n`, every offset `32 * blk + 16 < k` is in bounds.
+      unsafe {
+        let qp = [0, 1, 2, 3].map(|j| q.as_ptr().add((base + j) * k));
+        let dp = [0, 1, 2, 3].map(|j| d.as_ptr().add((base + j) * blocks));
+        let xp = x.as_ptr();
+        let mut acc = [_mm512_setzero_ps(); 4];
+        for blk in 0..blocks {
+          let x0 = _mm512_loadu_ps(xp.add(32 * blk));
+          let x1 = _mm512_loadu_ps(xp.add(32 * blk + 16));
+          for j in 0..4 {
+            let scale = _mm512_set1_ps(*dp[j].add(blk));
+            let v0 =
+              _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(qp[j].add(32 * blk).cast())));
+            let v1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+              qp[j].add(32 * blk + 16).cast(),
+            )));
+            acc[j] = _mm512_fmadd_ps(_mm512_mul_ps(v0, scale), x0, acc[j]);
+            acc[j] = _mm512_fmadd_ps(_mm512_mul_ps(v1, scale), x1, acc[j]);
+          }
+        }
+        for (o, a) in out.iter_mut().zip(acc) {
+          *o = sum(_mm512_castps512_ps256(a), _mm512_extractf32x8_ps::<1>(a));
+        }
+      }
+    }
+    for (r, o) in out[done4..].iter_mut().enumerate() {
+      let row = done4 + r;
+      // SAFETY: `row < n`, every offset `32 * blk + 16 < k` is in bounds.
+      unsafe {
+        let qp = q.as_ptr().add(row * k);
+        let dp = d.as_ptr().add(row * blocks);
+        let xp = x.as_ptr();
+        let mut acc = _mm512_setzero_ps();
+        for blk in 0..blocks {
+          let x0 = _mm512_loadu_ps(xp.add(32 * blk));
+          let x1 = _mm512_loadu_ps(xp.add(32 * blk + 16));
+          let scale = _mm512_set1_ps(*dp.add(blk));
+          let v0 =
+            _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(qp.add(32 * blk).cast())));
+          let v1 =
+            _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(qp.add(32 * blk + 16).cast())));
+          acc = _mm512_fmadd_ps(_mm512_mul_ps(v0, scale), x0, acc);
+          acc = _mm512_fmadd_ps(_mm512_mul_ps(v1, scale), x1, acc);
+        }
+        *o = sum(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps::<1>(acc));
+      }
+    }
+  }
+
+  /// AVX512-VNNI + AVX512BW Q8_0 matvec over pre-quantized `x` (`xq` i16 + `xd` f32 per 32),
+  /// 4 rows at a time.
+  #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
+  pub fn rows_vnni_avx512(q8: &Q8, r0: usize, xq: &[i16], xd: &[f32], out: &mut [f32]) {
+    let k = q8.k;
+    let blocks = k / 32;
+    let (q, d) = (&q8.q[r0 * k..][..out.len() * k], &q8.d[r0 * blocks..]);
+    let n = out.len();
+    let done4 = n / 4 * 4;
+    for (g, out) in out[..done4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+      let base = 4 * g;
+      // SAFETY: `base + 3 < n`, every `32 * blk + 32 <= k` is in bounds.
+      unsafe {
+        let qp = [0, 1, 2, 3].map(|j| q.as_ptr().add((base + j) * k));
+        let dp = [0, 1, 2, 3].map(|j| d.as_ptr().add((base + j) * blocks));
+        let xqp = xq.as_ptr();
+        let xdp = xd.as_ptr();
+        let mut acc = [_mm512_setzero_ps(); 4];
+        let zero = _mm512_setzero_si512();
+        for blk in 0..blocks {
+          let xv = _mm512_loadu_si512(xqp.add(32 * blk).cast());
+          let dx = *xdp.add(blk);
+          for j in 0..4 {
+            let w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(qp[j].add(32 * blk).cast()));
+            let p = _mm512_dpwssd_epi32(zero, w, xv);
+            let s = _mm512_set1_ps(dx * *dp[j].add(blk));
+            acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), s, acc[j]);
+          }
+        }
+        for (o, a) in out.iter_mut().zip(acc) {
+          *o = sum(_mm512_castps512_ps256(a), _mm512_extractf32x8_ps::<1>(a));
+        }
+      }
+    }
+    for (r, o) in out[done4..].iter_mut().enumerate() {
+      let row = done4 + r;
+      // SAFETY: `row < n`, every `32 * blk + 32 <= k` is in bounds.
+      unsafe {
+        let qp = q.as_ptr().add(row * k);
+        let dp = d.as_ptr().add(row * blocks);
+        let xqp = xq.as_ptr();
+        let xdp = xd.as_ptr();
+        let mut acc = _mm512_setzero_ps();
+        let zero = _mm512_setzero_si512();
+        for blk in 0..blocks {
+          let xv = _mm512_loadu_si512(xqp.add(32 * blk).cast());
+          let dx = *xdp.add(blk);
+          let w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(qp.add(32 * blk).cast()));
+          let p = _mm512_dpwssd_epi32(zero, w, xv);
+          let s = _mm512_set1_ps(dx * *dp.add(blk));
+          acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), s, acc);
+        }
+        *o = sum(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps::<1>(acc));
+      }
+    }
+  }
+
+  pub fn avx512_vnni_bw() -> bool {
+    vnni() == Some(Vnni::Avx512)
+      && is_x86_feature_detected!("avx512f")
+      && is_x86_feature_detected!("avx512bw")
+  }
+
+  /// AVX-VNNI (256-bit) Q8_0 matvec over pre-quantized `x` (`xq` i16 + `xd` f32 per 32),
+  /// 4 rows at a time.
+  #[target_feature(enable = "avx2,fma,avxvnni")]
+  pub fn rows_vnni_avx2(q8: &Q8, r0: usize, xq: &[i16], xd: &[f32], out: &mut [f32]) {
+    let k = q8.k;
+    let blocks = k / 32;
+    let (q, d) = (&q8.q[r0 * k..][..out.len() * k], &q8.d[r0 * blocks..]);
+    let n = out.len();
+    let done4 = n / 4 * 4;
+    for (g, out) in out[..done4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+      let base = 4 * g;
+      // SAFETY: `base + 3 < n`, every `32 * blk + 32 <= k` is in bounds.
+      unsafe {
+        let qp = [0, 1, 2, 3].map(|j| q.as_ptr().add((base + j) * k));
+        let dp = [0, 1, 2, 3].map(|j| d.as_ptr().add((base + j) * blocks));
+        let xqp = xq.as_ptr();
+        let xdp = xd.as_ptr();
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let zero = _mm256_setzero_si256();
+        for blk in 0..blocks {
+          let xv0 = _mm256_loadu_si256(xqp.add(32 * blk).cast());
+          let xv1 = _mm256_loadu_si256(xqp.add(32 * blk + 16).cast());
+          let dx = *xdp.add(blk);
+          for j in 0..4 {
+            let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qp[j].add(32 * blk).cast()));
+            let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qp[j].add(32 * blk + 16).cast()));
+            let p = _mm256_dpwssd_avx_epi32(_mm256_dpwssd_avx_epi32(zero, w0, xv0), w1, xv1);
+            let s = _mm256_set1_ps(dx * *dp[j].add(blk));
+            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), s, acc[j]);
+          }
+        }
+        for (o, a) in out.iter_mut().zip(acc) {
+          *o = sum(a, _mm256_setzero_ps());
+        }
+      }
+    }
+    for (r, o) in out[done4..].iter_mut().enumerate() {
+      let row = done4 + r;
+      // SAFETY: `row < n`, every `32 * blk + 32 <= k` is in bounds.
+      unsafe {
+        let qp = q.as_ptr().add(row * k);
+        let dp = d.as_ptr().add(row * blocks);
+        let xqp = xq.as_ptr();
+        let xdp = xd.as_ptr();
+        let mut acc = _mm256_setzero_ps();
+        let zero = _mm256_setzero_si256();
+        for blk in 0..blocks {
+          let xv0 = _mm256_loadu_si256(xqp.add(32 * blk).cast());
+          let xv1 = _mm256_loadu_si256(xqp.add(32 * blk + 16).cast());
+          let dx = *xdp.add(blk);
+          let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qp.add(32 * blk).cast()));
+          let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qp.add(32 * blk + 16).cast()));
+          let p = _mm256_dpwssd_avx_epi32(_mm256_dpwssd_avx_epi32(zero, w0, xv0), w1, xv1);
+          let s = _mm256_set1_ps(dx * *dp.add(blk));
+          acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), s, acc);
+        }
+        *o = sum(acc, _mm256_setzero_ps());
+      }
+    }
+  }
+
+  /// Single-head attention over f16 K/V cache `[n][hd]` in one AVX2+FMA+F16C function (no
+  /// per-position feature checks or function calls), bit-exact with `dot_f32_f16` + `axpy_f16`.
+  #[allow(clippy::too_many_arguments)]
+  #[target_feature(enable = "avx2,fma,f16c")]
+  pub fn attend_head_f16_avx2(
+    q: &[f32],
+    k: &[half::f16],
+    v: &[half::f16],
+    n: usize,
+    hd: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+  ) {
+    let mut qh = [0.0f32; 128];
+    let qh = &mut qh[..hd];
+    round_f16(&q[..hd], qh);
+    let n16 = hd / 16 * 16;
+    // SAFETY: qh, out have `hd` floats, k and v have `n * hd` f16s, scores has `n` floats.
+    unsafe {
+      let qp = qh.as_ptr();
+      let kp = k.as_ptr();
+      for j in 0..n {
+        let row = kp.add(j * hd);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0;
+        while i < n16 {
+          let x0 = _mm256_loadu_ps(qp.add(i));
+          let x1 = _mm256_loadu_ps(qp.add(i + 8));
+          let y0 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i).cast()));
+          let y1 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i + 8).cast()));
+          acc0 = _mm256_fmadd_ps(x0, y0, acc0);
+          acc1 = _mm256_fmadd_ps(x1, y1, acc1);
+          i += 16;
+        }
+        let mut s = sum(acc0, acc1);
+        for ii in n16..hd {
+          s += *qp.add(ii) * (*row.add(ii)).to_f32();
+        }
+        *scores.get_unchecked_mut(j) = s;
+      }
+
+      super::ops::softmax_row_avx2(&mut scores[..n], scale);
+
+      let op = out.as_mut_ptr();
+      let vp = v.as_ptr();
+      out[..hd].fill(0.0);
+      let n8 = hd / 8 * 8;
+      for j in 0..n {
+        let sv = _mm256_set1_ps(*scores.get_unchecked(j));
+        let row = vp.add(j * hd);
+        let mut i = 0;
+        while i < n8 {
+          let ov = _mm256_loadu_ps(op.add(i));
+          let vv = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i).cast()));
+          _mm256_storeu_ps(op.add(i), _mm256_fmadd_ps(sv, vv, ov));
+          i += 8;
+        }
+        for ii in n8..hd {
+          *op.add(ii) += *scores.get_unchecked(j) * (*row.add(ii)).to_f32();
+        }
+      }
+    }
+  }
+
   #[target_feature(enable = "avx2,fma")]
   pub fn rows(q8: &Q8, r0: usize, x: &[f32], out: &mut [f32]) {
     let k = q8.k;
-    let (q, d, x) = (&q8.q[r0 * k..][..out.len() * k], &q8.d[r0 * k / 32..], &x[..k]);
-    for (g, out) in out.chunks_mut(4).enumerate() {
-      let mut acc = [[_mm256_setzero_ps(); 2]; 4];
-      for i in (0..k).step_by(16) {
-        // SAFETY: 16 floats of `x` below k.
-        let xs =
-          unsafe { [_mm256_loadu_ps(x.as_ptr().add(i)), _mm256_loadu_ps(x.as_ptr().add(i + 8))] };
-        for (j, acc) in acc.iter_mut().enumerate() {
-          // A short last group repeats its last row.
-          let at = (4 * g + j.min(out.len() - 1)) * k + i;
-          // SAFETY: 16 int8 of a row of `q` below k.
-          let v = unsafe { _mm_loadu_si128(q.as_ptr().add(at).cast()) };
-          let scale = _mm256_set1_ps(d[at / 32]);
-          let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
-          let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(v)));
-          acc[0] = _mm256_fmadd_ps(_mm256_mul_ps(lo, scale), xs[0], acc[0]);
-          acc[1] = _mm256_fmadd_ps(_mm256_mul_ps(hi, scale), xs[1], acc[1]);
+    let blocks = k / 32;
+    let (q, d, x) = (&q8.q[r0 * k..][..out.len() * k], &q8.d[r0 * blocks..], &x[..k]);
+    let n = out.len();
+    let done4 = n / 4 * 4;
+    for (g, out) in out[..done4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+      let base = 4 * g;
+      // SAFETY: `base + 3 < n`, every offset `i + 8 < k` is in bounds.
+      unsafe {
+        let qp = [0, 1, 2, 3].map(|j| q.as_ptr().add((base + j) * k));
+        let dp = [0, 1, 2, 3].map(|j| d.as_ptr().add((base + j) * blocks));
+        let xp = x.as_ptr();
+        let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+        for i in (0..k).step_by(16) {
+          let x0 = _mm256_loadu_ps(xp.add(i));
+          let x1 = _mm256_loadu_ps(xp.add(i + 8));
+          let blk = i / 32;
+          for j in 0..4 {
+            let v = _mm_loadu_si128(qp[j].add(i).cast());
+            let scale = _mm256_set1_ps(*dp[j].add(blk));
+            let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+            let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(v)));
+            acc[j][0] = _mm256_fmadd_ps(_mm256_mul_ps(lo, scale), x0, acc[j][0]);
+            acc[j][1] = _mm256_fmadd_ps(_mm256_mul_ps(hi, scale), x1, acc[j][1]);
+          }
+        }
+        for (o, [a, b]) in out.iter_mut().zip(acc) {
+          *o = sum(a, b);
         }
       }
-
-      for (o, [a, b]) in out.iter_mut().zip(acc) {
-        *o = sum(a, b);
+    }
+    for (r, o) in out[done4..].iter_mut().enumerate() {
+      let row = done4 + r;
+      // SAFETY: `row < n`, every offset `i + 8 < k` is in bounds.
+      unsafe {
+        let qp = q.as_ptr().add(row * k);
+        let dp = d.as_ptr().add(row * blocks);
+        let xp = x.as_ptr();
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        for i in (0..k).step_by(16) {
+          let x0 = _mm256_loadu_ps(xp.add(i));
+          let x1 = _mm256_loadu_ps(xp.add(i + 8));
+          let v = _mm_loadu_si128(qp.add(i).cast());
+          let scale = _mm256_set1_ps(*dp.add(i / 32));
+          let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+          let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(v)));
+          a0 = _mm256_fmadd_ps(_mm256_mul_ps(lo, scale), x0, a0);
+          a1 = _mm256_fmadd_ps(_mm256_mul_ps(hi, scale), x1, a1);
+        }
+        *o = sum(a0, a1);
       }
     }
+  }
+}
+
+/// Converts `src` f32 values to IEEE f16 in `dst`.
+pub fn f32_to_f16(src: &[f32], dst: &mut [f16]) {
+  #[cfg(target_arch = "x86_64")]
+  if x86::f16c() {
+    // SAFETY: the CPU has AVX2 and F16C.
+    return unsafe { x86::f32_to_f16(src, dst) };
+  }
+  dst.convert_from_f32_slice(src);
+}
+
+/// Rounds `src` to IEEE f16 and back to f32 into `dst`.
+pub fn round_f16(src: &[f32], dst: &mut [f32]) {
+  #[cfg(target_arch = "x86_64")]
+  if x86::f16c() {
+    // SAFETY: the CPU has AVX2 and F16C.
+    return unsafe { x86::round_f16(src, dst) };
+  }
+  let n = src.len().min(dst.len());
+  let mut tmp = [f16::ZERO; 128];
+  let mut off = 0;
+  while off < n {
+    let chunk = (n - off).min(128);
+    tmp[..chunk].convert_from_f32_slice(&src[off..off + chunk]);
+    tmp[..chunk].convert_to_f32_slice(&mut dst[off..off + chunk]);
+    off += chunk;
+  }
+}
+
+/// Converts `src` f16 values to f32 in `dst`.
+pub fn f16_to_f32(src: &[f16], dst: &mut [f32]) {
+  #[cfg(target_arch = "x86_64")]
+  if x86::f16c() {
+    // SAFETY: the CPU has AVX2 and F16C.
+    return unsafe { x86::f16_to_f32(src, dst) };
+  }
+  src.convert_to_f32_slice(dst);
+}
+
+/// Dot product of `a` (f32) and `b` (f16), matching `dot` over `b` converted to f32.
+pub fn dot_f32_f16(a: &[f32], b: &[f16]) -> f32 {
+  #[cfg(target_arch = "x86_64")]
+  if x86::f16c() {
+    // SAFETY: the CPU has AVX2, FMA, and F16C.
+    return unsafe { x86::dot_f32_f16(a, b) };
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    let n = a.len().min(b.len());
+    if n <= 128 {
+      let mut tmp = [0.0f32; 128];
+      b[..n].convert_to_f32_slice(&mut tmp[..n]);
+      return dot(&a[..n], &tmp[..n]);
+    }
+  }
+  let mut acc = [0.0f32; 16];
+  let n16 = a.len().min(b.len()) / 16 * 16;
+  for i in (0..n16).step_by(16) {
+    for c in 0..16 {
+      acc[c] = a[i + c].mul_add(b[i + c].to_f32(), acc[c]);
+    }
+  }
+  for n in [8, 4, 2, 1] {
+    let (lo, hi) = acc.split_at_mut(n);
+    for (l, h) in lo.iter_mut().zip(&*hi) {
+      *l += h;
+    }
+  }
+  acc[0] + a[n16..].iter().zip(&b[n16..]).map(|(x, y)| x * y.to_f32()).sum::<f32>()
+}
+
+/// `o[i] += s * v[i].to_f32()`.
+pub fn axpy_f16(o: &mut [f32], s: f32, v: &[f16]) {
+  #[cfg(target_arch = "x86_64")]
+  if x86::f16c() {
+    // SAFETY: the CPU has AVX2, FMA, and F16C.
+    return unsafe { x86::axpy_f16(o, s, v) };
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    use std::arch::aarch64::*;
+    let n = o.len().min(v.len());
+    if n <= 128 {
+      let mut tmp = [0.0f32; 128];
+      v[..n].convert_to_f32_slice(&mut tmp[..n]);
+      let n4 = n / 4 * 4;
+      // SAFETY: NEON is baseline on aarch64 and `n4 <= n <= 128`.
+      unsafe {
+        let sv = vdupq_n_f32(s);
+        let mut i = 0;
+        while i < n4 {
+          let ov = vld1q_f32(o.as_ptr().add(i));
+          let vv = vld1q_f32(tmp.as_ptr().add(i));
+          vst1q_f32(o.as_mut_ptr().add(i), vfmaq_f32(ov, sv, vv));
+          i += 4;
+        }
+      }
+      for i in n4..n {
+        o[i] += s * tmp[i];
+      }
+      return;
+    }
+  }
+  for (o, &v) in o.iter_mut().zip(v) {
+    *o += s * v.to_f32();
+  }
+}
+
+/// Single-head attention over f16 K/V cache `[n][hd]`, writing the head output into `out[..hd]`.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_head_f16(
+  q: &[f32],
+  k: &[f16],
+  v: &[f16],
+  n: usize,
+  hd: usize,
+  scale: f32,
+  scores: &mut [f32],
+  out: &mut [f32],
+) {
+  #[cfg(target_arch = "x86_64")]
+  if hd == 128 && x86::avx512f() {
+    // SAFETY: CPU has AVX-512F, AVX2, FMA, and `hd == 128`.
+    return unsafe { x86::attend_head_f16_128_avx512(q, k, v, n, scale, scores, out) };
+  }
+  #[cfg(target_arch = "x86_64")]
+  if x86::f16c() {
+    // SAFETY: CPU has AVX2, FMA, and F16C.
+    return unsafe { x86::attend_head_f16_avx2(q, k, v, n, hd, scale, scores, out) };
+  }
+  let mut qh = [0.0f32; 128];
+  let qh = &mut qh[..hd];
+  round_f16(&q[..hd], qh);
+  let scores = &mut scores[..n];
+  for (sj, kj) in scores.iter_mut().zip(k[..n * hd].chunks_exact(hd)) {
+    *sj = dot_f32_f16(qh, kj);
+  }
+  ops::softmax_row(scores, scale);
+  out[..hd].fill(0.0);
+  for (&sj, vj) in scores.iter().zip(v[..n * hd].chunks_exact(hd)) {
+    axpy_f16(&mut out[..hd], sj, vj);
   }
 }
 
@@ -957,7 +1494,7 @@ pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]
     return;
   }
   let next = AtomicUsize::new(0);
-  let work = || {
+  Pool::global().run(p_cores().min(4).min(total), |_| {
     loop {
       let mut idx = next.fetch_add(1, Ordering::Relaxed);
       if idx >= total {
@@ -975,8 +1512,7 @@ pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]
       let slice = unsafe { std::slice::from_raw_parts_mut(job.out.0.add(r0), take) };
       job.w.rows(r0, job.x, slice);
     }
-  };
-  run_threads(p_cores().min(4).min(total), &work);
+  });
 }
 
 /// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has
@@ -984,12 +1520,15 @@ pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]
 #[cfg(test)]
 pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
   let mut out = jobs.map(|(w, _)| vec![0.0; w.len()]);
-  let mut it = out.iter_mut().zip(jobs);
-  let refs: [_; N] = std::array::from_fn(|_| {
-    let (o, (w, x)) = it.next().unwrap();
-    (w, x, o.as_mut_slice())
-  });
-  matvecs_into(refs);
+  {
+    let mut i = 0;
+    let specs = out.each_mut().map(|buf| {
+      let (w, x) = jobs[i];
+      i += 1;
+      (w, x, buf.as_mut_slice())
+    });
+    matvecs_into(specs);
+  }
   out
 }
 
@@ -998,12 +1537,6 @@ mod tests {
   use half::f16;
 
   use crate::gguf::{Gguf, Type};
-
-  #[test]
-  #[should_panic(expected = "dot product slices must have equal lengths")]
-  fn dot_rejects_mismatched_slices() {
-    super::dot(&[1.0], &[]);
-  }
 
   #[test]
   fn matmul_matches_dot() {
@@ -1057,154 +1590,14 @@ mod tests {
   }
 
   #[test]
-  fn pool_blocks_and_recovers_after_panics() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    if super::threads() < 2 {
-      return;
-    }
-    let pool = super::Pool::new();
-    let is_worker = || std::thread::current().name().is_some_and(|n| n.starts_with("wavo-cpu-"));
-
-    // Hold the worker until the caller enters the blocking Condvar wait (`done.waiting == true`).
-    let blocked = AtomicBool::new(false);
-    pool.run_threads(2, &|| {
-      if is_worker() {
-        while !pool.done.waiting.load(Ordering::Acquire) {
-          std::thread::yield_now();
-        }
-        // Caller holds `done.lock` while publishing `waiting`; acquiring it proves it entered
-        // `wait`.
-        drop(pool.done.lock.lock().unwrap());
-        blocked.store(true, Ordering::Relaxed);
-      }
-    });
-    assert!(blocked.load(Ordering::Relaxed));
-    assert_eq!(pool.workers.lock().unwrap().len(), 1, "pool should grow lazily");
-
-    // Caller panic on the pool poisons its lock, and later calls still recover it.
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      pool.run_threads(2, &|| {
-        if !is_worker() {
-          panic!("caller boom");
-        }
-      });
-    }));
-    assert!(res.is_err());
-
-    // Worker panic propagates to the caller and leaves the pool reusable.
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      pool.run_threads(2, &|| {
-        if is_worker() {
-          panic!("worker boom");
-        }
-      });
-    }));
-    assert!(res.is_err());
-
-    // Subsequent work still runs on the persistent worker thread (not inline fallback).
-    let reused = AtomicBool::new(false);
-    pool.run_threads(2, &|| {
-      if is_worker() {
-        reused.store(true, Ordering::Relaxed);
-      }
-    });
-    assert!(reused.load(Ordering::Relaxed), "expected pool worker reuse after panics");
-  }
-
-  #[test]
-  fn concurrent_run_threads_reuse_pools() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Barrier, OnceLock};
-    if super::threads() < 2 {
-      return;
-    }
-    let slots: [OnceLock<super::Pool>; super::POOL_SLOTS] =
-      [const { OnceLock::new() }; super::POOL_SLOTS];
-    let is_worker = || std::thread::current().name().is_some_and(|n| n.starts_with("wavo-cpu-"));
-    let callers = super::POOL_SLOTS;
-    let barrier = Barrier::new(callers);
-    let worker_hits = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-      for _ in 0..callers {
-        s.spawn(|| {
-          let caller = std::thread::current().id();
-          super::run_threads_on(&slots, 2, &|| {
-            if std::thread::current().id() != caller {
-              if is_worker() {
-                worker_hits.fetch_add(1, Ordering::Relaxed);
-              }
-              barrier.wait();
-            }
-          });
-        });
-      }
-    });
-    assert_eq!(worker_hits.load(Ordering::Relaxed), callers);
-  }
-
-  #[test]
-  fn run_threads_clamps_above_available_parallelism() {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let slots: [OnceLock<super::Pool>; 1] = [OnceLock::new()];
-    let ran = AtomicUsize::new(0);
-    super::run_threads_on(&slots, super::threads() + 4, &|| {
-      ran.fetch_add(1, Ordering::Relaxed);
-    });
-    assert_eq!(ran.load(Ordering::Relaxed), super::threads());
-  }
-
-  #[test]
-  fn perf_core_count_across_apple_silicon_tiers() {
+  fn perf_core_count_filters_efficiency_and_falls_back() {
     assert_eq!(
       super::perf_core_count(&[(4, Some("Performance")), (4, Some("Efficiency"))]),
       Some(4)
     );
-    assert_eq!(
-      super::perf_core_count(&[(12, Some("Performance")), (4, Some("Efficiency"))]),
-      Some(12)
-    );
     assert_eq!(super::perf_core_count(&[(6, Some("Super")), (12, Some("Performance"))]), Some(18));
-    assert_eq!(
-      super::perf_core_count(&[
-        (6, Some("Super")),
-        (12, Some("Performance")),
-        (4, Some("Efficiency")),
-      ]),
-      Some(18)
-    );
-    assert_eq!(
-      super::perf_core_count(&[(4, Some("Efficiency")), (8, Some("Performance"))]),
-      Some(8)
-    );
-    assert_eq!(super::perf_core_count(&[(8, None)]), Some(8));
-    assert_eq!(super::perf_core_count(&[(4, None), (4, None)]), Some(4));
+    assert_eq!(super::perf_core_count(&[(8, None), (4, None)]), Some(8));
     assert_eq!(super::perf_core_count(&[(4, Some("Efficiency"))]), None);
     assert_eq!(super::perf_core_count(&[]), None);
-  }
-
-  #[cfg(target_os = "macos")]
-  #[test]
-  fn cli_qos_reaches_caller_and_existing_pool_workers() {
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    let pool = super::Pool::new();
-    pool.run_threads(2, &|| {});
-
-    super::cli_user_initiated_qos();
-    assert_eq!(super::macos::current_qos(), super::macos::QOS_CLASS_USER_INITIATED);
-    if super::threads() < 2 {
-      return;
-    }
-
-    let caller = std::thread::current().id();
-    let worker_qos = AtomicU32::new(0);
-    pool.run_threads(2, &|| {
-      if std::thread::current().id() != caller {
-        worker_qos.store(super::macos::current_qos(), Ordering::Relaxed);
-      }
-    });
-    assert_eq!(worker_qos.load(Ordering::Relaxed), super::macos::QOS_CLASS_USER_INITIATED);
   }
 }

@@ -4,13 +4,14 @@
 //! names wavo doesn't know (OpenAI's `whisper-1`); another downloaded model loads on first use,
 //! one at a time. Requests share each model, and their calls take turns on the GPU. `POST /asr`,
 //! `POST /detect-language` and `GET /status` answer as whisper-asr-webservice does, for Bazarr's
-//! subtitles. `response_format=diarized_json` tells who speaks with the diarization model, given
-//! on the command line or loaded from the cache on first use. With `--unload-after`, a model idle
-//! that long is freed, and its next request loads it again from the cache. Every model runs on the
-//! device `--backend` and `--device` chose at start. `--hotwords` go to every request that sends
-//! no `hotwords` field of its own, and so does `--clean` without a `clean` field. With `--vad`,
-//! every request's audio is cut by the voice activity detector, loaded at start and freed with the
-//! models.
+//! subtitles. `response_format=diarized_json` or `diarize=true` tells who speaks with the
+//! diarization model (or native speakers on MOSS), given on the command line or loaded from the
+//! cache on first use. With `--unload-after`, a model idle that long is freed, and its next
+//! request loads it again from the cache. Every model runs on the device `--backend` and `--device`
+//! chose at start. `--hotwords`, `--clean` and `--vad` set defaults for requests that omit
+//! `hotwords`, `clean` or `vad`; `window_ms` (or `segment` in seconds; `0` for one pass) overrides
+//! the window length. `POST /asr` also accepts `output=verbose_json|diarized_json` and query
+//! params `model`, `hotwords`, `clean`, `vad`, `diarize`, `window_ms` and `segment`.
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -30,7 +31,8 @@ use crate::output::{self, quote};
 use crate::{Download, audio, lid, models, split, subtitles};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
-                     [--hotwords TERMS|@FILE] [--clean] [--vad] [-y]";
+                     [--hotwords TERMS|@FILE] [--clean] [--vad] [--backend B] [--device D] \
+                     [--unload-after DURATION] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.

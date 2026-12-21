@@ -3,17 +3,18 @@
 //! with `VQAdaptor` (`Linear -> SiLU -> Linear -> LayerNorm(eps)`), and Qwen3 LM via
 //! `crate::qwen3::cpu::Lm`.
 
-use super::{AdaptorConfig, AudioConfig, Config, Plan, lm_layer_name};
+use std::sync::{Mutex, PoisonError};
+
+use super::{AdaptorConfig, AudioConfig, Config, DecodeGuard, Plan, lm_layer_name};
 use crate::cpu::gemm::{Linear, gemm};
 use crate::cpu::ops::{im2col, layer_norm_eps};
 use crate::cpu::transformer::{Block, Encoder as Blocks, Norm};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::Epilogue;
-use crate::qwen3::cpu::Lm;
+use crate::qwen3::cpu::{Cache, Lm, StepScratch};
 use crate::qwen3::lm::Config as LmConfig;
-use crate::qwen3::{STOP, TRIM, argmax, repeating, trim};
-use crate::transformer::{self, parallel, rope_table};
+use crate::transformer::{self, parallel, rope_table_extend};
 
 /// Whisper-style audio encoder in `mudler`'s `enc.*` tensor layout on CPU.
 struct AudioEncoder {
@@ -122,10 +123,17 @@ impl Adaptor {
   }
 }
 
+struct CpuScratch {
+  cache: Cache,
+  rope: Vec<f32>,
+  step: StepScratch,
+}
+
 pub struct CpuModel {
   encoder: AudioEncoder,
   adaptor: Adaptor,
   lm: Lm,
+  scratch: Mutex<Option<CpuScratch>>,
 }
 
 impl CpuModel {
@@ -143,7 +151,7 @@ impl CpuModel {
       );
       (enc.join().unwrap(), adp.join().unwrap(), lm)
     });
-    Ok(Self { encoder: encoder?, adaptor: adaptor?, lm: lm? })
+    Ok(Self { encoder: encoder?, adaptor: adaptor?, lm: lm?, scratch: Mutex::new(None) })
   }
 }
 
@@ -168,6 +176,7 @@ impl OnCpu {
     chunk_toks: &[usize],
     plan: &Plan,
     budget: usize,
+    decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
     let Self::Loaded(m) = self else {
       bail!("MOSS model was opened without tensor data");
@@ -191,36 +200,38 @@ impl OnCpu {
       x[row * h..(row + len) * h].copy_from_slice(&audio_emb[src * h..(src + len) * h]);
     }
     for &(ids_off, row, len) in &plan.text_spans {
-      let emb = m.lm.embed(&plan.text_ids[ids_off..ids_off + len]);
-      x[row * h..(row + len) * h].copy_from_slice(&emb);
+      m.lm
+        .embed_slice_into(&plan.text_ids[ids_off..ids_off + len], &mut x[row * h..(row + len) * h]);
     }
 
     let mut out = Vec::new();
     if budget == 0 {
       return Ok(out);
     }
-    let table = rope_table(cfg.text.rope_theta, cfg.text.head_dim, plan.prompt_len + budget);
-    let mut cache = m.lm.cache(plan.prompt_len + budget);
-    m.lm.rows(&mut cache, x, 0, &table, false);
+    let init_cols = (plan.prompt_len + 256).next_multiple_of(256);
+    let mut guard = m.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+    let scratch = guard.get_or_insert_with(|| CpuScratch {
+      cache: m.lm.cache(init_cols),
+      rope: Vec::new(),
+      step: m.lm.scratch(),
+    });
+    scratch.cache.ensure(init_cols);
+    let hd = cfg.text.head_dim;
+    rope_table_extend(&mut scratch.rope, cfg.text.rope_theta, hd, scratch.cache.cols());
+    m.lm.rows(&mut scratch.cache, x, 0, &scratch.rope, false);
 
-    let eos = cfg.eos_token_id;
     let start_pos = plan.prompt_len - 1;
     let mut token = *plan.text_ids.last().unwrap();
     for i in 0..budget {
-      let logits = m.lm.step(&mut cache, token, start_pos + i, &table);
-      let next = argmax(&logits);
-      if next == eos {
-        return Ok(out);
+      let pos = start_pos + i;
+      if pos + 1 > scratch.cache.cols() {
+        scratch.cache.ensure(pos + 1);
       }
-      out.push(next);
-      if let Some(block) = repeating(&out, STOP) {
-        out.truncate(trim(&out, block));
-        return Ok(out);
+      if pos + 1 > scratch.rope.len() / hd {
+        rope_table_extend(&mut scratch.rope, cfg.text.rope_theta, hd, scratch.cache.cols());
       }
-      if out.len() >= budget {
-        if let Some(block) = repeating(&out, TRIM) {
-          out.truncate(trim(&out, block));
-        }
+      let next = m.lm.step_argmax(&mut scratch.cache, &mut scratch.step, token, pos, &scratch.rope);
+      if decode_guard.push(&mut out, next) {
         return Ok(out);
       }
       token = next;
