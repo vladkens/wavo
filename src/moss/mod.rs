@@ -368,6 +368,22 @@ impl AudioEncoder {
     })
   }
 
+  fn record_conv(
+    &self,
+    p: &mut Pass,
+    mel: &Buffer,
+    t: &transformer::Buffers,
+    out: &Buffer,
+    mels: usize,
+    frames: usize,
+  ) {
+    let d = self.blocks.cfg.d;
+    p.im2col(mel, &t.qkv, 2 * frames, mels, [3, 1, 1]);
+    p.gemm(&t.qkv, &self.conv1, &t.h, 2 * frames, Epilogue::Gelu);
+    p.im2col(&t.h, &t.qkv, 2 * frames, d, [3, 2, 1]);
+    p.gemm(&t.qkv, &self.conv2, out, frames, Epilogue::GeluResidual);
+  }
+
   fn record(
     &self,
     p: &mut Pass,
@@ -376,11 +392,7 @@ impl AudioEncoder {
     mels: usize,
     frames: usize,
   ) {
-    let d = self.blocks.cfg.d;
-    p.im2col(mel, &t.qkv, 2 * frames, mels, [3, 1, 1]);
-    p.gemm(&t.qkv, &self.conv1, &t.h, 2 * frames, Epilogue::Gelu);
-    p.im2col(&t.h, &t.qkv, 2 * frames, d, [3, 2, 1]);
-    p.gemm(&t.qkv, &self.conv2, &t.x, frames, Epilogue::GeluResidual);
+    self.record_conv(p, mel, t, &t.x, mels, frames);
     self.blocks.record(p, t, frames, None);
   }
 }
@@ -682,7 +694,9 @@ impl Moss {
 
         let (mels, d, src) =
           (self.cfg.audio.mel_bins, self.cfg.audio.d_model, self.cfg.audio.max_src_pos);
-        let enc_rows = src.next_multiple_of(64);
+        let hd = d / self.cfg.audio.heads;
+        let batch_max = if gpu.supports_batched_attention(hd) { enc_chunks.min(4) } else { 1 };
+        let enc_rows = (batch_max * src).next_multiple_of(64);
         let mel_frames = self.cfg.frontend.nb_max_frames;
         let merge = self.cfg.adaptor.merge_size;
         let h = self.cfg.text.hidden;
@@ -690,8 +704,8 @@ impl Moss {
           x: gpu.buffer(enc_rows * d),
           y: gpu.buffer(enc_rows * d),
           qkv: gpu.buffer((enc_rows * 3 * d).max(2 * src * (3 * mels).next_multiple_of(32))),
-          h: gpu.buffer(src * self.cfg.audio.ffn.max(2 * d)),
-          s: gpu.buffer(gpu.scores_len(src, self.cfg.audio.heads, d / self.cfg.audio.heads, false)),
+          h: gpu.buffer((batch_max * src * self.cfg.audio.ffn).max(2 * src * d)),
+          s: gpu.buffer(gpu.scores_len(src, self.cfg.audio.heads, hd, false)),
         };
         let audio_rows = max_audio.next_multiple_of(64);
         let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
@@ -742,14 +756,43 @@ impl Moss {
       let groups = if first_pass { &mut first_groups } else { &mut a.steps_groups };
       let got = gpu.run(groups, &a.ids, &a.read, at + n + 1, |pass| {
         if first_pass {
+          let hd = d / self.cfg.audio.heads;
+          let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
           let mut dst_row = 0usize;
-          for (ci, &toks) in chunk_toks.iter().enumerate() {
-            pass.copy_rows(&a.enc_mels, &a.enc_mel, &[(ci * mel_frames, 0, mel_frames)], mels);
-            pass.copy_rows(&on.pos_buf, &a.enc_t.x, &[(0, 0, src)], d);
-            on.encoder.record(pass, &a.enc_mel, &a.enc_t, mels, src);
-            let enc_frames = toks * merge;
-            pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &[(0, dst_row, enc_frames)], d);
-            dst_row += enc_frames;
+          if batch_max > 1 && chunks > 1 {
+            let mut ci = 0;
+            while ci < chunks {
+              let batch = (chunks - ci).min(batch_max);
+              for b in 0..batch {
+                pass.copy_rows(
+                  &a.enc_mels,
+                  &a.enc_mel,
+                  &[((ci + b) * mel_frames, 0, mel_frames)],
+                  mels,
+                );
+                pass.copy_rows(&on.pos_buf, &a.enc_t.y, &[(0, 0, src)], d);
+                on.encoder.record_conv(pass, &a.enc_mel, &a.enc_t, &a.enc_t.y, mels, src);
+                pass.copy_rows(&a.enc_t.y, &a.enc_t.x, &[(0, b * src, src)], d);
+              }
+              on.encoder.blocks.record_batched(pass, &a.enc_t, src, batch);
+              let mut copies = Vec::with_capacity(batch);
+              for (b, &toks) in chunk_toks[ci..ci + batch].iter().enumerate() {
+                let enc_frames = toks * merge;
+                copies.push((b * src, dst_row, enc_frames));
+                dst_row += enc_frames;
+              }
+              pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &copies, d);
+              ci += batch;
+            }
+          } else {
+            for (ci, &toks) in chunk_toks.iter().enumerate() {
+              pass.copy_rows(&a.enc_mels, &a.enc_mel, &[(ci * mel_frames, 0, mel_frames)], mels);
+              pass.copy_rows(&on.pos_buf, &a.enc_t.x, &[(0, 0, src)], d);
+              on.encoder.record(pass, &a.enc_mel, &a.enc_t, mels, src);
+              let enc_frames = toks * merge;
+              pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &[(0, dst_row, enc_frames)], d);
+              dst_row += enc_frames;
+            }
           }
           on.adaptor.record(pass, &a.adaptor_in, &a.adaptor_h, &a.adaptor_out, total_audio, h);
           pass.copy_rows(&a.adaptor_h, &a.lm.x, &plan.audio_copies, h);

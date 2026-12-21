@@ -178,6 +178,25 @@ impl Encoder {
     });
     p.layer_norm(&b.x, &self.norm, &b.y, t, d, None);
   }
+
+  /// Records the blocks over `chunks` independent sequences of `t` frames stacked in `b.x`
+  /// (`chunks * t` rows), then the final LayerNorm into `b.y`. Requires no RoPE and
+  /// `gpu.supports_batched_attention(self.cfg.head_dim())`.
+  pub fn record_batched(&self, p: &mut Pass, b: &Buffers, t: usize, chunks: usize) {
+    let (d, heads, hd) = (self.cfg.d, self.cfg.heads, self.cfg.head_dim());
+    let rows = t * chunks;
+    p.layers(&self.blocks, |p, k| {
+      p.layer_norm(&b.x, &k.norm_attn, &b.y, rows, d, None);
+      p.gemm(&b.y, &k.qkv, &b.qkv, rows, Epilogue::Bias);
+      p.attention_batched(&b.qkv, &b.y, t, chunks, heads, hd);
+      p.gemm(&b.y, &k.out, &b.x, rows, Epilogue::Residual(1.0));
+      p.layer_norm(&b.x, &k.norm_ffn, &b.y, rows, d, None);
+      p.gemm(&b.y, &k.fc1, &b.h, rows, Epilogue::Gelu);
+      p.gemm(&b.h, &k.fc2, &b.x, rows, Epilogue::Residual(1.0));
+      &b.x
+    });
+    p.layer_norm(&b.x, &self.norm, &b.y, rows, d, None);
+  }
 }
 
 pub struct Decoder {

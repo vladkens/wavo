@@ -46,16 +46,24 @@ fn sum_lanes(v: vec2<f32>) -> vec2<f32> {
   return r + subgroupShuffleXor(r, 4u);
 }
 
-fn load_q_chunk(c0: u32, r: u32, h4: u32, s4: u32, head4: u32, lx: u32) -> vec4<u32> {
+fn load_q_chunk(
+  c0: u32,
+  r: u32,
+  base_r: u32,
+  h4: u32,
+  s4: u32,
+  head4: u32,
+  lx: u32,
+) -> vec4<u32> {
   let c = c0 + lx;
   var x = vec4(0.0);
   var y = vec4(0.0);
   if (c < h4) {
     if (r < p.t) {
-      x = fl_qk[r * s4 + head4 + c];
+      x = fl_qk[(base_r + r) * s4 + head4 + c];
     }
     if (r + 1u < p.t) {
-      y = fl_qk[(r + 1u) * s4 + head4 + c];
+      y = fl_qk[(base_r + r + 1u) * s4 + head4 + c];
     }
   }
   return vec4(
@@ -88,12 +96,13 @@ fn flash(
   let vs4 = p.v_stride / 4u;
   let vo4 = p.v_offset / 4u;
   let q0 = wg.x * 32u;
+  let base_r = wg.z * p.t;
   let head4 = wg.y * h4;
   let r0 = 2u * l.y;
   let row_base = sg_lane & ~7u;
   // Hoist up to 64 columns of q per query pair into 8 u32 registers per lane.
-  let qc0 = load_q_chunk(0u, q0 + r0, h4, s4, head4, l.x);
-  let qc1 = load_q_chunk(8u, q0 + r0, h4, s4, head4, l.x);
+  let qc0 = load_q_chunk(0u, q0 + r0, base_r, h4, s4, head4, l.x);
+  let qc1 = load_q_chunk(8u, q0 + r0, base_r, h4, s4, head4, l.x);
   let keys = 4u * l.x + vec4(0u, 1u, 2u, 3u);
   let ls = p.scale * 1.4426950408889634;
   let kr_off = 4u * (lid % 8u);
@@ -112,10 +121,10 @@ fn flash(
     var k2 = vec4(0.0);
     var k3 = vec4(0.0);
     if (kc < h4) {
-      if (r < p.t) { k0 = fl_qk[r * s4 + ch4 + head4 + kc]; }
-      if (r + 1u < p.t) { k1 = fl_qk[(r + 1u) * s4 + ch4 + head4 + kc]; }
-      if (r + 2u < p.t) { k2 = fl_qk[(r + 2u) * s4 + ch4 + head4 + kc]; }
-      if (r + 3u < p.t) { k3 = fl_qk[(r + 3u) * s4 + ch4 + head4 + kc]; }
+      if (r < p.t) { k0 = fl_qk[(base_r + r) * s4 + ch4 + head4 + kc]; }
+      if (r + 1u < p.t) { k1 = fl_qk[(base_r + r + 1u) * s4 + ch4 + head4 + kc]; }
+      if (r + 2u < p.t) { k2 = fl_qk[(base_r + r + 2u) * s4 + ch4 + head4 + kc]; }
+      if (r + 3u < p.t) { k3 = fl_qk[(base_r + r + 3u) * s4 + ch4 + head4 + kc]; }
     }
     let ko = 4u * kc * 8u + k_lane;
     fk[ko] = pack4(vec4(k0.x, k1.x, k2.x, k3.x));
@@ -186,7 +195,7 @@ fn flash(
       let vc = e % 16u;
       var x = vec4(0.0);
       if (j0 + vr < p.t && vc < h4) {
-        x = fl_v[(j0 + vr) * vs4 + vo4 + head4 + vc];
+        x = fl_v[(base_r + j0 + vr) * vs4 + vo4 + head4 + vc];
       }
       fk[e] = pack4(x);
     }
@@ -205,7 +214,7 @@ fn flash(
     }
   }
   let inv = 1.0 / sum_lanes(sum);
-  let o = (q0 + r0) * ch4 + head4;
+  let o = (base_r + q0 + r0) * ch4 + head4;
   if (q0 + r0 < p.t) {
     if (l.x < h4) {
       fl_o[o + l.x] = oa0 * inv.x;

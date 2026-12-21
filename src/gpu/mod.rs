@@ -350,6 +350,7 @@ struct Zap {
   im2col2d: Pipeline,
   dw2d: Pipeline,
   rms_norm: Pipeline,
+  rms_norm_row: Pipeline,
   mix_norm: Pipeline,
   gate: Pipeline,
   col_mean: Pipeline,
@@ -1623,7 +1624,7 @@ impl Gpu {
       let device = &self.device;
       let sg = device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
       let src = if sg {
-        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn total64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("zap.wgsl"), rep)
       } else {
         include_str!("zap.wgsl").into()
@@ -1634,6 +1635,7 @@ impl Gpu {
         im2col2d: k("im2col2d"),
         dw2d: k("dw2d"),
         rms_norm: k("rms_norm"),
+        rms_norm_row: k("rms_norm_row"),
         mix_norm: k("mix_norm"),
         gate: k("gate"),
         col_mean: k("col_mean"),
@@ -1688,6 +1690,11 @@ impl Gpu {
       (g.short.get(ty), m4)
     };
     Some((k, [cols, row_tiles, 1]))
+  }
+
+  /// Whether `attention_batched` can run multiple chunks in one dispatch for `head_dim`.
+  pub fn supports_batched_attention(&self, head_dim: usize) -> bool {
+    matches!(self.flash(head_dim, false), Some((AttentionTier::Subgroup, _)))
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<(AttentionTier, &Pipeline)> {
@@ -2866,6 +2873,25 @@ impl<'a> Pass<'a> {
     self.run(&k.values, &[s, v, o], &params, [tiles, heads, 1]);
   }
 
+  /// Self-attention of `chunks` independent sequences of `t` frames stacked in `qk`
+  /// `[chunks*t][3*ch]` into `o` `[chunks*t][ch]`. Requires `gpu.supports_batched_attention`.
+  pub fn attention_batched(
+    &mut self,
+    qk: &Buffer,
+    o: &Buffer,
+    t: usize,
+    chunks: usize,
+    heads: usize,
+    head_dim: usize,
+  ) {
+    let ch = (heads * head_dim) as u32;
+    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let params = [t as u32, ch, head_dim as u32, scale, 3 * ch, 3 * ch, 2 * ch];
+    let (tier, k) =
+      self.gpu.flash(head_dim, false).expect("attention_batched requires Subgroup flash");
+    self.run(k, &[qk, qk, o], &params, [t.div_ceil(tier.queries(false)), heads, chunks]);
+  }
+
   /// Depthwise 3×3 conv, stride 2, padding 1, + bias (weight `[9][ch]`) over the image
   /// `[t][f][ch]` into output rows t0..t0 + rows of `y` `[⌈t/2⌉][⌈f/2⌉][ch]`; `x` holds the
   /// image's rows from 2·t0 − 1 on. With `first` the image is ReLU(`first` + bias), or SiLU with
@@ -2995,6 +3021,10 @@ impl<'a> Pass<'a> {
     eps: f32,
   ) {
     let params = [cols as u32, eps.to_bits(), copy.is_some() as u32];
+    if copy.is_none() && cols.is_multiple_of(4) && cols <= 2048 {
+      self.run(&self.gpu.zap().rms_norm_row, &[x, &n.w, y], &params, [rows, 1, 1]);
+      return;
+    }
     let c = copy.unwrap_or(&self.gpu.spare);
     self.run(&self.gpu.zap().rms_norm, &[x, &n.w, y, c], &params, [rows, 1, 1]);
   }
