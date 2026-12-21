@@ -3,10 +3,12 @@
 //! link. The cache is their record: a model is a GGUF in a repository's snapshot that passes
 //! `Model::load`'s checks, the newest revision of each file.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use super::cache::{Pin, hex};
 use super::link::{self, Link};
@@ -30,9 +32,11 @@ pub(super) struct Custom {
 /// one is leaked, a few hundred bytes per distinct file.
 static MADE: Mutex<Vec<&'static ModelInfo>> = Mutex::new(Vec::new());
 
-/// The cache's files checked in this process, by path and size: their model, or `None` for a
-/// GGUF that isn't one wavo runs.
-static CHECKED: Mutex<Vec<(PathBuf, u64, Option<&'static ModelInfo>)>> = Mutex::new(Vec::new());
+type CheckedEntry = (u64, Option<SystemTime>, std::result::Result<&'static ModelInfo, String>);
+
+/// The cache's files checked in this process, by path, size, and mtime: their model or error.
+static CHECKED: LazyLock<Mutex<HashMap<PathBuf, CheckedEntry>>> =
+  LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The custom model of the pinned file whose header gave `facts`.
 pub(super) fn model(pin: &Pin, facts: Facts) -> &'static ModelInfo {
@@ -67,7 +71,7 @@ pub(super) fn model(pin: &Pin, facts: Facts) -> &'static ModelInfo {
     }
   };
   let name = leak(format!("{}/{}", pin.repo, pin.file));
-  let owner = pin.repo.split('/').next().unwrap_or_default();
+  let owner = leak(pin.repo.split('/').next().unwrap_or_default().into());
   let custom = Custom {
     repo: leak(pin.repo.clone()),
     file: leak(pin.file.clone()),
@@ -79,14 +83,14 @@ pub(super) fn model(pin: &Pin, facts: Facts) -> &'static ModelInfo {
   };
   let m = Box::leak(Box::new(ModelInfo {
     name,
-    owner: leak(owner.into()),
+    owner,
     full_name: name,
     size: pin.size,
     languages,
     langs,
     punctuated: facts.punctuated,
     family: family(&facts.arch),
-    maker: leak(owner.into()),
+    maker: owner,
     card: leak(format!("https://huggingface.co/{}", pin.repo)),
     commit: leak(pin.commit.clone()),
     sha256: leak(pin.sha256.clone()),
@@ -179,13 +183,25 @@ impl Hub {
     found
   }
 
-  /// The custom model of a cached file, checked once per process; `None` for a GGUF wavo doesn't
-  /// run.
+  /// The custom model of a cached file, checked once per process per `(size, modified)`.
   pub(super) fn custom(&self, repo: &str, c: &Cached) -> Option<&'static ModelInfo> {
-    let size = fs::metadata(&c.path).ok()?.len();
+    self.custom_result(repo, c).ok()
+  }
+
+  /// Like [`Self::custom`], keeping the rejection reason so callers do not re-check bad GGUFs.
+  fn custom_result(
+    &self,
+    repo: &str,
+    c: &Cached,
+  ) -> std::result::Result<&'static ModelInfo, String> {
+    let meta = fs::metadata(&c.path).map_err(|e| format!("{}: {e}", c.path.display()))?;
+    let (size, modified) = (meta.len(), meta.modified().ok());
     let checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((.., m)) = checked.iter().find(|(p, s, _)| *p == c.path && *s == size) {
-      return *m;
+    if let Some((s, m, result)) = checked.get(&c.path)
+      && *s == size
+      && *m == modified
+    {
+      return result.clone();
     }
     drop(checked);
 
@@ -200,9 +216,20 @@ impl Hub {
       sha256: sha256.unwrap_or_default().into(),
       size,
     };
-    let m = check(&c.path).ok().map(|facts| model(&pin, facts));
-    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).push((c.path.clone(), size, m));
-    m
+    let result = match check(&c.path) {
+      Ok(facts) => Ok(model(&pin, facts)),
+      Err(Error::Model(s)) => Err(s),
+      Err(e) => Err(e.to_string()),
+    };
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, m, existing)) = checked.get(&c.path)
+      && *s == size
+      && *m == modified
+    {
+      return existing.clone();
+    }
+    checked.insert(c.path.clone(), (size, modified, result.clone()));
+    result
   }
 
   /// The custom models in the cache, with their files, sorted by name.
@@ -235,10 +262,7 @@ impl Hub {
     let missing = || Err(super::not_found(format!("{name} is not in {self}")));
     if let Some(file) = &l.file {
       let Some(c) = files.iter().find(|c| c.file == *file) else { return missing() };
-      return match self.custom(repo, c) {
-        Some(m) => Ok(m),
-        None => Err(check(&c.path).err().unwrap_or(Error::Model(format!("{name}: not a model")))),
-      };
+      return self.custom_result(repo, c).map_err(Error::Model);
     }
 
     let models: Vec<_> = files.iter().filter_map(|c| self.custom(repo, c)).collect();

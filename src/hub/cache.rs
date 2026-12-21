@@ -179,6 +179,7 @@ impl Hub {
       prepared.extend(crate::ane::key(p)?);
     }
 
+    prepared.sort();
     prepared.dedup();
     let blobs: Vec<PathBuf> = (pointers.iter().filter_map(|(p, _)| fs::read_link(p).ok()))
       .filter_map(|target| target.file_name().map(|etag| dir.join("blobs").join(etag)))
@@ -484,7 +485,16 @@ fn download(
     let resp = agent.get(url).header("Range", format!("bytes={done}-")).call();
     let resp = check(url, resp)?;
     // A server that ignores Range answers 200 with the whole file.
-    if resp.status() != 206 || done != have {
+    if resp.status() == 206 {
+      let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+      if done != have || !content_range_matches(range, done, size) {
+        let got = range.unwrap_or("missing");
+        return Err(
+          Error::Hub(format!("{url}: Content-Range {got:?} does not match bytes {done}-/{size}"))
+            .into(),
+        );
+      }
+    } else {
       out.set_len(0)?;
       done = 0;
     }
@@ -524,6 +534,20 @@ fn resume_at(have: u64, size: u64) -> Option<u64> {
   (have != size).then_some(if have < size { have } else { 0 })
 }
 
+/// Whether an HTTP 206 `Content-Range` header matches a resumed read starting at `start` of a
+/// file of `size` bytes.
+fn content_range_matches(header: Option<&str>, start: u64, size: u64) -> bool {
+  let Some(value) = header.and_then(|v| v.trim().strip_prefix("bytes ")) else { return false };
+  let Some((range, total)) = value.split_once('/') else { return false };
+  let Some((from, to)) = range.split_once('-') else { return false };
+  let (Ok(from), Ok(to), Ok(total)) =
+    (from.parse::<u64>(), to.parse::<u64>(), total.parse::<u64>())
+  else {
+    return false;
+  };
+  from == start && total == size && to >= from && to < size
+}
+
 /// Copies `body` to `out` behind `done` bytes already there, until `size`, through `hash`. A body
 /// that ends early is an `Http` error without a status, so the retry resumes it.
 fn copy(
@@ -535,6 +559,9 @@ fn copy(
   progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
   hash: &mut Sha256,
 ) -> Result<()> {
+  if done > size {
+    return Err(Error::Hub(format!("{url}: download offset {done} exceeds expected {size} bytes")));
+  }
   let mut buf = vec![0; 1 << 16];
   let broke = |message| Error::Http { url: url.into(), status: None, message };
   loop {
@@ -551,9 +578,13 @@ fn copy(
       Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
       Err(e) => return Err(broke(format!("download interrupted: {e}"))),
     };
+    let next = done.checked_add(n as u64).filter(|&next| next <= size);
+    let Some(next) = next else {
+      return Err(Error::Hub(format!("{url}: download exceeded expected {size} bytes")));
+    };
     out.write_all(&buf[..n])?;
     hash.update(&buf[..n]);
-    done += n as u64;
+    done = next;
   }
 }
 
@@ -664,6 +695,30 @@ mod tests {
     let mut stop = |_: Progress<'_>| ControlFlow::Break(());
     let cancelled = copy(&b"6789"[..], &mut Vec::new(), 6, 10, "u", &mut stop, &mut hash);
     assert!(matches!(cancelled, Err(Error::Cancelled)));
+    // Exceeding expected size is rejected without writing past `size`.
+    let mut over_out = Vec::new();
+    let mut noop = |_: Progress<'_>| ControlFlow::Continue(());
+    let over = copy(&b"67890"[..], &mut over_out, 6, 10, "u", &mut noop, &mut hash).unwrap_err();
+    assert!(!transient(&over) && over.to_string().contains("exceeded expected 10 bytes"), "{over}");
+    assert!(over_out.is_empty());
+    let offset = copy(&b""[..], &mut over_out, 11, 10, "u", &mut noop, &mut hash).unwrap_err();
+    assert!(!transient(&offset) && offset.to_string().contains("exceeds expected 10 bytes"));
+  }
+
+  #[test]
+  fn content_range_and_dedup_sorting() {
+    assert!(content_range_matches(Some("bytes 5-11/12"), 5, 12));
+    assert!(!content_range_matches(None, 5, 12));
+    assert!(!content_range_matches(Some("bytes 0-11/12"), 5, 12));
+    assert!(!content_range_matches(Some("bytes 5-11/13"), 5, 12));
+    assert!(!content_range_matches(Some("bytes 5-12/12"), 5, 12));
+    assert!(!content_range_matches(Some("bytes 5-4/12"), 5, 12));
+    assert!(!content_range_matches(Some("bytes 5-11/*"), 5, 12));
+
+    let mut prepared = vec!["b", "a", "b", "c", "a"];
+    prepared.sort();
+    prepared.dedup();
+    assert_eq!(prepared, ["a", "b", "c"]);
   }
 
   #[cfg(unix)]
@@ -945,11 +1000,18 @@ mod tests {
           from = v.trim().trim_end_matches('-').parse().unwrap();
         }
       }
-      let (status, part) =
-        if range { ("206 Partial Content", &body[from..]) } else { ("200 OK", body) };
+      let (status, range_header, part) = if range {
+        let range_header =
+          format!("Content-Range: bytes {from}-{}/{}\r\n", body.len() - 1, body.len());
+        ("206 Partial Content", range_header, &body[from..])
+      } else {
+        ("200 OK", String::new(), body)
+      };
       let mut out = stream;
-      let head =
-        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", part.len());
+      let head = format!(
+        "HTTP/1.1 {status}\r\n{range_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        part.len()
+      );
       out.write_all(head.as_bytes()).unwrap();
       out.write_all(&part[..stall.unwrap_or(part.len())]).unwrap();
       let _ = reader.read_to_end(&mut Vec::new());
@@ -1095,6 +1157,30 @@ mod tests {
     fs::write(&part, body).unwrap();
     download(&agent, "http://unused", &part, 12, &sha256, &mut |_| ControlFlow::Continue(()))
       .unwrap();
+
+    // A 206 with a mismatched Content-Range is rejected.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_url = format!("http://{}/f", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+      loop {
+        let mut line = String::new();
+        if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0
+          || line.trim().is_empty()
+        {
+          break;
+        }
+      }
+      let reply = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-11/12\r\n\
+                   Content-Length: 12\r\nConnection: close\r\n\r\nhello, world";
+      let _ = stream.write_all(reply.as_bytes());
+    });
+    fs::write(&part, b"hello").unwrap();
+    let bad = download(&agent, &bad_url, &part, 12, &sha256, &mut |_| ControlFlow::Continue(()))
+      .unwrap_err()
+      .0;
+    assert!(!transient(&bad) && bad.to_string().contains("Content-Range"), "{bad}");
     fs::remove_dir_all(&hub.root).unwrap();
   }
 }

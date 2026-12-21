@@ -53,7 +53,7 @@ fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> R
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
-  if rate == RATE {
+  if pcm.is_empty() || rate == RATE {
     return Ok(pcm);
   }
 
@@ -91,11 +91,11 @@ fn decode(
       Err(e) => return Err(e.into()),
     };
     let channels = audio.spec().channels().count();
-    audio.copy_to_vec_interleaved(&mut frame);
-    match channels {
-      1 => pcm.extend_from_slice(&frame),
-      n => pcm.extend(frame.chunks(n).map(|f| f.iter().sum::<f32>() / n as f32)),
+    if channels == 0 {
+      continue;
     }
+    audio.copy_to_vec_interleaved(&mut frame);
+    append_downmixed(&mut pcm, &frame, channels);
 
     // Counted at 48 kHz at most, so that memory stays in bounds at higher rates too.
     if let Some(max) = max_secs.filter(|&max| pcm.len() > max * rate.min(48_000)) {
@@ -103,6 +103,15 @@ fn decode(
     }
   }
   Ok((pcm, rate))
+}
+
+/// Appends `frame` downmixed across `channels` to `pcm`, skipping 0-channel packets.
+fn append_downmixed(pcm: &mut Vec<f32>, frame: &[f32], channels: usize) {
+  match channels {
+    0 => {}
+    1 => pcm.extend_from_slice(frame),
+    n => pcm.extend(frame.chunks(n).map(|f| f.iter().sum::<f32>() / n as f32)),
+  }
 }
 
 /// The sample rate of a track with `params`, checked against headers that would make the
@@ -201,6 +210,19 @@ mod tests {
     assert_eq!(e, "packets of 2097152 samples: wavo takes up to 1048576", "8 channels count");
     let e = bounded(params.with_max_frames_per_packet(u64::MAX)).unwrap_err().to_string();
     assert_eq!(e, format!("packets of {} samples: wavo takes up to 1048576", u64::MAX));
+  }
+
+  #[test]
+  fn skips_zero_channel_packets_and_empty_pcm() {
+    let mut out = Vec::new();
+    append_downmixed(&mut out, &[0.5, -0.5], 0);
+    assert!(out.is_empty());
+
+    // Empty PCM at a non-16 kHz rate must return immediately without entering rubato.
+    let mut wav = Cursor::new(Vec::new());
+    let w = hound::WavWriter::new(&mut wav, spec(1, 44100, hound::SampleFormat::Int)).unwrap();
+    w.finalize().unwrap();
+    assert!(decode_bytes(wav.into_inner(), Some("wav"), 1).unwrap().is_empty());
   }
 
   #[test]
