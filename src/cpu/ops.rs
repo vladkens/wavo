@@ -622,12 +622,19 @@ pub fn rms_norm(x: &[f32], w: &[f32], y: &mut [f32], eps: f32) {
 /// (`stride` floats apart), `heads` heads of `w.len()` from float `first`, `x · w / √(mean(x²) +
 /// eps)`. With `table` (a row per row of `x`: head_dim / 2 cosines, then as many sines) then the
 /// pairs (i, i + head_dim / 2) rotate.
-pub fn head_norm(
+pub fn head_norm(x: &mut [f32], dims: [usize; 3], w: &[f32], eps: f32, table: Option<&[f32]>) {
+  head_norm_order(x, dims, w, eps, table, false);
+}
+
+/// Like [`head_norm`], applying NeoX RoPE before multiplying by learned norm weights `w` when
+/// `rope_first` is true.
+pub fn head_norm_order(
   x: &mut [f32],
   [stride, first, heads]: [usize; 3],
   w: &[f32],
   eps: f32,
   table: Option<&[f32]>,
+  rope_first: bool,
 ) {
   let rows = x.len() / stride;
   let hd = w.len();
@@ -635,9 +642,9 @@ pub fn head_norm(
     #[cfg(target_arch = "x86_64")]
     if super::x86::avx2() {
       // SAFETY: the CPU has AVX2 and FMA.
-      return unsafe { head_norm_avx2(x, stride, first, heads, w, eps, table) };
+      return unsafe { head_norm_avx2(x, stride, first, heads, w, eps, table, rope_first) };
     }
-    head_norm_scalar(x, stride, first, heads, w, eps, table);
+    head_norm_scalar(x, stride, first, heads, w, eps, table, rope_first);
   };
   if rows < 8 {
     run(x, table);
@@ -661,6 +668,7 @@ pub fn head_norm(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn head_norm_scalar(
   x: &mut [f32],
   stride: usize,
@@ -669,19 +677,30 @@ fn head_norm_scalar(
   w: &[f32],
   eps: f32,
   table: Option<&[f32]>,
+  rope_first: bool,
 ) {
   let (hd, half) = (w.len(), w.len() / 2);
   for (j, row) in x.chunks_exact_mut(stride).enumerate() {
     for head in row[first..][..heads * hd].chunks_exact_mut(hd) {
       let r = 1.0 / (sum(head.iter().map(|v| v * v)) / hd as f32 + eps).sqrt();
-      head.iter_mut().zip(w).for_each(|(x, w)| *x *= r * w);
-      if let Some(table) = table {
+      if rope_first && let Some(table) = table {
         let (cos, sin) = table[j * hd..][..hd].split_at(half);
         let (a, b) = head.split_at_mut(half);
         for i in 0..half {
-          let (x0, x1) = (a[i], b[i]);
-          a[i] = x0 * cos[i] - x1 * sin[i];
-          b[i] = x1 * cos[i] + x0 * sin[i];
+          let (x0, x1) = (a[i] * r, b[i] * r);
+          a[i] = (x0 * cos[i] - x1 * sin[i]) * w[i];
+          b[i] = (x1 * cos[i] + x0 * sin[i]) * w[half + i];
+        }
+      } else {
+        head.iter_mut().zip(w).for_each(|(x, w)| *x *= r * w);
+        if let Some(table) = table {
+          let (cos, sin) = table[j * hd..][..hd].split_at(half);
+          let (a, b) = head.split_at_mut(half);
+          for i in 0..half {
+            let (x0, x1) = (a[i], b[i]);
+            a[i] = x0 * cos[i] - x1 * sin[i];
+            b[i] = x1 * cos[i] + x0 * sin[i];
+          }
         }
       }
     }
@@ -690,6 +709,7 @@ fn head_norm_scalar(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 fn head_norm_avx2(
   x: &mut [f32],
   stride: usize,
@@ -698,8 +718,9 @@ fn head_norm_avx2(
   w: &[f32],
   eps: f32,
   table: Option<&[f32]>,
+  rope_first: bool,
 ) {
-  head_norm_scalar(x, stride, first, heads, w, eps, table);
+  head_norm_scalar(x, stride, first, heads, w, eps, table, rope_first);
 }
 
 /// SwiGLU over rows of `h` `[rows][2·f]` into `g` `[rows][f]`: `g = silu(gate) * x`.

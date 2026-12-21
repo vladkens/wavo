@@ -22,6 +22,8 @@ pub struct Config {
   pub layers: usize,
   pub d_ff: usize,
   pub eps: f32,
+  /// Apply NeoX RoPE before multiplying by learned Q/K RMSNorm weights (Hunyuan Dense V1).
+  pub rope_first: bool,
 }
 
 impl Config {
@@ -203,7 +205,15 @@ impl Lm {
     p.layers(&self.layers.iter().zip(&b.cache).collect::<Vec<_>>(), |p, &(l, cache)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.qkv, &b.qkv, rows, Epilogue::Bias);
-      p.qk_norm(&b.qkv, &l.heads, rows, [stride, c.heads, c.kv_heads, c.hd], c.eps, rope);
+      p.qk_norm_order(
+        &b.qkv,
+        &l.heads,
+        rows,
+        [stride, c.heads, c.kv_heads, c.hd],
+        c.eps,
+        rope,
+        c.rope_first,
+      );
       p.pack(&b.qkv, [q, stride], cache, rows, kv, [b.cols, pos]);
       let group = c.heads / c.kv_heads;
       let (n, at) = ([pos + rows, b.cols], [rows, stride]);
@@ -225,7 +235,7 @@ impl Lm {
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.gemv_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps, false, 0);
-      p.qkv_norm_pack(
+      p.qkv_norm_pack_order(
         &b.qkv,
         &l.heads,
         &b.rope,
@@ -233,6 +243,7 @@ impl Lm {
         [c.heads, c.kv_heads, c.hd],
         c.eps,
         [b.cols, pos],
+        c.rope_first,
       );
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);

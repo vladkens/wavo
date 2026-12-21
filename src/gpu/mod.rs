@@ -3306,11 +3306,36 @@ impl<'a> Pass<'a> {
     x: &Buffer,
     w: &Buffer,
     rows: usize,
-    [stride, heads, kv_heads, hd]: [usize; 4],
+    dims: [usize; 4],
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
-    self.head_norms(x, (w, 0), rows, [stride, 0, heads + kv_heads, hd], heads, eps, rope);
+    self.qk_norm_order(x, w, rows, dims, eps, rope, false);
+  }
+
+  /// Like [`qk_norm`](Self::qk_norm), applying RoPE before the learned norm weights when
+  /// `rope_first` is true.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qk_norm_order(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    rows: usize,
+    [stride, heads, kv_heads, hd]: [usize; 4],
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+    rope_first: bool,
+  ) {
+    self.head_norms_order(
+      x,
+      (w, 0),
+      rows,
+      [stride, 0, heads + kv_heads, hd],
+      heads,
+      eps,
+      rope,
+      rope_first,
+    );
   }
 
   /// `head_norm` with the norm at `offset + hd` from head `split` on.
@@ -3320,21 +3345,65 @@ impl<'a> Pass<'a> {
     x: &Buffer,
     (w, offset): (&Buffer, usize),
     rows: usize,
-    [stride, first, heads, hd]: [usize; 4],
+    dims: [usize; 4],
     split: usize,
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
+    self.head_norms_order(x, (w, offset), rows, dims, split, eps, rope, false);
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn head_norms_order(
+    &mut self,
+    x: &Buffer,
+    (w, offset): (&Buffer, usize),
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    split: usize,
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+    rope_first: bool,
+  ) {
     let (table, pos) = rope.unwrap_or((w, 0));
-    let (rotate, eps) = (rope.is_some() as usize, eps.to_bits() as usize);
-    let params =
-      [stride, first, hd, eps, offset, pos, rotate, split.min(u32::MAX as usize)].map(|v| v as u32);
+    let rotate = match (rope.is_some(), rope_first) {
+      (false, _) => 0,
+      (true, false) => 1,
+      (true, true) => 2,
+    };
+    let params = [
+      stride,
+      first,
+      hd,
+      eps.to_bits() as usize,
+      offset,
+      pos,
+      rotate,
+      split.min(u32::MAX as usize),
+    ]
+    .map(|v| v as u32);
     self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }
 
-  /// Fused single-token `q_norm` + `k_norm` + NeoX RoPE + F16 KV cache `pack` for GQA steps.
-  #[allow(clippy::too_many_arguments)]
+  /// Like [`qkv_norm_pack_order`](Self::qkv_norm_pack_order), with norm before RoPE.
+  #[allow(dead_code, clippy::too_many_arguments)]
   pub fn qkv_norm_pack(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    table: &Buffer,
+    cache: &Buffer,
+    dims: [usize; 3],
+    eps: f32,
+    pos_cols: [usize; 2],
+  ) {
+    self.qkv_norm_pack_order(qkv, w, table, cache, dims, eps, pos_cols, false);
+  }
+
+  /// Like [`qkv_norm_pack`](Self::qkv_norm_pack), applying RoPE before learned norm weights when
+  /// `rope_first` is true.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qkv_norm_pack_order(
     &mut self,
     qkv: &Buffer,
     w: &Buffer,
@@ -3343,8 +3412,10 @@ impl<'a> Pass<'a> {
     [heads, kv_heads, hd]: [usize; 3],
     eps: f32,
     [cols, pos]: [usize; 2],
+    rope_first: bool,
   ) {
-    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, 0].map(|v| v as u32);
+    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, usize::from(rope_first)]
+      .map(|v| v as u32);
     self.run(
       &self.gpu.cohere().qkv_norm_pack,
       &[qkv, w, table, cache],

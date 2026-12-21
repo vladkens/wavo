@@ -33,9 +33,9 @@ fn total(v: f32, lid: u32) -> f32 {
 }
 
 // Head wg.x of row wg.y in place: x · w / √(mean(x²) + eps) over its hd values, then with g = 1
-// rotated as GPT-NeoX does, the pairs (i, i + hd/2) by the table's [position][cos | sin] of hd/2
-// frequencies each, at position f + wg.y. a: floats per row, b: the first head's first float,
-// c: hd, d: eps bits, e: the norm's offset in w, f: the first position, g: 1 to rotate, h: the
+// pairs (i, i + hd/2) by the table's [position][cos | sin] of hd/2 frequencies each, at position
+// f + wg.y. a: floats per row, b: the first head's first float, c: hd, d: eps bits, e: the norm's
+// offset in w, f: the first position, g: 1 to norm then rotate, 2 to rotate then norm, h: the
 // first head normed by the hd values after e instead (k's heads after q's).
 
 @group(0) @binding(0) var<storage, read_write> hn_x: array<f32>;
@@ -56,16 +56,25 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let r = 1.0 / sqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d));
   let t = (p.f + wg.y) * hd;
   for (var i = lid; i < half; i += 64u) {
-    let x0 = hn_x[at + i] * r * hn_w[e + i];
-    let x1 = hn_x[at + half + i] * r * hn_w[e + half + i];
-    if (p.g == 1u) {
+    if (p.g == 2u) {
+      let x0 = hn_x[at + i] * r;
+      let x1 = hn_x[at + half + i] * r;
       let cs = hn_t[t + i];
       let sn = hn_t[t + half + i];
-      hn_x[at + i] = x0 * cs - x1 * sn;
-      hn_x[at + half + i] = x1 * cs + x0 * sn;
+      hn_x[at + i] = (x0 * cs - x1 * sn) * hn_w[e + i];
+      hn_x[at + half + i] = (x1 * cs + x0 * sn) * hn_w[e + half + i];
     } else {
-      hn_x[at + i] = x0;
-      hn_x[at + half + i] = x1;
+      let x0 = hn_x[at + i] * r * hn_w[e + i];
+      let x1 = hn_x[at + half + i] * r * hn_w[e + half + i];
+      if (p.g == 1u) {
+        let cs = hn_t[t + i];
+        let sn = hn_t[t + half + i];
+        hn_x[at + i] = x0 * cs - x1 * sn;
+        hn_x[at + half + i] = x1 * cs + x0 * sn;
+      } else {
+        hn_x[at + i] = x0;
+        hn_x[at + half + i] = x1;
+      }
     }
   }
 }
@@ -93,7 +102,7 @@ fn swiglu_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 
 // Fused single-token q_norm + k_norm + NeoX RoPE + F16 KV cache pack for GQA decoder steps.
 // Grid: (heads + 2 * kv_heads, 1, 1).
-// a: heads, b: kv_heads, c: hd, d: eps bits, e: cache cols, f: pos, g: 0.
+// a: heads, b: kv_heads, c: hd, d: eps bits, e: cache cols, f: pos, g: 1 to rotate before norm.
 
 @group(0) @binding(3) var<storage, read_write> qp_kv: array<u32>;
 
@@ -143,12 +152,21 @@ fn qkv_norm_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
   let r = inverseSqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d));
   let t = pos * hd;
   for (var i = lid; i < half; i += 64u) {
-    let x0 = hn_x[at + i] * r * hn_w[w_off + i];
-    let x1 = hn_x[at + half + i] * r * hn_w[w_off + half + i];
     let cs = hn_t[t + i];
     let sn = hn_t[t + half + i];
-    let r0 = x0 * cs - x1 * sn;
-    let r1 = x1 * cs + x0 * sn;
+    var r0: f32;
+    var r1: f32;
+    if (p.g == 1u) {
+      let x0 = hn_x[at + i] * r;
+      let x1 = hn_x[at + half + i] * r;
+      r0 = (x0 * cs - x1 * sn) * hn_w[w_off + i];
+      r1 = (x1 * cs + x0 * sn) * hn_w[w_off + half + i];
+    } else {
+      let x0 = hn_x[at + i] * r * hn_w[w_off + i];
+      let x1 = hn_x[at + half + i] * r * hn_w[w_off + half + i];
+      r0 = x0 * cs - x1 * sn;
+      r1 = x1 * cs + x0 * sn;
+    }
     if (is_k) {
       qp_tmp[i] = r0;
       qp_tmp[half + i] = r1;

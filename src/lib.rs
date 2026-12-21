@@ -320,6 +320,7 @@ mod sortformer;
 mod speakers;
 mod split;
 mod transformer;
+mod translate;
 mod vad;
 mod whisper;
 mod words;

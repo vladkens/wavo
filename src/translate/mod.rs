@@ -1,0 +1,762 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+//! Offline text-to-text translation on Hunyuan Dense V1 GGUF models (`Hy-MT3-1.8B` /
+//! `Hy-MT2-1.8B`), reusing the Qwen3 GPU and CPU decoders with RoPE applied before learned Q/K
+//! RMSNorm weights.
+
+#![allow(dead_code)]
+
+use crate::Device;
+use crate::ane::{Backend, Target};
+use crate::error::{Result, bail};
+use crate::gguf::Gguf;
+use crate::gpu::{Buffer, Gpu, Groups};
+use crate::qwen3::cpu::Lm as CpuLm;
+use crate::qwen3::lm::{Buffers as GpuBuffers, Config as LmConfig, Lm as GpuLm};
+use crate::transformer::rope_table;
+use crate::whisper::tokenizer::{Merges, Tokenizer};
+
+const MAX_CTX: usize = 2048;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+  pub layers: usize,
+  pub hidden: usize,
+  pub ffn: usize,
+  pub heads: usize,
+  pub kv_heads: usize,
+  pub head_dim: usize,
+  pub max_pos: usize,
+  pub vocab_size: usize,
+  pub rms_eps: f32,
+  pub rope_theta: f32,
+  pub bos: u32,
+  pub eos: u32,
+  pub user: u32,
+  pub assistant: u32,
+  pub eot: Option<u32>,
+  pub end_of_sentence: Option<u32>,
+}
+
+impl Config {
+  pub fn load(g: &Gguf) -> Result<Self> {
+    g.check("general.architecture", &["hunyuan-dense"])?;
+    g.check("tokenizer.ggml.model", &["gpt2"])?;
+    g.check("tokenizer.ggml.pre", &["hunyuan-dense"])?;
+    let u = |k: &str| Ok::<usize, crate::Error>(g.get::<u32>(k)? as usize);
+    let layers = u("hunyuan-dense.block_count")?;
+    let hidden = u("hunyuan-dense.embedding_length")?;
+    let ffn = u("hunyuan-dense.feed_forward_length")?;
+    let heads = u("hunyuan-dense.attention.head_count")?;
+    let kv_heads = u("hunyuan-dense.attention.head_count_kv")?;
+    let head_dim = u("hunyuan-dense.attention.key_length")?;
+    let value_dim = u("hunyuan-dense.attention.value_length")?;
+    if head_dim != value_dim {
+      bail!("hunyuan-dense key_length ({head_dim}) != value_length ({value_dim})");
+    }
+    if hidden == 0 || !hidden.is_multiple_of(32) || ffn == 0 || !ffn.is_multiple_of(32) {
+      bail!("hunyuan-dense hidden ({hidden}) and ffn ({ffn}) must be positive multiples of 32");
+    }
+    if layers == 0 || heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+      bail!("invalid hunyuan-dense head geometry: {layers}L, {heads}Q, {kv_heads}KV");
+    }
+    if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+      bail!("unsupported hunyuan-dense head_dim: {head_dim}");
+    }
+    let rms_eps = g.get::<f32>("hunyuan-dense.attention.layer_norm_rms_epsilon")?;
+    let rope_theta = g.get::<f32>("hunyuan-dense.rope.freq_base")?;
+    if !rms_eps.is_finite() || rms_eps <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
+      bail!("invalid hunyuan-dense rms_eps ({rms_eps}) or rope_theta ({rope_theta})");
+    }
+    if let Ok(scaling) = g.get::<&str>("hunyuan-dense.rope.scaling.type")
+      && scaling != "none"
+    {
+      bail!("unsupported hunyuan-dense rope.scaling.type: {scaling:?}");
+    }
+    let max_pos = u("hunyuan-dense.context_length")?;
+    let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let vocab_size = tokens.len();
+    let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
+    let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
+    let tok = Tokenizer::from_tokens(&tokens)?;
+    let find = |piece: &str| {
+      tok
+        .find(piece)
+        .map(|id| id as u32)
+        .ok_or_else(|| crate::Error::Model(format!("hunyuan-dense vocabulary lacks {piece:?}")))
+    };
+    let user = find("<｜hy_User｜>")?;
+    let assistant = find("<｜hy_Assistant｜>")?;
+    let eot = tok.find("<｜hy_EOT｜>").map(|id| id as u32);
+    let end_of_sentence = tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32);
+    if bos as usize >= vocab_size || eos as usize >= vocab_size {
+      bail!("hunyuan-dense special token out of vocab range ({vocab_size})");
+    }
+    Ok(Self {
+      layers,
+      hidden,
+      ffn,
+      heads,
+      kv_heads,
+      head_dim,
+      max_pos,
+      vocab_size,
+      rms_eps,
+      rope_theta,
+      bos,
+      eos,
+      user,
+      assistant,
+      eot,
+      end_of_sentence,
+    })
+  }
+
+  fn lm_config(&self) -> LmConfig {
+    LmConfig {
+      d: self.hidden,
+      heads: self.heads,
+      kv_heads: self.kv_heads,
+      hd: self.head_dim,
+      layers: self.layers,
+      d_ff: self.ffn,
+      eps: self.rms_eps,
+      rope_first: true,
+    }
+  }
+
+  fn is_stop(&self, id: u32) -> bool {
+    id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
+  }
+}
+
+fn lm_layer_name(i: usize, key: &str) -> String {
+  let suffix = match key {
+    "norm_attn" => "attn_norm",
+    "attn.q" => "attn_q",
+    "attn.k" => "attn_k",
+    "attn.v" => "attn_v",
+    "attn.q_norm" => "attn_q_norm",
+    "attn.k_norm" => "attn_k_norm",
+    "attn.o" => "attn_output",
+    "norm_ffn" => "ffn_norm",
+    "ffn.up" => "ffn_up",
+    "ffn.gate" => "ffn_gate",
+    "ffn.down" => "ffn_down",
+    other => other,
+  };
+  format!("blk.{i}.{suffix}.weight")
+}
+
+/// Hand-rolled `hunyuan-dense` pre-tokenizer mirroring `tokenizer.json`:
+/// 1. Isolate runs of 1..=3 Unicode numeric chars (`\p{N}{1,3}`).
+/// 2. Isolate runs of CJK / Hiragana / Katakana (`[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`).
+/// 3. Apply the byte-BPE word/punctuation/whitespace split within each remaining span.
+pub(crate) fn hunyuan_pieces(text: &str) -> Vec<&str> {
+  let mut out = Vec::new();
+  for span in split_numbers(text) {
+    if is_number_chunk(span) {
+      out.push(span);
+      continue;
+    }
+    for sub in split_cjk(span) {
+      if is_cjk_chunk(sub) {
+        out.push(sub);
+      } else {
+        split_word_punct_ws(sub, &mut out);
+      }
+    }
+  }
+  out
+}
+
+fn is_number_chunk(s: &str) -> bool {
+  !s.is_empty() && s.chars().all(char::is_numeric)
+}
+
+fn is_cjk(c: char) -> bool {
+  matches!(c, '\u{4e00}'..='\u{9fa5}' | '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}')
+}
+
+fn is_cjk_chunk(s: &str) -> bool {
+  !s.is_empty() && s.chars().all(is_cjk)
+}
+
+fn split_numbers(text: &str) -> Vec<&str> {
+  let mut out = Vec::new();
+  let mut chars = text.char_indices().peekable();
+  let mut start = 0;
+  let mut cur_end = 0;
+  while let Some(&(i, c)) = chars.peek() {
+    if c.is_numeric() {
+      if cur_end > start {
+        out.push(&text[start..cur_end]);
+      }
+      let num_start = i;
+      let mut num_end = i;
+      let mut count = 0;
+      while count < 3
+        && let Some(&(j, nc)) = chars.peek()
+        && nc.is_numeric()
+      {
+        chars.next();
+        num_end = j + nc.len_utf8();
+        count += 1;
+      }
+      out.push(&text[num_start..num_end]);
+      start = num_end;
+      cur_end = num_end;
+    } else {
+      chars.next();
+      cur_end = i + c.len_utf8();
+    }
+  }
+  if cur_end > start {
+    out.push(&text[start..cur_end]);
+  }
+  out
+}
+
+fn split_cjk(text: &str) -> Vec<&str> {
+  let mut out = Vec::new();
+  let mut chars = text.char_indices().peekable();
+  let mut start = 0;
+  let mut cur_end = 0;
+  while let Some(&(i, c)) = chars.peek() {
+    if is_cjk(c) {
+      if cur_end > start {
+        out.push(&text[start..cur_end]);
+      }
+      let cjk_start = i;
+      let mut cjk_end = i;
+      while let Some(&(j, cc)) = chars.peek()
+        && is_cjk(cc)
+      {
+        chars.next();
+        cjk_end = j + cc.len_utf8();
+      }
+      out.push(&text[cjk_start..cjk_end]);
+      start = cjk_end;
+      cur_end = cjk_end;
+    } else {
+      chars.next();
+      cur_end = i + c.len_utf8();
+    }
+  }
+  if cur_end > start {
+    out.push(&text[start..cur_end]);
+  }
+  out
+}
+
+fn is_ascii_punct_prefix(c: char) -> bool {
+  matches!(
+    c,
+    '!'
+      | '"'
+      | '#'
+      | '$'
+      | '%'
+      | '&'
+      | '\''
+      | '('
+      | ')'
+      | '*'
+      | '+'
+      | ','
+      | '-'
+      | '.'
+      | '/'
+      | ':'
+      | ';'
+      | '<'
+      | '='
+      | '>'
+      | '?'
+      | '@'
+      | '['
+      | '\\'
+      | ']'
+      | '^'
+      | '_'
+      | '`'
+      | '{'
+      | '|'
+      | '}'
+      | '~'
+  )
+}
+
+fn is_unicode_punct(c: char) -> bool {
+  c.is_ascii_punctuation()
+    || matches!(
+      c,
+      '\u{00a1}'..='\u{00bf}'
+        | '\u{2000}'..='\u{206f}'
+        | '\u{3000}'..='\u{303f}'
+        | '\u{ff01}'..='\u{ff0f}'
+        | '\u{ff1a}'..='\u{ff20}'
+        | '\u{ff3b}'..='\u{ff40}'
+        | '\u{ff5b}'..='\u{ff65}'
+    )
+}
+
+fn is_mark(c: char) -> bool {
+  matches!(
+    c,
+    '\u{0300}'..='\u{036f}'
+      | '\u{0483}'..='\u{0489}'
+      | '\u{0591}'..='\u{05bd}'
+      | '\u{064b}'..='\u{065f}'
+      | '\u{0900}'..='\u{0903}'
+      | '\u{093a}'..='\u{094f}'
+  )
+}
+
+fn is_letter_or_mark(c: char) -> bool {
+  c.is_alphabetic() || is_mark(c)
+}
+
+fn is_symbol(c: char) -> bool {
+  matches!(c, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~')
+    || matches!(c, '\u{00a2}'..='\u{00a9}' | '\u{2190}'..='\u{2bff}')
+}
+
+fn is_punct_or_symbol(c: char) -> bool {
+  is_unicode_punct(c) || is_symbol(c)
+}
+
+fn is_newline(c: char) -> bool {
+  c == '\r' || c == '\n'
+}
+
+/// Stage 3 regex:
+/// `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+|
+/// ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn split_word_punct_ws<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+  let cs: Vec<(usize, char)> = text.char_indices().collect();
+  let at = |i: usize| cs.get(i).map(|x| x.1);
+  let mut i = 0;
+  while i < cs.len() {
+    let c = cs[i].1;
+    let end = if is_ascii_punct_prefix(c) && at(i + 1).is_some_and(|n| n.is_ascii_alphabetic()) {
+      let mut j = i + 2;
+      while at(j).is_some_and(|n| n.is_ascii_alphabetic()) {
+        j += 1;
+      }
+      j
+    } else if is_letter_or_mark(c)
+      || (!is_newline(c) && !is_punct_or_symbol(c) && at(i + 1).is_some_and(is_letter_or_mark))
+    {
+      let mut j = if is_letter_or_mark(c) { i + 1 } else { i + 2 };
+      while at(j).is_some_and(is_letter_or_mark) {
+        j += 1;
+      }
+      j
+    } else if is_punct_or_symbol(c) || (c == ' ' && at(i + 1).is_some_and(is_punct_or_symbol)) {
+      let mut j = if is_punct_or_symbol(c) { i + 1 } else { i + 2 };
+      while at(j).is_some_and(is_punct_or_symbol) {
+        j += 1;
+      }
+      while at(j).is_some_and(is_newline) {
+        j += 1;
+      }
+      j
+    } else if c.is_whitespace() {
+      let mut j = i;
+      let mut last_nl = None;
+      while at(j).is_some_and(char::is_whitespace) {
+        if at(j).is_some_and(is_newline) {
+          last_nl = Some(j + 1);
+        }
+        j += 1;
+      }
+      if let Some(nl) = last_nl {
+        nl
+      } else if j == cs.len() || j == i + 1 {
+        j
+      } else {
+        // `\s+(?!\S)` leaves the final whitespace char attached to the next token when possible.
+        j - 1
+      }
+    } else {
+      i + 1
+    };
+    let start_b = cs[i].0;
+    let end_b = cs.get(end).map_or(text.len(), |x| x.0);
+    out.push(&text[start_b..end_b]);
+    i = end;
+  }
+}
+
+pub(crate) struct HunyuanTokenizer {
+  tok: Tokenizer,
+  merges: Merges,
+  special_from: u32,
+}
+
+impl HunyuanTokenizer {
+  pub fn load(g: &Gguf, special_from: u32) -> Result<Self> {
+    let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let merges_raw = g.array::<&str>("tokenizer.ggml.merges")?;
+    let tok = Tokenizer::from_tokens(&tokens)?;
+    let merges = Merges::from_raw_partial(&tokens, &merges_raw)?;
+    Ok(Self { tok, merges, special_from })
+  }
+
+  pub fn encode(&self, text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for piece in hunyuan_pieces(text) {
+      self.merges.encode_piece(piece, &mut out);
+    }
+    out
+  }
+
+  pub fn decode(&self, ids: &[u32]) -> String {
+    let mut bytes = Vec::new();
+    for &id in ids {
+      if id >= self.special_from {
+        continue;
+      }
+      bytes.extend_from_slice(self.tok.bytes(id as usize));
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+  }
+}
+
+fn lang_name_en(code: &str) -> &str {
+  match code {
+    "en" => "English",
+    "ru" => "Russian",
+    "zh" => "Chinese",
+    "ja" => "Japanese",
+    "ko" => "Korean",
+    "de" => "German",
+    "fr" => "French",
+    "es" => "Spanish",
+    "pt" => "Portuguese",
+    "it" => "Italian",
+    "he" => "Hebrew",
+    "ar" => "Arabic",
+    "uk" => "Ukrainian",
+    "pl" => "Polish",
+    "tr" => "Turkish",
+    "vi" => "Vietnamese",
+    "th" => "Thai",
+    "id" => "Indonesian",
+    "hi" => "Hindi",
+    "fa" => "Persian",
+    other => other,
+  }
+}
+
+fn lang_name_zh(code: &str) -> &str {
+  match code {
+    "en" => "英语",
+    "ru" => "俄语",
+    "zh" => "中文",
+    "ja" => "日语",
+    "ko" => "韩语",
+    "de" => "德语",
+    "fr" => "法语",
+    "es" => "西班牙语",
+    "pt" => "葡萄牙语",
+    "it" => "意大利语",
+    "he" => "希伯来语",
+    "ar" => "阿拉伯语",
+    "uk" => "乌克兰语",
+    other => other,
+  }
+}
+
+/// Formats Tencent's official Hy-MT3 translation prompt (English template for non-ZH pairs,
+/// Chinese template when either language is Chinese).
+pub(crate) fn format_prompt(
+  text: &str,
+  source: &str,
+  target: &str,
+  context: Option<&str>,
+) -> String {
+  let uses_zh = source == "zh" || target == "zh";
+  match (uses_zh, context.filter(|c| !c.trim().is_empty())) {
+    (true, Some(ctx)) => format!(
+      "{ctx}\n参考上面的信息，把下面的文本翻译为{}，注意不需要翻译上文，也不要额外解释：\n{text}",
+      lang_name_zh(target)
+    ),
+    (true, None) => {
+      format!(
+        "将以下文本翻译为{}，注意只需要输出翻译后的结果，不要额外解释：\n{text}",
+        lang_name_zh(target)
+      )
+    }
+    (false, Some(ctx)) => format!(
+      "{ctx}\nBased on the context above, translate only the following segment into {}, without additional explanation.\n{text}",
+      lang_name_en(target)
+    ),
+    (false, None) => format!(
+      "Translate the following segment into {}, without additional explanation.\n{text}",
+      lang_name_en(target)
+    ),
+  }
+}
+
+struct OnGpu {
+  lm: GpuLm,
+}
+
+struct OnCpu {
+  lm: CpuLm,
+}
+
+pub(crate) struct Translator {
+  pub cfg: Config,
+  tok: HunyuanTokenizer,
+  rope: Vec<f32>,
+  backend: Backend<OnGpu, OnCpu>,
+}
+
+impl Translator {
+  pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+    let cfg = Config::load(g)?;
+    let lm_cfg = cfg.lm_config();
+    let max_ctx = cfg.max_pos.min(MAX_CTX);
+    let rope = rope_table(cfg.rope_theta, cfg.head_dim, max_ctx);
+    let (tok_res, backend) = std::thread::scope(|s| {
+      let tok = s.spawn(|| HunyuanTokenizer::load(g, 120_000));
+      let backend = Backend::new(
+        target,
+        |gpu| {
+          let lm = GpuLm::load_with(
+            gpu,
+            g,
+            lm_cfg,
+            cfg.vocab_size,
+            "token_embd.weight",
+            "output_norm.weight",
+            lm_layer_name,
+          )?;
+          Ok(OnGpu { lm })
+        },
+        || {
+          let lm = CpuLm::load_with(
+            g,
+            lm_cfg,
+            cfg.vocab_size,
+            "token_embd.weight",
+            "output_norm.weight",
+            lm_layer_name,
+          )?;
+          Ok(OnCpu { lm })
+        },
+      );
+      (tok.join().unwrap(), backend)
+    });
+    Ok(Self { cfg, tok: tok_res?, rope, backend: backend? })
+  }
+
+  pub fn device(&self) -> &Device {
+    self.backend.device()
+  }
+
+  pub fn translate(
+    &self,
+    text: &str,
+    source: &str,
+    target: &str,
+    context: Option<&str>,
+    max_new: usize,
+  ) -> Result<String> {
+    if text.trim().is_empty() {
+      return Ok(String::new());
+    }
+    let prompt = format_prompt(text, source, target, context);
+    let mut ids = Vec::with_capacity(prompt.len() + 4);
+    ids.push(self.cfg.bos);
+    ids.push(self.cfg.user);
+    ids.extend(self.tok.encode(&prompt));
+    ids.push(self.cfg.assistant);
+    let cols = self.cfg.max_pos.min(MAX_CTX);
+    if ids.len() + 1 >= cols {
+      bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+    }
+    let limit = max_new.min(cols - ids.len());
+    let out_ids = match &self.backend {
+      Backend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit)?,
+      Backend::Cpu(on) => self.run_cpu(on, &ids, limit),
+      Backend::Ane(..) => bail!("hunyuan-dense translator does not run on ANE"),
+    };
+    Ok(self.tok.decode(&out_ids).trim().to_string())
+  }
+
+  fn run_cpu(&self, on: &OnCpu, prompt: &[u32], max_new: usize) -> Vec<u32> {
+    let mut cache = on.lm.cache(prompt.len() + max_new);
+    let mut scratch = on.lm.scratch();
+    let mut out = Vec::new();
+    let prefill = prompt.len();
+    if prefill > 1 {
+      let x = on.lm.embed(&prompt[..prefill - 1]);
+      on.lm.rows(&mut cache, x, 0, &self.rope, false);
+    }
+    let mut next =
+      on.lm.step_argmax(&mut cache, &mut scratch, prompt[prefill - 1], prefill - 1, &self.rope);
+    for step in 0..max_new {
+      if self.cfg.is_stop(next) {
+        break;
+      }
+      out.push(next);
+      if step + 1 == max_new {
+        break;
+      }
+      next = on.lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, &self.rope);
+    }
+    out
+  }
+
+  fn run_gpu(&self, gpu: &Gpu, on: &OnGpu, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
+    let prefill = prompt.len();
+    let cols = (prefill + max_new).min(self.cfg.max_pos.min(MAX_CTX));
+    let cap = prefill + max_new + 1;
+    let bufs: GpuBuffers = on.lm.buffers(gpu, prefill.max(1), cols, &self.rope);
+    let id_buf: Buffer = gpu.buffer(cap);
+    let read_buf: Buffer = gpu.readback(cap);
+    let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
+    bits.resize(cap, 0.0);
+    gpu.write(&id_buf, &bits);
+
+    let vocab = self.cfg.vocab_size;
+    let mut pre_groups = Groups::new();
+    let last_slot = prefill - 1;
+    let first = gpu.run(&mut pre_groups, &id_buf, &read_buf, prefill + 1, |pass| {
+      if last_slot > 0 {
+        on.lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+        on.lm.record_rows(pass, &bufs, last_slot, 0);
+      }
+      on.lm.record_step(pass, &bufs, (&id_buf, last_slot), last_slot);
+      pass.argmax(&bufs.logits, (&id_buf, prefill), vocab);
+    })?;
+    let mut next = first[prefill].to_bits();
+    let mut out = Vec::new();
+    let mut step_groups = Groups::new();
+    for step in 0..max_new {
+      if self.cfg.is_stop(next) {
+        break;
+      }
+      out.push(next);
+      if step + 1 == max_new {
+        break;
+      }
+      let slot = prefill + step;
+      step_groups.clear();
+      let res = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+        on.lm.record_step(pass, &bufs, (&id_buf, slot), slot);
+        pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+      })?;
+      next = res[slot + 1].to_bits();
+    }
+    Ok(out)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn hunyuan_pretokenizer_splits_numbers_cjk_and_words() {
+    assert_eq!(hunyuan_pieces("12345"), vec!["123", "45"]);
+    assert_eq!(hunyuan_pieces("你好 world!"), vec!["你好", " world", "!"]);
+    assert_eq!(hunyuan_pieces("Поезд 18:45."), vec!["Поезд", " ", "18", ":", "45", "."]);
+    assert_eq!(hunyuan_pieces("hello\n  world"), vec!["hello", "\n", " ", " world"]);
+  }
+
+  #[test]
+  fn prompt_templates_select_zh_and_non_zh() {
+    let ru_en = format_prompt("Привет.", "ru", "en", None);
+    assert!(ru_en.contains("into English, without additional explanation.\nПривет."));
+    let zh_en = format_prompt("你好。", "zh", "en", None);
+    assert!(zh_en.contains("翻译为英语"));
+    let ctx = format_prompt("Он прав.", "ru", "en", Some("John left."));
+    assert!(ctx.contains("John left.\nBased on the context above"));
+  }
+
+  #[test]
+  #[ignore = "requires Hy-MT3-1.8B-Q8_0.gguf in the Hugging Face cache"]
+  fn hy_mt3_eval() {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    let home = std::env::var("HOME").unwrap();
+    let path = PathBuf::from(home).join(
+      ".cache/huggingface/hub/models--tencent--Hy-MT3-1.8B-GGUF/snapshots/\
+       02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q8_0.gguf",
+    );
+    let g = Gguf::open(&path).unwrap();
+
+    // GPU eval on all 12 RU<->EN smoke pairs + Americans-style dialogue lines.
+    let t0 = Instant::now();
+    let gpu = Translator::load(&g, Target::Gpu(None)).unwrap();
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("Hy-MT3 GPU device={} load={load_ms:.1} ms", gpu.device().name);
+
+    let fixture = std::fs::read_to_string(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/scripts/translation/eval-v1.tsv"
+    ))
+    .unwrap();
+    let mut tsv = String::from("id\tru\ten\n");
+    let mut total_ms = 0.0;
+    for (idx, line) in fixture.lines().skip(1).enumerate() {
+      let mut cols = line.split('\t');
+      let (id, ru_ref, en_ref) = (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
+      let t = Instant::now();
+      let en_pred = gpu.translate(ru_ref, "ru", "en", None, 128).unwrap();
+      let dt_en = t.elapsed().as_secs_f64() * 1000.0;
+      let t = Instant::now();
+      let ru_pred = gpu.translate(en_ref, "en", "ru", None, 128).unwrap();
+      let dt_ru = t.elapsed().as_secs_f64() * 1000.0;
+      total_ms += dt_en + dt_ru;
+      if idx == 0 {
+        println!("first call ru->en={dt_en:.1} ms en->ru={dt_ru:.1} ms");
+      }
+      println!("[{id}] ru->en: {en_pred}");
+      println!("[{id}] en->ru: {ru_pred}");
+      let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+      tsv.push_str(&format!("{id}\t{}\t{}\n", clean(&ru_pred), clean(&en_pred)));
+    }
+    let out_path = "/tmp/hy_mt3_eval_pred.tsv";
+    let mut f = std::fs::File::create(out_path).unwrap();
+    f.write_all(tsv.as_bytes()).unwrap();
+    println!("wrote {out_path} (avg {:.1} ms/translation)", total_ms / 24.0);
+
+    // Americans-style Russian + Chinese turns (no ctx vs ctx).
+    let lines = [
+      (
+        "ru",
+        "В различных местах Рима были установлены большие телевизионные экраны, с помощью которых люди могли наблюдать за церемонией.",
+        None,
+      ),
+      ("ru", "Важно различать глаголы и дополнения.", None),
+      (
+        "ru",
+        "Он добавил, что их, однако, не следует просить брать на себя обязательства, которые выходят за рамки их стадии разработки, ответственности и возможностей.",
+        None,
+      ),
+      ("zh", "这并不是告别，这是一个篇章的结束，也是新篇章的开始。", None),
+    ];
+    for (src, txt, ctx) in lines {
+      let en = gpu.translate(txt, src, "en", ctx, 128).unwrap();
+      println!("[americans {src}->en] {en}");
+    }
+
+    // CPU parity check on first 2 pairs.
+    let tc = Instant::now();
+    let cpu = Translator::load(&g, Target::Cpu).unwrap();
+    println!("Hy-MT3 CPU load={:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
+    let t = Instant::now();
+    let c_en = cpu.translate("Здравствуйте.", "ru", "en", None, 64).unwrap();
+    println!("CPU ru->en ({:.1} ms): {c_en}", t.elapsed().as_secs_f64() * 1000.0);
+    let t = Instant::now();
+    let c_ru = cpu.translate("I did not send that email.", "en", "ru", None, 64).unwrap();
+    println!("CPU en->ru ({:.1} ms): {c_ru}", t.elapsed().as_secs_f64() * 1000.0);
+  }
+}

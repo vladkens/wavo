@@ -200,6 +200,7 @@ impl Qwen3 {
       layers: u("decoder.n_layers")?,
       d_ff: u("decoder.intermediate_size")?,
       eps: g.get::<f32>(&key("decoder.rms_norm_eps"))?,
+      rope_first: false,
     };
     lm.check()?;
     let theta = g.get::<f32>(&key("decoder.rope_theta"))?;
