@@ -399,6 +399,16 @@ pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
   gpu::debug_kernels(adapter)
 }
 
+/// Mark CLI transcription work as user initiated for macOS scheduling.
+///
+/// On Apple Silicon, QoS influences performance-core placement, but macOS controls core placement
+/// and does not guarantee a specific core. This is intended for the CLI's `run`, `serve`, and
+/// `bench` commands and is a no-op on other operating systems.
+#[doc(hidden)]
+pub fn cli_user_initiated_qos() {
+  cpu::cli_user_initiated_qos();
+}
+
 /// A speech-to-text model loaded on the GPU or the Neural Engine.
 ///
 /// Load it once with [`Model::load`], then call [`Model::transcribe`] for each recording. It is
