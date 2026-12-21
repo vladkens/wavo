@@ -8,7 +8,7 @@ use super::Moss;
 use super::parse::{Segment, SpeakerId, to_transcript};
 use crate::error::{Error, Result};
 use crate::whisper::frontend::HOP;
-use crate::{Piece, Transcript};
+use crate::{Piece, Transcript, Utterance};
 
 /// Total overlap between consecutive windows, in milliseconds (half before and half after each
 /// quiet cut chosen by [`crate::split`]).
@@ -516,6 +516,56 @@ fn dedup_plain_overlap(prev: &str, cur: &str) -> String {
   cur.to_string()
 }
 
+/// Appends unstructured fallback text to `piece` as an unattributed [`Utterance`] spanning
+/// `start_ms..end_ms` with an empty token range, keeping subtitles and structured outputs from
+/// dropping it without inventing word timestamps or fake speaker IDs.
+pub(super) fn append_fallback(piece: &mut Transcript, text: &str, start_ms: u32, end_ms: u32) {
+  if !piece.text.is_empty() {
+    piece.text.push(' ');
+  }
+  piece.text.push_str(text);
+  let tok = piece.tokens.len();
+  piece.utterances.push(Utterance {
+    speaker: None,
+    start_ms,
+    end_ms: end_ms.max(start_ms),
+    text: text.to_string(),
+    tokens: tok..tok,
+  });
+}
+
+/// Builds a window's [`Transcript`] from its retained segments, falling back to `raw` over
+/// `start_ms..end_ms` when parsing yielded zero segments.
+fn finish_window_transcript(
+  kept: &[Segment],
+  global_segs_empty: bool,
+  raw: &str,
+  last_fallback: &mut Option<String>,
+  lang: Option<String>,
+  start_ms: u32,
+  end_ms: u32,
+) -> Transcript {
+  let mut piece_transcript = to_transcript(kept, lang);
+  if global_segs_empty {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !super::is_unstructured_artifact(trimmed) {
+      let text = match last_fallback.as_deref() {
+        Some(prev) => dedup_plain_overlap(prev, trimmed),
+        None => trimmed.to_string(),
+      };
+      if !text.is_empty() {
+        append_fallback(&mut piece_transcript, &text, start_ms, end_ms);
+      }
+      *last_fallback = Some(trimmed.to_string());
+    } else {
+      *last_fallback = None;
+    }
+  } else {
+    *last_fallback = None;
+  }
+  piece_transcript
+}
+
 /// Runs overlapping windowed MOSS inference with cross-window speaker stitching.
 pub(super) fn transcribe_long(
   moss: &Moss,
@@ -585,28 +635,16 @@ pub(super) fn transcribe_long(
       win.cut_left_ms,
       win.cut_right_ms,
     );
-    let mut piece_transcript = to_transcript(&kept, lang_owned.clone());
-    if global_segs.is_empty() {
-      let trimmed = raw.trim();
-      if !trimmed.is_empty() && !super::is_unstructured_artifact(trimmed) {
-        let text = match last_fallback.as_deref() {
-          Some(prev) => dedup_plain_overlap(prev, trimmed),
-          None => trimmed.to_string(),
-        };
-        if !text.is_empty() {
-          if !piece_transcript.text.is_empty() {
-            piece_transcript.text.push(' ');
-          }
-          piece_transcript.text.push_str(&text);
-        }
-        last_fallback = Some(trimmed.to_string());
-      } else {
-        last_fallback = None;
-      }
-    } else {
-      last_fallback = None;
-    }
     let piece_start_ms = win.cut_left_ms.unwrap_or(0);
+    let piece_transcript = finish_window_transcript(
+      &kept,
+      global_segs.is_empty(),
+      &raw,
+      &mut last_fallback,
+      lang_owned.clone(),
+      piece_start_ms,
+      win_end_ms,
+    );
     if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
       .is_break()
     {
@@ -677,13 +715,17 @@ pub(super) fn transcribe_pieces(
         seg
       })
       .collect();
-    let mut piece_transcript = to_transcript(&global_segs, lang_owned.clone());
-    if global_segs.is_empty() {
-      let trimmed = raw.trim();
-      if !trimmed.is_empty() && !super::is_unstructured_artifact(trimmed) {
-        piece_transcript.text = trimmed.to_string();
-      }
-    }
+    let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
+    let mut no_prev = None;
+    let piece_transcript = finish_window_transcript(
+      &global_segs,
+      global_segs.is_empty(),
+      &raw,
+      &mut no_prev,
+      lang_owned.clone(),
+      start_ms,
+      end_ms,
+    );
     if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
       return Err(Error::Cancelled);
     }
@@ -920,5 +962,86 @@ mod tests {
     let map1 = tracker.reconcile(&w0, &w1, &prof1, &bg1, Some((50_000, 60_000)));
     assert_eq!(map1[&SpeakerId(1)], SpeakerId(2));
     assert_eq!(tracker.profiles.len(), 3);
+  }
+
+  #[test]
+  fn fallback_only_window_emits_unattributed_utterance() {
+    let mut last_fallback = None;
+    let piece = finish_window_transcript(
+      &[],
+      true,
+      "  Plain fallback speech.  ",
+      &mut last_fallback,
+      Some("en".into()),
+      45_000,
+      90_000,
+    );
+    assert_eq!(piece.text, "Plain fallback speech.");
+    assert!(piece.tokens.is_empty());
+    assert_eq!(
+      piece.utterances,
+      [Utterance {
+        speaker: None,
+        start_ms: 45_000,
+        end_ms: 90_000,
+        text: "Plain fallback speech.".into(),
+        tokens: 0..0,
+      }]
+    );
+    assert_eq!(last_fallback.as_deref(), Some("Plain fallback speech."));
+
+    // Unstructured artifact drops cleanly and clears overlap state.
+    let artifact = finish_window_transcript(
+      &[],
+      true,
+      "I'm sorry, I can't assist with that.",
+      &mut last_fallback,
+      None,
+      90_000,
+      120_000,
+    );
+    assert!(artifact.text.is_empty());
+    assert!(artifact.utterances.is_empty());
+    assert_eq!(last_fallback, None);
+  }
+
+  #[test]
+  fn mixed_window_preserves_rescued_segment_and_fallback_utterance() {
+    let rescued = [seg(43_800, 46_400, 1, "Straddling utterance.")];
+    let mut last_fallback = Some("previous words".to_string());
+    let piece = finish_window_transcript(
+      &rescued,
+      true,
+      "previous words and fallback tail",
+      &mut last_fallback,
+      Some("en".into()),
+      45_000,
+      95_000,
+    );
+    assert_eq!(piece.text, "Straddling utterance. and fallback tail");
+    assert_eq!(piece.tokens.len(), 1);
+    assert_eq!(piece.tokens[0].piece, "Straddling utterance.");
+    assert_eq!(piece.utterances.len(), 2);
+    assert_eq!(piece.utterances[0].speaker, Some(0));
+    assert_eq!(piece.utterances[0].tokens, 0..1);
+    assert_eq!(
+      piece.utterances[1],
+      Utterance {
+        speaker: None,
+        start_ms: 45_000,
+        end_ms: 95_000,
+        text: "and fallback tail".into(),
+        tokens: 1..1,
+      }
+    );
+
+    // Appending after an earlier window keeps every utterance's token range valid.
+    let mut out = to_transcript(&[seg(1_000, 3_000, 2, "Opening.")], Some("en".into()));
+    crate::split::append(&mut out, piece, true);
+    assert_eq!(out.tokens.len(), 2);
+    assert_eq!(out.utterances.len(), 3);
+    assert_eq!(out.utterances[1].tokens, 1..2);
+    assert_eq!(out.utterances[2].tokens, 2..2);
+    assert!(out.tokens.get(out.utterances[2].tokens.clone()).is_some_and(<[_]>::is_empty));
   }
 }

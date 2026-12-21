@@ -850,11 +850,12 @@ impl Moss {
     let (raw, segments, _) = self.infer_window(pcm, language, hotwords)?;
     let lang = language.map(str::to_string);
     if segments.is_empty() {
+      let mut out = Transcript { language: lang, ..Default::default() };
       let trimmed = raw.trim();
       if !trimmed.is_empty() && !is_unstructured_artifact(trimmed) {
-        return Ok(Transcript { text: trimmed.to_string(), language: lang, ..Default::default() });
+        long::append_fallback(&mut out, trimmed, 0, (pcm.len() / 16) as u32);
       }
-      return Ok(Transcript { language: lang, ..Default::default() });
+      return Ok(out);
     }
     Ok(parse::to_transcript_with(&segments, lang, true))
   }

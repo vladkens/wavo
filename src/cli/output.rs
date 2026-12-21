@@ -334,4 +334,44 @@ mod tests {
     );
     assert_eq!(turns(&[], true), "{\"turns\": []}\n");
   }
+
+  #[test]
+  fn untimed_fallback_utterance_renders_in_subtitles_and_json() {
+    let mut t = Transcript::default();
+    t.text = "Straddling utterance. Plain fallback.".into();
+    t.tokens = tokens(&[("Straddling utterance.", 43_800)]);
+    let mut rescued = Utterance::default();
+    (rescued.speaker, rescued.start_ms, rescued.end_ms) = (Some(0), 43_800, 46_400);
+    (rescued.text, rescued.tokens) = ("Straddling utterance.".into(), 0..1);
+    let mut fallback = Utterance::default();
+    (fallback.start_ms, fallback.end_ms) = (45_000, 95_000);
+    (fallback.text, fallback.tokens) = ("Plain fallback.".into(), 1..1);
+    t.utterances = vec![rescued, fallback];
+
+    let cues = crate::subtitles::utterance_cues(&t.utterances);
+    assert_eq!(
+      srt(&cues),
+      "1\n00:00:43,800 --> 00:00:46,400\nStraddling utterance.\n\n\
+       2\n00:00:45,000 --> 00:01:35,000\nPlain fallback.\n\n"
+    );
+    assert_eq!(
+      crate::subtitles::vtt(&cues),
+      "WEBVTT\n\n00:00:43.800 --> 00:00:46.400\nStraddling utterance.\n\n\
+       00:00:45.000 --> 00:01:35.000\nPlain fallback.\n\n"
+    );
+    let verbose = verbose_json(&t, &cues, "en", 95_000);
+    assert!(verbose.contains("\"text\": \"Plain fallback.\", \"tokens\": []"), "{verbose}");
+    assert!(!verbose.contains("\"words\""), "{verbose}");
+    let rendered = json(&t, Some(&t.utterances));
+    assert!(
+      rendered.contains(
+        "{\"speaker\": null, \"start_ms\": 45000, \"end_ms\": 95000, \"text\": \"Plain fallback.\"}"
+      ),
+      "{rendered}"
+    );
+    assert_eq!(
+      by_speaker(&t.utterances),
+      "Speaker 1: Straddling utterance.\nSpeaker ?: Plain fallback.\n"
+    );
+  }
 }
