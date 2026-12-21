@@ -630,6 +630,7 @@ const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
   ("parakeet", parakeet::ane::build),
   ("gigaam", gigaam::ane::build),
   ("cohere_v2", cohere::ane::build),
+  ("moss_transcribe_diarize", moss::ane::build),
 ];
 
 /// Whether the GPU wavo picks first is a hardware one.
@@ -644,11 +645,13 @@ fn program(arch: &str) -> Option<ane::Build> {
 
 /// The Neural Engine program of a GGUF's model, if it has one: none for the diarization model,
 /// whose GGUF names its architecture `parakeet` too, nor for the voice activity detector
-/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]).
+/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]), nor for MOSS variants
+/// that exceed the Neural Engine's encoder budget ([`moss::ane::neural_engine`]).
 fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
   let arch = g.get::<&str>("general.architecture")?;
   let cohere = arch != "cohere_v2" || cohere::neural_engine(g);
-  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere))
+  let moss = arch != moss::ARCH || moss::ane::neural_engine(g);
+  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere && moss))
 }
 
 /// What [`Model::prepare`] is doing, passed to its callback when each step starts.
@@ -839,7 +842,7 @@ impl Model {
       None => None,
     };
 
-    if self.on_ane() && pcm.len() > ane::WINDOW {
+    if self.ane_window_clamped() && pcm.len() > ane::WINDOW {
       let pieces = split(pcm, (ane::WINDOW / 16) as u32).into_iter().map(|r| vec![r]).collect();
       return self.pieces(pcm, pieces, options, boost, |_| ControlFlow::Continue(()));
     }
@@ -951,7 +954,7 @@ impl Model {
   /// pauses, GigaAM and Moonshine on the GPU lose text past it and [`transcribe`](Self::transcribe)
   /// rejects 1.5 times it. `None` for Parakeet on the GPU and Qwen3-ASR, which have no such window.
   pub fn max_audio_ms(&self) -> Option<u32> {
-    if self.on_ane() {
+    if self.ane_window_clamped() {
       return Some((ane::WINDOW / 16) as u32);
     }
 
@@ -1019,7 +1022,7 @@ impl Model {
     on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
     let mut window = options.window_ms.or(self.max_audio_ms()).unwrap_or(WINDOW_MS);
-    if self.on_ane() {
+    if self.ane_window_clamped() {
       // Within its window, so that no piece is split again out of `on_piece`'s sight.
       window = window.min((ane::WINDOW / 16) as u32);
     }
@@ -1174,6 +1177,12 @@ impl Model {
 
   fn on_ane(&self) -> bool {
     self.device().kind == DeviceKind::NeuralEngine
+  }
+
+  /// True for families whose Neural Engine program uses the fixed 15 s [`ane::WINDOW`]. MOSS
+  /// chunks internally into 30 s encoder chunks inside its own window.
+  fn ane_window_clamped(&self) -> bool {
+    self.on_ane() && !matches!(self.family, Family::Moss(_))
   }
 
   /// Where the model's encoder runs, as chosen at load: a GPU and the API it reaches it through,
