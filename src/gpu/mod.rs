@@ -215,6 +215,8 @@ pub struct Gpu {
   fast: Fast,
   /// Bound for a writable output a dispatch doesn't use, so no writable binding aliases another.
   spare: Buffer,
+  /// Partial (value_bits, index) pairs for two-stage `Pass::argmax`.
+  argmax_part: Buffer,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
@@ -326,6 +328,8 @@ struct Portable {
   swiglu: Pipeline,
   relu: Pipeline,
   argmax: Pipeline,
+  argmax_part: Pipeline,
+  argmax_merge: Pipeline,
   mark: Pipeline,
   /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
   /// models skip compiling `gemm.wgsl`.
@@ -346,6 +350,7 @@ struct Zap {
   im2col2d: Pipeline,
   dw2d: Pipeline,
   rms_norm: Pipeline,
+  rms_norm_row: Pipeline,
   mix_norm: Pipeline,
   gate: Pipeline,
   col_mean: Pipeline,
@@ -358,6 +363,7 @@ struct Zap {
 /// `cohere.wgsl`.
 struct Cohere {
   head_norm: Pipeline,
+  qkv_norm_pack: Pipeline,
   swiglu_rows: Pipeline,
 }
 
@@ -468,6 +474,8 @@ impl Portable {
       swiglu: pipeline(device, &ops, "swiglu", &[]),
       relu: pipeline(device, &ops, "relu", &[]),
       argmax: pipeline(device, &ops, "argmax", &[]),
+      argmax_part: pipeline(device, &ops, "argmax_part", &[]),
+      argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
       gemm_module,
       gemm_wide: OnceLock::new(),
@@ -836,9 +844,11 @@ fn compile_pipeline(device: &wgpu::Device, source: &str, entry: &str) -> Option<
 struct Decoder {
   layer_norm: Option<Pipeline>,
   gemv: ByWeight<Pipeline>,
+  gemv_wide: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
   attend: Pipeline,
   combine: Pipeline,
+  flash_causal: Option<Pipeline>,
   pack: Pipeline,
 }
 
@@ -1158,6 +1168,7 @@ impl Gpu {
     let spare = buffer(4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
     let mut gpu = Self {
       info,
       device,
@@ -1166,6 +1177,7 @@ impl Gpu {
       kernels,
       fast: Fast::default(),
       spare,
+      argmax_part,
       marks,
       marks_read,
       calls: AtomicU32::new(0),
@@ -1597,10 +1609,11 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.gemm.is_some();
-      let source =
-        |s: &str| if fast { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
+      let sg = fast
+        || device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
       let gemm_owned;
-      let gemm = match (fast, &self.kernels.gemm_module) {
+      let gemm = match (sg, &self.kernels.gemm_module) {
         (false, Some(m)) => m,
         _ => {
           gemm_owned = module(device, &source(include_str!("gemm.wgsl")));
@@ -1608,13 +1621,18 @@ impl Gpu {
         }
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
-      let ops = fast.then(|| module(device, &source(include_str!("ops.wgsl"))));
+      let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
+        .then(|| compile_pipeline(device, include_str!("flash_causal.wgsl"), "flash_causal"))
+        .flatten();
+      let ops = sg.then(|| module(device, &source(include_str!("ops.wgsl"))));
       Decoder {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
+        gemv_wide: gemms(device, gemm, "gemv_wide"),
         embed: gemms(device, gemm, "embed"),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
+        flash_causal,
         pack: pipeline(device, &decode, "pack", &[]),
       }
     })
@@ -1623,12 +1641,20 @@ impl Gpu {
   fn zap(&self) -> &Zap {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
-      let m = module(device, include_str!("zap.wgsl"));
+      let sg = device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let src = if sg {
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn total64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("zap.wgsl"), rep)
+      } else {
+        include_str!("zap.wgsl").into()
+      };
+      let m = module(device, &src);
       let k = |entry: &str| pipeline(device, &m, entry, &[]);
       Zap {
         im2col2d: k("im2col2d"),
         dw2d: k("dw2d"),
         rms_norm: k("rms_norm"),
+        rms_norm_row: k("rms_norm_row"),
         mix_norm: k("mix_norm"),
         gate: k("gate"),
         col_mean: k("col_mean"),
@@ -1642,9 +1668,21 @@ impl Gpu {
 
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
-      let m = module(&self.device, include_str!("cohere.wgsl"));
+      let sg =
+        self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let src = if sg {
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  let t = red[0] + red[1];\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("cohere.wgsl"), rep)
+      } else {
+        include_str!("cohere.wgsl").into()
+      };
+      let m = module(&self.device, &src);
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Cohere { head_norm: k("head_norm"), swiglu_rows: k("swiglu_rows") }
+      Cohere {
+        head_norm: k("head_norm"),
+        qkv_norm_pack: k("qkv_norm_pack"),
+        swiglu_rows: k("swiglu_rows"),
+      }
     })
   }
 
@@ -1671,6 +1709,11 @@ impl Gpu {
       (g.short.get(ty), m4)
     };
     Some((k, [cols, row_tiles, 1]))
+  }
+
+  /// Whether `attention_batched` can run multiple chunks in one dispatch for `head_dim`.
+  pub fn supports_batched_attention(&self, head_dim: usize) -> bool {
+    matches!(self.flash(head_dim, false), Some((AttentionTier::Subgroup, _)))
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<(AttentionTier, &Pipeline)> {
@@ -2493,6 +2536,42 @@ impl<'a> Pass<'a> {
     self.marked += 1;
   }
 
+  /// Copies `(src_row, dst_row, count)` row ranges of `row_elems` floats from `src` to `dst`
+  /// between compute passes, preserving queue order without reading back to the CPU.
+  pub fn copy_rows(
+    &mut self,
+    src: &Buffer,
+    dst: &Buffer,
+    copies: &[(usize, usize, usize)],
+    row_elems: usize,
+  ) {
+    if copies.iter().all(|&(_, _, n)| n == 0) {
+      return;
+    }
+    let (next_encoder, next_pass) = self.gpu.begin();
+    drop(std::mem::replace(&mut self.pass, next_pass));
+    let done = std::mem::replace(&mut self.encoder, next_encoder);
+    let mut copy_enc = self.gpu.device.create_command_encoder(&Default::default());
+    let stride = (row_elems * 4) as u64;
+    for &(from, to, count) in copies {
+      if count == 0 {
+        continue;
+      }
+      copy_enc.copy_buffer_to_buffer(
+        src,
+        from as u64 * stride,
+        dst,
+        to as u64 * stride,
+        count as u64 * stride,
+      );
+    }
+    let index = self.gpu.queue.submit([done.finish(), copy_enc.finish()]);
+    if let Some(previous) = self.queued.replace(index) {
+      let wait = wgpu::PollType::Wait { submission_index: Some(previous), timeout: None };
+      let _ = self.gpu.device.poll(wait);
+    }
+  }
+
   /// Dispatches `kernel` with `buffers` bound in order and `params` as immediates.
   fn run(&mut self, kernel: &Pipeline, buffers: &[&Buffer], params: &[u32], size: [usize; 3]) {
     // A group fits only the pipeline and buffers it was made for (the GEMM picks its tile per
@@ -2567,9 +2646,9 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// LayerNorm over `rows` rows of `cols` into `y`; with `rope` (a table, `yr`, head_dim) also the
-  /// same with rotary embedding into `yr`. The table holds per position head_dim / 2 cosines
-  /// followed by as many sines.
+  /// LayerNorm (eps 1e-5) over `rows` rows of `cols` into `y`; with `rope` (a table, `yr`,
+  /// head_dim) also the same with rotary embedding into `yr`. The table holds per position
+  /// head_dim / 2 cosines followed by as many sines.
   pub fn layer_norm(
     &mut self,
     x: &Buffer,
@@ -2579,9 +2658,22 @@ impl<'a> Pass<'a> {
     cols: usize,
     rope: Option<(&Buffer, &Buffer, usize)>,
   ) {
+    self.layer_norm_eps(x, n, y, (rows, cols), rope, 1e-5);
+  }
+
+  /// [`layer_norm`](Self::layer_norm) with an explicit epsilon (for example `1e-6`).
+  pub fn layer_norm_eps(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    y: &Buffer,
+    (rows, cols): (usize, usize),
+    rope: Option<(&Buffer, &Buffer, usize)>,
+    eps: f32,
+  ) {
     let gpu = self.gpu;
     let (table, yr, head_dim) = rope.unwrap_or((x, &gpu.spare, 0));
-    let params = [rows as u32, cols as u32, head_dim as u32];
+    let params = [rows as u32, cols as u32, head_dim as u32, eps.to_bits()];
     let buffers = [x, &n.w, &n.b, y, table, yr];
     match &gpu.fast.layer_norm {
       Some(k) => self.run(k, &buffers, &params, [rows.div_ceil(4), 1, 1]),
@@ -2593,9 +2685,12 @@ impl<'a> Pass<'a> {
   /// fast tier.
   pub fn layer_norm_row(&mut self, x: &Buffer, n: &Channels, y: &Buffer, cols: usize) {
     match &self.gpu.decoder().layer_norm {
-      Some(k) => {
-        self.run(k, &[x, &n.w, &n.b, y, x, &self.gpu.spare], &[1, cols as u32, 0], [1, 1, 1])
-      }
+      Some(k) => self.run(
+        k,
+        &[x, &n.w, &n.b, y, x, &self.gpu.spare],
+        &[1, cols as u32, 0, 1e-5f32.to_bits()],
+        [1, 1, 1],
+      ),
       None => self.layer_norm(x, n, y, 1, cols, None),
     }
   }
@@ -2605,8 +2700,14 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
-    let k = self.gpu.decoder().gemv.get(l.weight.kind());
-    self.run(k, &buffers, &params, [l.cols / 4, 1, 1]);
+    let dec = self.gpu.decoder();
+    if l.cols <= 8192 && l.k >= 512 {
+      let k = dec.gemv_wide.get(l.weight.kind());
+      self.run(k, &buffers, &params, [l.cols, 1, 1]);
+    } else {
+      let k = dec.gemv.get(l.weight.kind());
+      self.run(k, &buffers, &params, [l.cols / 8, 1, 1]);
+    }
   }
 
   /// `c` = row `ids[i]` of the table `l` + `pos[offset..]` + the table's bias, `l.k` values. `ids`
@@ -2688,6 +2789,25 @@ impl<'a> Pass<'a> {
   ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
+    if rows >= 16
+      && hd <= 128
+      && hd.is_multiple_of(8)
+      && let Some(fc) = &k.flash_causal
+    {
+      let pos = n - rows;
+      let params = [
+        rows as u32,
+        pos as u32,
+        cols as u32,
+        stride as u32,
+        heads as u32,
+        hd as u32,
+        group as u32,
+        scale,
+      ];
+      self.run(fc, &[q, kv, o], &params, [rows.div_ceil(32), heads, 1]);
+      return;
+    }
     let per = (len / attend_len(n, heads, hd)).max(1);
     for first in (0..rows).step_by(per) {
       let r = per.min(rows - first);
@@ -2719,7 +2839,7 @@ impl<'a> Pass<'a> {
   ) {
     let params = [rows, d, 0, cols, col, src, stride].map(|v| v as u32);
     let size =
-      if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(64), d.div_ceil(4), 1] };
+      if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(16), d.div_ceil(16), 1] };
     self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
   }
 
@@ -2803,6 +2923,25 @@ impl<'a> Pass<'a> {
     self.run(&k.values, &[s, v, o], &params, [tiles, heads, 1]);
   }
 
+  /// Self-attention of `chunks` independent sequences of `t` frames stacked in `qk`
+  /// `[chunks*t][3*ch]` into `o` `[chunks*t][ch]`. Requires `gpu.supports_batched_attention`.
+  pub fn attention_batched(
+    &mut self,
+    qk: &Buffer,
+    o: &Buffer,
+    t: usize,
+    chunks: usize,
+    heads: usize,
+    head_dim: usize,
+  ) {
+    let ch = (heads * head_dim) as u32;
+    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let params = [t as u32, ch, head_dim as u32, scale, 3 * ch, 3 * ch, 2 * ch];
+    let (tier, k) =
+      self.gpu.flash(head_dim, false).expect("attention_batched requires Subgroup flash");
+    self.run(k, &[qk, qk, o], &params, [t.div_ceil(tier.queries(false)), heads, chunks]);
+  }
+
   /// Depthwise 3×3 conv, stride 2, padding 1, + bias (weight `[9][ch]`) over the image
   /// `[t][f][ch]` into output rows t0..t0 + rows of `y` `[⌈t/2⌉][⌈f/2⌉][ch]`; `x` holds the
   /// image's rows from 2·t0 − 1 on. With `first` the image is ReLU(`first` + bias), or SiLU with
@@ -2874,7 +3013,13 @@ impl<'a> Pass<'a> {
 
   /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
   pub fn argmax(&mut self, x: &Buffer, (out, i): (&Buffer, usize), n: usize) {
-    self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+    if n > 4096 {
+      let part = &self.gpu.argmax_part;
+      self.run(&self.gpu.kernels.argmax_part, &[x, part], &[n as u32, 0], [64, 1, 1]);
+      self.run(&self.gpu.kernels.argmax_merge, &[part, out], &[0, i as u32], [1, 1, 1]);
+    } else {
+      self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+    }
   }
 
   /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
@@ -2926,6 +3071,10 @@ impl<'a> Pass<'a> {
     eps: f32,
   ) {
     let params = [cols as u32, eps.to_bits(), copy.is_some() as u32];
+    if copy.is_none() && cols.is_multiple_of(4) && cols <= 2048 {
+      self.run(&self.gpu.zap().rms_norm_row, &[x, &n.w, y], &params, [rows, 1, 1]);
+      return;
+    }
     let c = copy.unwrap_or(&self.gpu.spare);
     self.run(&self.gpu.zap().rms_norm, &[x, &n.w, y, c], &params, [rows, 1, 1]);
   }
@@ -3078,6 +3227,27 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }
 
+  /// Fused single-token `q_norm` + `k_norm` + NeoX RoPE + F16 KV cache `pack` for GQA steps.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qkv_norm_pack(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    table: &Buffer,
+    cache: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    eps: f32,
+    [cols, pos]: [usize; 2],
+  ) {
+    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, 0].map(|v| v as u32);
+    self.run(
+      &self.gpu.cohere().qkv_norm_pack,
+      &[qkv, w, table, cache],
+      &params,
+      [heads + 2 * kv_heads, 1, 1],
+    );
+  }
+
   /// SwiGLU over `rows` rows of `h` `[x | gate]` 2·`ch` wide: `y` `[rows][ch]` = SiLU(gate) · x.
   pub fn swiglu_rows(&mut self, h: &Buffer, y: &Buffer, rows: usize, ch: usize) {
     let k = &self.gpu.cohere().swiglu_rows;
@@ -3186,12 +3356,16 @@ mod tests {
   }
 
   fn layer_norm(x: &[f32], g: &[f32], b: &[f32]) -> Vec<f32> {
+    layer_norm_eps(x, g, b, 1e-5)
+  }
+
+  fn layer_norm_eps(x: &[f32], g: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     let n = g.len() as f32;
     (x.chunks(g.len()))
       .flat_map(|row| {
         let mean = row.iter().sum::<f32>() / n;
         let var = row.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n;
-        let rstd = 1.0 / (var + 1e-5).sqrt();
+        let rstd = 1.0 / (var + eps).sqrt();
         row.iter().zip(g).zip(b).map(move |((x, g), b)| (x - mean) * rstd * g + b)
       })
       .collect()
@@ -3629,6 +3803,13 @@ mod tests {
       let (xb, rb) = (up(gpu, &x), up(gpu, &rope));
       let zeros = vec![0.0; rows * cols];
       assert_close(&run(gpu, &zeros, |p, y| p.layer_norm(&xb, &n, y, rows, cols, None)), &y);
+      let tiny = x.iter().map(|v| v * 1e-3).collect::<Vec<_>>();
+      let tiny_b = up(gpu, &tiny);
+      let want_1e6 = layer_norm_eps(&tiny, &g, &b, 1e-6);
+      assert_close(
+        &run(gpu, &zeros, |p, y| p.layer_norm_eps(&tiny_b, &n, y, (rows, cols), None, 1e-6)),
+        &want_1e6,
+      );
       let got = run(gpu, &zeros[..cols], |p, y| p.layer_norm_row(&xb, &n, y, cols));
       assert_close(&got, &y[..cols]);
       let yb = gpu.buffer(rows * cols);
@@ -3806,42 +3987,55 @@ mod tests {
   #[test]
   fn attend_rows_causally() {
     let half = |x: f32| f16::from_f32(x).to_f32();
-    // 3 rows of 4 query heads of 64 over 2 K/V heads, 7 floats past each row's q; the last row
-    // attends to 530 keys of a cache of 600 positions, the ones before to one fewer each.
-    let (heads, group, hd, cols, n, rows) = (4, 2, 64, 600, 530, 3);
-    let (q, kv) = (heads * hd, heads / group * hd);
-    let stride = q + 7;
-    let x = random(n * 2 * kv, 40);
-    let qs = random(rows * stride, 41);
-    let mut want = vec![0.0; rows * q];
-    for r in 0..rows {
-      let keys = n - rows + 1 + r;
-      for h in 0..heads {
-        let at = |j: usize, c: usize| j * 2 * kv + h / group * hd + c;
-        let s: Vec<f32> = (0..keys)
-          .map(|j| (0..hd).map(|c| half(qs[r * stride + h * hd + c]) * half(x[at(j, c)])).sum())
-          .map(|v: f32| v / (hd as f32).sqrt())
-          .collect();
-        let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
-        let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
-        let sum: f32 = e.iter().sum();
-        for c in 0..hd {
-          want[r * q + h * hd + c] =
-            (0..keys).map(|j| e[j] * half(x[at(j, c) + kv])).sum::<f32>() / sum;
+    // 3 rows of 4 query heads of 64 over 2 K/V heads (attend+combine path) and 37 rows of 128
+    // dims (flash_causal path), with 7 floats past each row's q.
+    for (heads, group, hd, cols, n, rows) in [(4, 2, 64, 600, 530, 3), (4, 2, 128, 128, 70, 37)] {
+      let (q, kv) = (heads * hd, heads / group * hd);
+      let stride = q + 7;
+      let x = random(n * 2 * kv, 40 + hd as u32);
+      let qs = random(rows * stride, 41 + hd as u32);
+      let mut want = vec![0.0; rows * q];
+      for r in 0..rows {
+        let keys = n - rows + 1 + r;
+        for h in 0..heads {
+          let at = |j: usize, c: usize| j * 2 * kv + h / group * hd + c;
+          let s: Vec<f32> = (0..keys)
+            .map(|j| (0..hd).map(|c| half(qs[r * stride + h * hd + c]) * half(x[at(j, c)])).sum())
+            .map(|v: f32| v / (hd as f32).sqrt())
+            .collect();
+          let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+          let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+          let sum: f32 = e.iter().sum();
+          for c in 0..hd {
+            want[r * q + h * hd + c] =
+              (0..keys).map(|j| e[j] * half(x[at(j, c) + kv])).sum::<f32>() / sum;
+          }
         }
       }
-    }
-    for gpu in gpus() {
-      let (qb, xb) = (up(gpu, &qs), up(gpu, &x));
-      let cache = gpu.buffer(cols * kv);
-      // All rows at once, then in groups of 2 and 1 (the scratch of 2 rows, short of 3).
-      for len in [rows, 2].map(|r| r * attend_len(n, heads, hd)) {
-        let part = gpu.buffer(len);
-        let got = run(gpu, &vec![0.0; rows * q], |p, o| {
-          p.pack(&xb, [0, 2 * kv], &cache, n, kv, [cols, 0]);
-          p.attend_rows(&qb, &cache, (&part, len), o, [n, cols], [rows, stride], heads, hd, group);
-        });
-        assert_close(&got, &want);
+      for gpu in gpus() {
+        let (qb, xb) = (up(gpu, &qs), up(gpu, &x));
+        let cache = gpu.buffer(cols * kv);
+        // All rows at once, then in groups of 2 and 1 (the scratch of 2 rows, short of 3).
+        let lens: &[usize] = if rows == 3 { &[rows, 2] } else { &[rows] };
+        for &r_len in lens {
+          let len = r_len * attend_len(n, heads, hd);
+          let part = gpu.buffer(len);
+          let got = run(gpu, &vec![0.0; rows * q], |p, o| {
+            p.pack(&xb, [0, 2 * kv], &cache, n, kv, [cols, 0]);
+            p.attend_rows(
+              &qb,
+              &cache,
+              (&part, len),
+              o,
+              [n, cols],
+              [rows, stride],
+              heads,
+              hd,
+              group,
+            );
+          });
+          assert_close(&got, &want);
+        }
       }
     }
   }
@@ -4119,6 +4313,13 @@ mod tests {
       (ties[1001], ties[1002]) = (4.0, 4.0);
       let got = run(gpu, &[0.0], |p, out| p.argmax(&up(gpu, &ties), (out, 0), 1003));
       assert_eq!(got[0].to_bits(), 1001);
+      // Two-stage parallel argmax (n > 4096): lowest index wins across workgroups.
+      let mut big = random(20_000, 36);
+      big[19_123] = 5.0;
+      big[4_097] = 5.0;
+      let bb = up(gpu, &big);
+      let got = run(gpu, &[0.0; 2], |p, out| p.argmax(&bb, (out, 1), big.len()));
+      assert_eq!((got[0], got[1].to_bits()), (0.0, 4_097));
     }
   }
 

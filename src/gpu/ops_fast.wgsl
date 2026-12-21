@@ -58,7 +58,7 @@ fn layer_norm(
     let d = norm_x[t * p.ch + i] - mean;
     q += d * d;
   }
-  let st = vec2(mean, inverseSqrt(subgroupAdd(q) / f32(p.ch) + 1e-5));
+  let st = vec2(mean, inverseSqrt(subgroupAdd(q) / f32(p.ch) + p.scale));
   if (r >= p.t) {
     return;
   }

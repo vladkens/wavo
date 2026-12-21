@@ -857,6 +857,44 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Whisper decoder
 
+- 2026-12-21, MOSS-Transcribe-Diarize 0.9B (`moss-transcribe-q8_0.gguf`) and shared GPU decoder /
+  prefill kernels on AMD Radeon RX 5700 XT (RADV NAVI10, Vulkan, 448 GB/s GDDR6, 9.75 TFLOPS F32):
+  baseline `3cbbff7` → `feat/moss-perf` warm medians (`wavo bench`): `jfk` (11 s) `782.5 → 437.4 ms`
+  (−44%, 1.79×), `dots` (35.3 s) `2408.1 → 1299.4 ms` (−46%, 1.85×),
+  `nemotron3-diar-8spk-mix-trunc` (`8spk`, 91.4 s, 4 chunks, 1263 prompt, 652 gen)
+  `5578.4 → 2995.8 ms` (−46%, 1.86×, 30.5× real-time), load `248 → 194 ms`, all transcripts exact.
+  Kept:
+  - Enabled Wave64-safe `subgroup.wgsl` in `Gpu::decoder()` for all adapters with `SUBGROUP |
+    SUBGROUP_BARRIER`, 4×-unrolled 8-row/wg `gemv` + `a4` `vec4` loads + scalar `group_sum` +
+    `gemv_wide` (1 row per 64-thread workgroup for `cols <= 8192 && k >= 512`), 8×/4× unrolled
+    `attend`, two-stage parallel `argmax` (`n > 4096`), and parallel MOSS model load (`3d0a945`,
+    `42d9a65`).
+  - Merged `feat/vulkan-f16-subgroup` (`gemm_f16.wgsl`, `flash_sg.wgsl`, `relative_f16.wgsl`),
+    cutting encoder + prefill on `8spk` (`e21fcc7`).
+  - Fused `qkv_norm_pack` in `cohere.wgsl` (−56 dispatches/tok), subgroup `total()` in `zap.wgsl`
+    and `cohere.wgsl`, single-wave `@workgroup_size(64)` `rms_norm_row` with `vec4` loads, and
+    `AHEAD = 8` (`7651b68`, `0a5539d`).
+  - Subgroup `flash_causal.wgsl` (register-hoisted f16 Q, 8 KiB LDS, `exp2`, causal early-out) for
+    `Pass::attend_rows` (`51.5 → 20.1 ms` on 858 rows, 2.56×), 16×16 LDS-transposed `pack`
+    (`10.3 → 3.4 ms`), subgroup `reduce128` in `combine` (`209 → ~145 µs/tok`), and batched
+    multi-chunk Whisper encoder (`flash_sg` across `wg.z` + 6000-row GEMMs on `8spk`).
+  Rejected (all deleted):
+  - `ATTEND_KEYS = 64` (`8spk` `5486 → 5780 ms`), `attend_gqa2` at `KEYS = 256` (40 wg on 36 CUs
+    starved waves, `3069 → 3423 ms`), smaller KV `cols` cap (no change), `Pass::layers` 4-layer
+    batching (wall-neutral).
+  - `gemv_swiglu` into `down` (+52 ms, recomputed `exp` per output row) and into `up` (+26 ms,
+    split memory streams), `gemv_rms` prologue (2.2× slower from 12 KiB LDS), 32-weight/lane Q8_0
+    `gemv` (`3348 → 3812 ms`, broke GDDR6 coalescing).
+  - Trimming Whisper encoder frames on short tail chunks (altered `8spk` transcript).
+  - Lossless on-GPU `Q4_0` self-speculative decoding (`pack_q4`, `gemv_q4`, `gemv_batch`,
+    `attend_batch`): bit-exact on `jfk`/`dots`/`8spk` with 97.1% / 99.3% / 93.6% clean-KV token
+    acceptance (6.3–7.8 tok/round at `K = 7`), but a 28-layer `Q4_0` draft still cost `~2.1–2.4
+    ms/tok` (356 MB weights+scales + 183 MB full KV + 254 dispatches, ~73% of `Q8_0`'s 3.3 ms/tok),
+    and `verify(8)` took `8.9–15.1 ms` across direct `gemv_batch`, LDS-staged `gemv_batch`, and
+    `gemm_f16`; windowed KV (`WIN=256/512`) broke multi-speaker acceptance on `8spk`, and skipping
+    4/8/12 layers dropped acceptance to 36.9% / 20.3% / 4.7%. Rejected (needs a draft ≤ 0.25× target
+    cost).
+
 - 2026-12-13, Qwen3-ASR, after the first pass (encoder, prompt, 4 steps) a pass a step, recorded
   while the GPU runs the one before as Whisper's, instead of passes of 4: on short clips the steps
   past `<|im_end|>` cost more than a pass of its own. M2 warm medians, 4 / 1 steps a pass, A/B/A:

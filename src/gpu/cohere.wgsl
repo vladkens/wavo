@@ -84,3 +84,80 @@ fn swiglu_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     sw_y[wg.y * p.a + c] = g / (1.0 + exp(-g)) * sw_h[wg.y * 2u * p.a + c];
   }
 }
+
+// Fused single-token q_norm + k_norm + NeoX RoPE + F16 KV cache pack for GQA decoder steps.
+// Grid: (heads + 2 * kv_heads, 1, 1).
+// a: heads, b: kv_heads, c: hd, d: eps bits, e: cache cols, f: pos, g: 0.
+
+@group(0) @binding(3) var<storage, read_write> qp_kv: array<u32>;
+
+var<workgroup> qp_tmp: array<f32, 128>;
+
+fn to_half_qp(x: f32) -> f32 {
+  let b = bitcast<u32>(x);
+  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
+  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
+}
+
+@compute @workgroup_size(64)
+fn qkv_norm_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let heads = p.a;
+  let kvh = p.b;
+  let hd = p.c;
+  let half = hd / 2u;
+  let pairs = half;
+  let cols = p.e;
+  let pos = p.f;
+  let kv_pairs = kvh * pairs;
+  let q_len = heads * hd;
+  let kv_len = kvh * hd;
+  let h = wg.x;
+
+  if (h >= heads + kvh) {
+    let vh = h - heads - kvh;
+    let src = q_len + kv_len + vh * hd;
+    let dst = kv_pairs * cols + pos * kv_pairs + vh * pairs;
+    for (var i = lid; i < pairs; i += 64u) {
+      let v0 = to_half_qp(hn_x[src + 2u * i]);
+      let v1 = to_half_qp(hn_x[src + 2u * i + 1u]);
+      qp_kv[dst + i] = pack2x16float(vec2(v0, v1));
+    }
+    return;
+  }
+
+  let is_k = h >= heads;
+  let idx = select(h, h - heads, is_k);
+  let at = select(idx * hd, q_len + idx * hd, is_k);
+  let w_off = select(0u, hd, is_k);
+  var s = 0.0;
+  for (var i = lid; i < hd; i += 64u) {
+    let v = hn_x[at + i];
+    s += v * v;
+  }
+  let r = inverseSqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d));
+  let t = pos * hd;
+  for (var i = lid; i < half; i += 64u) {
+    let x0 = hn_x[at + i] * r * hn_w[w_off + i];
+    let x1 = hn_x[at + half + i] * r * hn_w[w_off + half + i];
+    let cs = hn_t[t + i];
+    let sn = hn_t[t + half + i];
+    let r0 = x0 * cs - x1 * sn;
+    let r1 = x1 * cs + x0 * sn;
+    if (is_k) {
+      qp_tmp[i] = r0;
+      qp_tmp[half + i] = r1;
+    } else {
+      hn_x[at + i] = r0;
+      hn_x[at + half + i] = r1;
+    }
+  }
+  if (is_k) {
+    workgroupBarrier();
+    let dst_base = idx * pairs * cols + pos;
+    for (var i = lid; i < pairs; i += 64u) {
+      let v0 = to_half_qp(qp_tmp[2u * i]);
+      let v1 = to_half_qp(qp_tmp[2u * i + 1u]);
+      qp_kv[dst_base + i * cols] = pack2x16float(vec2(v0, v1));
+    }
+  }
+}

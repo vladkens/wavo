@@ -44,8 +44,14 @@ impl Frontend {
         BINS * mels
       );
     }
+    Ok(Self::from_parts(mels, len, window, filters))
+  }
+
+  /// Builds a frontend from an already-loaded periodic Hann `window` (`N_FFT`) and Slaney
+  /// `filters` (`[mels][BINS]`).
+  pub fn from_parts(mels: usize, len: usize, window: Vec<f32>, filters: Vec<f32>) -> Self {
     let filters = ops::MelFilterbank::new(&filters, BINS);
-    Ok(Self { mels, len, window, filters, fft: Rfft8::new(N_FFT) })
+    Self { mels, len, window, filters, fft: Rfft8::new(N_FFT) }
   }
 
   /// Features `[frames][mels]`, one per 160 samples after the padding to `len`: none for less.
