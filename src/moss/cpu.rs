@@ -5,7 +5,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use super::{AdaptorConfig, AudioConfig, Config, Plan, lm_layer_name};
+use super::{AdaptorConfig, AudioConfig, Config, DecodeGuard, Plan, lm_layer_name};
 use crate::cpu::gemm::{Linear, gemm};
 use crate::cpu::ops::{im2col, layer_norm_eps};
 use crate::cpu::transformer::{Block, Encoder as Blocks, Norm};
@@ -14,7 +14,6 @@ use crate::gguf::Gguf;
 use crate::gpu::Epilogue;
 use crate::qwen3::cpu::{Cache, Lm, StepScratch};
 use crate::qwen3::lm::Config as LmConfig;
-use crate::qwen3::{STOP, TRIM, repeating, trim};
 use crate::transformer::{self, parallel, rope_table_extend};
 
 /// Whisper-style audio encoder in `mudler`'s `enc.*` tensor layout on CPU.
@@ -177,6 +176,7 @@ impl OnCpu {
     chunk_toks: &[usize],
     plan: &Plan,
     budget: usize,
+    decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
     let Self::Loaded(m) = self else {
       bail!("MOSS model was opened without tensor data");
@@ -220,7 +220,6 @@ impl OnCpu {
     rope_table_extend(&mut scratch.rope, cfg.text.rope_theta, hd, scratch.cache.cols());
     m.lm.rows(&mut scratch.cache, x, 0, &scratch.rope, false);
 
-    let eos = cfg.eos_token_id;
     let start_pos = plan.prompt_len - 1;
     let mut token = *plan.text_ids.last().unwrap();
     for i in 0..budget {
@@ -232,18 +231,7 @@ impl OnCpu {
         rope_table_extend(&mut scratch.rope, cfg.text.rope_theta, hd, scratch.cache.cols());
       }
       let next = m.lm.step_argmax(&mut scratch.cache, &mut scratch.step, token, pos, &scratch.rope);
-      if next == eos {
-        return Ok(out);
-      }
-      out.push(next);
-      if let Some(block) = repeating(&out, STOP) {
-        out.truncate(trim(&out, block));
-        return Ok(out);
-      }
-      if out.len() >= budget {
-        if let Some(block) = repeating(&out, TRIM) {
-          out.truncate(trim(&out, block));
-        }
+      if decode_guard.push(&mut out, next) {
         return Ok(out);
       }
       token = next;

@@ -19,7 +19,12 @@ const MIN_OVERLAP_SCORE: f64 = 150.0;
 const MIN_PROFILE_FRAMES: usize = 50;
 /// Minimum cosine similarity between zero-mean mel centroids for cross-gap speaker linking.
 const MIN_PROFILE_COS: f64 = 0.90;
-/// Required lead over the second-best speaker centroid to prevent ambiguous merges.
+/// Cosine threshold above which two existing global centroids are treated as the same voice cluster
+/// so duplicate centroids do not block each other's margin check.
+const SAME_CLUSTER_COS: f64 = 0.85;
+/// Maximum cosine gap below the best match within which an earlier canonical global ID is chosen.
+const CLUSTER_TIE_SLACK: f64 = 0.02;
+/// Required lead over the second-best distinct speaker centroid to prevent ambiguous merges.
 const MIN_PROFILE_MARGIN: f64 = 0.05;
 /// Temporal slack around a cut point when deduplicating segments jittered across the boundary.
 const DEDUP_SLACK_MS: u32 = 3_000;
@@ -280,6 +285,11 @@ impl SpeakerTracker {
     // Pass 2: conservative mel-centroid fallback for speakers returning after a gap.
     if self.global_speech.frames >= MIN_PROFILE_FRAMES && !self.profiles.is_empty() {
       let bg = self.global_speech.mean();
+      let means: Vec<Option<Vec<f64>>> = self
+        .profiles
+        .iter()
+        .map(|gp| (gp.frames >= MIN_PROFILE_FRAMES).then(|| gp.mean()))
+        .collect();
       let mut candidates: Vec<(f64, SpeakerId, SpeakerId)> = Vec::new();
       for &l_spk in &local_speakers {
         if mapping.contains_key(&l_spk) {
@@ -292,24 +302,52 @@ impl SpeakerTracker {
           continue;
         }
         let lm = lp.mean();
-        let mut best = (f64::NEG_INFINITY, SpeakerId(0));
-        let mut second = f64::NEG_INFINITY;
-        for (idx, gp) in self.profiles.iter().enumerate() {
+        let mut scored: Vec<(usize, f64)> = Vec::new();
+        for (idx, gm) in means.iter().enumerate() {
           let g_spk = SpeakerId(idx as u32 + 1);
-          if used_globals.contains(&g_spk) || gp.frames < MIN_PROFILE_FRAMES {
+          if used_globals.contains(&g_spk) {
             continue;
           }
-          let cos = centered_cosine(&lm, &gp.mean(), &bg);
-          if cos > best.0 {
-            second = best.0;
-            best = (cos, g_spk);
-          } else if cos > second {
-            second = cos;
+          if let Some(gm) = gm {
+            scored.push((idx, centered_cosine(&lm, gm, &bg)));
           }
         }
-        let margin_ok = second == f64::NEG_INFINITY || best.0 - second >= MIN_PROFILE_MARGIN;
-        if best.0 >= MIN_PROFILE_COS && margin_ok {
-          candidates.push((best.0, best.1, l_spk));
+        let Some(&(best_idx, best_cos)) =
+          scored.iter().max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        else {
+          continue;
+        };
+        if best_cos < MIN_PROFILE_COS {
+          continue;
+        }
+        let best_mean = means[best_idx].as_deref().unwrap();
+        // Consolidate onto the earliest canonical global ID within the same voice cluster so a
+        // prior false split does not deadlock margin checks and spawn new IDs on every window.
+        let (chosen_idx, chosen_cos) = scored
+          .iter()
+          .copied()
+          .filter(|&(idx, cos)| {
+            cos >= best_cos - CLUSTER_TIE_SLACK
+              && (idx == best_idx
+                || centered_cosine(best_mean, means[idx].as_deref().unwrap(), &bg)
+                  >= SAME_CLUSTER_COS)
+          })
+          .min_by_key(|&(idx, _)| idx)
+          .unwrap_or((best_idx, best_cos));
+        let chosen_mean = means[chosen_idx].as_deref().unwrap();
+        let second_distinct = scored
+          .iter()
+          .filter(|&&(idx, _)| {
+            idx != chosen_idx
+              && centered_cosine(chosen_mean, means[idx].as_deref().unwrap(), &bg)
+                < SAME_CLUSTER_COS
+          })
+          .map(|&(_, cos)| cos)
+          .fold(f64::NEG_INFINITY, f64::max);
+        let margin_ok = second_distinct == f64::NEG_INFINITY
+          || chosen_cos - second_distinct >= MIN_PROFILE_MARGIN;
+        if chosen_cos >= MIN_PROFILE_COS && margin_ok {
+          candidates.push((chosen_cos, SpeakerId(chosen_idx as u32 + 1), l_spk));
         }
       }
       candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -603,5 +641,34 @@ mod tests {
     let kept = select_kept_segments(&cur, &prev, Some(45_000), None);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].text, "Completely different next line.");
+  }
+
+  #[test]
+  fn duplicate_centroids_do_not_deadlock_margin_check() {
+    let mut tracker = SpeakerTracker::new(4);
+    let voice_a = [0.9f32, -0.5, 0.4, -0.2];
+    let voice_b = [-0.6f32, 0.8, -0.3, 0.5];
+    let bg_frame = [0.15f32, 0.15, 0.05, 0.15];
+
+    // Window 0 establishes global S1 (voice_a) and S2 (voice_b).
+    let mut prof0 = HashMap::new();
+    prof0.insert(SpeakerId(1), constant_profile(&voice_a, 80));
+    prof0.insert(SpeakerId(2), constant_profile(&voice_b, 80));
+    let bg0 = constant_profile(&bg_frame, 160);
+    let w0 = [seg(0, 4_000, 1, "Speaker A"), seg(5_000, 9_000, 2, "Speaker B")];
+    tracker.reconcile(&[], &w0, &prof0, &bg0, None);
+
+    // Simulate a prior false split that left a near-duplicate centroid S3 for voice_b.
+    tracker.profiles.push(constant_profile(&[-0.58f32, 0.82, -0.28, 0.48], 80));
+    assert_eq!(tracker.profiles.len(), 3);
+
+    // Window 1 sees voice_b return after a gap: should consolidate onto canonical S2, not spawn S4.
+    let mut prof1 = HashMap::new();
+    prof1.insert(SpeakerId(1), constant_profile(&[-0.59f32, 0.81, -0.29, 0.49], 70));
+    let bg1 = constant_profile(&bg_frame, 70);
+    let w1 = [seg(60_000, 64_000, 1, "Speaker B returns")];
+    let map1 = tracker.reconcile(&w0, &w1, &prof1, &bg1, Some((50_000, 60_000)));
+    assert_eq!(map1[&SpeakerId(1)], SpeakerId(2));
+    assert_eq!(tracker.profiles.len(), 3);
   }
 }
