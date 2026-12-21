@@ -163,9 +163,13 @@ fn attend(
 @group(0) @binding(0) var<storage, read> cb_part: array<f32>;
 @group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;
 
+var<workgroup> cb_w: array<f32, 256>;
+var<workgroup> cb_m: array<f32, 128>;
+var<workgroup> cb_l: array<f32, 128>;
+
 // One workgroup per head and row: attend's parts rescaled to their common maximum, summed and
 // normalized into o [rows][heads · head_dim] from row src on.
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn combine(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(num_workgroups) num_workgroups: vec3<u32>,
@@ -175,49 +179,139 @@ fn combine(
   let parts = (p.n + KEYS - 1u) / KEYS;
   let head = wg.y * num_workgroups.x + wg.x;
   let base = head * parts * (hd + 2u);
-  var m = -3.0e38;
-  for (var c = 0u; c < parts; c++) {
-    m = max(m, cb_part[base + c * (hd + 2u) + hd]);
+  let stride = hd + 2u;
+  if (parts == 1u) {
+    if (lid < hd) {
+      cb_o[(p.src * num_workgroups.x + head) * hd + lid] = cb_part[base + lid] / cb_part[base + hd + 1u];
+    }
+    return;
   }
-  var l = 0.0;
-  for (var c = 0u; c < parts; c++) {
-    let at = base + c * (hd + 2u) + hd;
-    l += exp(cb_part[at] - m) * cb_part[at + 1u];
+  if (parts <= 128u) {
+    var mc = -3.0e38;
+    var lc = 0.0;
+    if (lid < parts) {
+      let at = base + lid * stride + hd;
+      mc = cb_part[at];
+      lc = cb_part[at + 1u];
+    }
+    cb_m[lid] = mc;
+    workgroupBarrier();
+    for (var step = 64u; step > 0u; step >>= 1u) {
+      if (lid < step) {
+        cb_m[lid] = max(cb_m[lid], cb_m[lid + step]);
+      }
+      workgroupBarrier();
+    }
+    let m = cb_m[0];
+    var w = 0.0;
+    if (lid < parts) {
+      w = exp(mc - m);
+    }
+    cb_w[lid] = w;
+    cb_l[lid] = w * lc;
+    workgroupBarrier();
+    for (var step = 64u; step > 0u; step >>= 1u) {
+      if (lid < step) {
+        cb_l[lid] += cb_l[lid + step];
+      }
+      workgroupBarrier();
+    }
+    let inv = 1.0 / cb_l[0];
+    if (lid < hd) {
+      var o = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        o += cb_w[c] * cb_part[base + c * stride + lid];
+      }
+      cb_o[(p.src * num_workgroups.x + head) * hd + lid] = o * inv;
+    }
+    return;
   }
-  for (var i = lid; i < hd; i += 64u) {
+  if (lid == 0u) {
+    var m = -3.0e38;
+    for (var c = 0u; c < parts; c++) {
+      m = max(m, cb_part[base + c * stride + hd]);
+    }
+    var l = 0.0;
+    for (var c = 0u; c < parts; c++) {
+      let at = base + c * stride + hd;
+      let w = exp(cb_part[at] - m);
+      cb_w[c] = w;
+      l += w * cb_part[at + 1u];
+    }
+    let inv = 1.0 / l;
+    for (var c = 0u; c < parts; c++) {
+      cb_w[c] *= inv;
+    }
+  }
+  workgroupBarrier();
+  if (lid < hd) {
     var o = 0.0;
     for (var c = 0u; c < parts; c++) {
-      let at = base + c * (hd + 2u);
-      o += exp(cb_part[at + hd] - m) * cb_part[at + i];
+      o += cb_w[c] * cb_part[base + c * stride + lid];
     }
-    cb_o[(p.src * num_workgroups.x + head) * hd + i] = o / l;
+    cb_o[(p.src * num_workgroups.x + head) * hd + lid] = o;
   }
 }
 
 @group(0) @binding(0) var<storage, read> pk_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> pk_y: array<u32>;
 
+var<workgroup> pk_tile: array<u32, 272>;
+
 // n rows of x, each K then V (2·d floats from src + j·stride), into the cache at positions col..:
-// pair i of row j is x[2i], x[2i + 1] (of V for i ≥ d/2). One row: a thread per pair; more: 64
-// rows × 4 pairs per workgroup, so the transposed K is written in runs of 64 positions.
+// pair i of row j is x[2i], x[2i + 1] (of V for i ≥ d/2). One row: a thread per pair; more:
+// 16 rows × 16 pairs per workgroup, reading coalesced along pairs and transposing K in LDS so
+// both reads and writes are coalesced.
 @compute @workgroup_size(256)
 fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  var i = wg.x * 256u + lid;
-  var j = 0u;
-  if (p.n > 1u) {
-    i = wg.y * 4u + lid / 64u;
-    j = wg.x * 64u + lid % 64u;
-  }
   let half = p.dim / 2u;
-  if (i >= p.dim || j >= p.n) {
+  if (p.n == 1u) {
+    let i = wg.x * 256u + lid;
+    if (i >= p.dim) {
+      return;
+    }
+    let x = p.src + 2u * i;
+    var at = i * p.cols + p.col;
+    if (i >= half) {
+      at = half * p.cols + p.col * half + i - half;
+    }
+    pk_y[at] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
     return;
   }
-  let x = p.src + j * p.stride + 2u * i;
-  var at = i * p.cols + p.col + j;
-  if (i >= half) {
-    at = half * p.cols + (p.col + j) * half + i - half;
+  let tx = lid & 15u;
+  let ty = lid >> 4u;
+  let j0 = wg.x * 16u;
+  let i0 = wg.y * 16u;
+  let jr = j0 + ty;
+  let ir = i0 + tx;
+  var packed = 0u;
+  if (jr < p.n && ir < p.dim) {
+    let x = p.src + jr * p.stride + 2u * ir;
+    packed = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
   }
-  pk_y[at] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+  if (i0 >= half) {
+    if (jr < p.n && ir < p.dim) {
+      pk_y[half * p.cols + (p.col + jr) * half + ir - half] = packed;
+    }
+    return;
+  }
+  if (i0 + 15u < half) {
+    pk_tile[ty * 17u + tx] = packed;
+    workgroupBarrier();
+    let iw = i0 + ty;
+    let jw = j0 + tx;
+    if (jw < p.n && iw < p.dim) {
+      pk_y[iw * p.cols + p.col + jw] = pk_tile[tx * 17u + ty];
+    }
+    return;
+  }
+  if (jr < p.n && ir < p.dim) {
+    var at = ir * p.cols + p.col + jr;
+    if (ir >= half) {
+      at = half * p.cols + (p.col + jr) * half + ir - half;
+    }
+    pk_y[at] = packed;
+  }
 }
 
 // gemm.wgsl's rounding to the nearest f16: pack2x16float truncates on DX12 (RTX 4060).

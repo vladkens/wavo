@@ -3,7 +3,7 @@
 // function of the same name in gemm.wgsl, decode.wgsl and ops.wgsl on GPUs with the fast tier,
 // supporting both 32-lane and 64-lane subgroups.
 
-fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
+fn group_sum(s: f32, lid: u32) -> f32 {
   if (subgroupAdd(1u) == 32u) {
     return subgroupAdd(s);
   }
@@ -12,6 +12,25 @@ fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
   t += subgroupShuffleXor(t, 4u);
   t += subgroupShuffleXor(t, 2u);
   return t + subgroupShuffleXor(t, 1u);
+}
+
+fn sum64(s: f32, lid: u32) -> f32 {
+  let width = subgroupAdd(1u);
+  let r = subgroupAdd(s);
+  if (width >= 64u) {
+    return r;
+  }
+  let count = 64u / width;
+  if (lid % width == 0u) {
+    red[lid / width] = r;
+  }
+  workgroupBarrier();
+  var t = 0.0;
+  for (var i = 0u; i < count; i++) {
+    t += red[i];
+  }
+  workgroupBarrier();
+  return t;
 }
 
 fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {

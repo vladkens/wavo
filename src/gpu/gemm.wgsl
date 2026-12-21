@@ -286,28 +286,36 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
   }
 }
 
-var<workgroup> red: array<f32, 1024>;
+var<workgroup> red: array<f32, 256>;
 
-// The sums of s over each group of 32 threads (lid / 32), for all its threads. subgroup.wgsl has
-// the fast version.
-fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
+// The sum of s over each group of 32 threads (lid / 32), for its lane 0. subgroup.wgsl has the
+// fast version.
+fn group_sum(s: f32, lid: u32) -> f32 {
   let lane = lid % 32u;
-  // [4][32] per group.
-  let o = (lid - lane) * 4u + lane;
-  red[o] = s.x;
-  red[o + 32u] = s.y;
-  red[o + 64u] = s.z;
-  red[o + 96u] = s.w;
+  red[lid] = s;
   workgroupBarrier();
   for (var h = 16u; h > 0u; h >>= 1u) {
     if (lane < h) {
-      for (var r = 0u; r < 128u; r += 32u) {
-        red[o + r] += red[o + r + h];
-      }
+      red[lid] += red[lid + h];
     }
     workgroupBarrier();
   }
-  return vec4(red[o - lane], red[o - lane + 32u], red[o - lane + 64u], red[o - lane + 96u]);
+  return red[lid - lane];
+}
+
+// The sum of s over a 64-thread workgroup, for lane 0. subgroup.wgsl has the fast version.
+fn sum64(s: f32, lid: u32) -> f32 {
+  red[lid] = s;
+  workgroupBarrier();
+  for (var h = 32u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      red[lid] += red[lid + h];
+    }
+    workgroupBarrier();
+  }
+  let r = red[0];
+  workgroupBarrier();
+  return r;
 }
 
 // c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 1 row of W
@@ -320,28 +328,42 @@ fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let nj = p.k / 8u;
   var j = lane;
   for (; j + 96u < nj; j += 128u) {
-    let j0 = j;
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
     let j1 = j + 32u;
+    s += dot8(row, j1, a4[2u * j1], a4[2u * j1 + 1u]);
     let j2 = j + 64u;
+    s += dot8(row, j2, a4[2u * j2], a4[2u * j2 + 1u]);
     let j3 = j + 96u;
-    let a00 = vec4(a[8u * j0], a[8u * j0 + 1u], a[8u * j0 + 2u], a[8u * j0 + 3u]);
-    let a01 = vec4(a[8u * j0 + 4u], a[8u * j0 + 5u], a[8u * j0 + 6u], a[8u * j0 + 7u]);
-    let a10 = vec4(a[8u * j1], a[8u * j1 + 1u], a[8u * j1 + 2u], a[8u * j1 + 3u]);
-    let a11 = vec4(a[8u * j1 + 4u], a[8u * j1 + 5u], a[8u * j1 + 6u], a[8u * j1 + 7u]);
-    let a20 = vec4(a[8u * j2], a[8u * j2 + 1u], a[8u * j2 + 2u], a[8u * j2 + 3u]);
-    let a21 = vec4(a[8u * j2 + 4u], a[8u * j2 + 5u], a[8u * j2 + 6u], a[8u * j2 + 7u]);
-    let a30 = vec4(a[8u * j3], a[8u * j3 + 1u], a[8u * j3 + 2u], a[8u * j3 + 3u]);
-    let a31 = vec4(a[8u * j3 + 4u], a[8u * j3 + 5u], a[8u * j3 + 6u], a[8u * j3 + 7u]);
-    s += dot8(row, j0, a00, a01) + dot8(row, j1, a10, a11) + dot8(row, j2, a20, a21) + dot8(row, j3, a30, a31);
+    s += dot8(row, j3, a4[2u * j3], a4[2u * j3 + 1u]);
   }
   for (; j < nj; j += 32u) {
-    let a0 = vec4(a[8u * j], a[8u * j + 1u], a[8u * j + 2u], a[8u * j + 3u]);
-    let a1 = vec4(a[8u * j + 4u], a[8u * j + 5u], a[8u * j + 6u], a[8u * j + 7u]);
-    s += dot8(row, j, a0, a1);
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
   }
-  let t = group_sums(vec4(s, 0.0, 0.0, 0.0), lid);
+  let t = group_sum(s, lid);
   if (lane == 0u) {
-    store_one(p.offset + row, t.x + bias[row]);
+    store_one(p.offset + row, t + bias[row]);
+  }
+}
+
+// One row per 64-thread workgroup for small-N matrices (more workgroups across CUs, single
+// Wave64 subgroup reduction).
+@compute @workgroup_size(64)
+fn gemv_wide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let row = wg.x;
+  var s = 0.0;
+  let nj = p.k / 8u;
+  var j = lid;
+  for (; j + 64u < nj; j += 128u) {
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
+    let j1 = j + 64u;
+    s += dot8(row, j1, a4[2u * j1], a4[2u * j1 + 1u]);
+  }
+  for (; j < nj; j += 64u) {
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
+  }
+  let t = sum64(s, lid);
+  if (lid == 0u) {
+    store_one(p.offset + row, t + bias[row]);
   }
 }
 

@@ -843,9 +843,11 @@ fn compile_pipeline(device: &wgpu::Device, source: &str, entry: &str) -> Option<
 struct Decoder {
   layer_norm: Option<Pipeline>,
   gemv: ByWeight<Pipeline>,
+  gemv_wide: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
   attend: Pipeline,
   combine: Pipeline,
+  flash_causal: Option<Pipeline>,
   pack: Pipeline,
 }
 
@@ -1599,13 +1601,18 @@ impl Gpu {
         }
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
-      let ops = fast.then(|| module(device, &source(include_str!("ops.wgsl"))));
+      let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
+        .then(|| compile_pipeline(device, include_str!("flash_causal.wgsl"), "flash_causal"))
+        .flatten();
+      let ops = sg.then(|| module(device, &source(include_str!("ops.wgsl"))));
       Decoder {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
+        gemv_wide: gemms(device, gemm, "gemv_wide"),
         embed: gemms(device, gemm, "embed"),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
+        flash_causal,
         pack: pipeline(device, &decode, "pack", &[]),
       }
     })
@@ -2639,8 +2646,14 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
-    let k = self.gpu.decoder().gemv.get(l.weight.kind());
-    self.run(k, &buffers, &params, [l.cols / 8, 1, 1]);
+    let dec = self.gpu.decoder();
+    if l.cols <= 8192 && l.k >= 512 {
+      let k = dec.gemv_wide.get(l.weight.kind());
+      self.run(k, &buffers, &params, [l.cols, 1, 1]);
+    } else {
+      let k = dec.gemv.get(l.weight.kind());
+      self.run(k, &buffers, &params, [l.cols / 8, 1, 1]);
+    }
   }
 
   /// `c` = row `ids[i]` of the table `l` + `pos[offset..]` + the table's bias, `l.k` values. `ids`
@@ -2722,6 +2735,25 @@ impl<'a> Pass<'a> {
   ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
+    if rows >= 16
+      && hd <= 128
+      && hd.is_multiple_of(8)
+      && let Some(fc) = &k.flash_causal
+    {
+      let pos = n - rows;
+      let params = [
+        rows as u32,
+        pos as u32,
+        cols as u32,
+        stride as u32,
+        heads as u32,
+        hd as u32,
+        group as u32,
+        scale,
+      ];
+      self.run(fc, &[q, kv, o], &params, [rows.div_ceil(32), heads, 1]);
+      return;
+    }
     let per = (len / attend_len(n, heads, hd)).max(1);
     for first in (0..rows).step_by(per) {
       let r = per.min(rows - first);
@@ -2750,7 +2782,7 @@ impl<'a> Pass<'a> {
   ) {
     let params = [rows, d, 0, cols, col, src, stride].map(|v| v as u32);
     let size =
-      if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(64), d.div_ceil(4), 1] };
+      if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(16), d.div_ceil(16), 1] };
     self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
   }
 
@@ -3844,42 +3876,55 @@ mod tests {
   #[test]
   fn attend_rows_causally() {
     let half = |x: f32| f16::from_f32(x).to_f32();
-    // 3 rows of 4 query heads of 64 over 2 K/V heads, 7 floats past each row's q; the last row
-    // attends to 530 keys of a cache of 600 positions, the ones before to one fewer each.
-    let (heads, group, hd, cols, n, rows) = (4, 2, 64, 600, 530, 3);
-    let (q, kv) = (heads * hd, heads / group * hd);
-    let stride = q + 7;
-    let x = random(n * 2 * kv, 40);
-    let qs = random(rows * stride, 41);
-    let mut want = vec![0.0; rows * q];
-    for r in 0..rows {
-      let keys = n - rows + 1 + r;
-      for h in 0..heads {
-        let at = |j: usize, c: usize| j * 2 * kv + h / group * hd + c;
-        let s: Vec<f32> = (0..keys)
-          .map(|j| (0..hd).map(|c| half(qs[r * stride + h * hd + c]) * half(x[at(j, c)])).sum())
-          .map(|v: f32| v / (hd as f32).sqrt())
-          .collect();
-        let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
-        let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
-        let sum: f32 = e.iter().sum();
-        for c in 0..hd {
-          want[r * q + h * hd + c] =
-            (0..keys).map(|j| e[j] * half(x[at(j, c) + kv])).sum::<f32>() / sum;
+    // 3 rows of 4 query heads of 64 over 2 K/V heads (attend+combine path) and 37 rows of 128
+    // dims (flash_causal path), with 7 floats past each row's q.
+    for (heads, group, hd, cols, n, rows) in [(4, 2, 64, 600, 530, 3), (4, 2, 128, 128, 70, 37)] {
+      let (q, kv) = (heads * hd, heads / group * hd);
+      let stride = q + 7;
+      let x = random(n * 2 * kv, 40 + hd as u32);
+      let qs = random(rows * stride, 41 + hd as u32);
+      let mut want = vec![0.0; rows * q];
+      for r in 0..rows {
+        let keys = n - rows + 1 + r;
+        for h in 0..heads {
+          let at = |j: usize, c: usize| j * 2 * kv + h / group * hd + c;
+          let s: Vec<f32> = (0..keys)
+            .map(|j| (0..hd).map(|c| half(qs[r * stride + h * hd + c]) * half(x[at(j, c)])).sum())
+            .map(|v: f32| v / (hd as f32).sqrt())
+            .collect();
+          let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+          let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+          let sum: f32 = e.iter().sum();
+          for c in 0..hd {
+            want[r * q + h * hd + c] =
+              (0..keys).map(|j| e[j] * half(x[at(j, c) + kv])).sum::<f32>() / sum;
+          }
         }
       }
-    }
-    for gpu in gpus() {
-      let (qb, xb) = (up(gpu, &qs), up(gpu, &x));
-      let cache = gpu.buffer(cols * kv);
-      // All rows at once, then in groups of 2 and 1 (the scratch of 2 rows, short of 3).
-      for len in [rows, 2].map(|r| r * attend_len(n, heads, hd)) {
-        let part = gpu.buffer(len);
-        let got = run(gpu, &vec![0.0; rows * q], |p, o| {
-          p.pack(&xb, [0, 2 * kv], &cache, n, kv, [cols, 0]);
-          p.attend_rows(&qb, &cache, (&part, len), o, [n, cols], [rows, stride], heads, hd, group);
-        });
-        assert_close(&got, &want);
+      for gpu in gpus() {
+        let (qb, xb) = (up(gpu, &qs), up(gpu, &x));
+        let cache = gpu.buffer(cols * kv);
+        // All rows at once, then in groups of 2 and 1 (the scratch of 2 rows, short of 3).
+        let lens: &[usize] = if rows == 3 { &[rows, 2] } else { &[rows] };
+        for &r_len in lens {
+          let len = r_len * attend_len(n, heads, hd);
+          let part = gpu.buffer(len);
+          let got = run(gpu, &vec![0.0; rows * q], |p, o| {
+            p.pack(&xb, [0, 2 * kv], &cache, n, kv, [cols, 0]);
+            p.attend_rows(
+              &qb,
+              &cache,
+              (&part, len),
+              o,
+              [n, cols],
+              [rows, stride],
+              heads,
+              hd,
+              group,
+            );
+          });
+          assert_close(&got, &want);
+        }
       }
     }
   }
