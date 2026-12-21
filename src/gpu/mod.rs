@@ -1488,9 +1488,9 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// LayerNorm over `rows` rows of `cols` into `y`; with `rope` (a table, `yr`, head_dim) also the
-  /// same with rotary embedding into `yr`. The table holds per position head_dim / 2 cosines
-  /// followed by as many sines.
+  /// LayerNorm (eps 1e-5) over `rows` rows of `cols` into `y`; with `rope` (a table, `yr`,
+  /// head_dim) also the same with rotary embedding into `yr`. The table holds per position
+  /// head_dim / 2 cosines followed by as many sines.
   pub fn layer_norm(
     &mut self,
     x: &Buffer,
@@ -1500,9 +1500,22 @@ impl<'a> Pass<'a> {
     cols: usize,
     rope: Option<(&Buffer, &Buffer, usize)>,
   ) {
+    self.layer_norm_eps(x, n, y, (rows, cols), rope, 1e-5);
+  }
+
+  /// [`layer_norm`](Self::layer_norm) with an explicit epsilon (for example `1e-6`).
+  pub fn layer_norm_eps(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    y: &Buffer,
+    (rows, cols): (usize, usize),
+    rope: Option<(&Buffer, &Buffer, usize)>,
+    eps: f32,
+  ) {
     let gpu = self.gpu;
     let (table, yr, head_dim) = rope.unwrap_or((x, &gpu.spare, 0));
-    let params = [rows as u32, cols as u32, head_dim as u32];
+    let params = [rows as u32, cols as u32, head_dim as u32, eps.to_bits()];
     let buffers = [x, &n.w, &n.b, y, table, yr];
     match &gpu.fast.layer_norm {
       Some(k) => self.run(k, &buffers, &params, [rows.div_ceil(4), 1, 1]),
@@ -1514,9 +1527,12 @@ impl<'a> Pass<'a> {
   /// fast tier.
   pub fn layer_norm_row(&mut self, x: &Buffer, n: &Channels, y: &Buffer, cols: usize) {
     match &self.gpu.decoder().layer_norm {
-      Some(k) => {
-        self.run(k, &[x, &n.w, &n.b, y, x, &self.gpu.spare], &[1, cols as u32, 0], [1, 1, 1])
-      }
+      Some(k) => self.run(
+        k,
+        &[x, &n.w, &n.b, y, x, &self.gpu.spare],
+        &[1, cols as u32, 0, 1e-5f32.to_bits()],
+        [1, 1, 1],
+      ),
       None => self.layer_norm(x, n, y, 1, cols, None),
     }
   }
@@ -2049,12 +2065,16 @@ mod tests {
   }
 
   fn layer_norm(x: &[f32], g: &[f32], b: &[f32]) -> Vec<f32> {
+    layer_norm_eps(x, g, b, 1e-5)
+  }
+
+  fn layer_norm_eps(x: &[f32], g: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     let n = g.len() as f32;
     (x.chunks(g.len()))
       .flat_map(|row| {
         let mean = row.iter().sum::<f32>() / n;
         let var = row.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n;
-        let rstd = 1.0 / (var + 1e-5).sqrt();
+        let rstd = 1.0 / (var + eps).sqrt();
         row.iter().zip(g).zip(b).map(move |((x, g), b)| (x - mean) * rstd * g + b)
       })
       .collect()
@@ -2265,6 +2285,13 @@ mod tests {
       let (xb, rb) = (up(gpu, &x), up(gpu, &rope));
       let zeros = vec![0.0; rows * cols];
       assert_close(&run(gpu, &zeros, |p, y| p.layer_norm(&xb, &n, y, rows, cols, None)), &y);
+      let tiny = x.iter().map(|v| v * 1e-3).collect::<Vec<_>>();
+      let tiny_b = up(gpu, &tiny);
+      let want_1e6 = layer_norm_eps(&tiny, &g, &b, 1e-6);
+      assert_close(
+        &run(gpu, &zeros, |p, y| p.layer_norm_eps(&tiny_b, &n, y, (rows, cols), None, 1e-6)),
+        &want_1e6,
+      );
       let got = run(gpu, &zeros[..cols], |p, y| p.layer_norm_row(&xb, &n, y, cols));
       assert_close(&got, &y[..cols]);
       let yb = gpu.buffer(rows * cols);

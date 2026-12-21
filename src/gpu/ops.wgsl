@@ -41,7 +41,7 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
   return r;
 }
 
-// LayerNorm (eps 1e-5) of row t, one workgroup per row. With head_dim > 0 it also writes the
+// LayerNorm (eps in p.scale) of row t, one workgroup per row. With head_dim > 0 it also writes the
 // normalized row with rotary embedding: NEOX split-half rotation inside each head, using a
 // [t][cos | sin] table of head_dim / 2 frequencies each.
 
@@ -66,7 +66,7 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     let d = norm_x[base + i] - mean;
     q += d * d;
   }
-  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
+  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + p.scale);
   for (var i = lid; i < p.ch; i += 256u) {
     let v = (norm_x[base + i] - mean) * rstd * norm_g[i] + norm_b[i];
     norm_y[base + i] = v;
