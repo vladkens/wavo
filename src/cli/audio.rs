@@ -1,13 +1,16 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Audio files to the 16 kHz mono samples the models take.
 
+use std::f32::consts::TAU;
 use std::fs::File;
 use std::io::Cursor;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
+use symphonia::core::audio::{ChannelLabel, Channels, Position};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -16,6 +19,105 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 const RATE: usize = 16000;
+const SILENCE_FLOOR: f32 = 1e-4;
+const ENTER_SPEECH_FLOOR: f32 = 0.015;
+const EXIT_SPEECH_FLOOR: f32 = 0.008;
+const ENTER_SPEECH_RATIO: f32 = 0.30;
+const EXIT_SPEECH_RATIO: f32 = 0.20;
+const ENTER_REL_RATIO: f32 = 0.70;
+const EXIT_REL_RATIO: f32 = 0.45;
+const CENTER_QUIET_FLOOR: f32 = 0.008;
+const HANGOVER_WINDOWS: usize = 1;
+const WHOLE_FALLBACK_FRACTION: f32 = 0.60;
+const SHORT_REPLY_MAX_MS: usize = 800;
+
+/// How multi-channel audio is reduced to mono before resampling.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelMode {
+  /// Average all channels (existing default behavior).
+  #[default]
+  Mix,
+  /// Select the labeled `FRONT_CENTER` channel when present and non-silent, else fall back to
+  /// `Mix`.
+  Center,
+  /// Compare labeled `FRONT_CENTER` against `Mix` in level-matched speech-band windows and fall
+  /// back to `Mix` for flagged windows or the whole track when dialogue is missing from center.
+  AutoCenter,
+}
+
+/// Which channel source produced the returned mono PCM.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedSource {
+  /// Single-channel input passed through untouched.
+  MonoPassthrough,
+  /// Full-track downmix across all channels.
+  Mix,
+  /// Labeled `FRONT_CENTER` channel.
+  FrontCenter,
+  /// Mostly `FRONT_CENTER`, with flagged windows switched to level-matched `Mix`.
+  HybridCenterMix,
+}
+
+/// Why a center-based selection fell back to `Mix` (fully or per window).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+  /// The layout has no labeled `FRONT_CENTER` channel (e.g. stereo or quad).
+  NoFrontCenter,
+  /// The layout is empty, discrete, ambisonic, ambiguous, or changed mid-stream.
+  UnknownLayout,
+  /// The labeled `FRONT_CENTER` channel is silent while the mix has speech-band energy.
+  SilentCenter,
+  /// Off-axis speech-band energy appears in non-center channels without matching center energy.
+  OffAxisDialogue,
+  /// A brief reply in non-center channels appears missing from `FRONT_CENTER`.
+  ShortReplyMissing,
+}
+
+/// Structured channel-selection metadata (contains no audio samples or transcript text).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSelection {
+  pub mode: ChannelMode,
+  pub selected_source: SelectedSource,
+  pub fallback_reason: Option<FallbackReason>,
+  /// Summary of the decoded channel layout (e.g. `[FL,FR,FC,LFE1,SL,SR]` or `discrete(6)`).
+  pub layout: String,
+  pub channel_count: usize,
+  /// Source sample rate in Hz before resampling to 16 kHz.
+  pub sample_rate: usize,
+  /// Number of analysis windows switched from `FRONT_CENTER` to `Mix`.
+  pub fallback_windows: usize,
+  /// Number of contiguous fallback spans (deduplicated boundaries).
+  pub fallback_spans: usize,
+  /// Whether the whole recording fell back to `Mix`.
+  pub whole_track_fallback: bool,
+}
+
+/// Selected mono PCM, optional `Mix` PCM for comparison, and structured selection metadata.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SelectedAudio {
+  pub pcm: Vec<f32>,
+  pub mix_pcm: Option<Vec<f32>>,
+  pub selection: ChannelSelection,
+}
+
+/// Multi-channel interleaved PCM preserving layout and sample rate until channel selection.
+#[derive(Debug, Clone)]
+struct DecodedMulti {
+  interleaved: Vec<f32>,
+  channels: Channels,
+  sample_rate: usize,
+}
+
+enum CenterLookup {
+  Index(usize),
+  NoFrontCenter,
+  UnknownLayout,
+}
 
 /// A format or codec wavo doesn't decode, such as Opus or WebM.
 #[derive(Debug)]
@@ -48,11 +150,81 @@ pub fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Resul
   pcm(Box::new(Cursor::new(bytes)), ext, Some(max_secs))
 }
 
+/// [`read`] using an explicit [`ChannelMode`], returning selected mono PCM and metadata.
+#[allow(dead_code)]
+pub fn read_with_mode(path: &str, mode: ChannelMode) -> Result<SelectedAudio> {
+  let file = File::open(path).with_context(|| format!("reading {path}"))?;
+  let ext = Path::new(path).extension().and_then(|e| e.to_str());
+  pcm_with_mode(Box::new(file), ext, None, mode).map_err(|e| match e.is::<Unsupported>() {
+    true => anyhow!("{path}: {e}"),
+    false => e.context(format!("reading {path}")),
+  })
+}
+
+/// [`decode_bytes`] using an explicit [`ChannelMode`], returning selected mono PCM and metadata.
+#[allow(dead_code)]
+pub fn decode_bytes_with_mode(
+  bytes: Vec<u8>,
+  ext: Option<&str>,
+  max_secs: usize,
+  mode: ChannelMode,
+) -> Result<SelectedAudio> {
+  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode)
+}
+
+/// Wraps caller-prepared 16 kHz mono samples without modifying any sample value.
+#[allow(dead_code)]
+pub fn passthrough_mono_16k(pcm: Vec<f32>) -> SelectedAudio {
+  SelectedAudio {
+    pcm,
+    mix_pcm: None,
+    selection: ChannelSelection {
+      mode: ChannelMode::Mix,
+      selected_source: SelectedSource::MonoPassthrough,
+      fallback_reason: None,
+      layout: layout_summary(&Channels::Positioned(Position::FRONT_CENTER)),
+      channel_count: 1,
+      sample_rate: RATE,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: false,
+    },
+  }
+}
+
 fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> Result<Vec<f32>> {
   let (pcm, rate) = decode(source, ext, max).map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
+  resample_to_16k(pcm, rate)
+}
+
+fn pcm_with_mode(
+  source: Box<dyn MediaSource>,
+  ext: Option<&str>,
+  max: Option<usize>,
+  mode: ChannelMode,
+) -> Result<SelectedAudio> {
+  let decoded = decode_multi(source, ext, max).map_err(|e| match e.downcast_ref() {
+    Some(Error::Unsupported(_)) => Unsupported.into(),
+    _ => e,
+  })?;
+  let mut selected =
+    select_channels(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode)?;
+  if decoded.sample_rate != RATE {
+    let same_mix = selected.selection.selected_source == SelectedSource::Mix;
+    selected.pcm = resample_to_16k(selected.pcm, decoded.sample_rate)?;
+    selected.mix_pcm = match selected.mix_pcm {
+      Some(_) if same_mix => Some(selected.pcm.clone()),
+      Some(mix) => Some(resample_to_16k(mix, decoded.sample_rate)?),
+      None => None,
+    };
+  }
+  Ok(selected)
+}
+
+fn resample_to_16k(pcm: Vec<f32>, rate: usize) -> Result<Vec<f32>> {
   if pcm.is_empty() || rate == RATE {
     return Ok(pcm);
   }
@@ -105,6 +277,63 @@ fn decode(
   Ok((pcm, rate))
 }
 
+/// Decodes interleaved multi-channel samples while preserving channel layout until selection.
+fn decode_multi(
+  source: Box<dyn MediaSource>,
+  ext: Option<&str>,
+  max_secs: Option<usize>,
+) -> Result<DecodedMulti> {
+  let mut hint = Hint::new();
+  if let Some(ext) = ext {
+    hint.with_extension(ext);
+  }
+  let source = MediaSourceStream::new(source, Default::default());
+  let options = (FormatOptions::default(), MetadataOptions::default());
+  let mut format = symphonia::default::get_probe().probe(&hint, source, options.0, options.1)?;
+  let track = format.default_track(TrackType::Audio).context("no audio track")?;
+  let params = track.codec_params.as_ref().and_then(|p| p.audio()).context("not audio")?.clone();
+  let (id, rate) = (track.id, bounded(&params)?);
+  let codecs = symphonia::default::get_codecs();
+  let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default())?;
+  let (mut interleaved, mut frame) = (Vec::new(), Vec::new());
+  let mut layout: Option<Channels> = None;
+  let mut frames = 0usize;
+  while let Some(packet) = format.next_packet()? {
+    if packet.track_id != id {
+      continue;
+    }
+    let audio = match decoder.decode(&packet) {
+      Ok(audio) => audio,
+      Err(Error::DecodeError(_)) => continue,
+      Err(e) => return Err(e.into()),
+    };
+    let packet_channels = audio.spec().channels().clone();
+    let count = packet_channels.count();
+    if count == 0 {
+      continue;
+    }
+    match &mut layout {
+      None => layout = Some(packet_channels),
+      Some(existing) if existing.count() != count => {
+        bail!("audio channel count changed mid-stream from {} to {count}", existing.count());
+      }
+      Some(existing) if *existing != packet_channels => {
+        // Channel labels changed mid-stream; stop trusting positional labels.
+        *existing = Channels::None;
+      }
+      Some(_) => {}
+    }
+    audio.copy_to_vec_interleaved(&mut frame);
+    frames += frame.len() / count;
+    interleaved.extend_from_slice(&frame);
+
+    if let Some(max) = max_secs.filter(|&max| frames > max * rate.min(48_000)) {
+      bail!("the audio is longer than {:.1} hours: send it in parts", max as f64 / 3600.0);
+    }
+  }
+  Ok(DecodedMulti { interleaved, channels: layout.unwrap_or(Channels::None), sample_rate: rate })
+}
+
 /// Appends `frame` downmixed across `channels` to `pcm`, skipping 0-channel packets.
 fn append_downmixed(pcm: &mut Vec<f32>, frame: &[f32], channels: usize) {
   match channels {
@@ -112,6 +341,576 @@ fn append_downmixed(pcm: &mut Vec<f32>, frame: &[f32], channels: usize) {
     1 => pcm.extend_from_slice(frame),
     n => pcm.extend(frame.chunks(n).map(|f| f.iter().sum::<f32>() / n as f32)),
   }
+}
+
+/// Validates `channels` and returns the labeled `FRONT_CENTER` index without guessing by position.
+fn locate_front_center(channels: &Channels) -> CenterLookup {
+  match channels {
+    Channels::Positioned(pos) => {
+      if pos.is_empty() {
+        return CenterLookup::UnknownLayout;
+      }
+      if !pos.contains(Position::FRONT_CENTER) {
+        return CenterLookup::NoFrontCenter;
+      }
+      let idx = (pos.bits() & (Position::FRONT_CENTER.bits() - 1)).count_ones() as usize;
+      CenterLookup::Index(idx)
+    }
+    Channels::Custom(labels) => {
+      if labels.is_empty() {
+        return CenterLookup::UnknownLayout;
+      }
+      let mut all_positioned = true;
+      let mut center_idx = None;
+      for (i, label) in labels.iter().enumerate() {
+        match label {
+          ChannelLabel::Positioned(pos) if pos.bits().count_ones() != 1 => {
+            return CenterLookup::UnknownLayout;
+          }
+          ChannelLabel::Positioned(pos) if *pos == Position::FRONT_CENTER => {
+            if center_idx.is_some() {
+              return CenterLookup::UnknownLayout;
+            }
+            center_idx = Some(i);
+          }
+          ChannelLabel::Positioned(_) => {}
+          _ => all_positioned = false,
+        }
+      }
+      match center_idx {
+        Some(idx) => CenterLookup::Index(idx),
+        None if all_positioned => CenterLookup::NoFrontCenter,
+        None => CenterLookup::UnknownLayout,
+      }
+    }
+    Channels::Discrete(_) | Channels::Ambisonic(_) | Channels::None => CenterLookup::UnknownLayout,
+    _ => CenterLookup::UnknownLayout,
+  }
+}
+
+fn layout_summary(channels: &Channels) -> String {
+  match channels {
+    Channels::Positioned(pos) => pos.to_string(),
+    Channels::Discrete(n) => format!("discrete({n})"),
+    Channels::Ambisonic(order) => format!("ambisonic({order})"),
+    Channels::Custom(_) => channels.to_string(),
+    Channels::None => "none".into(),
+    _ => "unknown".into(),
+  }
+}
+
+fn sanitize(sample: f32) -> f32 {
+  if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+fn mix_interleaved(interleaved: &[f32], channels: usize) -> Vec<f32> {
+  if channels == 0 {
+    return Vec::new();
+  }
+  if channels == 1 {
+    return interleaved.to_vec();
+  }
+  interleaved
+    .chunks_exact(channels)
+    .map(|f| (f.iter().copied().map(sanitize).sum::<f32>() / channels as f32).clamp(-1.0, 1.0))
+    .collect()
+}
+
+fn extract_channel(interleaved: &[f32], channels: usize, idx: usize) -> Vec<f32> {
+  interleaved.chunks_exact(channels).map(|f| f.get(idx).copied().map_or(0.0, sanitize)).collect()
+}
+
+fn rms(samples: &[f32]) -> f32 {
+  if samples.is_empty() {
+    return 0.0;
+  }
+  let energy: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+  (energy / samples.len() as f64).sqrt() as f32
+}
+
+/// Selects a mono track from `interleaved` samples according to `mode` and the labeled `channels`.
+/// Single-channel input passes through bit-for-bit untouched.
+#[allow(dead_code)]
+pub fn select_channels(
+  interleaved: &[f32],
+  channels: &Channels,
+  sample_rate: usize,
+  mode: ChannelMode,
+) -> Result<SelectedAudio> {
+  if sample_rate == 0 {
+    bail!("sample rate must be positive");
+  }
+  let channel_count = channels.count();
+  let layout = layout_summary(channels);
+  if channel_count == 0 || interleaved.is_empty() {
+    return Ok(SelectedAudio {
+      pcm: Vec::new(),
+      mix_pcm: (mode == ChannelMode::AutoCenter).then(Vec::new),
+      selection: ChannelSelection {
+        mode,
+        selected_source: if channel_count == 1 {
+          SelectedSource::MonoPassthrough
+        } else {
+          SelectedSource::Mix
+        },
+        fallback_reason: (channel_count == 0 && mode != ChannelMode::Mix)
+          .then_some(FallbackReason::UnknownLayout),
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: channel_count == 0 && mode != ChannelMode::Mix,
+      },
+    });
+  }
+  if !interleaved.len().is_multiple_of(channel_count) {
+    bail!("interleaved buffer length {} is not divisible by {channel_count}", interleaved.len());
+  }
+
+  if channel_count == 1 {
+    return Ok(SelectedAudio {
+      pcm: interleaved.to_vec(),
+      mix_pcm: (mode == ChannelMode::AutoCenter).then(|| interleaved.to_vec()),
+      selection: ChannelSelection {
+        mode,
+        selected_source: SelectedSource::MonoPassthrough,
+        fallback_reason: None,
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: false,
+      },
+    });
+  }
+
+  let mix = mix_interleaved(interleaved, channel_count);
+  if mode == ChannelMode::Mix {
+    return Ok(SelectedAudio {
+      pcm: mix,
+      mix_pcm: None,
+      selection: ChannelSelection {
+        mode,
+        selected_source: SelectedSource::Mix,
+        fallback_reason: None,
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: false,
+      },
+    });
+  }
+
+  let center_idx = match locate_front_center(channels) {
+    CenterLookup::Index(idx) if idx < channel_count => idx,
+    CenterLookup::NoFrontCenter => {
+      return Ok(SelectedAudio {
+        pcm: mix.clone(),
+        mix_pcm: (mode == ChannelMode::AutoCenter).then_some(mix),
+        selection: ChannelSelection {
+          mode,
+          selected_source: SelectedSource::Mix,
+          fallback_reason: Some(FallbackReason::NoFrontCenter),
+          layout,
+          channel_count,
+          sample_rate,
+          fallback_windows: 0,
+          fallback_spans: 0,
+          whole_track_fallback: true,
+        },
+      });
+    }
+    _ => {
+      return Ok(SelectedAudio {
+        pcm: mix.clone(),
+        mix_pcm: (mode == ChannelMode::AutoCenter).then_some(mix),
+        selection: ChannelSelection {
+          mode,
+          selected_source: SelectedSource::Mix,
+          fallback_reason: Some(FallbackReason::UnknownLayout),
+          layout,
+          channel_count,
+          sample_rate,
+          fallback_windows: 0,
+          fallback_spans: 0,
+          whole_track_fallback: true,
+        },
+      });
+    }
+  };
+
+  let center = extract_channel(interleaved, channel_count, center_idx);
+  if mode == ChannelMode::AutoCenter {
+    return select_auto_center(&center, &mix, channels, sample_rate);
+  }
+
+  if rms(&center) < SILENCE_FLOOR && rms(&mix) >= SILENCE_FLOOR {
+    return Ok(SelectedAudio {
+      pcm: mix,
+      mix_pcm: None,
+      selection: ChannelSelection {
+        mode,
+        selected_source: SelectedSource::Mix,
+        fallback_reason: Some(FallbackReason::SilentCenter),
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: true,
+      },
+    });
+  }
+
+  Ok(SelectedAudio {
+    pcm: center,
+    mix_pcm: None,
+    selection: ChannelSelection {
+      mode,
+      selected_source: SelectedSource::FrontCenter,
+      fallback_reason: None,
+      layout,
+      channel_count,
+      sample_rate,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: false,
+    },
+  })
+}
+
+/// Cascaded 2-pole high-pass (300 Hz) and 2-pole low-pass (3400 Hz) speech-band filter.
+struct SpeechBand {
+  alpha_hp: f32,
+  alpha_lp: f32,
+  hp1_x: f32,
+  hp1_y: f32,
+  hp2_x: f32,
+  hp2_y: f32,
+  lp1_y: f32,
+  lp2_y: f32,
+}
+
+impl SpeechBand {
+  fn new(sample_rate: usize) -> Self {
+    let dt = 1.0 / sample_rate as f32;
+    let rc_hp = 1.0 / (TAU * 300.0);
+    let rc_lp = 1.0 / (TAU * 3400.0);
+    Self {
+      alpha_hp: rc_hp / (rc_hp + dt),
+      alpha_lp: dt / (rc_lp + dt),
+      hp1_x: 0.0,
+      hp1_y: 0.0,
+      hp2_x: 0.0,
+      hp2_y: 0.0,
+      lp1_y: 0.0,
+      lp2_y: 0.0,
+    }
+  }
+
+  fn step(&mut self, x: f32) -> f32 {
+    let y1 = self.alpha_hp * (self.hp1_y + x - self.hp1_x);
+    self.hp1_x = x;
+    self.hp1_y = y1;
+    let y2 = self.alpha_hp * (self.hp2_y + y1 - self.hp2_x);
+    self.hp2_x = y1;
+    self.hp2_y = y2;
+    self.lp1_y += self.alpha_lp * (y2 - self.lp1_y);
+    self.lp2_y += self.alpha_lp * (self.lp1_y - self.lp2_y);
+    self.lp2_y
+  }
+}
+
+struct WindowStats {
+  range: Range<usize>,
+  center_sb: f32,
+  mix_sb: f32,
+  mix_ratio: f32,
+  residual_sb: f32,
+  residual_ratio: f32,
+}
+
+/// Compares labeled `FRONT_CENTER` against `Mix` across level-matched 100 ms speech-band windows
+/// with hysteresis, falling back to `Mix` for the whole track or flagged spans while preserving
+/// exact sample timing and deduplicating contiguous span boundaries.
+#[allow(dead_code)]
+pub fn select_auto_center(
+  center: &[f32],
+  mix: &[f32],
+  channels: &Channels,
+  sample_rate: usize,
+) -> Result<SelectedAudio> {
+  if sample_rate == 0 {
+    bail!("sample rate must be positive");
+  }
+  if center.len() != mix.len() {
+    bail!("center length {} does not match mix length {}", center.len(), mix.len());
+  }
+
+  let channel_count = channels.count();
+  let layout = layout_summary(channels);
+  let fallback = |reason: FallbackReason| SelectedAudio {
+    pcm: mix.iter().copied().map(sanitize).collect(),
+    mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+    selection: ChannelSelection {
+      mode: ChannelMode::AutoCenter,
+      selected_source: SelectedSource::Mix,
+      fallback_reason: Some(reason),
+      layout: layout.clone(),
+      channel_count,
+      sample_rate,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: true,
+    },
+  };
+
+  if channel_count == 1 {
+    return Ok(SelectedAudio {
+      pcm: center.to_vec(),
+      mix_pcm: Some(mix.to_vec()),
+      selection: ChannelSelection {
+        mode: ChannelMode::AutoCenter,
+        selected_source: SelectedSource::MonoPassthrough,
+        fallback_reason: None,
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: false,
+      },
+    });
+  }
+  match locate_front_center(channels) {
+    CenterLookup::Index(idx) if idx < channel_count => {}
+    CenterLookup::NoFrontCenter => return Ok(fallback(FallbackReason::NoFrontCenter)),
+    _ => return Ok(fallback(FallbackReason::UnknownLayout)),
+  }
+  if center.is_empty() {
+    return Ok(SelectedAudio {
+      pcm: Vec::new(),
+      mix_pcm: Some(Vec::new()),
+      selection: ChannelSelection {
+        mode: ChannelMode::AutoCenter,
+        selected_source: SelectedSource::FrontCenter,
+        fallback_reason: None,
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: false,
+      },
+    });
+  }
+
+  let win = (sample_rate / 10).max(1);
+  let scale = channel_count as f32;
+  let mut cen_bp = SpeechBand::new(sample_rate);
+  let mut mix_bp = SpeechBand::new(sample_rate);
+  let mut res_bp = SpeechBand::new(sample_rate);
+  let mut windows = Vec::with_capacity(center.len().div_ceil(win));
+  let mut center_full_e = 0.0f64;
+
+  for start in (0..center.len()).step_by(win) {
+    let end = (start + win).min(center.len());
+    let len = (end - start) as f64;
+    let (mut c_sb, mut m_sb, mut m_full, mut r_sb, mut r_full) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
+    for i in start..end {
+      let c = sanitize(center[i]);
+      let m = sanitize(mix[i]);
+      let r = m * scale - c;
+      let cs = cen_bp.step(c) as f64;
+      let ms = mix_bp.step(m) as f64;
+      let rs = res_bp.step(r) as f64;
+      center_full_e += (c as f64) * (c as f64);
+      c_sb += cs * cs;
+      m_sb += ms * ms;
+      m_full += (m as f64) * (m as f64);
+      r_sb += rs * rs;
+      r_full += (r as f64) * (r as f64);
+    }
+    let m_full_rms = (m_full / len).sqrt() as f32;
+    let m_sb_rms = (m_sb / len).sqrt() as f32;
+    let r_full_rms = (r_full / len).sqrt() as f32;
+    let r_sb_rms = (r_sb / len).sqrt() as f32;
+    windows.push(WindowStats {
+      range: start..end,
+      center_sb: (c_sb / len).sqrt() as f32,
+      mix_sb: m_sb_rms,
+      mix_ratio: if m_full_rms > SILENCE_FLOOR { m_sb_rms / m_full_rms } else { 0.0 },
+      residual_sb: r_sb_rms,
+      residual_ratio: if r_full_rms > SILENCE_FLOOR { r_sb_rms / r_full_rms } else { 0.0 },
+    });
+  }
+
+  let center_full_rms = (center_full_e / center.len() as f64).sqrt() as f32;
+  let mix_has_speech = windows
+    .iter()
+    .any(|w| w.mix_sb * scale > ENTER_SPEECH_FLOOR && w.mix_ratio >= ENTER_SPEECH_RATIO);
+  if center_full_rms < SILENCE_FLOOR {
+    if mix_has_speech {
+      return Ok(SelectedAudio {
+        pcm: mix.iter().copied().map(sanitize).collect(),
+        mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+        selection: ChannelSelection {
+          mode: ChannelMode::AutoCenter,
+          selected_source: SelectedSource::Mix,
+          fallback_reason: Some(FallbackReason::SilentCenter),
+          layout,
+          channel_count,
+          sample_rate,
+          fallback_windows: windows.len(),
+          fallback_spans: 1,
+          whole_track_fallback: true,
+        },
+      });
+    }
+    return Ok(SelectedAudio {
+      pcm: center.iter().copied().map(sanitize).collect(),
+      mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+      selection: ChannelSelection {
+        mode: ChannelMode::AutoCenter,
+        selected_source: SelectedSource::FrontCenter,
+        fallback_reason: None,
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: false,
+      },
+    });
+  }
+
+  // Hysteresis scan across 100 ms windows.
+  let mut flagged = vec![false; windows.len()];
+  let mut in_fallback = false;
+  let mut quiet_streak = 0usize;
+  for (i, w) in windows.iter().enumerate() {
+    let enter = w.residual_sb > ENTER_SPEECH_FLOOR
+      && w.residual_ratio >= ENTER_SPEECH_RATIO
+      && (w.center_sb < CENTER_QUIET_FLOOR || w.residual_sb >= ENTER_REL_RATIO * w.center_sb);
+    let stay = w.residual_sb > EXIT_SPEECH_FLOOR
+      && w.residual_ratio >= EXIT_SPEECH_RATIO
+      && (w.center_sb < CENTER_QUIET_FLOOR || w.residual_sb >= EXIT_REL_RATIO * w.center_sb);
+    if !in_fallback {
+      if enter {
+        flagged[i] = true;
+        in_fallback = true;
+        quiet_streak = 0;
+      }
+    } else if stay {
+      flagged[i] = true;
+      quiet_streak = 0;
+    } else if quiet_streak < HANGOVER_WINDOWS {
+      flagged[i] = true;
+      quiet_streak += 1;
+    } else {
+      in_fallback = false;
+    }
+  }
+
+  // Merge contiguous flagged windows into deduplicated sample spans.
+  let mut spans: Vec<Range<usize>> = Vec::new();
+  let mut fallback_windows = 0usize;
+  for (w, &is_flagged) in windows.iter().zip(&flagged) {
+    if !is_flagged {
+      continue;
+    }
+    fallback_windows += 1;
+    match spans.last_mut() {
+      Some(last) if last.end >= w.range.start => last.end = w.range.end,
+      _ => spans.push(w.range.clone()),
+    }
+  }
+
+  if spans.is_empty() {
+    return Ok(SelectedAudio {
+      pcm: center.iter().copied().map(sanitize).collect(),
+      mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+      selection: ChannelSelection {
+        mode: ChannelMode::AutoCenter,
+        selected_source: SelectedSource::FrontCenter,
+        fallback_reason: None,
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows: 0,
+        fallback_spans: 0,
+        whole_track_fallback: false,
+      },
+    });
+  }
+
+  let active_windows = windows
+    .iter()
+    .filter(|w| w.center_sb > EXIT_SPEECH_FLOOR || w.residual_sb > EXIT_SPEECH_FLOOR)
+    .count()
+    .max(1);
+  if fallback_windows as f32 / active_windows as f32 >= WHOLE_FALLBACK_FRACTION {
+    return Ok(SelectedAudio {
+      pcm: mix.iter().copied().map(sanitize).collect(),
+      mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+      selection: ChannelSelection {
+        mode: ChannelMode::AutoCenter,
+        selected_source: SelectedSource::Mix,
+        fallback_reason: Some(FallbackReason::OffAxisDialogue),
+        layout,
+        channel_count,
+        sample_rate,
+        fallback_windows,
+        fallback_spans: spans.len(),
+        whole_track_fallback: true,
+      },
+    });
+  }
+
+  // Estimate level-matching gain from center-dominant windows so spliced mix spans match center.
+  let (mut cen_sum, mut mix_sum) = (0.0f64, 0.0f64);
+  for (w, &is_flagged) in windows.iter().zip(&flagged) {
+    if !is_flagged && w.center_sb > ENTER_SPEECH_FLOOR && w.mix_sb > SILENCE_FLOOR {
+      cen_sum += w.center_sb as f64;
+      mix_sum += w.mix_sb as f64;
+    }
+  }
+  let gain = if mix_sum > 0.0 { ((cen_sum / mix_sum) as f32).clamp(1.0, scale) } else { 1.0 };
+
+  let mut pcm: Vec<f32> = center.iter().copied().map(sanitize).collect();
+  for span in &spans {
+    for i in span.clone() {
+      pcm[i] = (sanitize(mix[i]) * gain).clamp(-1.0, 1.0);
+    }
+  }
+
+  let max_span_ms =
+    spans.iter().map(|r| r.len().saturating_mul(1000) / sample_rate).max().unwrap_or(0);
+  let reason = if max_span_ms <= SHORT_REPLY_MAX_MS {
+    FallbackReason::ShortReplyMissing
+  } else {
+    FallbackReason::OffAxisDialogue
+  };
+
+  Ok(SelectedAudio {
+    pcm,
+    mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+    selection: ChannelSelection {
+      mode: ChannelMode::AutoCenter,
+      selected_source: SelectedSource::HybridCenterMix,
+      fallback_reason: Some(reason),
+      layout,
+      channel_count,
+      sample_rate,
+      fallback_windows,
+      fallback_spans: spans.len(),
+      whole_track_fallback: false,
+    },
+  })
 }
 
 /// The sample rate of a track with `params`, checked against headers that would make the
@@ -239,5 +1038,242 @@ mod tests {
     }
     let peak = pcm[1000..15000].iter().fold(0f32, |m, s| m.max(s.abs()));
     assert!((peak - 0.75).abs() < 0.005, "peak {peak}");
+  }
+
+  /// Interleaves per-channel impulse tracks into a flat interleaved buffer.
+  fn interleave_tracks(tracks: &[Vec<f32>]) -> Vec<f32> {
+    let frames = tracks[0].len();
+    let mut out = Vec::with_capacity(frames * tracks.len());
+    for i in 0..frames {
+      for track in tracks {
+        out.push(track[i]);
+      }
+    }
+    out
+  }
+
+  fn sine(len: usize, sample_rate: usize, freq: f32, amp: f32) -> Vec<f32> {
+    (0..len).map(|i| amp * (TAU * freq * i as f32 / sample_rate as f32).sin()).collect()
+  }
+
+  #[test]
+  fn labeled_center_selection_across_layouts() {
+    use symphonia::core::audio::layouts;
+
+    // 5.1(side), 5.1(back), 7.1 with unique impulse amplitudes per channel: FC is index 2 in each.
+    for layout in
+      [layouts::CHANNEL_LAYOUT_5P1_SIDE, layouts::CHANNEL_LAYOUT_5P1, layouts::CHANNEL_LAYOUT_7P1]
+    {
+      let n = layout.count();
+      let tracks: Vec<Vec<f32>> = (0..n)
+        .map(|c| {
+          let mut t = vec![0.0f32; 8];
+          t[c] = (c + 1) as f32 / 10.0;
+          t
+        })
+        .collect();
+      let interleaved = interleave_tracks(&tracks);
+      let sel = select_channels(&interleaved, &layout, 16_000, ChannelMode::Center).unwrap();
+      assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter, "{layout}");
+      assert_eq!(sel.selection.fallback_reason, None);
+      assert_eq!(sel.selection.channel_count, n);
+      assert_eq!(sel.selection.sample_rate, 16_000);
+      assert_eq!(sel.pcm, tracks[2], "must pick labeled FC track for {layout}");
+    }
+
+    // Custom order with FC at index 5 (never infer index 2).
+    let custom = Channels::Custom(
+      vec![
+        ChannelLabel::Positioned(Position::FRONT_LEFT),
+        ChannelLabel::Positioned(Position::FRONT_RIGHT),
+        ChannelLabel::Positioned(Position::LFE1),
+        ChannelLabel::Positioned(Position::SIDE_LEFT),
+        ChannelLabel::Positioned(Position::SIDE_RIGHT),
+        ChannelLabel::Positioned(Position::FRONT_CENTER),
+      ]
+      .into_boxed_slice(),
+    );
+    let tracks: Vec<Vec<f32>> = (0..6)
+      .map(|c| {
+        let mut t = vec![0.0f32; 8];
+        t[c] = (c + 1) as f32 / 10.0;
+        t
+      })
+      .collect();
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &custom, 16_000, ChannelMode::Center).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter);
+    assert_eq!(sel.pcm, tracks[5], "must follow FRONT_CENTER label, not index 2");
+
+    // Stereo has no FRONT_CENTER -> Mix fallback.
+    let stereo = interleave_tracks(&[vec![0.4, 0.4], vec![0.2, 0.2]]);
+    let sel =
+      select_channels(&stereo, &layouts::CHANNEL_LAYOUT_STEREO, 16_000, ChannelMode::Center)
+        .unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::NoFrontCenter));
+    assert!(sel.selection.whole_track_fallback);
+    assert!((sel.pcm[0] - 0.3).abs() < 1e-6);
+
+    // Discrete / unknown order -> never guess FC.
+    let discrete = interleave_tracks(&[
+      vec![0.0; 4],
+      vec![0.0; 4],
+      vec![0.9; 4],
+      vec![0.0; 4],
+      vec![0.0; 4],
+      vec![0.0; 4],
+    ]);
+    let sel =
+      select_channels(&discrete, &Channels::Discrete(6), 16_000, ChannelMode::Center).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+
+    // Silent center with active mix -> SilentCenter fallback.
+    let silent_fc = interleave_tracks(&[
+      vec![0.6; 4],
+      vec![0.0; 4],
+      vec![0.0; 4],
+      vec![0.0; 4],
+      vec![0.0; 4],
+      vec![0.0; 4],
+    ]);
+    let sel =
+      select_channels(&silent_fc, &layouts::CHANNEL_LAYOUT_5P1_SIDE, 16_000, ChannelMode::Center)
+        .unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::SilentCenter));
+
+    // Exact mono passthrough (bit-exact, including caller-prepared helper).
+    let raw_mono = vec![-1.0f32, -0.0, 0.12345679, 0.9999695];
+    let expected_bits: Vec<u32> = raw_mono.iter().map(|s| s.to_bits()).collect();
+    let sel =
+      select_channels(&raw_mono, &layouts::CHANNEL_LAYOUT_MONO, 16_000, ChannelMode::Center)
+        .unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::MonoPassthrough);
+    assert!(sel.pcm.iter().map(|s| s.to_bits()).eq(expected_bits.iter().copied()));
+    let prepared = passthrough_mono_16k(raw_mono);
+    assert_eq!(prepared.selection.selected_source, SelectedSource::MonoPassthrough);
+    assert!(prepared.pcm.iter().map(|s| s.to_bits()).eq(expected_bits));
+
+    // Duplicate FRONT_CENTER labels are ambiguous -> UnknownLayout fallback.
+    let dup = Channels::Custom(
+      vec![
+        ChannelLabel::Positioned(Position::FRONT_CENTER),
+        ChannelLabel::Positioned(Position::FRONT_CENTER),
+      ]
+      .into_boxed_slice(),
+    );
+    let sel = select_channels(&[0.5, 0.1, 0.5, 0.1], &dup, 16_000, ChannelMode::Center).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+
+    // Clipping / non-finite samples are sanitized on multi-channel paths.
+    let hot = interleave_tracks(&[vec![2.5, f32::NAN], vec![2.5, -2.5]]);
+    let sel =
+      select_channels(&hot, &layouts::CHANNEL_LAYOUT_STEREO, 16_000, ChannelMode::Mix).unwrap();
+    assert_eq!(sel.pcm, [1.0, -0.5]);
+  }
+
+  #[test]
+  fn auto_center_selection_and_fallbacks() {
+    use symphonia::core::audio::layouts;
+
+    let sr = 16_000usize;
+    let layout = layouts::CHANNEL_LAYOUT_5P1_SIDE;
+    let len = sr * 3; // 3 s
+
+    // 1. Center-dominant dialogue stays on FrontCenter.
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    tracks[2] = sine(len, sr, 1000.0, 0.5);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter);
+    assert_eq!(sel.selection.fallback_reason, None);
+    assert_eq!(sel.selection.fallback_windows, 0);
+    assert_eq!(sel.selection.fallback_spans, 0);
+    assert!(!sel.selection.whole_track_fallback);
+    assert!(sel.mix_pcm.is_some());
+
+    // 2. Silent center with speech-band off-axis signal falls back to whole-track Mix.
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    tracks[0] = sine(len, sr, 1000.0, 0.5);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::SilentCenter));
+    assert!(sel.selection.whole_track_fallback);
+    assert_eq!(sel.pcm.len(), len);
+
+    // 3. Off-axis dialogue (1.0 s in FL between center segments) recovers into HybridCenterMix.
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    let fc_tone = sine(len, sr, 1000.0, 0.5);
+    let fl_tone = sine(len, sr, 1200.0, 0.5);
+    tracks[2][..sr].copy_from_slice(&fc_tone[..sr]);
+    tracks[0][sr..2 * sr].copy_from_slice(&fl_tone[sr..2 * sr]);
+    tracks[2][2 * sr..].copy_from_slice(&fc_tone[2 * sr..]);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::HybridCenterMix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::OffAxisDialogue));
+    assert_eq!(sel.selection.fallback_spans, 1);
+    assert_eq!(sel.pcm.len(), len);
+    assert!(rms(&sel.pcm[sr..2 * sr]) > 0.25, "off-axis span must be recovered at matched level");
+
+    // 4. Short reply (300 ms in FR) recovers with ShortReplyMissing.
+    let short_len = sr * 4;
+    let mut tracks = vec![vec![0.0f32; short_len]; 6];
+    let fc_tone = sine(short_len, sr, 1000.0, 0.5);
+    let fr_reply = sine(short_len, sr, 1100.0, 0.5);
+    let (rs, re) = (sr * 2, sr * 2 + sr * 3 / 10);
+    tracks[2][..rs].copy_from_slice(&fc_tone[..rs]);
+    tracks[1][rs..re].copy_from_slice(&fr_reply[rs..re]);
+    tracks[2][re..].copy_from_slice(&fc_tone[re..]);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::HybridCenterMix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::ShortReplyMissing));
+    assert_eq!(sel.selection.fallback_spans, 1);
+    assert_eq!(sel.pcm.len(), short_len);
+    assert!(rms(&sel.pcm[rs..re]) > 0.25, "short reply must be recovered");
+
+    // 5. Stereo-only falls back cleanly with NoFrontCenter.
+    let stereo = interleave_tracks(&[sine(sr, sr, 1000.0, 0.4), sine(sr, sr, 1000.0, 0.4)]);
+    let sel =
+      select_channels(&stereo, &layouts::CHANNEL_LAYOUT_STEREO, sr, ChannelMode::AutoCenter)
+        .unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::NoFrontCenter));
+    assert!(sel.selection.whole_track_fallback);
+
+    // 6. Effects-only / LFE rumble does not falsely trigger off-axis fallback.
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    tracks[2] = sine(len, sr, 1000.0, 0.4);
+    tracks[3] = sine(len, sr, 60.0, 0.8);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter);
+    assert_eq!(sel.selection.fallback_windows, 0);
+    assert_eq!(sel.selection.fallback_reason, None);
+
+    // Effects-only with silent center (low rumble + high shimmer) stays clean without panic.
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    tracks[0] = sine(len, sr, 60.0, 0.6);
+    tracks[1] = sine(len, sr, 7500.0, 0.4);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter);
+    assert_eq!(sel.selection.fallback_windows, 0);
+
+    // Corrupt/discrete layout in AutoCenter falls back cleanly with UnknownLayout.
+    let sel = select_channels(
+      &interleave_tracks(&tracks),
+      &Channels::Discrete(6),
+      sr,
+      ChannelMode::AutoCenter,
+    )
+    .unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
   }
 }
