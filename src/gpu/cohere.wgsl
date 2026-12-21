@@ -70,8 +70,8 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   }
 }
 
-// SwiGLU over rows: y[r][c] = SiLU(h[r][a + c]) · h[r][c] for c < a, rows of h [x | gate] 2·a
-// wide. Grid: (a / 256, rows).
+// SwiGLU over rows: y[r][c] = SiLU(gate) · x for c < a, rows of h 2·a wide.
+// b == 0: h is [x | gate]; b == 1: h is interleaved [x0, gate0, x1, gate1, ...]. Grid: (a / 256, rows).
 
 @group(0) @binding(0) var<storage, read> sw_h: array<f32>;
 @group(0) @binding(1) var<storage, read_write> sw_y: array<f32>;
@@ -80,8 +80,14 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
 fn swiglu_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let c = wg.x * 256u + lid;
   if (c < p.a) {
-    let g = sw_h[wg.y * 2u * p.a + p.a + c];
-    sw_y[wg.y * p.a + c] = g / (1.0 + exp(-g)) * sw_h[wg.y * 2u * p.a + c];
+    if (p.b == 1u) {
+      let base = wg.y * 2u * p.a + 2u * c;
+      let g = sw_h[base + 1u];
+      sw_y[wg.y * p.a + c] = g / (1.0 + exp(-g)) * sw_h[base];
+    } else {
+      let g = sw_h[wg.y * 2u * p.a + p.a + c];
+      sw_y[wg.y * p.a + c] = g / (1.0 + exp(-g)) * sw_h[wg.y * 2u * p.a + c];
+    }
   }
 }
 

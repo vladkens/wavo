@@ -472,7 +472,6 @@ struct Plan {
   /// `(adaptor_row, lm_row, len)` for audio slices copied into `lm.x`.
   audio_copies: Vec<(usize, usize, usize)>,
   prompt_len: usize,
-  last_token: u32,
 }
 
 pub struct Moss {
@@ -622,13 +621,37 @@ impl Moss {
     let samples_per_tok = self.cfg.frontend.hop * 2 * merge;
     let max_src = self.cfg.audio.max_src_pos;
 
-    let mut mel_all = Vec::new();
-    let mut chunk_toks = Vec::new();
-    for chunk in pcm.chunks(chunk_samples) {
-      let mut mel = self.frontend.compute(chunk);
-      mel.resize(mel_frames * mels, 0.0);
+    let chunks_pcm: Vec<&[f32]> = pcm.chunks(chunk_samples).collect();
+    let mels_per_chunk: Vec<(Vec<f32>, usize)> = if chunks_pcm.len() > 1 {
+      std::thread::scope(|s| {
+        let handles: Vec<_> = chunks_pcm
+          .iter()
+          .map(|&chunk| {
+            s.spawn(move || {
+              let mut mel = self.frontend.compute(chunk);
+              mel.resize(mel_frames * mels, 0.0);
+              let toks = ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge);
+              (mel, toks)
+            })
+          })
+          .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+      })
+    } else {
+      chunks_pcm
+        .iter()
+        .map(|&chunk| {
+          let mut mel = self.frontend.compute(chunk);
+          mel.resize(mel_frames * mels, 0.0);
+          let toks = ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge);
+          (mel, toks)
+        })
+        .collect()
+    };
+    let mut mel_all = Vec::with_capacity(chunks_pcm.len() * mel_frames * mels);
+    let mut chunk_toks = Vec::with_capacity(chunks_pcm.len());
+    for (mel, toks) in mels_per_chunk {
       mel_all.extend_from_slice(&mel);
-      let toks = ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge);
       chunk_toks.push(toks);
     }
     let total_audio: usize = chunk_toks.iter().sum();
@@ -670,7 +693,7 @@ impl Moss {
     let total_audio: usize = chunk_toks.iter().sum();
     let prefill = plan.prompt_len - 1;
     let cols = (plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
-    let ids_len = plan.text_ids.len() + AHEAD;
+    let ids_len = plan.text_ids.len() + budget;
 
     let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
     let a = match guard.take() {
@@ -739,91 +762,135 @@ impl Moss {
     let eos = self.cfg.eos_token_id;
     let mut first_groups = Vec::new();
     let mut out = Vec::new();
-    let mut token = plan.last_token;
     let start_pos = plan.prompt_len - 1;
-
-    loop {
-      let room = budget - out.len();
-      if room == 0 {
-        break;
-      }
-      let first_pass = out.is_empty();
-      let n = AHEAD.min(room);
-      let at = if first_pass { last_slot } else { 0 };
-      if !first_pass {
-        gpu.write(&a.ids, &[f32::from_bits(token)]);
-      }
-      let groups = if first_pass { &mut first_groups } else { &mut a.steps_groups };
-      let got = gpu.run(groups, &a.ids, &a.read, at + n + 1, |pass| {
-        if first_pass {
-          let hd = d / self.cfg.audio.heads;
-          let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
-          let mut dst_row = 0usize;
-          if batch_max > 1 && chunks > 1 {
-            let mut ci = 0;
-            while ci < chunks {
-              let batch = (chunks - ci).min(batch_max);
-              for b in 0..batch {
-                pass.copy_rows(
-                  &a.enc_mels,
-                  &a.enc_mel,
-                  &[((ci + b) * mel_frames, 0, mel_frames)],
-                  mels,
-                );
-                pass.copy_rows(&on.pos_buf, &a.enc_t.y, &[(0, 0, src)], d);
-                on.encoder.record_conv(pass, &a.enc_mel, &a.enc_t, &a.enc_t.y, mels, src);
-                pass.copy_rows(&a.enc_t.y, &a.enc_t.x, &[(0, b * src, src)], d);
-              }
-              on.encoder.blocks.record_batched(pass, &a.enc_t, src, batch);
-              let mut copies = Vec::with_capacity(batch);
-              for (b, &toks) in chunk_toks[ci..ci + batch].iter().enumerate() {
-                let enc_frames = toks * merge;
-                copies.push((b * src, dst_row, enc_frames));
-                dst_row += enc_frames;
-              }
-              pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &copies, d);
-              ci += batch;
-            }
-          } else {
-            for (ci, &toks) in chunk_toks.iter().enumerate() {
-              pass.copy_rows(&a.enc_mels, &a.enc_mel, &[(ci * mel_frames, 0, mel_frames)], mels);
-              pass.copy_rows(&on.pos_buf, &a.enc_t.x, &[(0, 0, src)], d);
-              on.encoder.record(pass, &a.enc_mel, &a.enc_t, mels, src);
-              let enc_frames = toks * merge;
-              pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &[(0, dst_row, enc_frames)], d);
-              dst_row += enc_frames;
-            }
-          }
-          on.adaptor.record(pass, &a.adaptor_in, &a.adaptor_h, &a.adaptor_out, total_audio, h);
-          pass.copy_rows(&a.adaptor_h, &a.lm.x, &plan.audio_copies, h);
-          for &(ids_off, row, len) in &plan.text_spans {
-            on.lm.record_embed(pass, &a.lm, (&a.ids, ids_off), len, row);
-          }
-          on.lm.record_rows(pass, &a.lm, prefill, 0);
-        }
-        for i in 0..n {
-          on.lm.record_step(pass, &a.lm, (&a.ids, at + i), start_pos + out.len() + i);
-          pass.argmax(&a.lm.logits, (&a.ids, at + i + 1), vocab);
-        }
-      })?;
-      for &val in &got[at + 1..] {
+    let push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
+      for &val in vals {
         let next = val.to_bits();
         if next == eos {
-          return Ok(out);
+          return true;
         }
         out.push(next);
-        if let Some(block) = repeating(&out, STOP) {
-          out.truncate(trim(&out, block));
-          return Ok(out);
+        if let Some(block) = repeating(out, STOP) {
+          out.truncate(trim(out, block));
+          return true;
         }
         if out.len() >= budget {
-          if let Some(block) = repeating(&out, TRIM) {
-            out.truncate(trim(&out, block));
+          if let Some(block) = repeating(out, TRIM) {
+            out.truncate(trim(out, block));
           }
-          return Ok(out);
+          return true;
         }
       }
-      token = out[out.len() - 1];
+      false
+    };
+
+    if budget == 0 {
+      return Ok(out);
+    }
+    let n0 = AHEAD.min(budget);
+    let got = gpu.run(&mut first_groups, &a.ids, &a.read, last_slot + n0 + 1, |pass| {
+      let hd = d / self.cfg.audio.heads;
+      let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
+      let mut dst_row = 0usize;
+      if batch_max > 1 && chunks > 1 {
+        let mut ci = 0;
+        while ci < chunks {
+          let batch = (chunks - ci).min(batch_max);
+          for b in 0..batch {
+            pass.copy_rows(
+              &a.enc_mels,
+              &a.enc_mel,
+              &[((ci + b) * mel_frames, 0, mel_frames)],
+              mels,
+            );
+            pass.copy_rows(&on.pos_buf, &a.enc_t.y, &[(0, 0, src)], d);
+            on.encoder.record_conv(pass, &a.enc_mel, &a.enc_t, &a.enc_t.y, mels, src);
+            pass.copy_rows(&a.enc_t.y, &a.enc_t.x, &[(0, b * src, src)], d);
+          }
+          on.encoder.blocks.record_batched(pass, &a.enc_t, src, batch);
+          let mut copies = Vec::with_capacity(batch);
+          for (b, &toks) in chunk_toks[ci..ci + batch].iter().enumerate() {
+            let enc_frames = toks * merge;
+            copies.push((b * src, dst_row, enc_frames));
+            dst_row += enc_frames;
+          }
+          pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &copies, d);
+          ci += batch;
+        }
+      } else {
+        for (ci, &toks) in chunk_toks.iter().enumerate() {
+          pass.copy_rows(&a.enc_mels, &a.enc_mel, &[(ci * mel_frames, 0, mel_frames)], mels);
+          pass.copy_rows(&on.pos_buf, &a.enc_t.x, &[(0, 0, src)], d);
+          on.encoder.record(pass, &a.enc_mel, &a.enc_t, mels, src);
+          let enc_frames = toks * merge;
+          pass.copy_rows(&a.enc_t.y, &a.adaptor_in, &[(0, dst_row, enc_frames)], d);
+          dst_row += enc_frames;
+        }
+      }
+      on.adaptor.record(pass, &a.adaptor_in, &a.adaptor_h, &a.adaptor_out, total_audio, h);
+      pass.copy_rows(&a.adaptor_h, &a.lm.x, &plan.audio_copies, h);
+      for &(ids_off, row, len) in &plan.text_spans {
+        on.lm.record_embed(pass, &a.lm, (&a.ids, ids_off), len, row);
+      }
+      on.lm.record_rows(pass, &a.lm, prefill, 0);
+      for i in 0..n0 {
+        on.lm.record_step(pass, &a.lm, (&a.ids, last_slot + i), start_pos + i);
+        pass.argmax(&a.lm.logits, (&a.ids, last_slot + i + 1), vocab);
+      }
+    })?;
+    if push_batch(&mut out, &got[last_slot + 1..]) || out.len() >= budget {
+      return Ok(out);
+    }
+
+    let step_batch = |off: usize| AHEAD.min(budget - off);
+    let mut cur_off = out.len();
+    let mut cur_n = step_batch(cur_off);
+    let mut rec =
+      gpu.record(&mut a.steps_groups, &a.ids, &a.read, last_slot + cur_off + cur_n + 1, |pass| {
+        for i in 0..cur_n {
+          on.lm.record_step(
+            pass,
+            &a.lm,
+            (&a.ids, last_slot + cur_off + i),
+            start_pos + cur_off + i,
+          );
+          pass.argmax(&a.lm.logits, (&a.ids, last_slot + cur_off + i + 1), vocab);
+        }
+      });
+    loop {
+      let next_off = cur_off + cur_n;
+      let next_n = step_batch(next_off);
+      let mut next_rec = None;
+      let got = gpu.finish(rec, &a.read, || {
+        if next_n > 0 {
+          next_rec = Some(gpu.record(
+            &mut a.steps_groups,
+            &a.ids,
+            &a.read,
+            last_slot + next_off + next_n + 1,
+            |pass| {
+              for i in 0..next_n {
+                on.lm.record_step(
+                  pass,
+                  &a.lm,
+                  (&a.ids, last_slot + next_off + i),
+                  start_pos + next_off + i,
+                );
+                pass.argmax(&a.lm.logits, (&a.ids, last_slot + next_off + i + 1), vocab);
+              }
+            },
+          ));
+        }
+      })?;
+      if push_batch(&mut out, &got[last_slot + cur_off + 1..]) {
+        return Ok(out);
+      }
+      let Some(nr) = next_rec else {
+        break;
+      };
+      cur_off = next_off;
+      cur_n = next_n;
+      rec = nr;
     }
     Ok(out)
   }
@@ -906,10 +973,9 @@ fn build_plan(cfg: &Config, prefix: &[u32], suffix: &[u32], audio_tokens: usize)
   }
   let (suf_head, suf_last) = suffix.split_at(suffix.len() - 1);
   push_text(&mut text_ids, &mut text_spans, &mut row, suf_head);
-  let last_token = suf_last[0];
-  text_ids.push(last_token);
+  text_ids.push(suf_last[0]);
   let prompt_len = row + 1;
-  Plan { text_ids, text_spans, audio_copies, prompt_len, last_token }
+  Plan { text_ids, text_spans, audio_copies, prompt_len }
 }
 
 #[cfg(test)]
@@ -1100,7 +1166,7 @@ mod tests {
     let plan = build_plan(&cfg, &[1, 2, 3], &[8, 9], 138);
     // prefix(3) + audio(138) + digits("5","10" -> 3) + suffix head(1) + last(1)
     assert_eq!(plan.prompt_len, 146);
-    assert_eq!(plan.last_token, 9);
+    assert_eq!(plan.text_ids.last().copied(), Some(9));
     assert_eq!(plan.text_ids.last(), Some(&9));
 
     let mut covered = vec![false; plan.prompt_len - 1];

@@ -39,6 +39,8 @@ var<immediate> p: Params;
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 // `a` for the GEMM's 16-byte loads.
 @group(0) @binding(0) var<storage, read> a4: array<vec4<f32>>;
+// RMS norm weights for gemv_wide_rms (reuses binding 1, bias is zero).
+@group(0) @binding(1) var<storage, read> norm_w4: array<vec4<f32>>;
 
 // Rounds to the nearest f16, ties to even, by hand: NVIDIA's Vulkan driver folds
 // unpack2x16float(pack2x16float(x)) into x and AMD's truncates. Normal halves keep 10 mantissa
@@ -364,6 +366,100 @@ fn gemv_wide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let t = sum64(s, lid);
   if (lid == 0u) {
     store_one(p.offset + row, t + bias[row]);
+  }
+}
+
+// Fused RMS norm (eps in p.alpha, no bias) + gemv_wide: one row per 64-thread workgroup.
+@compute @workgroup_size(64)
+fn gemv_wide_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let row = wg.x;
+  let nj = p.k / 8u;
+  if (nj == 128u) {
+    let j0 = lid;
+    let j1 = lid + 64u;
+    let x0 = a4[2u * j0];
+    let x1 = a4[2u * j0 + 1u];
+    let x2 = a4[2u * j1];
+    let x3 = a4[2u * j1 + 1u];
+    let sq = (dot(x0, x0) + dot(x1, x1)) + (dot(x2, x2) + dot(x3, x3));
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    let a0 = x0 * r * norm_w4[2u * j0];
+    let a1 = x1 * r * norm_w4[2u * j0 + 1u];
+    let a2 = x2 * r * norm_w4[2u * j1];
+    let a3 = x3 * r * norm_w4[2u * j1 + 1u];
+    let s = dot8(row, j0, a0, a1) + dot8(row, j1, a2, a3);
+    let t = sum64(s, lid);
+    if (lid == 0u) {
+      c[p.offset + row] = t;
+    }
+    return;
+  }
+  var sq = 0.0;
+  for (var j = lid; j < nj; j += 64u) {
+    let x0 = a4[2u * j];
+    let x1 = a4[2u * j + 1u];
+    sq += dot(x0, x0) + dot(x1, x1);
+  }
+  let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+  var s = 0.0;
+  for (var j = lid; j < nj; j += 64u) {
+    let a0 = a4[2u * j] * r * norm_w4[2u * j];
+    let a1 = a4[2u * j + 1u] * r * norm_w4[2u * j + 1u];
+    s += dot8(row, j, a0, a1);
+  }
+  let t = sum64(s, lid);
+  if (lid == 0u) {
+    c[p.offset + row] = t;
+  }
+}
+
+// Fused RMS norm + interleaved [up, gate] SwiGLU: one 64-thread workgroup per output element.
+@compute @workgroup_size(64)
+fn gemv_wide_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let r0 = wg.x * 2u;
+  let r1 = r0 + 1u;
+  let nj = p.k / 8u;
+  var s0 = 0.0;
+  var s1 = 0.0;
+  if (nj == 128u) {
+    let j0 = lid;
+    let j1 = lid + 64u;
+    let x0 = a4[2u * j0];
+    let x1 = a4[2u * j0 + 1u];
+    var sq = dot(x0, x0) + dot(x1, x1);
+    {
+      let x2 = a4[2u * j1];
+      let x3 = a4[2u * j1 + 1u];
+      sq += dot(x2, x2) + dot(x3, x3);
+    }
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    let a0 = x0 * r * norm_w4[2u * j0];
+    let a1 = x1 * r * norm_w4[2u * j0 + 1u];
+    s0 = dot8(r0, j0, a0, a1);
+    s1 = dot8(r1, j0, a0, a1);
+    let a2 = a4[2u * j1] * r * norm_w4[2u * j1];
+    let a3 = a4[2u * j1 + 1u] * r * norm_w4[2u * j1 + 1u];
+    s0 += dot8(r0, j1, a2, a3);
+    s1 += dot8(r1, j1, a2, a3);
+  } else {
+    var sq = 0.0;
+    for (var j = lid; j < nj; j += 64u) {
+      let x0 = a4[2u * j];
+      let x1 = a4[2u * j + 1u];
+      sq += dot(x0, x0) + dot(x1, x1);
+    }
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    for (var j = lid; j < nj; j += 64u) {
+      let a0 = a4[2u * j] * r * norm_w4[2u * j];
+      let a1 = a4[2u * j + 1u] * r * norm_w4[2u * j + 1u];
+      s0 += dot8(r0, j, a0, a1);
+      s1 += dot8(r1, j, a0, a1);
+    }
+  }
+  let t0 = sum64(s0, lid);
+  let t1 = sum64(s1, lid);
+  if (lid == 0u) {
+    c[p.offset + wg.x] = t1 / (1.0 + exp(-t1)) * t0;
   }
 }
 
