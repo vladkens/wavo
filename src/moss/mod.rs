@@ -40,7 +40,7 @@ pub(crate) const HUB_SHA256: &str =
 pub(crate) const HUB_SIZE: u64 = 986_881_024;
 
 /// Decoder steps in one GPU pass, each reading the token chosen by the one before it.
-const AHEAD: usize = 4;
+const AHEAD: usize = 8;
 /// GPU KV-cache context cap (112 KiB/token => ~1.8 GiB at 16,384 tokens, fits 8 GiB VRAM).
 const MAX_GPU_CTX: usize = 16_384;
 /// Minimum tokens reserved for generation after the prompt.

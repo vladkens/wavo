@@ -221,15 +221,20 @@ impl Lm {
   /// `b.logits`.
   pub fn record_step(&self, p: &mut Pass, b: &Buffers, token: (&Buffer, usize), pos: usize) {
     let c = &self.cfg;
-    let (d, q, kv) = (c.d, c.q(), c.kv());
-    let rope = Some((&b.rope, pos));
+    let d = c.d;
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, 1, d, c.eps);
       p.gemv(&b.y, &l.qkv, &b.qkv, Epilogue::Bias, 0);
-      p.head_norm(&b.qkv, (&l.heads, 0), 1, [0, 0, c.heads, c.hd], c.eps, rope);
-      p.head_norm(&b.qkv, (&l.heads, c.hd), 1, [0, q, c.kv_heads, c.hd], c.eps, rope);
-      p.pack(&b.qkv, [q, 0], cache, 1, kv, [b.cols, pos]);
+      p.qkv_norm_pack(
+        &b.qkv,
+        &l.heads,
+        &b.rope,
+        cache,
+        [c.heads, c.kv_heads, c.hd],
+        c.eps,
+        [b.cols, pos],
+      );
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);
       p.gemv(&b.att, &l.out, &b.x, Epilogue::Residual(1.0), 0);

@@ -362,6 +362,7 @@ struct Zap {
 /// `cohere.wgsl`.
 struct Cohere {
   head_norm: Pipeline,
+  qkv_norm_pack: Pipeline,
   swiglu_rows: Pipeline,
 }
 
@@ -1613,7 +1614,14 @@ impl Gpu {
   fn zap(&self) -> &Zap {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
-      let m = module(device, include_str!("zap.wgsl"));
+      let sg = device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let src = if sg {
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("zap.wgsl"), rep)
+      } else {
+        include_str!("zap.wgsl").into()
+      };
+      let m = module(device, &src);
       let k = |entry: &str| pipeline(device, &m, entry, &[]);
       Zap {
         im2col2d: k("im2col2d"),
@@ -1632,9 +1640,21 @@ impl Gpu {
 
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
-      let m = module(&self.device, include_str!("cohere.wgsl"));
+      let sg =
+        self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let src = if sg {
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  let t = red[0] + red[1];\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("cohere.wgsl"), rep)
+      } else {
+        include_str!("cohere.wgsl").into()
+      };
+      let m = module(&self.device, &src);
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Cohere { head_norm: k("head_norm"), swiglu_rows: k("swiglu_rows") }
+      Cohere {
+        head_norm: k("head_norm"),
+        qkv_norm_pack: k("qkv_norm_pack"),
+        swiglu_rows: k("swiglu_rows"),
+      }
     })
   }
 
@@ -3062,6 +3082,27 @@ impl<'a> Pass<'a> {
     let params = [stride, first, hd, eps.to_bits() as usize, offset, pos, rope.is_some() as usize]
       .map(|v| v as u32);
     self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
+  }
+
+  /// Fused single-token `q_norm` + `k_norm` + NeoX RoPE + F16 KV cache `pack` for GQA steps.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qkv_norm_pack(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    table: &Buffer,
+    cache: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    eps: f32,
+    [cols, pos]: [usize; 2],
+  ) {
+    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, 0].map(|v| v as u32);
+    self.run(
+      &self.gpu.cohere().qkv_norm_pack,
+      &[qkv, w, table, cache],
+      &params,
+      [heads + 2 * kv_heads, 1, 1],
+    );
   }
 
   /// SwiGLU over `rows` rows of `h` `[x | gate]` 2·`ch` wide: `y` `[rows][ch]` = SiLU(gate) · x.
