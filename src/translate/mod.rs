@@ -17,8 +17,15 @@ use crate::whisper::tokenizer::{Merges, Tokenizer};
 
 const MAX_CTX: usize = 2048;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arch {
+  HunyuanDense,
+  Qwen3,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
+  pub arch: Arch,
   pub layers: usize,
   pub hidden: usize,
   pub ffn: usize,
@@ -29,7 +36,7 @@ pub(crate) struct Config {
   pub vocab_size: usize,
   pub rms_eps: f32,
   pub rope_theta: f32,
-  pub bos: u32,
+  pub bos: Option<u32>,
   pub eos: u32,
   pub user: u32,
   pub assistant: u32,
@@ -39,59 +46,83 @@ pub(crate) struct Config {
 
 impl Config {
   pub fn load(g: &Gguf) -> Result<Self> {
-    g.check("general.architecture", &["hunyuan-dense"])?;
+    let arch_str = g.get::<&str>("general.architecture")?;
+    let (arch, prefix, expected_pre) = match arch_str {
+      "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", "hunyuan-dense"),
+      "qwen3" => (Arch::Qwen3, "qwen3", "qwen2"),
+      other => bail!("unsupported translator architecture: {other:?}"),
+    };
     g.check("tokenizer.ggml.model", &["gpt2"])?;
-    g.check("tokenizer.ggml.pre", &["hunyuan-dense"])?;
-    let u = |k: &str| Ok::<usize, crate::Error>(g.get::<u32>(k)? as usize);
-    let layers = u("hunyuan-dense.block_count")?;
-    let hidden = u("hunyuan-dense.embedding_length")?;
-    let ffn = u("hunyuan-dense.feed_forward_length")?;
-    let heads = u("hunyuan-dense.attention.head_count")?;
-    let kv_heads = u("hunyuan-dense.attention.head_count_kv")?;
-    let head_dim = u("hunyuan-dense.attention.key_length")?;
-    let value_dim = u("hunyuan-dense.attention.value_length")?;
+    g.check("tokenizer.ggml.pre", &[expected_pre])?;
+    let key = |s: &str| format!("{prefix}.{s}");
+    let u = |k: &str| Ok::<usize, crate::Error>(g.get::<u32>(&key(k))? as usize);
+    let layers = u("block_count")?;
+    let hidden = u("embedding_length")?;
+    let ffn = u("feed_forward_length")?;
+    let heads = u("attention.head_count")?;
+    let kv_heads = u("attention.head_count_kv")?;
+    let head_dim = u("attention.key_length")?;
+    let value_dim = u("attention.value_length")?;
     if head_dim != value_dim {
-      bail!("hunyuan-dense key_length ({head_dim}) != value_length ({value_dim})");
+      bail!("{prefix} key_length ({head_dim}) != value_length ({value_dim})");
     }
     if hidden == 0 || !hidden.is_multiple_of(32) || ffn == 0 || !ffn.is_multiple_of(32) {
-      bail!("hunyuan-dense hidden ({hidden}) and ffn ({ffn}) must be positive multiples of 32");
+      bail!("{prefix} hidden ({hidden}) and ffn ({ffn}) must be positive multiples of 32");
     }
     if layers == 0 || heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
-      bail!("invalid hunyuan-dense head geometry: {layers}L, {heads}Q, {kv_heads}KV");
+      bail!("invalid {prefix} head geometry: {layers}L, {heads}Q, {kv_heads}KV");
     }
     if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
-      bail!("unsupported hunyuan-dense head_dim: {head_dim}");
+      bail!("unsupported {prefix} head_dim: {head_dim}");
     }
-    let rms_eps = g.get::<f32>("hunyuan-dense.attention.layer_norm_rms_epsilon")?;
-    let rope_theta = g.get::<f32>("hunyuan-dense.rope.freq_base")?;
+    let rms_eps = g.get::<f32>(&key("attention.layer_norm_rms_epsilon"))?;
+    let rope_theta = g.get::<f32>(&key("rope.freq_base"))?;
     if !rms_eps.is_finite() || rms_eps <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
-      bail!("invalid hunyuan-dense rms_eps ({rms_eps}) or rope_theta ({rope_theta})");
+      bail!("invalid {prefix} rms_eps ({rms_eps}) or rope_theta ({rope_theta})");
     }
-    if let Ok(scaling) = g.get::<&str>("hunyuan-dense.rope.scaling.type")
+    if let Ok(scaling) = g.get::<&str>(&key("rope.scaling.type"))
       && scaling != "none"
     {
-      bail!("unsupported hunyuan-dense rope.scaling.type: {scaling:?}");
+      bail!("unsupported {prefix} rope.scaling.type: {scaling:?}");
     }
-    let max_pos = u("hunyuan-dense.context_length")?;
+    let max_pos = u("context_length")?;
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let vocab_size = tokens.len();
-    let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
     let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
     let find = |piece: &str| {
       tok
         .find(piece)
         .map(|id| id as u32)
-        .ok_or_else(|| crate::Error::Model(format!("hunyuan-dense vocabulary lacks {piece:?}")))
+        .ok_or_else(|| crate::Error::Model(format!("{prefix} vocabulary lacks {piece:?}")))
     };
-    let user = find("<｜hy_User｜>")?;
-    let assistant = find("<｜hy_Assistant｜>")?;
-    let eot = tok.find("<｜hy_EOT｜>").map(|id| id as u32);
-    let end_of_sentence = tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32);
-    if bos as usize >= vocab_size || eos as usize >= vocab_size {
-      bail!("hunyuan-dense special token out of vocab range ({vocab_size})");
+    let (bos, user, assistant, eot, end_of_sentence) = match arch {
+      Arch::HunyuanDense => {
+        let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
+        if bos as usize >= vocab_size {
+          bail!("{prefix} bos token out of vocab range ({vocab_size})");
+        }
+        (
+          Some(bos),
+          find("<｜hy_User｜>")?,
+          find("<｜hy_Assistant｜>")?,
+          tok.find("<｜hy_EOT｜>").map(|id| id as u32),
+          tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
+        )
+      }
+      Arch::Qwen3 => (
+        None,
+        find("<|im_start|>")?,
+        find("<|im_end|>")?,
+        tok.find("<|endoftext|>").map(|id| id as u32),
+        None,
+      ),
+    };
+    if eos as usize >= vocab_size {
+      bail!("{prefix} eos token out of vocab range ({vocab_size})");
     }
     Ok(Self {
+      arch,
       layers,
       hidden,
       ffn,
@@ -120,12 +151,17 @@ impl Config {
       layers: self.layers,
       d_ff: self.ffn,
       eps: self.rms_eps,
-      rope_first: true,
+      rope_first: self.arch == Arch::HunyuanDense,
     }
   }
 
   fn is_stop(&self, id: u32) -> bool {
-    id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
+    match self.arch {
+      Arch::HunyuanDense => {
+        id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
+      }
+      Arch::Qwen3 => id == self.eos || id == self.assistant || self.eot == Some(id),
+    }
   }
 }
 
@@ -395,20 +431,28 @@ pub(crate) struct HunyuanTokenizer {
 }
 
 impl HunyuanTokenizer {
-  pub fn load(g: &Gguf, special_from: u32) -> Result<Self> {
+  pub fn load(g: &Gguf, arch: Arch, special_from: u32) -> Result<Self> {
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let merges_raw = g.array::<&str>("tokenizer.ggml.merges")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
-    let merges = Merges::from_raw_partial(&tokens, &merges_raw)?;
+    let merges = match arch {
+      Arch::HunyuanDense => Merges::from_raw_partial(&tokens, &merges_raw)?,
+      Arch::Qwen3 => Merges::from_raw(&tokens, &merges_raw)?,
+    };
     Ok(Self { tok, merges, special_from })
   }
 
-  pub fn encode(&self, text: &str) -> Vec<u32> {
-    let mut out = Vec::new();
-    for piece in hunyuan_pieces(text) {
-      self.merges.encode_piece(piece, &mut out);
+  pub fn encode(&self, arch: Arch, text: &str) -> Vec<u32> {
+    match arch {
+      Arch::HunyuanDense => {
+        let mut out = Vec::new();
+        for piece in hunyuan_pieces(text) {
+          self.merges.encode_piece(piece, &mut out);
+        }
+        out
+      }
+      Arch::Qwen3 => self.merges.encode(text),
     }
-    out
   }
 
   pub fn decode(&self, ids: &[u32]) -> String {
@@ -521,7 +565,11 @@ impl Translator {
     let max_ctx = cfg.max_pos.min(MAX_CTX);
     let rope = rope_table(cfg.rope_theta, cfg.head_dim, max_ctx);
     let (tok_res, backend) = std::thread::scope(|s| {
-      let tok = s.spawn(|| HunyuanTokenizer::load(g, 120_000));
+      let special_from = match cfg.arch {
+        Arch::HunyuanDense => 120_000,
+        Arch::Qwen3 => 151_643,
+      };
+      let tok = s.spawn(move || HunyuanTokenizer::load(g, cfg.arch, special_from));
       let backend = Backend::new(
         target,
         |gpu| {
@@ -569,11 +617,24 @@ impl Translator {
       return Ok(String::new());
     }
     let prompt = format_prompt(text, source, target, context);
-    let mut ids = Vec::with_capacity(prompt.len() + 4);
-    ids.push(self.cfg.bos);
-    ids.push(self.cfg.user);
-    ids.extend(self.tok.encode(&prompt));
-    ids.push(self.cfg.assistant);
+    let mut ids = Vec::with_capacity(prompt.len() + 8);
+    match self.cfg.arch {
+      Arch::HunyuanDense => {
+        ids.push(self.cfg.bos.unwrap());
+        ids.push(self.cfg.user);
+        ids.extend(self.tok.encode(self.cfg.arch, &prompt));
+        ids.push(self.cfg.assistant);
+      }
+      Arch::Qwen3 => {
+        ids.push(self.cfg.user); // <|im_start|>
+        ids.extend(self.tok.encode(self.cfg.arch, "user\n"));
+        ids.extend(self.tok.encode(self.cfg.arch, &prompt));
+        ids.push(self.cfg.assistant); // <|im_end|>
+        ids.extend(self.tok.encode(self.cfg.arch, "\n"));
+        ids.push(self.cfg.user); // <|im_start|>
+        ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
+      }
+    }
     let cols = self.cfg.max_pos.min(MAX_CTX);
     if ids.len() + 1 >= cols {
       bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
@@ -758,5 +819,73 @@ mod tests {
     let t = Instant::now();
     let c_ru = cpu.translate("I did not send that email.", "en", "ru", None, 64).unwrap();
     println!("CPU en->ru ({:.1} ms): {c_ru}", t.elapsed().as_secs_f64() * 1000.0);
+  }
+
+  #[test]
+  #[ignore = "requires Qwen3-4B-Instruct-2507-Q8_0.gguf in the Hugging Face cache"]
+  fn qwen3_4b_eval() {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    let home = std::env::var("HOME").unwrap();
+    let dir = PathBuf::from(home)
+      .join(".cache/huggingface/hub/models--unsloth--Qwen3-4B-Instruct-2507-GGUF");
+    let commit = std::fs::read_to_string(dir.join("refs/main")).unwrap();
+    let path = dir.join("snapshots").join(commit.trim()).join("Qwen3-4B-Instruct-2507-Q8_0.gguf");
+    let g = Gguf::open(&path).unwrap();
+    let t0 = Instant::now();
+    let gpu = Translator::load(&g, Target::Gpu(None)).unwrap();
+    println!(
+      "Qwen3-4B GPU device={} load={:.1} ms",
+      gpu.device().name,
+      t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let fixture = std::fs::read_to_string(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/scripts/translation/eval-v1.tsv"
+    ))
+    .unwrap();
+    let mut tsv = String::from("id\tru\ten\n");
+    let mut total_ms = 0.0;
+    for (idx, line) in fixture.lines().skip(1).enumerate() {
+      let mut cols = line.split('\t');
+      let (id, ru_ref, en_ref) = (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
+      let t = Instant::now();
+      let en_pred = gpu.translate(ru_ref, "ru", "en", None, 128).unwrap();
+      let dt_en = t.elapsed().as_secs_f64() * 1000.0;
+      let t = Instant::now();
+      let ru_pred = gpu.translate(en_ref, "en", "ru", None, 128).unwrap();
+      let dt_ru = t.elapsed().as_secs_f64() * 1000.0;
+      total_ms += dt_en + dt_ru;
+      if idx == 0 {
+        println!("first call ru->en={dt_en:.1} ms en->ru={dt_ru:.1} ms");
+      }
+      println!("[{id}] ru->en: {en_pred}");
+      println!("[{id}] en->ru: {ru_pred}");
+      let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+      tsv.push_str(&format!("{id}\t{}\t{}\n", clean(&ru_pred), clean(&en_pred)));
+    }
+    let out_path = "/tmp/qwen3_4b_eval_pred.tsv";
+    let mut f = std::fs::File::create(out_path).unwrap();
+    f.write_all(tsv.as_bytes()).unwrap();
+    println!("wrote {out_path} (avg {:.1} ms/translation)", total_ms / 24.0);
+
+    for (src, txt) in [
+      (
+        "ru",
+        "В различных местах Рима были установлены большие телевизионные экраны, с помощью которых люди могли наблюдать за церемонией.",
+      ),
+      ("ru", "Важно различать глаголы и дополнения."),
+      (
+        "ru",
+        "Он добавил, что их, однако, не следует просить брать на себя обязательства, которые выходят за рамки их стадии разработки, ответственности и возможностей.",
+      ),
+      ("zh", "这并不是告别，这是一个篇章的结束，也是新篇章的开始。"),
+    ] {
+      let en = gpu.translate(txt, src, "en", None, 128).unwrap();
+      println!("[americans {src}->en] {en}");
+    }
   }
 }
