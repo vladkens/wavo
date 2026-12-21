@@ -337,8 +337,10 @@ impl Qwen3 {
       Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
       Backend::Cpu(on) => {
         let enc = on.encoder.run(&mel, &self.positions, audio);
-        let table = rope_table(self.theta, self.hd, prompt.len() + budget);
-        let mut cache = on.lm.cache(prompt.len() + budget);
+        let init_cols = (prompt.len() + 256).next_multiple_of(256);
+        let mut table = rope_table(self.theta, self.hd, init_cols);
+        let mut cache = on.lm.cache(init_cols);
+        let mut scratch = on.lm.scratch();
         let p = prompt.prefix.len();
         on.lm.rows(&mut cache, on.lm.embed(&prompt.prefix), 0, &table, false);
         let (rest, last) = prompt.suffix.split_at(prompt.suffix.len() - 1);
@@ -346,7 +348,11 @@ impl Qwen3 {
         x.extend(on.lm.embed(rest));
         on.lm.rows(&mut cache, x, p, &table, false);
         self.greedy(last[0], prompt.len() - 1, budget, |token, pos, _| {
-          Ok(vec![argmax(&on.lm.step(&mut cache, token, pos, &table))])
+          if pos + 1 > table.len() / self.hd {
+            let need = (pos + 1).max(table.len() / self.hd * 2).next_multiple_of(256);
+            transformer::rope_table_extend(&mut table, self.theta, self.hd, need);
+          }
+          Ok(vec![on.lm.step_argmax(&mut cache, &mut scratch, token, pos, &table)])
         })?
       }
       Backend::Ane(_) => unreachable!("Qwen3-ASR has no Neural Engine program"),
@@ -514,11 +520,6 @@ fn sinusoids(d: usize, rows: usize) -> Vec<f32> {
     }
   }
   out
-}
-
-/// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-pub(crate) fn argmax(logits: &[f32]) -> u32 {
-  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best }) as u32
 }
 
 /// When a block repeating at the tail counts as a loop (`RepeatBar`): `copies` copies spanning at

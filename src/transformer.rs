@@ -78,15 +78,25 @@ fn stacked(
 /// computes it: per position the hd / 2 cosines of `pos · θ^(−2i/hd)`, then as many sines, the
 /// frequencies and the angles in f32, cos and sin in f64.
 pub fn rope_table(theta: f32, hd: usize, positions: usize) -> Vec<f32> {
+  let mut out = Vec::with_capacity(positions * hd);
+  rope_table_extend(&mut out, theta, hd, positions);
+  out
+}
+
+/// Extends `table` in place so it holds at least `positions` rows of `hd` floats.
+pub fn rope_table_extend(table: &mut Vec<f32>, theta: f32, hd: usize, positions: usize) {
+  let have = table.len() / hd;
+  if have >= positions {
+    return;
+  }
   let inv: Vec<f32> = (0..hd / 2)
     .map(|i| 1.0 / (theta as f64).powf((2 * i) as f32 as f64 / hd as f32 as f64) as f32)
     .collect();
-  let mut out = Vec::with_capacity(positions * hd);
-  for pos in 0..positions {
+  table.reserve((positions - have) * hd);
+  for pos in have..positions {
     let angles = inv.iter().map(|f| (pos as f32 * f) as f64);
-    out.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
+    table.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
   }
-  out
 }
 
 /// Loads `load(i)` for each of `n` layers on its own thread, as repacking and uploading dominate
