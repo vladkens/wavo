@@ -48,7 +48,7 @@ Open:
   of a speech model; `ModelInfo` gains the kind later, additively (`diarization()` and `vad()`
   stay):
   - translation (#83): a separate model from the text, for every speech model; candidates
-    NLLB, MADLAD-400, small LLMs, to research;
+    NLLB, MADLAD-400 and small Qwen3-compatible text MT models. [Plan](plans/20261221-translation.md)
   - text cleanup, text to text: punctuation, numbers as digits (#78; wavo-app's Russian rules),
     filler words;
   - speaker names: a voice-print model and a sample per person, as OpenAI's
