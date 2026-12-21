@@ -1,9 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Offline text-to-text translation on Hunyuan Dense V1 GGUF models (`Hy-MT3-1.8B` /
-//! `Hy-MT2-1.8B`), reusing the Qwen3 GPU and CPU decoders with RoPE applied before learned Q/K
-//! RMSNorm weights.
+//! Offline text-to-text translation on local GGUF models (`Hy-MT3-1.8B` / `Hy-MT2-1.8B`,
+//! `Qwen3`, and `Index-Translate-2B` / `qwen35` hybrid Gated DeltaNet + gated full attention).
 
 #![allow(dead_code)]
+
+pub(crate) mod qwen35;
 
 use crate::Device;
 use crate::ane::{Backend, Target};
@@ -21,6 +22,7 @@ const MAX_CTX: usize = 2048;
 pub(crate) enum Arch {
   HunyuanDense,
   Qwen3,
+  Qwen35,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +34,7 @@ pub(crate) struct Config {
   pub heads: usize,
   pub kv_heads: usize,
   pub head_dim: usize,
+  pub rope_dim: usize,
   pub max_pos: usize,
   pub vocab_size: usize,
   pub rms_eps: f32,
@@ -42,11 +45,42 @@ pub(crate) struct Config {
   pub assistant: u32,
   pub eot: Option<u32>,
   pub end_of_sentence: Option<u32>,
+  pub think_start: Option<u32>,
+  pub think_end: Option<u32>,
+  pub special_from: u32,
+  pub qwen35: Option<qwen35::Config>,
 }
 
 impl Config {
   pub fn load(g: &Gguf) -> Result<Self> {
     let arch_str = g.get::<&str>("general.architecture")?;
+    if arch_str == "qwen35" {
+      let q = qwen35::Config::load(g)?;
+      return Ok(Self {
+        arch: Arch::Qwen35,
+        layers: q.layers,
+        hidden: q.d,
+        ffn: q.d_ff,
+        heads: q.heads,
+        kv_heads: q.kv_heads,
+        head_dim: q.hd,
+        rope_dim: q.rope_dim,
+        max_pos: q.max_pos,
+        vocab_size: q.vocab_size,
+        rms_eps: q.rms_eps,
+        rope_theta: q.rope_theta,
+        bos: None,
+        eos: q.eos,
+        user: q.im_start,
+        assistant: q.im_end,
+        eot: None,
+        end_of_sentence: None,
+        think_start: Some(q.think_start),
+        think_end: Some(q.think_end),
+        special_from: q.special_from,
+        qwen35: Some(q),
+      });
+    }
     let (arch, prefix, expected_pre) = match arch_str {
       "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", "hunyuan-dense"),
       "qwen3" => (Arch::Qwen3, "qwen3", "qwen2"),
@@ -117,10 +151,16 @@ impl Config {
         tok.find("<|endoftext|>").map(|id| id as u32),
         None,
       ),
+      Arch::Qwen35 => unreachable!(),
     };
     if eos as usize >= vocab_size {
       bail!("{prefix} eos token out of vocab range ({vocab_size})");
     }
+    let special_from = match arch {
+      Arch::HunyuanDense => 120_000,
+      Arch::Qwen3 => 151_643,
+      Arch::Qwen35 => unreachable!(),
+    };
     Ok(Self {
       arch,
       layers,
@@ -129,6 +169,7 @@ impl Config {
       heads,
       kv_heads,
       head_dim,
+      rope_dim: head_dim,
       max_pos,
       vocab_size,
       rms_eps,
@@ -139,6 +180,10 @@ impl Config {
       assistant,
       eot,
       end_of_sentence,
+      think_start: None,
+      think_end: None,
+      special_from,
+      qwen35: None,
     })
   }
 
@@ -160,7 +205,7 @@ impl Config {
       Arch::HunyuanDense => {
         id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
       }
-      Arch::Qwen3 => id == self.eos || id == self.assistant || self.eot == Some(id),
+      Arch::Qwen3 | Arch::Qwen35 => id == self.eos || id == self.assistant || self.eot == Some(id),
     }
   }
 }
@@ -437,7 +482,7 @@ impl HunyuanTokenizer {
     let tok = Tokenizer::from_tokens(&tokens)?;
     let merges = match arch {
       Arch::HunyuanDense => Merges::from_raw_partial(&tokens, &merges_raw)?,
-      Arch::Qwen3 => Merges::from_raw(&tokens, &merges_raw)?,
+      Arch::Qwen3 | Arch::Qwen35 => Merges::from_raw(&tokens, &merges_raw)?,
     };
     Ok(Self { tok, merges, special_from })
   }
@@ -452,6 +497,13 @@ impl HunyuanTokenizer {
         out
       }
       Arch::Qwen3 => self.merges.encode(text),
+      Arch::Qwen35 => {
+        let mut out = Vec::new();
+        for piece in qwen35::qwen35_pieces(text) {
+          self.merges.encode_piece(piece, &mut out);
+        }
+        out
+      }
     }
   }
 
@@ -543,12 +595,14 @@ pub(crate) fn format_prompt(
   }
 }
 
-struct OnGpu {
-  lm: GpuLm,
+enum OnGpu {
+  Dense(Box<GpuLm>),
+  Qwen35(Box<qwen35::GpuModel>),
 }
 
-struct OnCpu {
-  lm: CpuLm,
+enum OnCpu {
+  Dense(CpuLm),
+  Qwen35(qwen35::CpuModel),
 }
 
 pub(crate) struct Translator {
@@ -561,39 +615,36 @@ pub(crate) struct Translator {
 impl Translator {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let cfg = Config::load(g)?;
-    let lm_cfg = cfg.lm_config();
     let max_ctx = cfg.max_pos.min(MAX_CTX);
-    let rope = rope_table(cfg.rope_theta, cfg.head_dim, max_ctx);
+    let rope = rope_table(cfg.rope_theta, cfg.rope_dim, max_ctx);
     let (tok_res, backend) = std::thread::scope(|s| {
-      let special_from = match cfg.arch {
-        Arch::HunyuanDense => 120_000,
-        Arch::Qwen3 => 151_643,
-      };
-      let tok = s.spawn(move || HunyuanTokenizer::load(g, cfg.arch, special_from));
+      let arch = cfg.arch;
+      let special_from = cfg.special_from;
+      let tok = s.spawn(move || HunyuanTokenizer::load(g, arch, special_from));
       let backend = Backend::new(
         target,
-        |gpu| {
-          let lm = GpuLm::load_with(
+        |gpu| match &cfg.qwen35 {
+          Some(qcfg) => Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?))),
+          None => Ok(OnGpu::Dense(Box::new(GpuLm::load_with(
             gpu,
             g,
-            lm_cfg,
+            cfg.lm_config(),
             cfg.vocab_size,
             "token_embd.weight",
             "output_norm.weight",
             lm_layer_name,
-          )?;
-          Ok(OnGpu { lm })
+          )?))),
         },
-        || {
-          let lm = CpuLm::load_with(
+        || match &cfg.qwen35 {
+          Some(qcfg) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
+          None => Ok(OnCpu::Dense(CpuLm::load_with(
             g,
-            lm_cfg,
+            cfg.lm_config(),
             cfg.vocab_size,
             "token_embd.weight",
             "output_norm.weight",
             lm_layer_name,
-          )?;
-          Ok(OnCpu { lm })
+          )?)),
         },
       );
       (tok.join().unwrap(), backend)
@@ -617,22 +668,39 @@ impl Translator {
       return Ok(String::new());
     }
     let prompt = format_prompt(text, source, target, context);
-    let mut ids = Vec::with_capacity(prompt.len() + 8);
+    self.translate_prompt(&prompt, max_new)
+  }
+
+  pub fn translate_prompt(&self, prompt: &str, max_new: usize) -> Result<String> {
+    let mut ids = Vec::with_capacity(prompt.len() + 16);
     match self.cfg.arch {
       Arch::HunyuanDense => {
         ids.push(self.cfg.bos.unwrap());
         ids.push(self.cfg.user);
-        ids.extend(self.tok.encode(self.cfg.arch, &prompt));
+        ids.extend(self.tok.encode(self.cfg.arch, prompt));
         ids.push(self.cfg.assistant);
       }
       Arch::Qwen3 => {
         ids.push(self.cfg.user); // <|im_start|>
         ids.extend(self.tok.encode(self.cfg.arch, "user\n"));
-        ids.extend(self.tok.encode(self.cfg.arch, &prompt));
+        ids.extend(self.tok.encode(self.cfg.arch, prompt));
         ids.push(self.cfg.assistant); // <|im_end|>
         ids.extend(self.tok.encode(self.cfg.arch, "\n"));
         ids.push(self.cfg.user); // <|im_start|>
         ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
+      }
+      Arch::Qwen35 => {
+        ids.push(self.cfg.user); // <|im_start|>
+        ids.extend(self.tok.encode(self.cfg.arch, "user\n"));
+        ids.extend(self.tok.encode(self.cfg.arch, prompt));
+        ids.push(self.cfg.assistant); // <|im_end|>
+        ids.extend(self.tok.encode(self.cfg.arch, "\n"));
+        ids.push(self.cfg.user); // <|im_start|>
+        ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
+        ids.push(self.cfg.think_start.unwrap()); // <think>
+        ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+        ids.push(self.cfg.think_end.unwrap()); // </think>
+        ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
       }
     }
     let cols = self.cfg.max_pos.min(MAX_CTX);
@@ -643,40 +711,44 @@ impl Translator {
     let out_ids = match &self.backend {
       Backend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit)?,
       Backend::Cpu(on) => self.run_cpu(on, &ids, limit),
-      Backend::Ane(..) => bail!("hunyuan-dense translator does not run on ANE"),
+      Backend::Ane(..) => bail!("translator does not run on ANE"),
     };
     Ok(self.tok.decode(&out_ids).trim().to_string())
   }
 
   fn run_cpu(&self, on: &OnCpu, prompt: &[u32], max_new: usize) -> Vec<u32> {
-    let mut cache = on.lm.cache(prompt.len() + max_new);
-    let mut scratch = on.lm.scratch();
-    let mut out = Vec::new();
-    let prefill = prompt.len();
-    if prefill > 1 {
-      let x = on.lm.embed(&prompt[..prefill - 1]);
-      on.lm.rows(&mut cache, x, 0, &self.rope, false);
-    }
-    let mut next =
-      on.lm.step_argmax(&mut cache, &mut scratch, prompt[prefill - 1], prefill - 1, &self.rope);
-    for step in 0..max_new {
-      if self.cfg.is_stop(next) {
-        break;
+    match on {
+      OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, &self.rope),
+      OnCpu::Dense(lm) => {
+        let mut cache = lm.cache(prompt.len() + max_new);
+        let mut scratch = lm.scratch();
+        let mut out = Vec::new();
+        let prefill = prompt.len();
+        if prefill > 1 {
+          let x = lm.embed(&prompt[..prefill - 1]);
+          lm.rows(&mut cache, x, 0, &self.rope, false);
+        }
+        let mut next =
+          lm.step_argmax(&mut cache, &mut scratch, prompt[prefill - 1], prefill - 1, &self.rope);
+        for step in 0..max_new {
+          if self.cfg.is_stop(next) {
+            break;
+          }
+          out.push(next);
+          if step + 1 == max_new {
+            break;
+          }
+          next = lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, &self.rope);
+        }
+        out
       }
-      out.push(next);
-      if step + 1 == max_new {
-        break;
-      }
-      next = on.lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, &self.rope);
     }
-    out
   }
 
   fn run_gpu(&self, gpu: &Gpu, on: &OnGpu, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
     let prefill = prompt.len();
     let cols = (prefill + max_new).min(self.cfg.max_pos.min(MAX_CTX));
     let cap = prefill + max_new + 1;
-    let bufs: GpuBuffers = on.lm.buffers(gpu, prefill.max(1), cols, &self.rope);
     let id_buf: Buffer = gpu.buffer(cap);
     let read_buf: Buffer = gpu.readback(cap);
     let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
@@ -686,34 +758,69 @@ impl Translator {
     let vocab = self.cfg.vocab_size;
     let mut pre_groups = Groups::new();
     let last_slot = prefill - 1;
-    let first = gpu.run(&mut pre_groups, &id_buf, &read_buf, prefill + 1, |pass| {
-      if last_slot > 0 {
-        on.lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
-        on.lm.record_rows(pass, &bufs, last_slot, 0);
-      }
-      on.lm.record_step(pass, &bufs, (&id_buf, last_slot), last_slot);
-      pass.argmax(&bufs.logits, (&id_buf, prefill), vocab);
-    })?;
-    let mut next = first[prefill].to_bits();
-    let mut out = Vec::new();
     let mut step_groups = Groups::new();
-    for step in 0..max_new {
-      if self.cfg.is_stop(next) {
-        break;
+
+    match on {
+      OnGpu::Dense(lm) => {
+        let bufs: GpuBuffers = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
+        let first = gpu.run(&mut pre_groups, &id_buf, &read_buf, prefill + 1, |pass| {
+          if last_slot > 0 {
+            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+            lm.record_rows(pass, &bufs, last_slot, 0);
+          }
+          lm.record_step(pass, &bufs, (&id_buf, last_slot), last_slot);
+          pass.argmax(&bufs.logits, (&id_buf, prefill), vocab);
+        })?;
+        let mut next = first[prefill].to_bits();
+        let mut out = Vec::new();
+        for step in 0..max_new {
+          if self.cfg.is_stop(next) {
+            break;
+          }
+          out.push(next);
+          if step + 1 == max_new {
+            break;
+          }
+          let slot = prefill + step;
+          step_groups.clear();
+          let res = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
+            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+          })?;
+          next = res[slot + 1].to_bits();
+        }
+        Ok(out)
       }
-      out.push(next);
-      if step + 1 == max_new {
-        break;
+      OnGpu::Qwen35(lm) => {
+        let bufs = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
+        let first = gpu.run(&mut pre_groups, &id_buf, &read_buf, prefill + 1, |pass| {
+          if last_slot > 0 {
+            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+            lm.record_rows(pass, &bufs, last_slot, 0);
+          }
+          lm.record_step(pass, &bufs, (&id_buf, last_slot), last_slot);
+          pass.argmax(&bufs.logits, (&id_buf, prefill), vocab);
+        })?;
+        let mut next = first[prefill].to_bits();
+        let mut out = Vec::new();
+        for step in 0..max_new {
+          if self.cfg.is_stop(next) {
+            break;
+          }
+          out.push(next);
+          if step + 1 == max_new {
+            break;
+          }
+          let slot = prefill + step;
+          let res = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
+            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+          })?;
+          next = res[slot + 1].to_bits();
+        }
+        Ok(out)
       }
-      let slot = prefill + step;
-      step_groups.clear();
-      let res = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
-        on.lm.record_step(pass, &bufs, (&id_buf, slot), slot);
-        pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-      })?;
-      next = res[slot + 1].to_bits();
     }
-    Ok(out)
   }
 }
 
@@ -887,5 +994,149 @@ mod tests {
       let en = gpu.translate(txt, src, "en", None, 128).unwrap();
       println!("[americans {src}->en] {en}");
     }
+  }
+
+  #[test]
+  #[ignore = "requires Index-Translate-2B.Q8_0.gguf in the Hugging Face cache"]
+  fn index_translate_2b_eval() {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn amd_vram_used_bytes() -> Option<u64> {
+      for entry in std::fs::read_dir("/sys/class/drm").ok()? {
+        let p = entry.ok()?.path().join("device");
+        let vendor = std::fs::read_to_string(p.join("vendor")).ok()?;
+        let device = std::fs::read_to_string(p.join("device")).ok()?;
+        if vendor.trim() == "0x1002" && device.trim() == "0x731f" {
+          let used = std::fs::read_to_string(p.join("mem_info_vram_used")).ok()?;
+          return used.trim().parse().ok();
+        }
+      }
+      None
+    }
+
+    let home = std::env::var("HOME").unwrap();
+    let path = PathBuf::from(home).join(
+      ".cache/huggingface/hub/models--IndexTeam--Index-Translate-2B-GGUF/snapshots/\
+       3a0eca6ce931d88d00614d427ab3ed8ff0743902/Index-Translate-2B.Q8_0.gguf",
+    );
+    let g = Gguf::open(&path).unwrap();
+
+    let vram_before = amd_vram_used_bytes();
+    let t0 = Instant::now();
+    let gpu = Translator::load(&g, Target::Gpu(None)).unwrap();
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let vram_loaded = amd_vram_used_bytes();
+    let mut vram_peak = vram_loaded.unwrap_or(0);
+    println!("Index-Translate-2B GPU device={} load={load_ms:.1} ms", gpu.device().name);
+
+    let fixture = std::fs::read_to_string(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/scripts/translation/eval-v1.tsv"
+    ))
+    .unwrap();
+    let mut tsv = String::from("id\tru\ten\n");
+    let mut total_ms = 0.0;
+    let mut first_ru_en = String::new();
+    let mut first_en_ru = String::new();
+    for (idx, line) in fixture.lines().skip(1).enumerate() {
+      let mut cols = line.split('\t');
+      let (id, ru_ref, en_ref) = (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
+      let t = Instant::now();
+      let en_pred = gpu.translate(ru_ref, "ru", "en", None, 128).unwrap();
+      let dt_en = t.elapsed().as_secs_f64() * 1000.0;
+      if let Some(v) = amd_vram_used_bytes() {
+        vram_peak = vram_peak.max(v);
+      }
+      let t = Instant::now();
+      let ru_pred = gpu.translate(en_ref, "en", "ru", None, 128).unwrap();
+      let dt_ru = t.elapsed().as_secs_f64() * 1000.0;
+      if let Some(v) = amd_vram_used_bytes() {
+        vram_peak = vram_peak.max(v);
+      }
+      total_ms += dt_en + dt_ru;
+      if idx == 0 {
+        println!("first call ru->en={dt_en:.1} ms en->ru={dt_ru:.1} ms");
+        first_ru_en = en_pred.clone();
+      }
+      if idx == 2 {
+        first_en_ru = ru_pred.clone();
+      }
+      println!("[{id}] ru->en: {en_pred}");
+      println!("[{id}] en->ru: {ru_pred}");
+      let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+      tsv.push_str(&format!("{id}\t{}\t{}\n", clean(&ru_pred), clean(&en_pred)));
+    }
+    let out_path = "/tmp/index_translate_2b_eval_pred.tsv";
+    let mut f = std::fs::File::create(out_path).unwrap();
+    f.write_all(tsv.as_bytes()).unwrap();
+    println!("wrote {out_path} (avg {:.1} ms/translation)", total_ms / 24.0);
+    if let (Some(b), Some(l)) = (vram_before, vram_loaded) {
+      let mib = |x: u64| x as f64 / (1024.0 * 1024.0);
+      println!(
+        "VRAM before={:.1} MiB loaded={:.1} MiB (+{:.1} MiB) peak={:.1} MiB (+{:.1} MiB)",
+        mib(b),
+        mib(l),
+        mib(l.saturating_sub(b)),
+        mib(vram_peak),
+        mib(vram_peak.saturating_sub(b)),
+      );
+    }
+
+    // es<->en and ja->en samples.
+    for (src, tgt, txt) in [
+      ("es", "en", "El tren sale del andén 12 a las seis y media de la tarde."),
+      ("en", "es", "Have you checked whether the back door is locked yet?"),
+      ("ja", "en", "明日の午前九時に会議が始まりますので、遅れないようにしてください。"),
+    ] {
+      let tr = gpu.translate(txt, src, tgt, None, 128).unwrap();
+      println!("[sample {src}->{tgt}] {tr}");
+    }
+
+    // Americans-style lines.
+    for (src, txt) in [
+      (
+        "ru",
+        "В различных местах Рима были установлены большие телевизионные экраны, с помощью которых люди могли наблюдать за церемонией.",
+      ),
+      ("ru", "Важно различать глаголы и дополнения."),
+      (
+        "ru",
+        "Он добавил, что их, однако, не следует просить брать на себя обязательства, которые выходят за рамки их стадии разработки, ответственности и возможностей.",
+      ),
+      ("zh", "这并不是告别，这是一个篇章的结束，也是新篇章的开始。"),
+    ] {
+      let en = gpu.translate(txt, src, "en", None, 128).unwrap();
+      println!("[americans {src}->en] {en}");
+    }
+
+    // instTrans subtitle constraint test.
+    let inst_prompt = concat!(
+      "Please translate the following Russian subtitle into English and strictly follow all constraints.\n",
+      "【Source Text】\n",
+      "Резидентура в Вашингтоне требует немедленного отчёта от агента «Сокол».\n\n",
+      "【Constraints】\n",
+      "1. 【Hard Constraints】Terminology glossary: Резидентура→Rezidentura, Сокол→Falcon.\n",
+      "2. 【Note】Keep it concise for a single subtitle line.\n",
+      "Output the translation directly, without any extra explanation."
+    );
+    let inst_out = gpu.translate_prompt(inst_prompt, 128).unwrap();
+    println!("[instTrans] {inst_out}");
+    assert!(inst_out.contains("Rezidentura"), "instTrans missed Rezidentura: {inst_out}");
+    assert!(inst_out.contains("Falcon"), "instTrans missed Falcon: {inst_out}");
+
+    // CPU parity check on 2 lines.
+    let tc = Instant::now();
+    let cpu = Translator::load(&g, Target::Cpu).unwrap();
+    println!("Index-Translate-2B CPU load={:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
+    let t = Instant::now();
+    let c_en = cpu.translate("Здравствуйте.", "ru", "en", None, 64).unwrap();
+    println!("CPU ru->en ({:.1} ms): {c_en}", t.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(c_en, first_ru_en, "CPU vs GPU mismatch on ru->en");
+    let t = Instant::now();
+    let c_ru = cpu.translate("I did not send that email.", "en", "ru", None, 64).unwrap();
+    println!("CPU en->ru ({:.1} ms): {c_ru}", t.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(c_ru, first_en_ru, "CPU vs GPU mismatch on en->ru");
   }
 }

@@ -345,6 +345,8 @@ struct Portable {
   zap: OnceLock<Zap>,
   /// Compiled on first use: only Cohere Transcribe needs them.
   cohere: OnceLock<Cohere>,
+  /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
+  qwen35: OnceLock<Qwen35>,
 }
 
 /// `zap.wgsl`.
@@ -367,6 +369,17 @@ struct Cohere {
   head_norm: Pipeline,
   qkv_norm_pack: Pipeline,
   swiglu_rows: Pipeline,
+}
+
+/// `qwen35.wgsl`.
+struct Qwen35 {
+  conv_silu: Pipeline,
+  gdn_prep: Pipeline,
+  gdn_recur: Pipeline,
+  norm_gated: Pipeline,
+  attn_prep: Pipeline,
+  attend_gated: Pipeline,
+  combine_gated: Pipeline,
 }
 
 impl Portable {
@@ -484,6 +497,7 @@ impl Portable {
       decoder: OnceLock::new(),
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
+      qwen35: OnceLock::new(),
     }
   }
 }
@@ -1766,6 +1780,30 @@ impl Gpu {
         head_norm: k("head_norm"),
         qkv_norm_pack: k("qkv_norm_pack"),
         swiglu_rows: k("swiglu_rows"),
+      }
+    })
+  }
+
+  fn qwen35(&self) -> &Qwen35 {
+    self.kernels.qwen35.get_or_init(|| {
+      let sg =
+        self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let src = if sg {
+        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("qwen35.wgsl"), rep)
+      } else {
+        include_str!("qwen35.wgsl").into()
+      };
+      let m = module(&self.device, &src);
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Qwen35 {
+        conv_silu: k("conv_silu"),
+        gdn_prep: k("gdn_prep"),
+        gdn_recur: k("gdn_recur"),
+        norm_gated: k("norm_gated"),
+        attn_prep: k("attn_prep"),
+        attend_gated: k("attend_gated"),
+        combine_gated: k("combine_gated"),
       }
     })
   }
@@ -3446,6 +3484,172 @@ impl<'a> Pass<'a> {
   pub fn flatten(&mut self, x: &Buffer, (y, row): (&Buffer, usize), t: usize, f: usize, ch: usize) {
     let k = &self.gpu.kernels.flatten;
     self.run(k, &[x, y], &[t, f, ch, row].map(|v| v as u32), [t, 1, 1]);
+  }
+
+  /// Causal depthwise conv1d + SiLU over the first `conv_dim` channels of `input`
+  /// (`[rows][in_stride]`), updating `state` (`[conv_dim][conv_k - 1]`) and writing `out`
+  /// (`[rows][conv_dim]`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+  ) {
+    let params = [rows, conv_dim, conv_k, in_stride, 0, 0, 0, 0].map(|v| v as u32);
+    self.run(
+      &self.gpu.qwen35().conv_silu,
+      &[input, weight, state, out],
+      &params,
+      [conv_dim.div_ceil(256), 1, 1],
+    );
+  }
+
+  /// L2-normalizes Q and K heads in `qkv` and computes `g` and `beta` in place in `ba`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_prep(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    dt_a: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride]: [usize; 5],
+    eps: f32,
+  ) {
+    let params = [
+      conv_dim as u32,
+      num_k_heads as u32,
+      head_k_dim as u32,
+      num_v_heads as u32,
+      ba_stride as u32,
+      eps.to_bits(),
+      0,
+      0,
+    ];
+    self.run(
+      &self.gpu.qwen35().gdn_prep,
+      &[qkv, ba, dt_a],
+      &params,
+      [2 * num_k_heads + 1, rows, 1],
+    );
+  }
+
+  /// Gated DeltaNet recurrence over `rows` tokens, updating `state` (`[H_v][S_v][S_k]`) and
+  /// writing `out` (`[rows][H_v * S_v]`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
+  ) {
+    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let params = [
+      rows as u32,
+      conv_dim as u32,
+      num_k_heads as u32,
+      head_dim as u32,
+      num_v_heads as u32,
+      ba_stride as u32,
+      scale,
+      0,
+    ];
+    self.run(
+      &self.gpu.qwen35().gdn_recur,
+      &[qkv, ba, state, out],
+      &params,
+      [head_dim, num_v_heads, 1],
+    );
+  }
+
+  /// Per-head gated RMSNorm in place on `x` (`[rows][num_v_heads * head_v_dim]`) using `z` from
+  /// `qkvz` at offset `conv_dim` and `weight` (`[head_v_dim]`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_norm_gated(
+    &mut self,
+    x: &Buffer,
+    qkvz: &Buffer,
+    weight: &Buffer,
+    rows: usize,
+    [num_v_heads, head_v_dim, qkvz_stride, conv_dim]: [usize; 4],
+    eps: f32,
+  ) {
+    let params = [
+      num_v_heads as u32,
+      head_v_dim as u32,
+      qkvz_stride as u32,
+      conv_dim as u32,
+      eps.to_bits(),
+      0,
+      0,
+      0,
+    ];
+    self.run(&self.gpu.qwen35().norm_gated, &[x, qkvz, weight], &params, [num_v_heads, rows, 1]);
+  }
+
+  /// Full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV cache pack over `rows` rows.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    [heads, kv_heads, hd, rope_dim, cols, pos, stride]: [usize; 7],
+    eps: f32,
+  ) {
+    let params = [
+      heads as u32,
+      kv_heads as u32,
+      hd as u32,
+      rope_dim as u32,
+      eps.to_bits(),
+      cols as u32,
+      pos as u32,
+      stride as u32,
+    ];
+    self.run(
+      &self.gpu.qwen35().attn_prep,
+      &[qkv, head_norms, rope, cache],
+      &params,
+      [heads + 2 * kv_heads, rows, 1],
+    );
+  }
+
+  /// Causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let per = (len / attend_len(n, heads, hd)).max(1);
+    for first in (0..rows).step_by(per) {
+      let r = per.min(rows - first);
+      let keys = n + first + r - rows;
+      let params =
+        [keys as u32, hd as u32, scale, cols as u32, group as u32, first as u32, stride as u32, 0];
+      let k = self.gpu.qwen35();
+      self.run(&k.attend_gated, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      if keys > ATTEND_KEYS {
+        self.run(&k.combine_gated, &[part, q, o], &params, [heads, r, 1]);
+      }
+    }
   }
 }
 

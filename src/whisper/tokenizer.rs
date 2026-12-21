@@ -229,7 +229,7 @@ fn pieces_of(text: &str) -> Vec<&str> {
 
 /// Whether `c` is a letter, `\p{L}`; `char::is_alphabetic` also takes marks such as Devanagari's
 /// vowel signs.
-fn is_letter(c: char) -> bool {
+pub(crate) fn is_letter(c: char) -> bool {
   let runs = LETTERS.as_chunks::<2>().0;
   let i = runs.partition_point(|r| r[1] < c as u32);
   runs.get(i).is_some_and(|r| r[0] <= c as u32)
