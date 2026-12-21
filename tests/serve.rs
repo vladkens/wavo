@@ -374,3 +374,241 @@ fn hotwords() {
   std::fs::remove_file(&pcm).unwrap();
   assert_eq!(asr.trim_end(), boosted.trim_end(), "/asr");
 }
+
+#[test]
+fn capabilities_and_language_hints() {
+  // Isolate the Hub cache to the smoke models on Unix so ambient large models don't slow or skew
+  // routing assertions.
+  let mut command = Command::new(WAVO);
+  command.args(["serve", "parakeet-v3", "--api-key", "k"]);
+  #[cfg(unix)]
+  let home = {
+    let home = std::env::temp_dir().join(format!("wavo-serve-caps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let hub = home.join("hub");
+    std::fs::create_dir_all(&hub).unwrap();
+    let cache = wavo::hub::Hub::new();
+    for name in ["parakeet-v3", "whisper-tiny", "moonshine-tiny", "gigaam-v3"] {
+      let path = cache.find(name).unwrap_or_else(|| panic!("{name}: run make models"));
+      let repo = path.ancestors().find(|p| p.parent() == Some(cache.root())).unwrap();
+      std::os::unix::fs::symlink(repo, hub.join(repo.file_name().unwrap())).unwrap();
+    }
+    command.env("HF_HOME", &home).env_remove("HF_HUB_CACHE");
+    home
+  };
+  let (server, url) = listen(&mut command);
+
+  let get = |path: &str, auth: bool| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "-w", "\n%{http_code}"]);
+    if auth {
+      curl.args(["-H", "Authorization: Bearer k"]);
+    }
+    let out = output(curl.arg(format!("{url}{path}")));
+    let (body, code) = out.rsplit_once('\n').unwrap();
+    (code.parse::<u16>().unwrap(), serde_json::from_str::<serde_json::Value>(body).unwrap())
+  };
+
+  // GET /models requires the API key; GET /health stays unauthenticated.
+  assert_eq!(get("/models", false).0, 401);
+  assert_eq!(get("/v1/models", false).0, 401);
+  assert_eq!(get("/health", false).0, 200);
+
+  // GET /v1/models stays strictly OpenAI-shaped.
+  let (status, openai) = get("/v1/models", true);
+  assert_eq!(status, 200, "{openai}");
+  assert_eq!(openai["object"], "list");
+  let data = openai["data"].as_array().unwrap();
+  assert_eq!(data[0]["id"], "parakeet-v3");
+  for item in data {
+    let mut keys: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["created", "id", "object", "owned_by"], "{item}");
+  }
+
+  // GET /models exposes wavo's static capability metadata.
+  let (status, native) = get("/models", true);
+  assert_eq!(status, 200, "{native}");
+  let models = native["models"].as_array().unwrap();
+  assert_eq!(models[0]["id"], "parakeet-v3");
+  let entry =
+    |id: &str| models.iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("{id} missing"));
+
+  let parakeet = entry("parakeet-v3");
+  assert_eq!(parakeet["family"], "Parakeet");
+  assert_eq!(parakeet["takes_language"], false);
+  assert_eq!(parakeet["word_times"], true);
+  assert_eq!(parakeet["hotwords"], true);
+  assert_eq!(parakeet["speakers"], false);
+  assert_eq!(parakeet["punctuated"], true);
+  assert_eq!(parakeet["default"], true);
+  let langs = parakeet["languages"].as_array().unwrap();
+  assert!(langs.iter().any(|l| l == "en"));
+  assert!(!langs.iter().any(|l| l == "ja"));
+
+  let whisper = entry("whisper-tiny");
+  assert_eq!(whisper["family"], "Whisper");
+  assert_eq!(whisper["takes_language"], true);
+  assert_eq!(whisper["word_times"], false);
+  assert_eq!(whisper["hotwords"], false);
+  assert_eq!(whisper["default"], false);
+  assert!(whisper["languages"].as_array().unwrap().iter().any(|l| l == "ja"));
+
+  let moonshine = entry("moonshine-tiny");
+  assert_eq!(moonshine["family"], "Moonshine");
+  assert_eq!(moonshine["takes_language"], true);
+  assert_eq!(moonshine["word_times"], false);
+  assert_eq!(moonshine["default"], false);
+
+  let gigaam = entry("gigaam-v3");
+  assert_eq!(gigaam["family"], "GigaAM");
+  assert_eq!(gigaam["takes_language"], true);
+  assert_eq!(gigaam["word_times"], true);
+  assert_eq!(gigaam["hotwords"], true);
+  assert_eq!(gigaam["default"], false);
+
+  // Listing capabilities must not load other models onto the GPU.
+  let (_, health) = get("/health", false);
+  assert_eq!(health["status"], "ok");
+  assert!(health["device"].is_string());
+  assert_eq!(health["models"], serde_json::json!(["parakeet-v3"]));
+  assert!(health["warnings"].is_array());
+
+  let jfk = sample("jfk");
+  let file = format!("file=@{}", jfk.display());
+  let post = |path: &str, fields: &[&str]| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "-w", "\n%{http_code}", "-H", "Authorization: Bearer k"]);
+    curl.args(fields.iter().flat_map(|f| ["-F", f]));
+    let out = output(curl.arg(format!("{url}{path}")));
+    let (body, code) = out.rsplit_once('\n').unwrap();
+    (code.parse::<u16>().unwrap(), serde_json::from_str::<serde_json::Value>(body).unwrap())
+  };
+
+  // Explicit auto-detecting model accepts a supported language and rejects an unsupported one.
+  let (status, ok) = post(
+    "/v1/audio/transcriptions",
+    &[&file, "model=parakeet-v3", "language=en", "response_format=verbose_json"],
+  );
+  assert_eq!(status, 200, "{ok}");
+  assert!(ok["text"].as_str().is_some_and(|t| !t.is_empty()), "{ok}");
+  assert_eq!(ok["language"], "en", "{ok}");
+
+  let (status, err) =
+    post("/v1/audio/transcriptions", &[&file, "model=parakeet-v3", "language=ja"]);
+  assert_eq!(status, 400, "{err}");
+  let msg = err["error"]["message"].as_str().unwrap();
+  assert!(msg.contains("parakeet-v3") && msg.contains("ja") && msg.contains("en"), "{msg}");
+
+  // Explicit model with language tokens receives the hint and rejects unknown codes.
+  let (status, ok) = post(
+    "/v1/audio/transcriptions",
+    &[&file, "model=whisper-tiny", "language=en", "response_format=verbose_json"],
+  );
+  assert_eq!(status, 200, "{ok}");
+  assert!(ok["text"].as_str().is_some_and(|t| !t.is_empty()), "{ok}");
+  assert_eq!(ok["language"], "en", "{ok}");
+
+  let (status, err) =
+    post("/v1/audio/transcriptions", &[&file, "model=whisper-tiny", "language=xx"]);
+  assert_eq!(status, 400, "{err}");
+  let msg = err["error"]["message"].as_str().unwrap();
+  assert!(msg.contains("whisper-tiny") && msg.contains("xx"), "{msg}");
+
+  // Omitted model or alias (whisper-1) with language routes to a downloaded model supporting it.
+  let (status, ok) = post(
+    "/v1/audio/transcriptions",
+    &[&file, "model=whisper-1", "language=ja", "response_format=verbose_json"],
+  );
+  assert_eq!(status, 200, "{ok}");
+  assert_eq!(ok["language"], "ja", "{ok}");
+  #[cfg(unix)]
+  {
+    let (_, health) = get("/health", false);
+    assert!(health["models"].as_array().unwrap().iter().any(|m| m == "whisper-tiny"), "{health}");
+  }
+
+  // model=auto with language=ru picks lowest-WER gigaam-v3 over parakeet-v3.
+  let (status, ok) = post(
+    "/v1/audio/transcriptions",
+    &[&file, "model=auto", "language=ru", "response_format=verbose_json"],
+  );
+  assert_eq!(status, 200, "{ok}");
+  #[cfg(unix)]
+  {
+    let (_, health) = get("/health", false);
+    assert!(health["models"].as_array().unwrap().iter().any(|m| m == "gigaam-v3"), "{health}");
+  }
+
+  // Unknown language returns 400; known language without a downloaded model returns 404.
+  let (status, err) = post("/v1/audio/transcriptions", &[&file, "model=auto", "language=xx"]);
+  assert_eq!(status, 400, "{err}");
+  assert!(err["error"]["message"].as_str().unwrap().contains("xx"), "{err}");
+  #[cfg(unix)]
+  {
+    let (status, err) = post("/v1/audio/transcriptions", &[&file, "model=auto", "language=yue"]);
+    assert_eq!(status, 404, "{err}");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("yue") && msg.contains("wavo pull"), "{msg}");
+  }
+
+  // POST /asr also routes unsupported-by-default languages and rejects unknown ones.
+  let pcm = headerless(&jfk);
+  let audio_file = format!("audio_file=@{}", pcm.display());
+  let (status, ok) = post("/asr?language=ja&output=json&encode=false", &[&audio_file]);
+  assert_eq!(status, 200, "{ok}");
+  assert_eq!(ok["language"], "ja", "{ok}");
+  let (status, err) = post("/asr?language=xx&output=json&encode=false", &[&audio_file]);
+  assert_eq!(status, 400, "{err}");
+  std::fs::remove_file(&pcm).unwrap();
+
+  drop(server);
+  #[cfg(unix)]
+  let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Request-scoped HTTP controls: `diarize`, `vad`, `window_ms`/`segment`, `model`, `hotwords`,
+/// and `diarized_json` on both `/v1/audio/transcriptions` and `/asr`.
+#[test]
+fn http_request_options() {
+  let jfk = sample("jfk");
+  let (_server, url) = serve(&["whisper-tiny"]);
+  let file = format!("file=@{}", jfk.display());
+  let audio_file = format!("audio_file=@{}", jfk.display());
+
+  let post = |path: &str, fields: &[&str]| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "--fail-with-body"]).args(fields.iter().flat_map(|f| ["-F", f]));
+    output(curl.arg(format!("{url}{path}")))
+  };
+  let status = |path: &str, fields: &[&str]| {
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"]);
+    curl.args(fields.iter().flat_map(|f| ["-F", f]));
+    output(curl.arg(format!("{url}{path}")))
+  };
+
+  // Single-pass `window_ms=0` + `vad=false` succeeds; `window_ms=0` + `vad=true` is rejected.
+  let single = post("/v1/audio/transcriptions", &[&file, "window_ms=0", "vad=false"]);
+  assert!(single.contains("country"), "{single}");
+  assert_eq!(status("/v1/audio/transcriptions", &[&file, "window_ms=0", "vad=true"]), "400");
+  assert_eq!(status("/v1/audio/transcriptions", &[&file, "vad=maybe"]), "400");
+  assert_eq!(status("/v1/audio/transcriptions", &[&file, "segment=abc"]), "400");
+
+  // `diarize=true` with `response_format=text` and `json` returns speaker-attributed output.
+  let by_spk = post(
+    "/v1/audio/transcriptions",
+    &[&file, "diarize=true", "response_format=text", "segment=15"],
+  );
+  assert!(by_spk.contains("Speaker 1:"), "{by_spk}");
+  let json_diar =
+    post("/v1/audio/transcriptions", &[&file, "diarize=true", "response_format=json"]);
+  assert!(json_diar.contains("\"utterances\":"), "{json_diar}");
+
+  // `/asr` accepts `model`, `output=diarized_json`, `vad=false`, and `window_ms=0`.
+  let asr_diar = post(
+    "/asr?model=whisper-tiny&language=en&output=diarized_json&vad=false&window_ms=0",
+    &[&audio_file],
+  );
+  assert!(asr_diar.contains("\"speaker\": \"A\""), "{asr_diar}");
+}

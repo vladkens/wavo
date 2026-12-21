@@ -78,15 +78,25 @@ fn stacked(
 /// computes it: per position the hd / 2 cosines of `pos · θ^(−2i/hd)`, then as many sines, the
 /// frequencies and the angles in f32, cos and sin in f64.
 pub fn rope_table(theta: f32, hd: usize, positions: usize) -> Vec<f32> {
+  let mut out = Vec::with_capacity(positions * hd);
+  rope_table_extend(&mut out, theta, hd, positions);
+  out
+}
+
+/// Extends `table` in place so it holds at least `positions` rows of `hd` floats.
+pub fn rope_table_extend(table: &mut Vec<f32>, theta: f32, hd: usize, positions: usize) {
+  let have = table.len() / hd;
+  if have >= positions {
+    return;
+  }
   let inv: Vec<f32> = (0..hd / 2)
     .map(|i| 1.0 / (theta as f64).powf((2 * i) as f32 as f64 / hd as f32 as f64) as f32)
     .collect();
-  let mut out = Vec::with_capacity(positions * hd);
-  for pos in 0..positions {
+  table.reserve((positions - have) * hd);
+  for pos in have..positions {
     let angles = inv.iter().map(|f| (pos as f32 * f) as f64);
-    out.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
+    table.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
   }
-  out
 }
 
 /// Loads `load(i)` for each of `n` layers on its own thread, as repacking and uploading dominate
@@ -177,6 +187,25 @@ impl Encoder {
       &b.x
     });
     p.layer_norm(&b.x, &self.norm, &b.y, t, d, None);
+  }
+
+  /// Records the blocks over `chunks` independent sequences of `t` frames stacked in `b.x`
+  /// (`chunks * t` rows), then the final LayerNorm into `b.y`. Requires no RoPE and
+  /// `gpu.supports_batched_attention(self.cfg.head_dim())`.
+  pub fn record_batched(&self, p: &mut Pass, b: &Buffers, t: usize, chunks: usize) {
+    let (d, heads, hd) = (self.cfg.d, self.cfg.heads, self.cfg.head_dim());
+    let rows = t * chunks;
+    p.layers(&self.blocks, |p, k| {
+      p.layer_norm(&b.x, &k.norm_attn, &b.y, rows, d, None);
+      p.gemm(&b.y, &k.qkv, &b.qkv, rows, Epilogue::Bias);
+      p.attention_batched(&b.qkv, &b.y, t, chunks, heads, hd);
+      p.gemm(&b.y, &k.out, &b.x, rows, Epilogue::Residual(1.0));
+      p.layer_norm(&b.x, &k.norm_ffn, &b.y, rows, d, None);
+      p.gemm(&b.y, &k.fc1, &b.h, rows, Epilogue::Gelu);
+      p.gemm(&b.h, &k.fc2, &b.x, rows, Epilogue::Residual(1.0));
+      &b.x
+    });
+    p.layer_norm(&b.x, &self.norm, &b.y, rows, d, None);
   }
 }
 
@@ -342,8 +371,7 @@ impl Decoder {
       match (&l.heads, rope) {
         (Some(w), rope) => {
           let rope = rope.map(|table| (table, pos));
-          p.head_norm(&b.qkv, (w, 0), 1, [0, 0, heads, hd], eps, rope);
-          p.head_norm(&b.qkv, (w, hd), 1, [0, d, c.kv_heads, hd], eps, rope);
+          p.qk_norm(&b.qkv, w, 1, [0, heads, c.kv_heads, hd], eps, rope);
         }
         (None, Some(table)) => p.rope(table, &b.qkv, 1, pos, [heads, hd, c.rot], c.neox),
         (None, None) => {}

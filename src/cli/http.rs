@@ -148,10 +148,11 @@ fn chunks(r: &mut impl BufRead, limit: usize) -> Res<Vec<u8>> {
 
   let mut trailers = 0;
   loop {
-    match line(r)?.len() {
-      ..=2 => return Ok(body), // `\r\n` or `\n`
-      n if trailers + n > MAX_HEAD => return Err(fail(431, "the trailers are over 64 KiB")),
-      n => trailers += n,
+    let l = line(r)?;
+    match &l[..] {
+      b"\r\n" | b"\n" => return Ok(body),
+      _ if trailers + l.len() > MAX_HEAD => return Err(fail(431, "the trailers are over 64 KiB")),
+      _ => trailers += l.len(),
     }
   }
 }
@@ -336,6 +337,10 @@ mod tests {
     assert_eq!(status(&body("64\r\n")), 400, "100 bytes fit, but none come");
     assert_eq!(status(&body("65\r\n")), 413, "101 bytes don't");
     assert_eq!(status(&body(&format!("0\r\n{}\r\n", "X: y\r\n".repeat(11_000)))), 431);
+    // A 2-byte non-empty trailer line like "X\n" must not terminate trailers prematurely.
+    assert_eq!(status(&body("0\r\nX\n")), 400, "missing empty trailer terminator");
+    assert_eq!(body("0\r\nX\n\n").unwrap(), b"");
+    assert_eq!(body("0\r\nX\n\r\n").unwrap(), b"");
   }
 
   #[test]

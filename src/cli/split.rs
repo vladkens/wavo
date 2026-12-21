@@ -17,7 +17,8 @@ pub fn transcribe(
   mut each: impl FnMut(usize, usize),
 ) -> wavo::Result<(Transcript, Vec<usize>)> {
   let mut options = options.clone();
-  options.window_ms = segment_ms.map(|ms| if ms == 0 { u32::MAX } else { ms });
+  options.window_ms =
+    segment_ms.map(|ms| if ms == 0 { u32::MAX } else { ms }).or(options.window_ms);
   let (mut starts, mut tokens) = (Vec::new(), 0);
   let transcript = model.transcribe_long(pcm, &options, |piece| {
     starts.push(tokens);

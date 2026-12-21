@@ -9,9 +9,9 @@
 //! (`transcribe-repetition-guard.h`). The audio goes in one pass, up to the context of 65 536
 //! tokens (83 minutes); the text has no timestamps.
 
-mod cpu;
+pub(crate) mod cpu;
 mod encoder;
-mod lm;
+pub(crate) mod lm;
 
 use std::sync::{Mutex, PoisonError};
 
@@ -28,7 +28,7 @@ use crate::whisper::tokenizer::{self, Merges, Tokenizer};
 use crate::{Token, Transcript};
 
 const ARCH: &str = "qwen3_asr";
-/// Decoder steps in one GPU pass, each on the token the one before chose.
+/// Decoder steps in the first GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
 /// The longest encoder chunk a file may set, in mel frames (30 s); Qwen3-ASR's are 100.
 const MAX_CHUNK: usize = 3000;
@@ -107,7 +107,7 @@ struct OnCpu {
 struct Arena {
   enc: encoder::Buffers,
   lm: lm::Buffers,
-  /// The prompt's tokens, then a pass's steps', as the bits of floats.
+  /// The prompt's tokens, then the first pass's steps', as the bits of floats.
   ids: Buffer,
   len: usize,
   read: Buffer,
@@ -337,8 +337,10 @@ impl Qwen3 {
       Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
       Backend::Cpu(on) => {
         let enc = on.encoder.run(&mel, &self.positions, audio);
-        let table = rope_table(self.theta, self.hd, prompt.len() + budget);
-        let mut cache = on.lm.cache(prompt.len() + budget);
+        let init_cols = (prompt.len() + 256).next_multiple_of(256);
+        let mut table = rope_table(self.theta, self.hd, init_cols);
+        let mut cache = on.lm.cache(init_cols);
+        let mut scratch = on.lm.scratch();
         let p = prompt.prefix.len();
         on.lm.rows(&mut cache, on.lm.embed(&prompt.prefix), 0, &table, false);
         let (rest, last) = prompt.suffix.split_at(prompt.suffix.len() - 1);
@@ -346,7 +348,11 @@ impl Qwen3 {
         x.extend(on.lm.embed(rest));
         on.lm.rows(&mut cache, x, p, &table, false);
         self.greedy(last[0], prompt.len() - 1, budget, |token, pos, _| {
-          Ok(vec![argmax(&on.lm.step(&mut cache, token, pos, &table))])
+          if pos + 1 > table.len() / self.hd {
+            let need = (pos + 1).max(table.len() / self.hd * 2).next_multiple_of(256);
+            transformer::rope_table_extend(&mut table, self.theta, self.hd, need);
+          }
+          Ok(vec![on.lm.step_argmax(&mut cache, &mut scratch, token, pos, &table)])
         })?
       }
       Backend::Ane(_) => unreachable!("Qwen3-ASR has no Neural Engine program"),
@@ -410,7 +416,7 @@ impl Qwen3 {
     }
     let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms: 0 };
     let tokens = ids.iter().zip(pieces).map(token).collect();
-    Transcript { text, tokens, language }
+    Transcript { text, tokens, language, ..Default::default() }
   }
 
   fn on_gpu(
@@ -423,7 +429,7 @@ impl Qwen3 {
     budget: usize,
   ) -> Result<Vec<u32>> {
     let (p, t, s) = (prompt.prefix.len(), prompt.audio, prompt.suffix.len());
-    let rows = p.max(t + s - 1);
+    let rows = p + t + s - 1;
     let cols = prompt.len() + budget;
     let len = p + s + AHEAD;
     let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
@@ -469,31 +475,52 @@ impl Qwen3 {
     let vocab = on.lm.vocab;
     // The last token of the prompt is a step's.
     let last = p + s - 1;
-    // The encoder and the prompt with its first steps in one pass, the steps after in passes of
-    // their own. A step reads its token from `ids` and leaves the next in the slot after.
+    // The encoder and the prompt with the first AHEAD steps in one pass, then a pass a step, each
+    // recorded while the GPU runs the one before, as Whisper's: on short clips passes of several
+    // steps waste more past the end than a pass of its own costs. A step reads its token from `ids`
+    // and leaves the next in the slot after.
+    let record = |steps: &mut Groups, pos: usize| {
+      gpu.record(steps, ids, read, 2, |pass| {
+        on.lm.record_step(pass, lm, (ids, 0), pos);
+        pass.argmax(&lm.logits, (ids, 1), vocab);
+      })
+    };
+    let mut next = None;
     let out = self.greedy(prompt.suffix[s - 1], prompt.len() - 1, budget, |token, pos, room| {
-      let first_pass = pos == prompt.len() - 1;
-      let (n, at) = (AHEAD.min(room), if first_pass { last } else { 0 });
-      if !first_pass {
-        gpu.write(ids, &[f32::from_bits(token)]);
-      }
-      let groups = if first_pass { &mut *first } else { &mut *steps };
-      let got = gpu.run(groups, ids, read, at + n + 1, |pass| {
-        if first_pass {
+      if pos == prompt.len() - 1 {
+        let n = AHEAD.min(room);
+        let got = gpu.run(first, ids, read, last + n + 1, |pass| {
           if fresh {
+            // The prefix's rows go first, in the same pass of the weights: the encoder writes
+            // into `lm.y`, moved behind them.
+            on.encoder.record(pass, enc, chunks, t, &lm.y);
+            pass.flatten(&lm.y, (&lm.x, p), t, 1, on.lm.cfg.d);
             on.lm.record_embed(pass, lm, (ids, 0), p, 0);
-            on.lm.record_rows(pass, lm, p, 0);
+            on.lm.record_embed(pass, lm, (ids, p), s - 1, p + t);
+            on.lm.record_rows(pass, lm, p + t + s - 1, 0);
+          } else {
+            on.encoder.record(pass, enc, chunks, t, &lm.x);
+            on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
+            on.lm.record_rows(pass, lm, t + s - 1, p);
           }
-          on.encoder.record(pass, enc, chunks, t, &lm.x);
-          on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
-          on.lm.record_rows(pass, lm, t + s - 1, p);
-        }
-        for i in 0..n {
-          on.lm.record_step(pass, lm, (ids, at + i), pos + i);
-          pass.argmax(&lm.logits, (ids, at + i + 1), vocab);
+          for i in 0..n {
+            on.lm.record_step(pass, lm, (ids, last + i), pos + i);
+            pass.argmax(&lm.logits, (ids, last + i + 1), vocab);
+          }
+        })?;
+        return Ok(got[last + 1..].iter().map(|x| x.to_bits()).collect());
+      }
+      let r = match next.take() {
+        Some((at, r)) if at == pos => r,
+        _ => record(steps, pos),
+      };
+      gpu.write(ids, &[f32::from_bits(token)]);
+      let got = gpu.finish(r, read, || {
+        if room > 1 {
+          next = Some((pos + 1, record(steps, pos + 1)));
         }
       })?;
-      Ok(got[at + 1..].iter().map(|x| x.to_bits()).collect())
+      Ok(vec![got[1].to_bits()])
     })?;
     held.clone_from(&prompt.prefix);
     Ok(out)
@@ -516,15 +543,10 @@ fn sinusoids(d: usize, rows: usize) -> Vec<f32> {
   out
 }
 
-/// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-fn argmax(logits: &[f32]) -> u32 {
-  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best }) as u32
-}
-
 /// When a block repeating at the tail counts as a loop (`RepeatBar`): `copies` copies spanning at
 /// least `min_tokens`, but once that span passes `max_tokens` only that many, in no fewer than
 /// `min_copies` copies; blocks of up to `max_block` tokens.
-struct Bar {
+pub(crate) struct Bar {
   max_block: usize,
   copies: usize,
   min_tokens: usize,
@@ -533,12 +555,14 @@ struct Bar {
 }
 
 /// Stops a decode: 8 copies of a block of up to 27 tokens, down to 4 of 48–128 tokens.
-const STOP: Bar = Bar { max_block: 128, copies: 8, min_tokens: 64, max_tokens: 192, min_copies: 4 };
+pub(crate) const STOP: Bar =
+  Bar { max_block: 128, copies: 8, min_tokens: 64, max_tokens: 192, min_copies: 4 };
 /// Trims a decode that reached its budget: 3 copies spanning at least 32 tokens.
-const TRIM: Bar = Bar { max_block: 256, copies: 3, min_tokens: 32, max_tokens: 768, min_copies: 3 };
+pub(crate) const TRIM: Bar =
+  Bar { max_block: 256, copies: 3, min_tokens: 32, max_tokens: 768, min_copies: 3 };
 
 /// The length of the shortest block repeating at the end of `ids` under `bar`.
-fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
+pub(crate) fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
   let n = ids.len();
   (1..=bar.max_block).find(|&block| {
     let span = (bar.copies * block).max(bar.min_tokens).min(bar.max_tokens);
@@ -549,7 +573,7 @@ fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
 }
 
 /// The length of `ids` with every copy of its tail `block` but the first dropped.
-fn trim(ids: &[u32], block: usize) -> usize {
+pub(crate) fn trim(ids: &[u32], block: usize) -> usize {
   let mut n = ids.len();
   while n >= 2 * block && ids[n - block..n] == ids[n - 2 * block..n - block] {
     n -= block;

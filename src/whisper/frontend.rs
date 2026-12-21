@@ -5,10 +5,9 @@
 //! power, f64 mel sums, `log10(max(·, 1e-10))`, the last frame dropped, then clamped to the global
 //! maximum − 8 and scaled as `(x + 4) / 4`.
 
-use std::ops::Range;
-
-use crate::error::Result;
-use crate::fft::Fft;
+use crate::cpu::ops;
+use crate::error::{Result, bail};
+use crate::fft::Rfft8;
 use crate::gguf::Gguf;
 
 pub const N_FFT: usize = 400;
@@ -22,26 +21,37 @@ pub struct Frontend {
   /// Audio shorter than this many samples is zero-padded to it.
   len: usize,
   window: Vec<f32>,
-  /// `[mels][BINS]`
-  filters: Vec<f32>,
-  /// Per filter, the 4-bin groups that hold its nonzero weights below bin 200.
-  groups: Vec<Range<usize>>,
-  fft: Fft<f32>,
+  /// Mel filterbank weights widened to f64 for the mel sum.
+  filters: ops::MelFilterbank<f64>,
+  fft: Rfft8<f32>,
 }
 
 impl Frontend {
   /// `mels` filters; audio shorter than `len` samples is zero-padded to it (Whisper's window).
   pub fn new(g: &Gguf, mels: usize, len: usize) -> Result<Self> {
+    if mels == 0 {
+      bail!("whisper frontend mel count must be nonzero");
+    }
     let window = g.tensor("frontend.window", &[N_FFT])?.to_f32()?;
+    if window.len() != N_FFT {
+      bail!("whisper frontend window decoded to {} values, expected {N_FFT}", window.len());
+    }
     let filters = g.tensor("frontend.mel_filterbank", &[BINS, mels])?.to_f32()?;
-    let groups = (filters.as_chunks::<BINS>().0.iter())
-      .map(|f| {
-        let lo = f.iter().position(|&w| w != 0.0).unwrap_or(0) / 4;
-        let hi = f.iter().rposition(|&w| w != 0.0).map_or(0, |i| i / 4 + 1);
-        lo..hi.clamp(lo, (BINS - 1) / 4)
-      })
-      .collect();
-    Ok(Self { mels, len, window, filters, groups, fft: Fft::new(N_FFT) })
+    if filters.len() != BINS * mels {
+      bail!(
+        "whisper frontend mel_filterbank decoded to {} values, expected {}",
+        filters.len(),
+        BINS * mels
+      );
+    }
+    Ok(Self::from_parts(mels, len, window, filters))
+  }
+
+  /// Builds a frontend from an already-loaded periodic Hann `window` (`N_FFT`) and Slaney
+  /// `filters` (`[mels][BINS]`).
+  pub fn from_parts(mels: usize, len: usize, window: Vec<f32>, filters: Vec<f32>) -> Self {
+    let filters = ops::MelFilterbank::new(&filters, BINS);
+    Self { mels, len, window, filters, fft: Rfft8::new(N_FFT) }
   }
 
   /// Features `[frames][mels]`, one per 160 samples after the padding to `len`: none for less.
@@ -58,56 +68,162 @@ impl Frontend {
       padded[pad + len + i] = padded[pad + len - 2 - i];
     }
     let frames = len / HOP;
-    let mut mel = vec![0f32; frames * self.mels];
-    // Frames on four threads; a frame of zeros (padding, digital silence) is the same constant.
+    let mels = self.mels;
     let silent = 1e-10f64.log10() as f32;
-    let per = frames.div_ceil(4) * self.mels;
-    std::thread::scope(|s| {
-      for (i, out) in mel.chunks_mut(per).enumerate() {
-        let padded = &padded;
-        s.spawn(move || {
-          let (mut buf, mut fft) = ([0f32; N_FFT], [0f32; 4 * N_FFT]);
-          for (t, row) in out.chunks_exact_mut(self.mels).enumerate() {
-            let x = &padded[(i * per / self.mels + t) * HOP..][..N_FFT];
-            if x.iter().all(|&v| v == 0.0) {
-              row.fill(silent);
-              continue;
-            }
-            for ((b, &v), &w) in buf.iter_mut().zip(x).zip(&self.window) {
-              *b = v * w;
-            }
-            let (re, im) = self.fft.forward(&buf, &mut fft);
-            self.log_mel(re, im, row);
-          }
-        });
-      }
+    let mut mel = vec![silent; frames * mels];
+    // Frames past the audio's padded end are zero (already filled with `silent`), so split only
+    // the active prefix across four threads (3 spawned + current).
+    let active = if pcm.is_empty() {
+      0
+    } else if pcm.len() + pad <= len {
+      (pcm.len() + pad).div_ceil(HOP).min(frames)
+    } else {
+      frames
+    };
+    ops::par_frame_chunks(&mut mel[..active * mels], mels, 0, 256, |frame0, out| {
+      self.compute_range(&padded, frame0, out, silent);
     });
-    let max = mel.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    for v in &mut mel {
-      *v = (((*v as f64).max(max - 8.0) + 4.0) / 4.0) as f32;
+    // The tail is digital silence and cannot exceed the active prefix's max. Avoid scanning it;
+    // normalize its identical values with one fill below.
+    let active_len = active * mels;
+    let max = if active_len == 0 { silent } else { ops::max_slice(&mel[..active_len]) };
+    let floor = (max as f64 - 8.0) as f32;
+    for v in &mut mel[..active_len] {
+      let x = if *v > floor { *v } else { floor };
+      *v = (x + 4.0) * 0.25;
     }
+    let quiet = if silent > floor { silent } else { floor };
+    mel[active_len..].fill((quiet + 4.0) * 0.25);
     mel
   }
 
-  /// `log10(max(Σ w·|X|², 1e-10))` per filter from the spectrum, summed in f64 in groups of 4
-  /// bins and the last bin alone, as the reference: the products are exact in f64, so only the
-  /// grouping matters, and zero groups add exact zeros.
-  fn log_mel(&self, re: &[f32], im: &[f32], row: &mut [f32]) {
-    let mut power = [0f64; BINS];
-    for ((p, &re), &im) in power.iter_mut().zip(re).zip(im) {
-      // The reference is built with FP contraction: `re * re + im * im` is a fused multiply-add.
-      *p = re.mul_add(re, im * im) as f64;
-    }
-    for ((out, f), groups) in
-      row.iter_mut().zip(self.filters.as_chunks::<BINS>().0).zip(&self.groups)
-    {
-      let w = |k: usize| f[k] as f64 * power[k];
-      let mut sum = 0f64;
-      for g in groups.clone() {
-        sum += ((w(4 * g) + w(4 * g + 1)) + w(4 * g + 2)) + w(4 * g + 3);
+  fn compute_range(&self, padded: &[f32], frame0: usize, out: &mut [f32], silent: f32) {
+    let mels = self.mels;
+    let (mut re, mut im) = ([[0f32; 8]; N_FFT / 2], [[0f32; 8]; N_FFT / 2]);
+    let mut power = [[0f64; 8]; BINS];
+    for (batch, chunk) in out.chunks_mut(8 * mels).enumerate() {
+      let base = frame0 + batch * 8;
+      let count = chunk.len() / mels;
+      let last = count - 1;
+      let fs = std::array::from_fn(|l| &padded[(base + l.min(last)) * HOP..][..N_FFT]);
+      // Skip the FFT when all eight frames in the batch are digital silence.
+      let span = &padded[base * HOP..(base + last) * HOP + N_FFT];
+      if is_all_zero(span) {
+        chunk.fill(silent);
+        continue;
       }
-      sum += w(BINS - 1);
-      *out = sum.max(1e-10).log10() as f32;
+      self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
+      self.filters.apply8(&power, chunk, count);
+      ops::log10_floor_inplace(chunk, 1e-10);
+      if chunk.iter().any(|v| v.is_infinite() && *v > 0.0) {
+        self.log10_overflow_fallback(&power, chunk, count);
+      }
     }
+  }
+
+  /// Recomputes `log10(max(sum, 1e-10))` in `f64` for mel bins whose `f64` sum exceeded `f32::MAX`.
+  fn log10_overflow_fallback(&self, power: &[[f64; 8]; BINS], chunk: &mut [f32], count: usize) {
+    let mels = self.mels;
+    for (m, (lo, ws)) in self.filters.filters().enumerate() {
+      for l in 0..count {
+        let slot = &mut chunk[l * mels + m];
+        if slot.is_infinite() && *slot > 0.0 {
+          let mut sum = 0.0f64;
+          for (&w, p) in ws.iter().zip(&power[lo..lo + ws.len()]) {
+            sum = ops::fma64(w, p[l], sum);
+          }
+          *slot = sum.max(1e-10).log10() as f32;
+        }
+      }
+    }
+  }
+}
+
+/// Whether every sample in `x` is ±0.0, vectorized via bitwise OR of non-sign bits.
+fn is_all_zero(x: &[f32]) -> bool {
+  let (chunks, tail) = x.as_chunks::<16>();
+  let mut acc = [0u32; 16];
+  for c in chunks {
+    for (a, &v) in acc.iter_mut().zip(c) {
+      *a |= v.to_bits() & 0x7fff_ffff;
+    }
+  }
+  let mut any = acc.into_iter().fold(0u32, |a, b| a | b);
+  for &v in tail {
+    any |= v.to_bits() & 0x7fff_ffff;
+  }
+  any == 0
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::gguf::Type;
+
+  #[test]
+  fn rejects_short_q8_frontend_tensors() {
+    let q8 = |n: usize| vec![0u8; (n / 32) * 34];
+    let ok_win: Vec<u8> = [1.0f32; N_FFT].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ok_filt: Vec<u8> = vec![0u8; BINS * 80 * 4];
+    let bad_win = Gguf::with_tensors(&[
+      ("frontend.window", &[N_FFT], Type::Q8_0, &q8(N_FFT)),
+      ("frontend.mel_filterbank", &[BINS, 80], Type::F32, &ok_filt),
+    ]);
+    assert!(Frontend::new(&bad_win, 80, HOP).is_err());
+    let bad_filt = Gguf::with_tensors(&[
+      ("frontend.window", &[N_FFT], Type::F32, &ok_win),
+      ("frontend.mel_filterbank", &[BINS, 80], Type::Q8_0, &q8(BINS * 80)),
+    ]);
+    assert!(Frontend::new(&bad_filt, 80, HOP).is_err());
+  }
+
+  #[test]
+  fn handles_mel_sum_above_f32_max() {
+    let win: Vec<u8> = [1.0f32; N_FFT].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let filt: Vec<u8> = [f32::MAX; BINS].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let g = Gguf::with_tensors(&[
+      ("frontend.window", &[N_FFT], Type::F32, &win),
+      ("frontend.mel_filterbank", &[BINS, 1], Type::F32, &filt),
+    ]);
+    let fe = Frontend::new(&g, 1, 2 * HOP).unwrap();
+    let mut pcm = vec![0.0f32; 2 * HOP];
+    pcm[0] = 1.0;
+    let out = fe.compute(&pcm);
+    let want_log = (BINS as f64 * f32::MAX as f64).log10() as f32;
+    let want = (want_log + 4.0) * 0.25;
+    assert!(out[0].is_finite() && (out[0] - want).abs() < 1e-4, "{} vs {want}", out[0]);
+  }
+
+  #[test]
+  fn active_prefix_matches_full_silent_tail_computation() {
+    let mut filter = vec![0.0f32; BINS];
+    filter[0] = 1.0;
+    let fe = Frontend {
+      mels: 1,
+      len: 40 * HOP,
+      window: vec![1.0; N_FFT],
+      filters: ops::MelFilterbank::new(&filter, BINS),
+      fft: Rfft8::new(N_FFT),
+    };
+    let pcm: Vec<f32> = (0..4 * HOP + 87).map(|i| (i % 19) as f32 / 19.0).collect();
+    let got = fe.compute(&pcm);
+
+    let len = fe.len;
+    let pad = N_FFT / 2;
+    let mut padded = vec![0.0; len + N_FFT];
+    padded[pad..pad + pcm.len()].copy_from_slice(&pcm);
+    for i in 0..pad {
+      padded[i] = padded[2 * pad - i];
+      padded[pad + len + i] = padded[pad + len - 2 - i];
+    }
+    let silent = 1e-10f64.log10() as f32;
+    let mut want = vec![silent; len / HOP];
+    fe.compute_range(&padded, 0, &mut want, silent);
+    let max = want.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let floor = (max as f64 - 8.0) as f32;
+    for x in &mut want {
+      *x = (x.max(floor) + 4.0) * 0.25;
+    }
+    assert_eq!(got, want);
   }
 }

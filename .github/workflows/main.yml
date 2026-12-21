@@ -70,7 +70,7 @@ jobs:
   # the crate and the same archives as the version. `publish` never compiles. Users check an
   # archive with `gh attestation verify FILE -R vladkens/wavo`.
   build:
-    if: "github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, 'release: v')"
+    if: "github.repository == 'vladkens/wavo' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, 'release: v'))"
     runs-on: macos-latest # the macOS binary needs a Mac; Linux and Windows cross-compile
     steps:
       - uses: actions/checkout@v7
@@ -81,7 +81,7 @@ jobs:
           dev: true
 
   publish:
-    if: github.ref == 'refs/heads/main' # write rights only for main's own workflow
+    if: github.repository == 'vladkens/wavo' && github.ref == 'refs/heads/main' # write rights only for main's own workflow
     needs: [test, build]
     runs-on: ubuntu-latest # no build here, and Linux runners start faster
     permissions:
@@ -103,6 +103,7 @@ jobs:
   # The Docker image from `build`'s Linux binaries, so Docker never compiles: built wherever `build`
   # runs, pushed on main as `main`, and on a release also as X.Y.Z and `latest`.
   docker:
+    if: github.repository == 'vladkens/wavo'
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 30

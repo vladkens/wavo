@@ -91,12 +91,13 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `cohere-v2` | 2.35GB | 14 languages | cased, punctuated | 2.1× |
 | `qwen3-asr-0.6b` | 0.85GB | 30 languages | cased, punctuated | 1.4× |
 | `qwen3-asr-1.7b` | 2.19GB | 30 languages | cased, punctuated | 0.9× |
+| `moss-transcribe` | 0.99GB | 32 languages | cased, punctuated, speakers | – |
 | `gigaam-vad` | 2.9MB | any language | speech segments | – |
 | `nemotron-diarization` | 0.11GB | any language | speaker turns | – |
 
 Speed is how many times faster than `whisper-turbo`, on the same clips of the same machine, or through a model of about the same speed run next to it on another machine. Trust the order, not the digits.
 
-`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine and Qwen3-ASR give no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. Qwen3-ASR names the language it hears when it isn't given one. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
+`gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine and Qwen3-ASR give no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. Qwen3-ASR names the language it hears when it isn't given one. `moss-transcribe` runs on GPU, CPU and Apple's Neural Engine (encoder and adaptor), times speaker-attributed segments natively (without `nemotron-diarization`) along with non-speech acoustic events, accepts optional language and hotword hints, and splits long audio into overlapping 120 s windows by default (encoded in 30 s chunks on ANE too). `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
 ## Custom models
 
@@ -118,6 +119,7 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT): the reference wavo matches, its GGUF format, converters, models and test clips. wavo's FFT, mel frontends, TDT and Whisper decoding, repetition guard and SentencePiece decoding follow its code.
 - [ggml](https://github.com/ggml-org/ggml) (MIT): kernels adapted from it. Flash attention after Vulkan's `flash_attn_cm1.comp`, the Q8_0 matrix multiplication after ggml-metal's `kernel_mul_mm`, and GELU's erf.
 - [parakeet.cpp](https://github.com/mudler/parakeet.cpp) (MIT): the diarization model's GGUF and the reference wavo's diarization matches; its streaming speaker cache follows parakeet.cpp's code.
+- [moss-transcribe.cpp](https://github.com/localai-org/moss-transcribe.cpp) (MIT) and [MOSS-Transcribe-Diarize](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize) (Apache-2.0): MOSS's GGUF layout, time-marker prompt format and transcript parser grammar.
 - [GigaAM](https://huggingface.co/ai-sage/GigaAM-v4) (MIT): wavo's Zapformer encoder follows its `modeling_gigaam.py`, and the cuts of `--vad` follow `segment_audio_file` in [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM)'s `gigaam/vad_utils.py`.
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT), [Hugging Face transformers](https://github.com/huggingface/transformers) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) (Apache-2.0): algorithms that reached wavo through transcribe.cpp's ports.
 
@@ -137,3 +139,4 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [parakeet-tdt-0.6b-v3-he](https://huggingface.co/thewh1teagle/parakeet-tdt-0.6b-v3-he) © Yakov Kolani, CC-BY-4.0
 - [parakeet-tdt-0.6b-v3-uk](https://huggingface.co/ihnatov-yuri/parakeet-tdt-0.6b-v3-uk) © Yurii Ihnatov, CC-BY-4.0
 - [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) © NVIDIA, OpenMDW 1.1
+- [MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) © OpenMOSS Team, Apache-2.0

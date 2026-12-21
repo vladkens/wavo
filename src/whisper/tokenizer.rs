@@ -31,9 +31,14 @@ fn byte_chars() -> [Option<u8>; 512] {
 impl Tokenizer {
   pub fn new(g: &Gguf) -> Result<Self> {
     g.check("tokenizer.ggml.model", &["gpt2"])?;
+    Self::from_tokens(&g.array::<&str>("tokenizer.ggml.tokens")?)
+  }
+
+  /// Builds a byte-level vocabulary directly from raw GPT-2 piece strings.
+  pub fn from_tokens(tokens: &[&str]) -> Result<Self> {
     let byte = byte_chars();
     let (mut bytes, mut ends) = (Vec::new(), Vec::new());
-    for piece in g.array::<&str>("tokenizer.ggml.tokens")? {
+    for piece in tokens {
       for c in piece.chars() {
         // Other characters (special tokens) pass through as UTF-8, as the reference decodes them.
         match byte.get(c as usize).copied().flatten() {
@@ -76,7 +81,14 @@ impl Merges {
   /// The merges of a vocabulary with Qwen2's pre-tokenizer.
   pub fn new(g: &Gguf) -> Result<Self> {
     g.check("tokenizer.ggml.pre", &["qwen2"])?;
-    let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
+    Self::from_raw(
+      &g.array::<&str>("tokenizer.ggml.tokens")?,
+      &g.array::<&str>("tokenizer.ggml.merges")?,
+    )
+  }
+
+  /// Builds merge tables directly from raw GPT-2 vocabulary pieces and space-separated merge rules.
+  pub fn from_raw(tokens: &[&str], merges: &[&str]) -> Result<Self> {
     let ids: HashMap<&str, u32> = tokens.iter().enumerate().map(|(i, &t)| (t, i as u32)).collect();
     let mut bytes = [u32::MAX; 256];
     for (c, b) in byte_chars().iter().enumerate() {
@@ -88,7 +100,6 @@ impl Merges {
     if bytes.contains(&u32::MAX) {
       bail!("a byte has no token");
     }
-    let merges = g.array::<&str>("tokenizer.ggml.merges")?;
     let mut pairs = HashMap::with_capacity(merges.len());
     for (rank, m) in merges.iter().enumerate() {
       let Some((a, b)) = m.split_once(' ') else { bail!("merge {m:?} is not a pair") };

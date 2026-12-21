@@ -92,8 +92,8 @@ fn word_cues(tokens: &[Token], starts: &[usize], audio_ms: u32, pauses: bool) ->
     };
 
     let prev = &words[i - 1];
-    let end = prev.text.ends_with(ENDS) || pauses && w.first > prev.last + PAUSE_MS;
-    if end && w.first >= words[p.start].first + MIN_MS + GAP_MS {
+    let end = prev.text.ends_with(ENDS) || pauses && w.first > prev.last.saturating_add(PAUSE_MS);
+    if end && w.first >= words[p.start].first.saturating_add(MIN_MS + GAP_MS) {
       phrases.push(i..i + 1);
     } else {
       p.end = i + 1;
@@ -103,7 +103,7 @@ fn word_cues(tokens: &[Token], starts: &[usize], audio_ms: u32, pauses: bool) ->
   // Spread times end at the next segment: the last phrase needs `MIN_MS` before it too, else it
   // joins the one before.
   let last = |p: &[Range<usize>]| words[p[p.len() - 1].start].first;
-  while !pauses && phrases.len() > 1 && last(&phrases) + MIN_MS > audio_ms {
+  while !pauses && phrases.len() > 1 && last(&phrases).saturating_add(MIN_MS) > audio_ms {
     let p = phrases.pop().unwrap();
     phrases.last_mut().unwrap().end = p.end;
   }
@@ -141,7 +141,12 @@ fn word_cues(tokens: &[Token], starts: &[usize], audio_ms: u32, pauses: bool) ->
   let nexts: Vec<u32> =
     cues.iter().skip(1).map(|c| c.start.saturating_sub(GAP_MS)).chain([audio_ms]).collect();
   for (cue, next) in cues.iter_mut().zip(nexts) {
-    cue.end = (cue.end + LINGER_MS).max(cue.start + MIN_MS).min(next).max(cue.end);
+    cue.end = cue
+      .end
+      .saturating_add(LINGER_MS)
+      .max(cue.start.saturating_add(MIN_MS))
+      .min(next)
+      .max(cue.end);
     let ends: Vec<u32> = cue.words.iter().skip(1).map(|w| w.0).chain([cue.end]).collect();
     cue.words.iter_mut().zip(ends).for_each(|(w, end)| w.1 = end);
   }
@@ -159,38 +164,59 @@ struct Word {
   glued: bool,
 }
 
-/// The width of `words` in characters with the spaces between them.
-fn chars(words: &[Word]) -> usize {
-  (words.iter().enumerate()).map(|(k, w)| width(&w.text) + usize::from(k > 0 && !w.glued)).sum()
-}
-
-/// Whether `words` fit two lines of `LINE` characters, broken between words.
-fn fits(words: &[Word]) -> bool {
-  chars(words) <= LINE
-    || (1..words.len()).any(|k| chars(&words[..k]).max(chars(&words[k..])) <= LINE)
-}
-
 /// The phrase `r` of `words`, followed by a word that starts at `next`, as cues into `out`: the
 /// fewest cues of at most two lines and `MAX_MS`, of the most even length and time, cut after a
 /// comma when one is near, and each with `MIN_MS` and `GAP_MS` before the next starts.
 fn split(words: &[Word], r: Range<usize>, next: u32, out: &mut Vec<Range<usize>>) {
   let (a, n) = (r.start, r.len());
   let start = |j: usize| if j < n { words[a + j].first } else { next };
+  // Prefix sums for O(1) range character width and O(log n) two-line fit checks.
+  let mut pref_w = Vec::with_capacity(n + 1);
+  let mut pref_s = Vec::with_capacity(n + 1);
+  let mut pref = Vec::with_capacity(n + 1);
+  pref_w.push(0usize);
+  pref_s.push(0usize);
+  pref.push(0usize);
+  for (k, w) in words[a..a + n].iter().enumerate() {
+    let pw = pref_w[k] + width(&w.text);
+    let ps = pref_s[k] + usize::from(k > 0 && !w.glued);
+    pref_w.push(pw);
+    pref_s.push(ps);
+    pref.push(pw + ps);
+  }
+  let range_chars = |i: usize, j: usize| -> usize {
+    if i >= j { 0 } else { (pref_w[j] - pref_w[i]) + (pref_s[j] - pref_s[i + 1]) }
+  };
+  let fits = |i: usize, j: usize| -> bool {
+    if range_chars(i, j) <= LINE {
+      return true;
+    }
+    if j - i < 2 {
+      return false;
+    }
+    // Largest break k in (i + 1)..j keeping line 1 within `LINE`.
+    let base = pref_w[i] + pref_s[i + 1];
+    let limit = base.saturating_add(LINE);
+    let k = i + 1 + pref[i + 1..j].partition_point(|&p| p <= limit);
+    k > i + 1 && range_chars(k - 1, j) <= LINE
+  };
+
   // Per count of the phrase's first words: the cost of their best cues, and where the last starts.
   let mut best: Vec<(u64, usize)> = vec![(u64::MAX, 0); n + 1];
   best[0] = (0, 0);
   for j in 1..=n {
     for i in (0..j).rev() {
       let w = &words[a + i..a + j];
-      let (chars, ms) = (chars(w) as u64, (w[w.len() - 1].last + LINGER_MS - w[0].first) as u64);
-      if best[j].0 != u64::MAX && (ms > MAX_MS as u64 || !fits(w)) {
+      let chars = range_chars(i, j) as u64;
+      let ms = w[w.len() - 1].last.saturating_add(LINGER_MS).saturating_sub(w[0].first) as u64;
+      if best[j].0 != u64::MAX && (ms > MAX_MS as u64 || !fits(i, j)) {
         break;
       }
 
       // The phrase rules leave the whole phrase room, unless it is all there is; a part may have
       // none.
       let whole = i == 0 && j == n;
-      if best[i].0 == u64::MAX || !whole && start(j) < w[0].first + MIN_MS + GAP_MS {
+      if best[i].0 == u64::MAX || !whole && start(j) < w[0].first.saturating_add(MIN_MS + GAP_MS) {
         continue;
       }
 
@@ -225,7 +251,7 @@ fn segment_cues(tokens: &[Token], audio_ms: u32) -> Vec<Cue> {
     segments.push((t.start_ms, i..i + 1));
     // A joined segment may start before the one before it in turn.
     while let [.., (a, r), (b, s)] = &mut segments[..]
-      && *b < *a + MIN_MS + GAP_MS
+      && *b < a.saturating_add(MIN_MS + GAP_MS)
     {
       (*a, r.end) = ((*b).min(*a), s.end);
       segments.pop();
@@ -238,9 +264,9 @@ fn segment_cues(tokens: &[Token], audio_ms: u32) -> Vec<Cue> {
     let chars: usize = tokens[r.clone()].iter().map(|t| width(&t.piece)).sum();
     let pace = CHAR_MS.min(next.saturating_sub(start) / chars.max(1) as u32);
     let mut spread = tokens[r.clone()].to_vec();
-    let mut at = 0;
+    let mut at = 0u32;
     for t in &mut spread {
-      t.start_ms = start + at * pace;
+      t.start_ms = start.saturating_add(at.saturating_mul(pace));
       at += width(&t.piece) as u32;
     }
 
@@ -323,6 +349,21 @@ pub fn speaker_cues(
   }
 
   out
+}
+
+/// Subtitle cues directly from segment-timed [`Utterance`]s (such as MOSS), preserving their exact
+/// `[start_ms, end_ms]` spans without stretching or synthesizing word times.
+pub fn utterance_cues(utterances: &[Utterance]) -> Vec<Cue> {
+  utterances
+    .iter()
+    .map(|u| Cue {
+      start: u.start_ms,
+      end: u.end_ms.max(u.start_ms),
+      text: u.text.clone(),
+      tokens: u.tokens.clone(),
+      words: Vec::new(),
+    })
+    .collect()
 }
 
 /// SubRip subtitles: numbered cues with times like `00:00:01,500`.
@@ -532,6 +573,23 @@ pub mod tests {
     let t = tokens(&[("▁a<b>&c", 0)]);
     let escaped = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\na&lt;b&gt;&amp;c\n\n";
     assert_eq!(vtt(&cues(&t, &[], 1000, true)), escaped);
+  }
+
+  #[test]
+  fn non_monotonic_and_many_zero_timestamp_words() {
+    // Non-monotonic timestamps must not underflow u32.
+    let t = tokens(&[("▁late", 5000), ("▁early", 1000), ("▁zero", 0), ("▁next", 6000)]);
+    let c = cues(&t, &[], 7000, true);
+    assert!(!c.is_empty());
+
+    // 500 zero-timestamp words keep `best[j].0 == u64::MAX` for every intermediate j;
+    // prefix sums + partition_point must finish quickly.
+    let pieces: Vec<(String, u32)> = (0..500).map(|i| (format!("▁w{i:03}"), 0)).collect();
+    let refs: Vec<(&str, u32)> = pieces.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let t = tokens(&refs);
+    let c = cues(&t, &[], 1000, true);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].words.len(), 500);
   }
 
   /// Cue texts give each fixture's transcript text, up to whitespace: Chinese segments join

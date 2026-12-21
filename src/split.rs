@@ -82,8 +82,16 @@ pub(crate) fn append(out: &mut Transcript, mut part: Transcript, chars: bool) {
     }
   }
 
+  let tok_base = out.tokens.len();
+  for u in &mut part.utterances {
+    u.tokens.start += tok_base;
+    u.tokens.end += tok_base;
+  }
+
   out.text += &part.text;
   out.tokens.extend(part.tokens);
+  out.utterances.extend(part.utterances);
+  out.events.extend(part.events);
 }
 
 /// Whether most letters of `text` are Chinese characters or kana, as the reference's
@@ -207,6 +215,8 @@ mod tests {
         .map(|(i, &piece)| crate::Token { id: i as u32, piece: piece.into(), ..Default::default() })
         .collect(),
       language: None,
+      utterances: Vec::new(),
+      events: Vec::new(),
     };
     let join = |chars, parts: &[(&str, &[&str])]| {
       let mut t = Transcript::default();

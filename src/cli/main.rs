@@ -61,8 +61,8 @@ const HOTWORDS: &str = "--hotwords";
 const HOTWORDS_HELP: &str =
   "  --hotwords TERMS|@FILE       nudge the decoder toward TERMS (comma-separated)
                                or FILE's lines: names, jargon; repeatable.
-                               Parakeet, GigaAM's RNN-T models and Qwen3-ASR
-                               take them, the others ignore them";
+                               Parakeet, GigaAM's RNN-T models, Qwen3-ASR and
+                               MOSS take them, the others ignore them";
 /// `--clean`'s lines in the help of `run`.
 const CLEAN_HELP: &str =
   "  --clean                      a clean transcript, without fillers (um, uh),
@@ -85,16 +85,18 @@ Options:
   --srt                        print subtitles
   --segment SECS               split longer audio at pauses into parts of up to
                                SECS (25 for GigaAM, 30 for Whisper and
-                               Moonshine, 35 for Cohere, else 60; 0 for one
-                               pass, up to 37.5 s for GigaAM and 45 s for
-                               Moonshine; at most 15 on the Neural Engine)
+                               Moonshine, 35 for Cohere, 120 for MOSS, else 60;
+                               0 for one pass, up to 37.5 s for GigaAM and 45 s
+                               for Moonshine; at most 15 on the Neural Engine,
+                               or 120 in 30 s chunks for MOSS)
   --language CODE              the language of the speech (en, he, ...) for
-                               multilingual Whisper, Cohere and Qwen3-ASR
+                               multilingual Whisper, Cohere, Qwen3-ASR and MOSS
                                models, instead of detecting it
 {hotwords}
 {clean}
   --diarize                    tell who speaks with nemotron-diarization
-                               (downloaded as MODEL is): Speaker 1: ... lines,
+                               (downloaded as MODEL is; MOSS reports its own
+                               speakers without it): Speaker 1: ... lines,
                                the utterances in --json, cues split where the
                                speaker changes in --srt; not with Moonshine,
                                Cohere or Qwen3-ASR, which don't time their
@@ -117,8 +119,9 @@ const SERVE_HELP: &str = "\
 Usage: wavo serve [MODEL...] [OPTIONS]
 
 Serves the models (parakeet-ultra by default) over OpenAI's transcription API;
-the first answers model names wavo doesn't know. MODEL is a name from wavo help
-models, or a custom model or its link (wavo help pull).
+the first is the default for names wavo doesn't know (or language routes them).
+MODEL is a name from wavo help models, or a custom model or its link (wavo help
+pull).
 
 Options:
   --host ADDR                  the address to listen on (127.0.0.1)
@@ -143,12 +146,20 @@ Options:
 POST /v1/audio/transcriptions takes OpenAI's fields file, model, language and
 response_format (json, text, srt, vtt, verbose_json, diarized_json), {field}:
 terms separated by commas or line breaks, which replace --hotwords (empty for
-none), and clean, true or false, which replaces --clean. GET /v1/models lists
-the downloaded models, GET /health the GPU and the loaded models. A downloaded
-model not listed loads on first use, one at a time; so does nemotron-diarization
-for diarized_json, unless listed (then it is downloaded as the others are). POST
-/asr, POST /detect-language and GET /status answer as whisper-asr-webservice
-does, for Bazarr's subtitles, with the first model, --hotwords and --clean.";
+none), clean, true or false, which replaces --clean, vad, true or false, which
+replaces --vad, diarize, true or false (also implied by diarized_json; MOSS
+uses its own speakers without nemotron-diarization), and window_ms (in
+milliseconds) or segment (in seconds; 0 for one pass). With language and no
+model (or model=auto), wavo picks a downloaded model that transcribes it. GET
+/v1/models lists the downloaded models in OpenAI's format, GET /models their
+capabilities, GET /health the GPU and the loaded models. A downloaded model not
+listed loads on first use, one at a time; so does nemotron-diarization for
+diarized_json or diarize=true, unless listed (then it is downloaded as the
+others are), and gigaam-vad for vad=true. POST /asr, POST /detect-language and
+GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
+--hotwords, --clean and --vad by default; POST /asr also accepts
+output=verbose_json|diarized_json and query params model, {field}, clean, vad,
+diarize, window_ms and segment.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...
@@ -510,6 +521,8 @@ fn run(args: &[&str]) -> Result<()> {
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
                        [--vad] [--backend B] [--device D] [-y]";
 
+  wavo::cli_user_initiated_qos();
+
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let (mut diarize, mut vad) = (false, false);
   let mut options = wavo::Options::default();
@@ -594,7 +607,7 @@ fn run(args: &[&str]) -> Result<()> {
   }
 
   let timed = "--diarize needs the time of each word, which";
-  let timed = format!("{timed} {model} doesn't give: use Parakeet, GigaAM or Whisper");
+  let timed = format!("{timed} {model} doesn't give: use Parakeet, GigaAM, Whisper or MOSS");
   ensure!(!diarize || words, "{timed}");
   ensure!(
     !vad || segment != Some(0),
@@ -602,7 +615,8 @@ fn run(args: &[&str]) -> Result<()> {
   );
   let path = model_path(model, download, on)?;
   ensure!(!diarize || !untimed(models::architecture(&path)), "{timed}");
-  let speakers = match diarize && !diarizer {
+  let native_speakers = known.is_some_and(hub::ModelInfo::speakers) || models::speakers(&path);
+  let speakers = match diarize && !diarizer && !native_speakers {
     true => Some(model_path(DIARIZER, download, Backend::Gpu)?),
     false => None,
   };
@@ -652,18 +666,28 @@ fn run(args: &[&str]) -> Result<()> {
       let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
       Some(transcript.utterances(&diarize_with(&diarizer, on, &pcm, &bar)?))
     }
+    None if model.has_speakers() && (diarize || format == Some("--json")) => {
+      Some(transcript.utterances.clone())
+    }
     None => None,
   };
 
   let (tokens, ms, timed) = (&transcript.tokens, (pcm.len() / 16) as u32, models::timed(&path));
-  if let Some(u) = utterances.as_mut().filter(|_| !timed) {
+  if let Some(u) = utterances.as_mut().filter(|_| !timed && !model.has_speakers()) {
     output::stretch(u, ms);
   }
 
   let text = match (format, &utterances) {
     (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
+    (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
+    (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
+      subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
+    }
     (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
     (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
+    (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
+      format!("{}\n", transcript.text)
+    }
     (None, Some(u)) => output::by_speaker(u),
     (None, None) if transcript.text.is_empty() => String::new(),
     (None, None) => format!("{}\n", transcript.text),
@@ -913,6 +937,7 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
   }
 
   let on = target(on, gpu)?;
+  wavo::cli_user_initiated_qos();
   let (pcm, path) = (audio::read(audio)?, model_path(model, Download::Never, on)?);
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
   let t = Instant::now();

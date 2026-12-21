@@ -33,6 +33,20 @@ fn total(v: f32, lid: u32) -> f32 {
   return r;
 }
 
+fn total64(v: f32, lid: u32) -> f32 {
+  red[lid] = v;
+  workgroupBarrier();
+  for (var s = 32u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      red[lid] += red[lid + s];
+    }
+    workgroupBarrier();
+  }
+  let r = red[0];
+  workgroupBarrier();
+  return r;
+}
+
 fn sigmoid(x: f32) -> f32 {
   return 1.0 / (1.0 + exp(-x));
 }
@@ -162,6 +176,26 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     if (p.c == 1u) {
       rn_c[base + i] = v;
     }
+  }
+}
+
+@group(0) @binding(0) var<storage, read> rn_x4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> rn_w4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> rn_y4: array<vec4<f32>>;
+
+// Single-wave (64-thread) RMS norm for one row when cols % 4 == 0 and no copy is needed.
+@compute @workgroup_size(64)
+fn rms_norm_row(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let n4 = p.a / 4u;
+  let base4 = wg.x * n4;
+  var s = 0.0;
+  for (var i = lid; i < n4; i += 64u) {
+    let v = rn_x4[base4 + i];
+    s += dot(v, v);
+  }
+  let r = inverseSqrt(total64(s, lid) / f32(p.a) + bitcast<f32>(p.b));
+  for (var i = lid; i < n4; i += 64u) {
+    rn_y4[base4 + i] = rn_x4[base4 + i] * r * rn_w4[i];
   }
 }
 

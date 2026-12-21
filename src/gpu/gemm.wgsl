@@ -39,6 +39,8 @@ var<immediate> p: Params;
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 // `a` for the GEMM's 16-byte loads.
 @group(0) @binding(0) var<storage, read> a4: array<vec4<f32>>;
+// RMS norm weights for gemv_wide_rms (reuses binding 1, bias is zero).
+@group(0) @binding(1) var<storage, read> norm_w4: array<vec4<f32>>;
 
 // Rounds to the nearest f16, ties to even, by hand: NVIDIA's Vulkan driver folds
 // unpack2x16float(pack2x16float(x)) into x and AMD's truncates. Normal halves keep 10 mantissa
@@ -56,9 +58,19 @@ fn scale(block: u32) -> f32 {
 }
 
 // The [ROWS][32] tile of a as [row][k quad], rows padded to 9 quads against bank conflicts; the
-// [32][128] tile of W as [k][column quad].
+// [32][128] tile of W as [k][column quad], packed as f16 pairs when weights fit binary16 (the
+// exponent-preserving fallback replaces these with `array<vec4<f32>, 1024>`).
 var<workgroup> at: array<vec4<f32>, 576>;
-var<workgroup> wt: array<vec4<f32>, 1024>;
+var<workgroup> wt16: array<vec2<u32>, 1024>;
+
+fn store_wt(i: u32, v: vec4<f32>) {
+  wt16[i] = vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));
+}
+
+fn load_wt(i: u32) -> vec4<f32> {
+  let p = wt16[i];
+  return vec4(unpack2x16float(p.x), unpack2x16float(p.y));
+}
 
 // GELU with erf as ggml-metal computes it: `erf_approx` (Abramowitz–Stegun 7.1.26) in
 // ggml/src/ggml-metal/kernels/common.h, `0.5·x·(1 + erf(x/√2))` in unary.metal.
@@ -201,15 +213,15 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (ROWS == 64u) {
       at[(r + 32u) * 9u + kq / 4u] = f.a1;
     }
-    // W transposed to [k][column quad].
+    // W transposed to [k][column quad], packed as two f16 pairs per quad.
     let x0 = w_floats(f.w0);
     let x1 = w_floats(f.w1);
     let x2 = w_floats(f.w2);
     let x3 = w_floats(f.w3);
-    wt[kq * 32u + r] = vec4(x0.x, x1.x, x2.x, x3.x);
-    wt[(kq + 1u) * 32u + r] = vec4(x0.y, x1.y, x2.y, x3.y);
-    wt[(kq + 2u) * 32u + r] = vec4(x0.z, x1.z, x2.z, x3.z);
-    wt[(kq + 3u) * 32u + r] = vec4(x0.w, x1.w, x2.w, x3.w);
+    store_wt(kq * 32u + r, vec4(x0.x, x1.x, x2.x, x3.x));
+    store_wt((kq + 1u) * 32u + r, vec4(x0.y, x1.y, x2.y, x3.y));
+    store_wt((kq + 2u) * 32u + r, vec4(x0.z, x1.z, x2.z, x3.z));
+    store_wt((kq + 3u) * 32u + r, vec4(x0.w, x1.w, x2.w, x3.w));
     if (k0 + 32u < p.k) {
       f = fetch(m0, n0, k0 + 32u, lid);
     }
@@ -224,8 +236,8 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         a3 = at[(ty + 48u) * 9u + kq];
       }
       for (var j = 0u; j < 4u; j++) {
-        let b0 = wt[(4u * kq + j) * 32u + tx];
-        let b1 = wt[(4u * kq + j) * 32u + 16u + tx];
+        let b0 = load_wt((4u * kq + j) * 32u + tx);
+        let b1 = load_wt((4u * kq + j) * 32u + 16u + tx);
         c00 += a0[j] * b0;
         c01 += a0[j] * b1;
         c10 += a1[j] * b0;
@@ -276,45 +288,178 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
   }
 }
 
-var<workgroup> red: array<f32, 1024>;
+var<workgroup> red: array<f32, 256>;
 
-// The sums of s over each group of 32 threads (lid / 32), for all its threads. subgroup.wgsl has
-// the fast version.
-fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
+// The sum of s over each group of 32 threads (lid / 32), for its lane 0. subgroup.wgsl has the
+// fast version.
+fn group_sum(s: f32, lid: u32) -> f32 {
   let lane = lid % 32u;
-  // [4][32] per group.
-  let o = (lid - lane) * 4u + lane;
-  red[o] = s.x;
-  red[o + 32u] = s.y;
-  red[o + 64u] = s.z;
-  red[o + 96u] = s.w;
+  red[lid] = s;
   workgroupBarrier();
   for (var h = 16u; h > 0u; h >>= 1u) {
     if (lane < h) {
-      for (var r = 0u; r < 128u; r += 32u) {
-        red[o + r] += red[o + r + h];
-      }
+      red[lid] += red[lid + h];
     }
     workgroupBarrier();
   }
-  return vec4(red[o - lane], red[o - lane + 32u], red[o - lane + 64u], red[o - lane + 96u]);
+  return red[lid - lane];
 }
 
-// c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 4 rows of W
+// The sum of s over a 64-thread workgroup, for lane 0. subgroup.wgsl has the fast version.
+fn sum64(s: f32, lid: u32) -> f32 {
+  red[lid] = s;
+  workgroupBarrier();
+  for (var h = 32u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      red[lid] += red[lid + h];
+    }
+    workgroupBarrier();
+  }
+  let r = red[0];
+  workgroupBarrier();
+  return r;
+}
+
+// c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 1 row of W
 // per group, each thread over 8 weights at a time (8 contiguous words per 4 threads and row).
 @compute @workgroup_size(256)
 fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = lid % 32u;
-  let row = (wg.x * 8u + lid / 32u) * 4u;
-  var s = vec4(0.0);
-  for (var j = lane; j < p.k / 8u; j += 32u) {
-    let a0 = vec4(a[8u * j], a[8u * j + 1u], a[8u * j + 2u], a[8u * j + 3u]);
-    let a1 = vec4(a[8u * j + 4u], a[8u * j + 5u], a[8u * j + 6u], a[8u * j + 7u]);
-    s += vec4(dot8(row, j, a0, a1), dot8(row + 1u, j, a0, a1), dot8(row + 2u, j, a0, a1), dot8(row + 3u, j, a0, a1));
+  let row = wg.x * 8u + lid / 32u;
+  var s = 0.0;
+  let nj = p.k / 8u;
+  var j = lane;
+  for (; j + 96u < nj; j += 128u) {
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
+    let j1 = j + 32u;
+    s += dot8(row, j1, a4[2u * j1], a4[2u * j1 + 1u]);
+    let j2 = j + 64u;
+    s += dot8(row, j2, a4[2u * j2], a4[2u * j2 + 1u]);
+    let j3 = j + 96u;
+    s += dot8(row, j3, a4[2u * j3], a4[2u * j3 + 1u]);
   }
-  let t = group_sums(s, lid);
-  if (lane < 4u) {
-    store_one(p.offset + row + lane, t[lane] + bias[row + lane]);
+  for (; j < nj; j += 32u) {
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
+  }
+  let t = group_sum(s, lid);
+  if (lane == 0u) {
+    store_one(p.offset + row, t + bias[row]);
+  }
+}
+
+// One row per 64-thread workgroup for small-N matrices (more workgroups across CUs, single
+// Wave64 subgroup reduction).
+@compute @workgroup_size(64)
+fn gemv_wide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let row = wg.x;
+  var s = 0.0;
+  let nj = p.k / 8u;
+  var j = lid;
+  for (; j + 64u < nj; j += 128u) {
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
+    let j1 = j + 64u;
+    s += dot8(row, j1, a4[2u * j1], a4[2u * j1 + 1u]);
+  }
+  for (; j < nj; j += 64u) {
+    s += dot8(row, j, a4[2u * j], a4[2u * j + 1u]);
+  }
+  let t = sum64(s, lid);
+  if (lid == 0u) {
+    store_one(p.offset + row, t + bias[row]);
+  }
+}
+
+// Fused RMS norm (eps in p.alpha, no bias) + gemv_wide: one row per 64-thread workgroup.
+@compute @workgroup_size(64)
+fn gemv_wide_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let row = wg.x;
+  let nj = p.k / 8u;
+  if (nj == 128u) {
+    let j0 = lid;
+    let j1 = lid + 64u;
+    let x0 = a4[2u * j0];
+    let x1 = a4[2u * j0 + 1u];
+    let x2 = a4[2u * j1];
+    let x3 = a4[2u * j1 + 1u];
+    let sq = (dot(x0, x0) + dot(x1, x1)) + (dot(x2, x2) + dot(x3, x3));
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    let a0 = x0 * r * norm_w4[2u * j0];
+    let a1 = x1 * r * norm_w4[2u * j0 + 1u];
+    let a2 = x2 * r * norm_w4[2u * j1];
+    let a3 = x3 * r * norm_w4[2u * j1 + 1u];
+    let s = dot8(row, j0, a0, a1) + dot8(row, j1, a2, a3);
+    let t = sum64(s, lid);
+    if (lid == 0u) {
+      c[p.offset + row] = t;
+    }
+    return;
+  }
+  var sq = 0.0;
+  for (var j = lid; j < nj; j += 64u) {
+    let x0 = a4[2u * j];
+    let x1 = a4[2u * j + 1u];
+    sq += dot(x0, x0) + dot(x1, x1);
+  }
+  let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+  var s = 0.0;
+  for (var j = lid; j < nj; j += 64u) {
+    let a0 = a4[2u * j] * r * norm_w4[2u * j];
+    let a1 = a4[2u * j + 1u] * r * norm_w4[2u * j + 1u];
+    s += dot8(row, j, a0, a1);
+  }
+  let t = sum64(s, lid);
+  if (lid == 0u) {
+    c[p.offset + row] = t;
+  }
+}
+
+// Fused RMS norm + interleaved [up, gate] SwiGLU: one 64-thread workgroup per output element.
+@compute @workgroup_size(64)
+fn gemv_wide_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let r0 = wg.x * 2u;
+  let r1 = r0 + 1u;
+  let nj = p.k / 8u;
+  var s0 = 0.0;
+  var s1 = 0.0;
+  if (nj == 128u) {
+    let j0 = lid;
+    let j1 = lid + 64u;
+    let x0 = a4[2u * j0];
+    let x1 = a4[2u * j0 + 1u];
+    var sq = dot(x0, x0) + dot(x1, x1);
+    {
+      let x2 = a4[2u * j1];
+      let x3 = a4[2u * j1 + 1u];
+      sq += dot(x2, x2) + dot(x3, x3);
+    }
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    let a0 = x0 * r * norm_w4[2u * j0];
+    let a1 = x1 * r * norm_w4[2u * j0 + 1u];
+    s0 = dot8(r0, j0, a0, a1);
+    s1 = dot8(r1, j0, a0, a1);
+    let a2 = a4[2u * j1] * r * norm_w4[2u * j1];
+    let a3 = a4[2u * j1 + 1u] * r * norm_w4[2u * j1 + 1u];
+    s0 += dot8(r0, j1, a2, a3);
+    s1 += dot8(r1, j1, a2, a3);
+  } else {
+    var sq = 0.0;
+    for (var j = lid; j < nj; j += 64u) {
+      let x0 = a4[2u * j];
+      let x1 = a4[2u * j + 1u];
+      sq += dot(x0, x0) + dot(x1, x1);
+    }
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    for (var j = lid; j < nj; j += 64u) {
+      let a0 = a4[2u * j] * r * norm_w4[2u * j];
+      let a1 = a4[2u * j + 1u] * r * norm_w4[2u * j + 1u];
+      s0 += dot8(r0, j, a0, a1);
+      s1 += dot8(r1, j, a0, a1);
+    }
+  }
+  let t0 = sum64(s0, lid);
+  let t1 = sum64(s1, lid);
+  if (lid == 0u) {
+    c[p.offset + wg.x] = t1 / (1.0 + exp(-t1)) * t0;
   }
 }
 

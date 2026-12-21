@@ -22,7 +22,8 @@ copies are submitted every 16 MB while the rest loads; weights stay Q8_0/F16 on 
 scales as f16. Apart from those copies, load runs nothing on the GPU but the fast-kernel probes,
 in one submission. Metal caches compiled pipelines across runs by shader source, so new shaders
 cost 0.2–0.4 s once. Per call: CPU log-mel
-(own FFT, one frame at a time), then the encoder over an arena sized for the longest input so far,
+(autovectorized 8-frame real mixed-radix FFT, compact sparse mel dot + Estrin `ln`, 4 threads on
+longer clips), then the encoder over an arena sized for the longest input so far,
 bind groups cached per dispatch: one submission with the fast kernels, one per layer on the
 portable path (`Pass::layers`). The fast kernels (cooperative-matrix GEMM on f16 operands with
 Q8_0/F16 dequantized while staging and W rounded to f16 as the reference does, barrier-free flash
@@ -33,7 +34,8 @@ attention (its own kernel, `flash_f16.wgsl`, on f16 operands) are fast; without 
 matrices attention is the portable flash kernel. On Apple M5 and newer every GEMM runs on the
 Metal 4 tensor API instead, on the GPU's neural accelerators (`gemm_tensor.metal`, an MSL module
 passed through wgpu): a `cast` dispatch writes a as f16, the GEMM reads it from device memory with
-W staged as half and accumulates in F32, so it rounds as the 8×8 kernel does. The head's linear layer is the last GEMM: the joint's encoder
+W staged as half and accumulates in F32, so it rounds as the 8×8 kernel does; on M1–M4 the
+GEMM is `gemm_simd.metal`, simdgroup 8×8 matrices on f16 a and W in threadgroup memory. The head's linear layer is the last GEMM: the joint's encoder
 projection for RNN-T, the logits (rows padded to 64) for CTC. The RNN-T loop (LSTM, joint, argmax)
 runs on one CPU thread with NEON (AVX2 + FMA on x86) tiles that score two frames per pass over the
 joint weights; CTC is an argmax and collapse per frame.
@@ -49,8 +51,9 @@ GEMM; BatchNorm is folded into a per-channel affine at load. The TDT loop and tw
 on the CPU over Q8_0 weights (`cpu::Q8`: int8 values and an f32 scale per 32) dequantized in NEON
 registers; `q·d` is exact in f32 and the lanes are `dot`'s, so results equal the F32 path bit for
 bit. A step's LSTM (6.6 MB) and V3 joint (5.2 MB) fit in the performance cores' 16 MB L2. Each
-product goes out in blocks of 64 rows to four scoped threads that take the next block when free
-(`matvecs`); a layer's `Wx·x` and `Wh·h` share one queue.
+product goes out in blocks of 64 rows to the caller and up to three persistent workers (running
+inline on the caller if all pools are busy) that take the next block when free (`matvecs`); a layer's `Wx·x` and `Wh·h`
+share one queue.
 
 **Whisper.** CPU log-mel; per 30 s window one submission: the conv stem (im2col and GEMM with GELU,
 conv2 added onto the positions), pre-LN blocks with one `[q | k | v]` GEMM and flash attention, the
@@ -77,8 +80,10 @@ then the shared pre-LN blocks with flash attention over all rows and the project
 width straight into the LM's rows), the prompt after its prefix as one causal pass of
 `audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
 cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
-tied head, argmax). The prefix's K/V stay in the cache across calls until hotwords change it. The
-repetition guard and the budget run on the CPU.
+tied head, argmax); each step after them is a pass of its own, recorded while the GPU runs the one
+before. The prefix's K/V stay in the cache across calls until hotwords change it; a call that
+lacks them runs the prefix's rows first in the prompt's pass. The repetition guard and the budget
+run on the CPU.
 
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
@@ -240,6 +245,112 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-12-20, all models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV PHOENIX,
+  portable `shader-f16`): in `gemm_f16.wgsl`, deferred prefetch conversions (`nav0`/`nav1` kept as
+  `vec4<f32>`, `scales_u32` unpack after the `kq` loop, `nw0`/`nw1` kept as `vec4<f32>` in
+  `gemm_w_f32`) and dropped redundant `if (n < p.n)` guards (weights and scales are zero-padded to
+  `rows.next_multiple_of(64)`). `wavo bench` A/B/A vs `3d4ff64` (warm median ms): RX 5700 XT
+  `gigaam-v3` `ru` `20.0 / 19.1 / 20.3` (−5.2%), `ru-long` `98.0 / 97.1 / 97.2` (−0.5%),
+  `parakeet-ultra` `jfk` `66.3 / 63.1 / 66.6` (−5.0%), `dots` `197.8 / 200.9 / 199.5` (+1.1%),
+  `whisper-turbo` `jfk` `367.4 / 362.2 / 367.2` (−1.4%); Radeon 760M `ru` `55.4 / 51.2 / 56.4`
+  (−8.4%), `ru-long` `320.5 / 300.0 / 323.7` (−6.9%), `jfk` `211.4 / 187.9 / 211.1` (−11.1%),
+  `dots` `506.9 / 482.5 / 499.8` (−4.1%), `whisper-turbo` `jfk` `1564.7 / 1468.9 / 1579.7`
+  (−6.6%). Layering paired odd-step `scales_u32` reload skipping in `gemm_q8` (`if ((s_idx & 1u)
+  == 0u)`) further improved RX 5700 XT `whisper-turbo` `jfk` `364.0 / 354.7 / 362.0` (−2.3%) and
+  `ru-long` `95.7 / 95.0 / 96.1` (−0.9%), within noise on 760M. Layering grid-aware
+  `use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64)` cut RX 5700 XT `gigaam-v3`
+  `ru-short` `37.7 / 34.8 / 38.6` (−8.8%), with +2.4% (`105.6 / 108.4 / 106.2`) on 8-CU 760M.
+  Kept. Rejected `override AT_LEN = 512u` for `ROWS = 32` (`16 → 12 KiB` LDS): flat on both GPUs
+  (`ru` `19.1 / 19.5 / 19.5`, `ru-short` `38.3 / 38.5 / 37.7` on 5700 XT) because `shaderstats`
+  stayed at `VGPRs: 64` (`Pre-Sched: 54`), capping occupancy before LDS.
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): peeled the final K step out of `gemm_q8`, `gemm_w_f16`, and `gemm_w_f32` in
+  `gemm_f16.wgsl` (with an early `total_steps == 0u` guard) to drop both `next_step < total_steps`
+  branches and the conditional trailing barrier inside the loop. `--profile` call 2 GPU timestamps
+  (unpeeled → peeled, ms, `gemm` sum): with `cswave32`, Parakeet Ultra
+  `dots` `89.973 → 88.889` (`gemm_q8` `78.680 → 77.939`, `gemm_w_f16` `10.515 → 10.170`), `jfk`
+  `41.559 → 41.367`, GigaAM v3 `ru-long` `55.260 → 54.574`; on Wave64, `dots` `98.651 → 96.670`
+  (−2.0%), `jfk` `43.220 → 42.911`, `ru-long` `61.237 → 60.060` (−1.9%). Kept. Rejected on the same
+  GPU (all regressed `gemm_q8` on `dots` with `cswave32` vs `78.6–79.0 ms`): double-buffered 64×128
+  tiles (`24 KiB` LDS, `100` VGPRs, `94.5 ms`, halved WGs/WGP and grid parallelism), single-buffered
+  64×128 tiles (`12 KiB` LDS, `93.3 ms`), `workgroup_size(128)` 4×8 tiling on 64×64 (`84.5 ms`,
+  halved wave occupancy, `7413` ACO instructions), and `wt` column XOR-swizzle `col ^ (kw << 3u)`
+  combined with peeling (`78.36` vs `77.94 ms` peel-only).
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): added `gemm_f16.wgsl` for portable adapters with `shader-f16` (double-
+  buffered `vec4<f16>` LDS, prefetch + one barrier per K step, `at` stride 8, streamed `b0..b3`,
+  `tile_origin` row-tile pairing at `ROWS = 64` for `n >= 1024 && k >= 1024`, and adaptive 32-row
+  tiles for `m <= 128 || (m <= 224 && m.div_ceil(32) * 32 < m.div_ceil(64) * 64)`). `wavo bench -n 10`
+  A/B/A vs `v0.10.0` (`7305df3`, `--device 0`, warm median ms): Parakeet Ultra `dots` `257.0 / 202.6 /
+  255.6` (−20.9%, with `cswave32` `250.9 / 196.3 / 250.7`, −21.7%), `jfk` `110.2 / 65.5 / 110.8`
+  (−40.7%); GigaAM v3 `ru-long` `143.0 / 102.8 / 143.4` (−28.2%). `gpu::tests` pass on RX 5700 XT
+  and Radeon 760M; smoke models + `parakeet_ultra` match fixtures exactly. Kept.
+
+- 2026-12-13, all models on Apple M1–M4 (the `matrix8` tier, no tensor API): the GEMM in MSL
+  passed through wgpu as the tensor one is (`gemm_simd.metal`, after ggml's `kernel_mul_mm`:
+  simdgroup 8×8 matrices on f16 a and W staged in threadgroup memory, 32 rows × 64 columns a
+  tile, K step 32, the epilogue through threadgroup memory) instead of the WGSL 8×8 GEMM. M2,
+  WGSL / MSL: Qwen3-ASR 5 s 0.6B 317.6 / 303.6, 1.7B 821.1 / 785.7; GigaAM `ru-5s` 43.5 / 37.6,
+  `ru-30s` 214.3 / 201.7; Parakeet V3 10 s 128.5 / 120.6, 30 s 362.2 / 347.1; whisper-turbo 10 s
+  1268.4 / 1216.4; Cohere 2B 5 s 240.3 / 219.8 ms. Fixtures exact on the M5 under
+  `WAVO_KERNELS=matrix8`. Kept.
+
+- 2026-12-13, Qwen3-ASR 1.7B on the M5, the tensor GEMM with a K step of 64: the prompt's GEMMs
+  ~6% less GPU time a dispatch (FFN up 361 → 340 µs), but k = 4320 (Cohere) needs a tail loop
+  for it; not measured a call. Rejected.
+
+- 2026-11-30, Radeon 760M (RADV PHOENIX): schedule two output row tiles together so adjacent
+  workgroups read the same weights. Enable for cooperative GEMMs when N and K are both at least
+  1024. `wavo bench -n 10` A/B/A against the Wave64 staging branch, Q8_0 warm medians in ms:
+  Parakeet Ultra `jfk` 131.1 / 112.9 / 130.3 and `dots` 394.2 / 366.6 / 398.7, GigaAM v3
+  `ru-long` 192.0 / 192.4 / 193.1. All three transcripts matched byte for byte.
+
+- 2026-11-30, all models, AMD Radeon 760M (RADV PHOENIX, Wave64): padded `gemm_fast.wgsl` shared
+  fragment stride on wide tiles (`TF = F + 4 = 20` halfs when `WIDE`) to eliminate LDS bank
+  conflicts, halved `ct` to `8 * F * F` floats flushed in two quadrant halves (`flush2`, keeping
+  total LDS at 28 KiB, 2 workgroups/WGP), and widened `KS >= 32` staging to 8 activations (`stage_a8`),
+  16 `Q8_0`/`F16` weights (`stage_q8_16`/`stage_w16_f16`), or 8 `F32` weights (`stage_f32_8`) per thread. `wavo bench -n 10`
+  A/B/A against `feat/radv-wave64-wmma` (`--device 1`): Parakeet Ultra `dots` `466.9 / 402.2 / 465.0`
+  (−13.7%), `jfk` `185.7 / 159.7 / 184.7` (−13.8%); GigaAM v3 `ru-long` `232.4 / 199.8 / 236.4`
+  (−14.8%); Whisper Turbo `jfk` `1251.9 / 1094.2 / 1287.7` (−13.8%) ms. Rejected on 760M: `TF = F + 2`
+  (36-byte unaligned stride, Q8 `244 -> 369` ms), `pa[4]+pw[4]` software prefetch (232 VGPRs, Q8
+  `244 -> 390` ms), `ct = 4 * F * F` (81 KiB L1I overflow, Q8 `244 -> 266` ms), `ROWS = 64, KS = 64`
+  (doubled W reads, Q8 `244 -> 317` ms), and `subgroupShuffle` on `Q8_0` scales (`190 -> 203` ms in
+  `--profile`). Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, all models, AMD Radeon 760M Graphics (RADV PHOENIX, Mesa 26.3.1, GFX1103): enabled
+  16×16 F16→F32 cooperative matrices (`gemm_fast.wgsl`, `flash_f16.wgsl`) in Wave64 (`WG = 256`,
+  probe `[64.0, 4.0]`), made `subgroup.wgsl` (`group_sums` via 5-step `subgroupShuffleXor`,
+  `reduce` via `subgroupAdd(1u)` and subgroup-reduced partials when `count <= width`) safe on
+  64-lane waves, set `KS = 32` at `F = 16, wave = 64`, and tuned `tile_rows` for 8-CU
+  `IntegratedGpu` (`cols * m4 < 8` fallback, `ROWS = 128` when `m8 * cols >= 16 && m8 * 4 <= m4 * 3`). `wavo bench -n 10` A/B/A against `main` (`--device 1`):
+  Parakeet Ultra `jfk` `210.0 / 158.7 / 213.8`, `dots` `626.8 / 473.1 / 626.0`; GigaAM v3 `ru-short`
+  `120.8 / 84.9 / 117.6`, `ru-long` `346.0 / 233.3 / 345.9`; Whisper Turbo `jfk` `1886.8 / 1160.7 /
+  1859.0`; Moonshine Base `dots` `299.3 / 266.6 / 298.7` ms. Transcripts on 760M match `main`
+  byte-for-byte across all four families. Kept.
+
+- 2026-11-21, Apple M1 (Metal), `gemm_fast.wgsl` cooperative staging:
+  - Keeping F16 weights directly in `f16` via a dedicated `gemm_f16` module variant reading
+    `@group(0) @binding(3) wf16: array<vec4<f16>>` instead of `unpack2x16float` + `f16(...)`
+    (Naga 30.0.2 rejects `bitcast<vec2<f16>>(u32)` because `bitcast` preserves 32-bit element
+    width): `gpu::tests::gemm` and smoke + `whisper_large_v3_turbo` fixtures exact; M1 warm
+    medians within noise (`gigaam-v3` `ru-long` 409.5 vs 409.6 ms; `parakeet-v3` `jfk` 285.5 /
+    291.8 / 276.7 ms, min 272.4 / 271.8 / 262.4 ms). Kept (avoids redundant f16→f32→f16
+    conversions in `stage_w_f16`).
+  - Contiguous K staging (`STRIDE = KS + 8` row stride, `coopLoad<BM>` transpose for W instead of
+    scalar scatter in `stage_w`): fixtures exact, but slower on M1 Metal (`gigaam-v3` `ru-long`
+    A/B/A 458.2 / 482.2 / 457.0 ms, +5.2%; `parakeet-v3` `jfk` 293.4 / 305.9 / 281.2 ms, min
+    273.0 / 285.5 / 273.7 ms). Rejected on M1 Metal (`simdgroup_load` with transpose and padded
+    shared-memory stride cost more than the pre-transposed fragment staging).
+
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0), portable GEMM (`gemm.wgsl`) on RX 5700 XT
+  (RADV NAVI10): staged the rounded weight tile as f16 pairs (`wt16`, 8 KiB vs 16 KiB LDS) for
+  every weight type. `wavo bench -n 10` A/B/A (warm median ms): Parakeet Ultra `jfk` `113.4 / 108.9 /
+  112.4`, GigaAM v3 `ru-long` `140.8 / 128.3 / 142.7`. Kept for portable adapters without
+  `shader-f16`.
+
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
   the rejection of rounding `a` in the 2026-10-09 entry on rounding W below, now that a fixture
@@ -377,6 +488,50 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-20, GigaAM v3 / Moonshine Tiny / Whisper Turbo, AMD Radeon RX 5700 XT and Radeon 760M:
+  - Rejected `flash_sg.wgsl` dead-column skipping for `head_dim < 64`: runtime-bound
+    `min(h4, 8u)` / `min(h4 - 8u, 8u)` regressed `whisper-turbo` `jfk` (`355.9 / 360.8 / 356.7` ms
+    on 5700 XT, `1510.2 / 1532.6 / 1509.3` ms on 760M); constant-bound `if (h4 > 8u)` (`0..4`) and
+    `if (h4 > 12u)` (`4..8`) chunks with guarded `vb` still regressed `whisper-turbo` `jfk` on
+    5700 XT (`356.3 / 359.6 / 354.9` ms) and `moonshine-tiny` `dots` on 760M (`247.4 / 257.4 /
+    245.4` ms).
+  - Rejected unrolling `relative_f16.wgsl`'s `c0` loop into 4 blocks with streamed `qv`: stayed at
+    `VGPRs: 128` while nearly doubling code size (`23028 → 44724 B`), with no gain on
+    `parakeet-ultra` `dots` (`221.9 / 225.6 / 224.7` ms on 5700 XT, `502.4 / 512.3 / 490.8` ms on
+    760M).
+
+- 2026-12-19, GigaAM v3 RNN-T (`ru-long.wav`, `head_dim = 64`), AMD Radeon RX 5700 XT (RADV
+  NAVI10): added `flash_sg.wgsl` for non-cooperative adapters with `SUBGROUP` and
+  `subgroup_min_size >= 8` (register-hoisted `f16`-packed queries shared via `subgroupShuffle`,
+  `f16`-packed `k`/`v` tiles in `8 KiB` total LDS, single-barrier `k` staging, `exp2` softmax, and
+  8-lane `subgroupShuffleXor` reductions; probe checks `subgroupAll((sg_lane & 7u) == l.x)` and
+  `width >= 8 && width * count == 128`). `shaderstats`: `8192 B` LDS, `0` spills, `0` scratch,
+  `1926` instructions. `--profile` call 2 GPU timestamps (portable → `flash_sg`, `flash` ms):
+  `11.947 → 7.903` (`cswave32`, −33.8%) and `11.959 → 7.902` (Wave64, −33.9%).
+  `gpu::tests::attention` passes on Wave64, `cswave32`, and `portable`; GigaAM v3 RNN-T/CTC,
+  Moonshine Tiny, and Whisper Tiny match fixtures exactly. Kept.
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): hoisted `(q + u, q + v)` out of the `j0` key loop into registers (`Q4` per lane, shared
+  across the 8 key lanes via `subgroupShuffle` on 1D `@workgroup_size(128)`), reused `rr2` for
+  `stage_v`, and dropped `rq` (`14 → 10 KiB` LDS, `0` spills, probe checks
+  `subgroupAll((sg_lane & 7u) == l.x)`). `--profile` call 2 GPU timestamps (shared-`rq` →
+  register-hoisted, `relative` ms): RX 5700 XT `dots` `13.271 → 8.387` (`cswave32`, −36.8%) and
+  `13.49 → 8.489` (Wave64, −37.1%), `jfk` `2.372 → 2.148` (`cswave32`) and `2.396 → 2.148` (Wave64);
+  Radeon 760M Wave64 `dots` `48.063 → 23.093` (**−52.0%**), `jfk` `5.597 → 4.441` (−20.7%). Kept.
+  Rejected switching `relative_f16.wgsl` to `enable f16;` (`vec4<f16>` LDS and registers): slightly
+  slower on RX 5700 XT (`8.387 → 8.608` `cswave32`, `8.489 → 8.566` Wave64) and tied on 760M
+  (`23.093 → 23.024`).
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): added `relative_f16.wgsl` (`f16`-packed shared tiles with `rr2` 64-bit position row
+  packing, `exp2` softmax, and 8-lane `subgroupShuffleXor` reductions) for both `F = 16`
+  cooperative-matrix adapters and non-cooperative subgroup-capable adapters (`SUBGROUP`,
+  `subgroup_min_size >= 8`, probed for `width >= 8 && width * count == 128`). `wavo bench -n 10`
+  A/B/A (`WAVO_KERNELS=portable` / this / `portable`) on Parakeet Ultra `dots`: RX 5700 XT warm
+  median `255.1 / 244.0 / 255.1` (min `253.2 / 243.4 / 254.0`, −11.1 ms / −4.4%), Radeon 760M min
+  `544.7 / 529.0 / 546.1` (−16.4 ms). `gpu::tests` and Parakeet fixtures match on both GPUs. Kept.
+
 - 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
   A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
   (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
@@ -386,6 +541,28 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
   pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
   vs 197, `dots` 669 vs 689 ms.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): replaced
+  `flash_f16.wgsl`'s per-key conditional `sc` loads and second `sc` read in the softmax loop with
+  branchless `vec4<f32>` LDS loads into `sv: array<vec4<f32>, KEYS / 4>`, `select` masking by
+  `lim`, and contiguous 4-half `kv` writes (removing the per-key `s_cbranch_execz` / `lgkmcnt(0)`
+  stalls in RADV's ISA), and narrowed `KS`/`KV` from `72`/`40` to `68`/`36` (`VT = 2304`,
+  `kv: array<f16, 4608>`, 1 KiB less LDS) for 16-row conflict-free 8-byte strides. `wavo bench`
+  A/B/A (`--device 760M`): GigaAM v3 Q8_0 `ru-long` (`-n 10`) `174.9 / 168.9 / 175.5` (min
+  `173.1 / 166.9 / 173.7`), Moonshine Base `dots` (`-n 10`) `243.8 / 229.5 / 252.8` (min
+  `233.0 / 227.6 / 234.1`) ms. Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
+  `flash_f16.wgsl` from 64-key to 32-key blocks (`KV = 40`, `SS = 36`), aliased `kt`/
+  `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
+  to 3 workgroups/WGP; 104 VGPRs), changed `put_v` to write transposed `[64][KV]` so `pv()` reads
+  columns contiguously with `coopLoad<BM>`, and switched softmax to `exp2` with pre-scaled logits
+  and a `j0 > 0` rescale guard. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  `whisper-turbo` `jfk` `1332.2 / 1211.1 / 1303.6` (min `1321.2 / 1205.4 / 1297.8`, −8.1%),
+  `gigaam-v3` `ru-long` `231.3 / 221.7 / 231.6` (min `227.9 / 218.0 / 226.2`, −4.2%),
+  `moonshine-base` `dots` `258.4 / 253.6 / 261.5` (min `257.3 / 251.3 / 258.4`, −2.4%) ms. A 24 KiB
+  2-WGP layout regressed Whisper `flash` (`277 -> 402` ms in `--profile`). Byte-identical transcripts
+  across Whisper Turbo, GigaAM v3, GigaAM v3 e2e-ctc, and Moonshine Base. Kept.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
@@ -517,6 +694,29 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+- 2026-11-21, all models, Apple M1 (4P + 4E, `aarch64-apple-darwin`, `FEAT_DotProd`):
+  - Split-byte exact 16-bit `sdot` Q8_0 GEMM (`q = hi * 256 + lo`, `hi` in `-127..=127`, `lo` in
+    `-128..=127`, scale `max / 32639`, two `sdot` passes per 32-weight block with `sum_hi << 8`,
+    3×16 sub-tiles with zero register spills, `WAVO_KERNELS=portable` falls back to f32 NEON),
+    plus 4× `kk`-unrolled `vfmaq_laneq_f32` f32 NEON tile, 4×4 transposed `Linear::pack` and
+    `panels`, per-worker persistent thread pool (`p_cores()` for bandwidth-bound `gemv`/`matvecs`
+    and frontends, `threads()` for `gemm`), 128-bit NEON `dot`, full-block `Q8::rows`, Estrin
+    `ops::exp`/`gelu`, 16-lane pairwise `moments`/`softmax`/`attend`, and vectorized `rope`/
+    `group_norm`/`im2col`.
+  - Quiet M1 back-to-back A/B against `085e861` (`wavo bench --backend cpu`, warm median ms):
+    `whisper-large-v3-turbo` `jfk` 9240 → 4832 (1.91×), `gigaam-v3` `ru-short` 576 → 259 (2.23×),
+    `parakeet-v2` `jfk` 811 → 392 (2.07×), `parakeet-v3` `jfk` 793 → 454 (1.75×; min 391),
+    `whisper-tiny` `jfk` 268 → 167 (1.60×), `moonshine-tiny` `jfk` 110 → 71 (1.55×); ANE
+    `gigaam-v3` `ru-short` 49.4 → 49.2 (first 66.4 → 55.6); Metal `whisper-turbo` `jfk` 1916 → 1921
+    (min 1907 → 1902). Ryzen 5 8600G (AVX2+FMA, AVX512-VNNI, 12t) CPU warm median: `gigaam-v3`
+    `ru-short` 271 → 173 (1.57×), `ru-long` 748 → 585 (1.28×), `parakeet-v2` 408 → 320 (1.28×),
+    `parakeet-v3` 455 → 338 (1.35×), `whisper-tiny` 180 → 145 (1.24×), `moonshine-tiny` 91 → 62
+    (1.47×), `whisper-turbo` 3531 → 3190 (1.11×). Ryzen 9 5950X (AVX2+FMA, 32t) CPU warm median:
+    `gigaam-v3` `ru-short` 1710 → 355 (4.82×), `ru-long` 3615 → 867 (4.17×), `parakeet-v2` 1747 →
+    817 (2.14×), `parakeet-v3` 2002 → 739 (2.71×), `whisper-tiny` 535 → 317 (1.69×),
+    `moonshine-tiny` 287 → 132 (2.17×), `whisper-turbo` 7304 → 4394 (1.66×). All 63 `make test-all`
+    fixtures exact on `sdot` and portable CPU fixtures exact on `WAVO_KERNELS=portable`. Kept.
+
 N100 (4 Gracemont cores, AVX2 + AVX-VNNI, one 2 MB L2 for all four; 3.0 GHz on one core, 2.4 on
 two, 2.2 on four), `ru-30s.wav` (30 s of Russian), gigaam-v3-e2e-rnnt, `wavo bench --backend cpu`
 warm medians under `taskset`. onnx-asr 0.12 int8 (onnxruntime) on the same cores: warm 6.07 / 5.42 s,
@@ -638,8 +838,103 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   FMA, `mul_add` is a libm call per element, and the Whisper and Moonshine decoders' attention
   scores run through `dot`. Bit-identical (both fused). N100 whisper-small `ru-30s.wav` warm on
   two cores 20.0 → 17.6 s. Kept.
+- 2026-12-20, Ryzen 5 8600G, CPU hardening + zero-drift optimizations (cached panel-group packing
+  in `gemm::jobs`, L1-blocked 32-weight `x86::pack`, dynamic `gemv` chunk floor, lock-free
+  `AtomicUsize` `matvecs_into`, runtime `avx2` dispatch for `Rfft8` and `ops::{mel_filter8, ln_*,
+  log10_*}`, `u == 0` twiddle skip in `stage_r4`/`stage_r5`, 16-lane `sum_sq_slice`, Whisper
+  silent-tail skip and `par_min_frames = 256`): A/B/A warm medians vs `04ca95e` (`-n 15`):
+  `moonshine-tiny` `jfk` 46.3 / 43.2 / 46.3 ms (−6.7%), `parakeet-v3` `jfk` 239.7 / 228.1 /
+  235.1 ms (−3.9%), `gigaam-v3` `ru-short` 142.6 / 141.9 / 143.1, `ru-long` 508.5 / 499.6 / 499.8,
+  `whisper-tiny` `jfk` (`-n 25`) 116.0 / 117.9 / 117.6 (min 108.3 / 108.0 / 109.0); vs `main`
+  (`7305df3`, `-n 15`/`-n 10`): `gigaam-v3` `ru-short` 236.6 / 141.6 / 238.5 (1.68×), `ru-long`
+  675.2 / 490.8 / 683.7 (1.38×), `parakeet-v3` `jfk` 351.0 / 229.5 / 354.2 (1.54×),
+  `whisper-tiny` `jfk` 154.3 / 119.6 / 154.2 (1.29×), `moonshine-tiny` `jfk` 79.3 / 44.0 / 78.6
+  (1.79×), RX 5700 XT `parakeet-ultra` `dots` 273.0 / 243.8 / 273.7 (1.12×). Kept.
+- 2026-12-20, Ryzen 5 8600G, x86 Q8 rows in 32-weight blocks: A/B/A warm medians with 10 calls,
+  parent PR / candidate / parent PR. GigaAM `ru-short`: 154.6 / 164.5 / 158.6 ms; Parakeet V3
+  `jfk`: 250.7 / 259.1 / 249.1 ms. The candidate was 5.0% and 3.7% slower than the mean of its
+  two reference runs. Rejected and reverted.
 
 ### Whisper decoder
+
+- 2026-12-21, MOSS-Transcribe-Diarize 0.9B (`moss-transcribe-q8_0.gguf`) and shared GPU decoder /
+  prefill kernels on AMD Radeon RX 5700 XT (RADV NAVI10, Vulkan, 448 GB/s GDDR6, 9.75 TFLOPS F32):
+  baseline `3cbbff7` → `feat/moss-perf` warm medians (`wavo bench -n 5`): `jfk` (11 s)
+  `782.5 → 412.6 ms` (−47%, 1.90×), `dots` (35.3 s) `2408.1 → 1193.6 ms` (−50%, 2.02×),
+  `nemotron3-diar-8spk-mix-trunc` (`8spk`, 91.4 s, 4 chunks, 1263 prompt, 652 gen)
+  `5578.4 → 2751.8 ms` (−51%, 2.03×, 33.2× real-time, `min 2750.8 ms`), load `248 → 195 ms`, all
+  transcripts byte-exact. Kept:
+  - Enabled Wave64-safe `subgroup.wgsl` in `Gpu::decoder()` for all adapters with `SUBGROUP |
+    SUBGROUP_BARRIER`, 4×-unrolled 8-row/wg `gemv` + `a4` `vec4` loads + scalar `group_sum` +
+    `gemv_wide` (1 row per 64-thread workgroup for `cols <= 8192 && k >= 512`), 8×/4× unrolled
+    `attend`, two-stage parallel `argmax` (`n > 4096`), and parallel MOSS model load (`3d0a945`,
+    `42d9a65`).
+  - Merged `feat/vulkan-f16-subgroup` (`gemm_f16.wgsl`, `flash_sg.wgsl`, `relative_f16.wgsl`),
+    cutting encoder + prefill on `8spk` (`e21fcc7`).
+  - Fused `qkv_norm_pack` in `cohere.wgsl` (−56 dispatches/tok), subgroup `total()` in `zap.wgsl`
+    and `cohere.wgsl`, single-wave `@workgroup_size(64)` `rms_norm_row` with `vec4` loads, and
+    `AHEAD = 8` (`7651b68`, `0a5539d`).
+  - Subgroup `flash_causal.wgsl` (register-hoisted f16 Q, 8 KiB LDS, `exp2`, causal early-out) for
+    `Pass::attend_rows` (`51.5 → 20.1 ms` on 858 rows, 2.56×), 16×16 LDS-transposed `pack`
+    (`10.3 → 3.4 ms`), subgroup `reduce128` in `combine` (`209 → ~145 µs/tok`), and batched
+    multi-chunk Whisper encoder (`flash_sg` across `wg.z` + 6000-row GEMMs on `8spk`).
+  - Register-only 1-wave `gemv_wide_rms` (zero LDS/barriers on Wave64, fusing `rms_norm` into
+    `qkv`) + row-interleaved `linear_interleaved` `[up_0, gate_0, ...]` with fused
+    `gemv_wide_rms_swiglu` (7 dispatches/layer, eliminating 84 dispatches/tok: `8spk`
+    `2995.8 → 2887.7 ms`, `dots` `1299.4 → 1252.6 ms`, `jfk` `437.4 → 423.7 ms`).
+  - Pipelined `Gpu::record` + `Gpu::finish` across `AHEAD = 8` decode batches (overlapping CPU
+    command recording with GPU execution and dropping inter-batch `gpu.write`), parallel multi-chunk
+    mel frontend, and inlining `Pass::copy_rows` into the active `CommandEncoder` without extra
+    submits/polls (`8spk` `2887.7 → 2751.8 ms`, `dots` `1252.6 → 1193.6 ms`, `jfk`
+    `423.7 → 412.6 ms`).
+  Rejected (all deleted):
+  - `ATTEND_KEYS = 64` (`8spk` `5486 → 5780 ms`), `attend_gqa2` at `KEYS = 256` (`3069 → 3423 ms`)
+    and at `KEYS = 64` (`2995.8 → 3193.9 ms`; 182 MB unique KV was already L2-cached on the second Q
+    head while halving waves and quadrupling `combine` parts hurt), contiguous-4 `V`-loop in
+    `attend` (`3002.3 ms`, flat), `combine64` (`2919.6 ms`, +32 ms) and `combine_split` (`2895.0 ms`,
+    +7 ms), smaller KV `cols` cap (no change), `Pass::layers` 4-layer batching (wall-neutral).
+  - `gemv_swiglu` into `down` (+52 ms, recomputed `exp` per output row) and into stacked `up`
+    (+26 ms, split memory streams), 2-row `gemv_wide_rms` on `qkv` (`2953–2989 ms`, +65–101 ms),
+    `gemv_wide128` on `out`/`down` (`2908.4 ms`, +21 ms from LDS `sum128` barriers), `dot16_q8`
+    (`vec4<u32>`, `3021.3 ms`, +25 ms), `w2: array<vec2<u32>>` 64-bit loads (`2933.4 ms`, +46 ms on
+    RDNA1), 2-row `gemv` on `embed` (+10 ms), 2D `gemv_wide` on `embed` (`2905.2 ms`, +18 ms),
+    `store_linear` + 4× unroll (`2761.0 ms`, flat), `gemv_rms` LDS prologue (2.2× slower),
+    32-weight/lane Q8_0 `gemv` (`3348 → 3812 ms`), `layer_norm_64` (`2896.3 ms`, +9 ms), adaptive
+    `AHEAD = 16` (`8spk` −10 ms but `dots` +22 ms EOS overshoot).
+  - Trimming Whisper encoder frames on short tail chunks (altered `8spk` transcript).
+  - Lossless on-GPU `Q4_0` self-speculative decoding (`pack_q4`, `gemv_q4`, `gemv_batch`,
+    `attend_batch`): bit-exact on `jfk`/`dots`/`8spk` with 97.1% / 99.3% / 93.6% clean-KV token
+    acceptance (6.3–7.8 tok/round at `K = 7`), but a 28-layer `Q4_0` draft still cost `~2.1–2.4
+    ms/tok` (356 MB weights+scales + 183 MB full KV + 254 dispatches, ~73% of `Q8_0`'s 3.3 ms/tok),
+    and `verify(8)` took `8.9–15.1 ms` across direct `gemv_batch`, LDS-staged `gemv_batch`, and
+    `gemm_f16`; windowed KV (`WIN=256/512`) broke multi-speaker acceptance on `8spk`, and skipping
+    4/8/12 layers dropped acceptance to 36.9% / 20.3% / 4.7%. Rejected (tracked separately for
+    EAGLE / ZTSS).
+
+- 2026-12-13, Qwen3-ASR, after the first pass (encoder, prompt, 4 steps) a pass a step, recorded
+  while the GPU runs the one before as Whisper's, instead of passes of 4: on short clips the steps
+  past `<|im_end|>` cost more than a pass of its own. M2 warm medians, 4 / 1 steps a pass, A/B/A:
+  0.6B 1 s 137 / 113, 2 s 177 / 154, 5 s 286–291 / 291–293, 10 s 482–492 / 489–496; 1.7B 1 s 315
+  / 255–259, 2 s 403–407 / 346–348, 5 s 753–757 / 695–702, 10 s 1199–1208 / 1211–1217 ms (2 steps
+  a pass in between). M5: 0.6B 1 s 96 → 81–84, 1.7B 1 s 248–252 → 202–209, 5 s 490–511 → 459 ms.
+  Fixtures exact. Kept.
+- 2026-12-13, Qwen3-ASR, passes of one step two in flight, each reading its token from the slot
+  where the one before left its argmax, submitted before the CPU reads that one (a submit / wait
+  pair without the mark): the GPU never waits for the CPU, ~0.35 ms a pass on the M2, so first
+  calls on 5–10 s were 1–2% lower (1.7B 5 s 804–814 → 788–797 ms), but the step after the end,
+  which nothing waits for, delays the next call: warm 1.7B 1 s 256 → 276, 2 s 347 → 362 ms; the
+  M5 the same within noise. Rejected.
+
+- 2026-12-13, every decoder's gemv: a workgroup of 256 on 4 rows, its 8 subgroups splitting k,
+  instead of a subgroup a row. M2, 4 Qwen3-ASR steps 0.6B 35.8 → 34.4–35.0, 1.7B 86.4 →
+  83.4–84.4 ms; warm 5 s 0.6B 302.6 → 291.6–299.1, 1.7B 785.5 → 766.1–769.6; whisper-turbo 10 s
+  1217 → 1211, Cohere 2B 5 s 219.7 → 215.4 ms. Kept.
+
+- 2026-12-13, Qwen3-ASR, fewer and shorter dispatches a step: the argmax in one pass (each
+  thread the first of its largest over 4 loads at a time) instead of two; `attend` writes o
+  itself when one part holds all keys, without the combine; q's and k's head norms in one
+  dispatch (`qk_norm`); `attend`'s scores 8 K words ahead. Together ~1% on the M2 (1.7B 5 s
+  ~832 → 821 ms, not A/B/A). Kept.
 
 - 2026-12-09, Cohere, four decoder steps in one GPU pass, each reading its token from the slot
   where the step before left its argmax (`Pass::argmax` takes the slot); the steps after
@@ -699,6 +994,20 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   (392 pieces, `batch`, process wall) A/B ×3: Parakeet V3 52.18 / 50.75, 51.37 / 50.92, 51.40 /
   50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass: Whisper decoder).
   Kept.
+
+- 2026-11-21, all models (Apple M1, synthetic 16 kHz audio, warm medians of 25): pure safe
+  autovectorized 8-frame batched real-to-complex mixed-radix `{2, 4, 5}` FFT (`Rfft8<f32>` / `Rfft8<f64>`,
+  local non-aliasing `[T; 8]` stages so every stage emits zero scalar float ops on ARM64 NEON),
+  compact sparse mel filterbank with 4×8 block transposes (`ops::mel_filter8<T>`),
+  16-wide Estrin `ops::ln` (`ln_clamp_inplace`, `ln_add_inplace`, `log10_floor_inplace`),
+  L1-resident 32-frame pre-emphasis tiles and row-major NEON normalization in Parakeet, active-prefix
+  4-thread split in Whisper and thresholded 4-thread splits in GigaAM/Parakeet. GigaAM-64 4.5 / 11 /
+  33.8 s: 0.562 / 1.375 / 4.236 → 0.128 / 0.142 / 0.325 ms (4.4–13×); GigaAM-128 33.8 s: 5.461 →
+  0.372 ms (14.7×); Parakeet 5.3 / 11 / 35.3 s compute: 1.573 / 3.279 / 10.559 → 0.225 / 0.383 /
+  1.058 ms (7–10×; `log_mel` 35.3 s 9.136 → 0.798 ms, max 1 ULP); Whisper-80 11 / 30 s: 3.085 /
+  3.260 → 0.311 / 0.542 ms (6–10×); Whisper-128 30 / 33.8 s: 3.584 / 4.011 → 0.617 / 0.680 ms
+  (5.8–5.9×). Raw FFT per 1000 frames: 320 f32 0.636 → 0.200 ms, 400 f32 3.234 → 0.304 ms (10.6×,
+  eliminating O(25²) leaf), 512 f64 1.812 → 0.564 ms. Kept on `feat/log-mel-simd`.
 - 2026-10-10, all models, the own FFT with two radix-2 stages per pass (same butterflies, half
   the memory passes): 7945HX Parakeet jfk mel 4.24 / 4.22 / 4.28 / 4.16 ms, FFT 320 0.41 → 0.54
   µs. Rejected: no gain.
@@ -714,6 +1023,16 @@ The reference's `load_ms` covers less than wavo's load: not its first GGUF parse
 runs before the timer) and no Metal pipelines, which ggml compiles in the first call. Compare load
 plus first call.
 
+- 2026-12-13, Qwen3-ASR, a call whose prefix the cache lacks (the first after load, or new
+  hotwords) runs the prefix's 9 rows in the prompt's pass, before the encoder's rows (written into
+  scratch and copied behind them), instead of in a pass of their own, which cost a whole pass of
+  the weights through the GEMM. First call on the M5, A/B/A: 0.6B 1 s 114–123 → 98–99, 5 s
+  214–215 → 198; 1.7B 1 s 259–321 → 228–231, 5 s 515–539 → 478–498 ms; on the M2, A/B twice: 0.6B
+  1 s 160–177 → 141–142, 5 s 338–343 → 325–326, 10 s 549 → 532; 1.7B 1 s 357–361 → 315, 5 s
+  806–808 → 762–764, 10 s 1334–1336 → 1282–1292 ms; warm the same within 2%. Fixtures exact. Kept.
+- 2026-12-13, Qwen3-ASR 1.7B, M5: its encoder's weights (~33 ms of load) uploaded on a thread
+  beside the LM's (~140 ms, 28 threads and the embedding's): load 192–208 → 191–213 ms, A/B/A. The
+  upload is bound by memory, not threads. Rejected.
 - 2026-10-12, all models, Windows RTX 4060 (discrete, so weights go through wgpu staging
   buffers): the first call ran the staging copies of all weights, which wgpu defers to the next
   submission (~22 ms for Parakeet V3's ~650 MB; after 20–60 s of GPU idle main's first call on
@@ -834,6 +1153,24 @@ plus first call.
 
 Numbers are in the plans' "## Result" sections.
 
+- 2026-12-14, Qwen3-ASR on the M2, `scripts/speed.py` after the 2026-12-13 entries, wavo vs
+  transcribe.cpp 0.6.0 (0.6B / 1.7B): the 5 s phrase (a process, load, call, exit) 0.47 vs 0.49
+  / 1.02 vs 0.89 s; load 110 vs 95 / 217 vs 132 ms; first call on 5 s 335 vs 345 / 780 vs 709,
+  warm 305 vs 325 / 698 vs 692, 30 s warm 1438 vs 1485 / 3099 vs 3069 ms; an hour 21.2 vs 19.3× /
+  9.3 vs 9.2×, 1572 vs 2137 / 3659 vs 4699 J. The 1.7B's gap is its load (the upload, bound by
+  memory, where transcribe.cpp maps the file) and its first call, 82 ms over its warm one against
+  transcribe.cpp's 17.
+
+- 2026-12-13, Qwen3-ASR on the M2 after the 2026-12-13 entries, warm medians wavo vs
+  transcribe.cpp 0.6.0 (mel + encode + decode): 0.6B 1 s 139 vs 116, 2 s 180 vs 173, 5 s 286 vs
+  316, 10 s 497 vs 530; 1.7B 1 s 322 vs 245, 2 s 404 vs 367, 5 s 754 vs 693, 10 s 1203 vs 1216
+  ms. On 5 s the first pass (encoder, prompt, 4 steps) takes 113 / 254 ms and a pass of 4 steps
+  33.3 / 82.6 (0.6B / 1.7B). A step still has two RMS norms, the pack and the SwiGLU as
+  dispatches of their own (~2% if fused into the gemvs). Short clips lose most: to profile. On
+  the M5 (tensor tier, A/B, against `transcribe-bench`): 0.6B `jobs-silence` 63 vs 73, `jfk` 258
+  vs 267; 1.7B `jobs-silence` 131 vs 133–135, `jfk` 607 vs 612–615 ms; 1.7B load 153–188 vs
+  105–146 ms.
+
 - 2026-12-11, Qwen3-ASR on the M5 (a MacBook Air: A/B/A after it cooled), warm medians wavo vs
   transcribe.cpp 0.6.0: 0.6B `jobs-silence` 67 vs 74, `jfk` 300 vs 287, `dots` 1180 vs 1137 ms;
   1.7B `jobs-silence` 136 vs 135, `jfk` 665 vs 623, `dots` 2652–2960 vs 3144 ms. Load 0.6B
@@ -908,6 +1245,16 @@ Numbers are in the plans' "## Result" sections.
 Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
 for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-14, Qwen3-ASR's encoder on the ANE (the LM on the GPU), M2, after the prefix fold: the
+  15 s window's chunks through the convs as a batch of images, Whisper's blocks with a key mask, and
+  `gelu` in its tanh form (Core ML's is 5% off on the ANE, and the 0.6B wrote "嗯。" on digital
+  silence). Against the GPU, `scripts/speed.py`, 0.6B / 1.7B: the 5 s phrase equal, 0.47 / 1.02 s;
+  the first call on 15 s 3–8% less; an hour 21.8 vs 21.2× / 9.4 vs 9.3×, 1444 vs 1572 / 3471 vs
+  3659 J, 5–8% less, as the LM, most of the work, stays on the GPU. FLEURS within 15 s equal (8.53
+  vs 8.51 / 4.79 vs 4.78), past it worse, as each window's text is written alone: 1.7B German 6.17
+  vs 3.66, English 5.68 vs 3.98, its whole sets 5.26 vs 4.84. Rejected (the person's call): nothing
+  on the 5 s phrase, 5–8% of the energy where Parakeet and GigaAM save half. The encoder's windows
+  on the ANE with one prompt over the whole audio would fix the text, not the energy.
 - 2026-12-09, every program, on the M2: equal constants (axes, flags, scalars such as an epsilon) as
   one `const` op instead of one per use. Core ML reads the program's text at each load, and the load
   grows with its lines: Cohere nano's compiled `model.mil` 6,652 → 3,957 lines (3,156 → 457

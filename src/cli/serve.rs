@@ -4,13 +4,14 @@
 //! names wavo doesn't know (OpenAI's `whisper-1`); another downloaded model loads on first use,
 //! one at a time. Requests share each model, and their calls take turns on the GPU. `POST /asr`,
 //! `POST /detect-language` and `GET /status` answer as whisper-asr-webservice does, for Bazarr's
-//! subtitles. `response_format=diarized_json` tells who speaks with the diarization model, given
-//! on the command line or loaded from the cache on first use. With `--unload-after`, a model idle
-//! that long is freed, and its next request loads it again from the cache. Every model runs on the
-//! device `--backend` and `--device` chose at start. `--hotwords` go to every request that sends
-//! no `hotwords` field of its own, and so does `--clean` without a `clean` field. With `--vad`,
-//! every request's audio is cut by the voice activity detector, loaded at start and freed with the
-//! models.
+//! subtitles. `response_format=diarized_json` or `diarize=true` tells who speaks with the
+//! diarization model (or native speakers on MOSS), given on the command line or loaded from the
+//! cache on first use. With `--unload-after`, a model idle that long is freed, and its next
+//! request loads it again from the cache. Every model runs on the device `--backend` and `--device`
+//! chose at start. `--hotwords`, `--clean` and `--vad` set defaults for requests that omit
+//! `hotwords`, `clean` or `vad`; `window_ms` (or `segment` in seconds; `0` for one pass) overrides
+//! the window length. `POST /asr` also accepts `output=verbose_json|diarized_json` and query
+//! params `model`, `hotwords`, `clean`, `vad`, `diarize`, `window_ms` and `segment`.
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -30,13 +31,16 @@ use crate::output::{self, quote};
 use crate::{Download, audio, lid, models, split, subtitles};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
-                     [--hotwords TERMS|@FILE] [--clean] [--vad] [-y]";
+                     [--hotwords TERMS|@FILE] [--clean] [--vad] [--backend B] [--device D] \
+                     [--unload-after DURATION] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.
 const MAX_HOTWORDS: usize = 64 << 10;
 /// Connections served at once; as many more get 503, and past that they are dropped.
 const MAX_CONNECTIONS: usize = 16;
+/// Inference requests executed at once per GPU/model until GPU batching lands.
+const MAX_CONCURRENCY: usize = 1;
 /// The largest request body: some 4.5 hours of 16 kHz 16-bit WAV.
 const MAX_BODY: usize = 512 << 20;
 /// The longest audio, in seconds, whatever its compression.
@@ -55,8 +59,14 @@ const LINGER: Duration = Duration::from_secs(1);
 const FORMATS: &[&str] = &["json", "text", "srt", "vtt", "verbose_json", "diarized_json"];
 /// whisper-asr-webservice's `output` formats, and the `FORMATS` that render them: its JSON, the
 /// result of Whisper's `transcribe`, has the text, segments and language as `verbose_json` does.
-const ASR_FORMATS: &[(&str, &str)] =
-  &[("txt", "text"), ("srt", "srt"), ("vtt", "vtt"), ("json", "verbose_json")];
+const ASR_FORMATS: &[(&str, &str)] = &[
+  ("txt", "text"),
+  ("srt", "srt"),
+  ("vtt", "vtt"),
+  ("json", "verbose_json"),
+  ("verbose_json", "verbose_json"),
+  ("diarized_json", "diarized_json"),
+];
 const JSON: &str = "application/json";
 const TEXT: &str = "text/plain; charset=utf-8";
 
@@ -65,69 +75,64 @@ struct Loaded {
   model: wavo::Model,
   /// Whether it times tokens, not segments only: see `models::timed`.
   timed: bool,
-  /// When a request last took it, or `free` last saw one using it.
-  used: Mutex<Instant>,
 }
 
-/// The diarization model of `diarized_json`.
-struct Speakers {
-  diarizer: wavo::Diarizer,
-  /// As `Loaded::used`.
-  used: Mutex<Instant>,
+/// A loaded model and when a request last took it (or `free_entry` last saw one using it).
+struct Entry<T> {
+  item: Arc<T>,
+  used: Instant,
 }
 
-/// A loaded model that `free` frees when idle.
-trait Idle {
-  fn name(&self) -> &'static str;
-  /// When a request last took it, or `free` last saw one using it.
-  fn used(&self) -> &Mutex<Instant>;
+impl<T> Entry<T> {
+  fn new(item: Arc<T>) -> Self {
+    Self { item, used: Instant::now() }
+  }
 
-  /// Marks the model used now.
-  fn touch(&self) {
-    *self.used().lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+  fn touch(&mut self) {
+    self.used = Instant::now();
   }
 }
 
-impl Idle for Loaded {
-  fn name(&self) -> &'static str {
-    self.info.name
+/// An idle-evictable slot holding at most one loaded model instance.
+struct Slot<T> {
+  name: &'static str,
+  inner: Mutex<Option<Entry<T>>>,
+}
+
+impl<T> Slot<T> {
+  fn new(name: &'static str, item: Option<Arc<T>>) -> Self {
+    Self { name, inner: Mutex::new(item.map(Entry::new)) }
   }
 
-  fn used(&self) -> &Mutex<Instant> {
-    &self.used
+  fn get_or_load(&self, load: impl FnOnce() -> Res<Arc<T>>) -> Res<Arc<T>> {
+    let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = &mut *guard {
+      entry.touch();
+      return Ok(entry.item.clone());
+    }
+
+    let item = load()?;
+    guard.replace(Entry::new(item.clone()));
+    Ok(item)
+  }
+
+  fn free_idle(&self, after: Duration) {
+    let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    free_entry(&mut guard, self.name, after);
+  }
+
+  fn loaded_name(&self) -> Option<&'static str> {
+    self.inner.try_lock().ok()?.as_ref().map(|_| self.name)
   }
 }
 
-impl Idle for Speakers {
-  fn name(&self) -> &'static str {
-    crate::DIARIZER
-  }
-
-  fn used(&self) -> &Mutex<Instant> {
-    &self.used
-  }
+/// A model given on the command line, its file, its GGUF's `general.languages`, and its slot.
+struct Given {
+  info: &'static ModelInfo,
+  path: PathBuf,
+  langs: Vec<String>,
+  slot: Slot<Loaded>,
 }
-
-/// The voice activity detector of `--vad`.
-struct Detector {
-  vad: Arc<wavo::Vad>,
-  /// As `Loaded::used`.
-  used: Mutex<Instant>,
-}
-
-impl Idle for Detector {
-  fn name(&self) -> &'static str {
-    crate::DETECTOR
-  }
-
-  fn used(&self) -> &Mutex<Instant> {
-    &self.used
-  }
-}
-
-/// A model given on the command line, its file, which it loads from again after being freed, and
-/// the model, `None` while freed.
-type Given = (&'static ModelInfo, PathBuf, Mutex<Option<Arc<Loaded>>>);
 
 struct Server {
   /// The models given on the command line; the first is the default.
@@ -135,9 +140,11 @@ struct Server {
   /// The other models requests asked for; locked while one loads.
   extra: Mutex<Extra<Loaded>>,
   /// The diarization model, `None` until a request needs it and while freed.
-  speakers: Mutex<Option<Arc<Speakers>>>,
-  /// `--vad`: the voice activity detector, `None` while freed.
-  detector: Option<Mutex<Option<Arc<Detector>>>>,
+  speakers: Slot<wavo::Diarizer>,
+  /// The voice activity detector, loaded at start with `--vad` or on demand for `vad=true`.
+  detector: Slot<wavo::Vad>,
+  /// `--vad`: default VAD setting for requests without a `vad` field.
+  vad_default: bool,
   /// Where every model runs.
   backend: Backend,
   /// The first model's device, for `/health` also while it is freed.
@@ -159,6 +166,7 @@ struct Reply {
 }
 
 pub fn serve(args: &[&str]) -> Result<()> {
+  wavo::cli_user_initiated_qos();
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
   let (mut given, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
@@ -220,11 +228,17 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let models = infos.zip(&paths).map(|(m, path)| load(m, path, on));
   let models = models.collect::<Result<Vec<_>>>()?;
   let speakers = match diarize {
-    true => Some(speakers(&crate::model_path(crate::DIARIZER, download, Backend::Gpu)?, on)?),
+    true => Some(Arc::new(load_diarizer(
+      &crate::model_path(crate::DIARIZER, download, Backend::Gpu)?,
+      on,
+    )?)),
     false => None,
   };
   let detector = match vad {
-    true => Some(detector(&crate::model_path(crate::DETECTOR, download, Backend::Gpu)?, on)?),
+    true => Some(Arc::new(crate::load_vad(
+      &crate::model_path(crate::DETECTOR, download, Backend::Gpu)?,
+      on,
+    )?)),
     false => None,
   };
   let device = models[0].model.device().clone();
@@ -238,17 +252,37 @@ pub fn serve(args: &[&str]) -> Result<()> {
   }
 
   let mut names: Vec<&str> = models.iter().map(|m| m.info.name).collect();
-  names.extend(speakers.as_ref().map(|s| s.name()));
-  names.extend(detector.as_ref().map(|d| d.name()));
+  if speakers.is_some() {
+    names.push(crate::DIARIZER);
+  }
+  if detector.is_some() {
+    names.push(crate::DETECTOR);
+  }
   eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
 
-  let models = models.into_iter().zip(paths).map(|(m, path)| (m.info, path, Mutex::new(Some(m))));
+  let models = models.into_iter().zip(paths).map(|(m, path)| {
+    let info = m.info;
+    let langs = m.model.languages().to_vec();
+    Given { info, path, langs, slot: Slot::new(info.name, Some(m)) }
+  });
   let models = models.collect();
-  let (extra, speakers) =
-    (Mutex::new(Extra { last: None, used: Vec::new() }), Mutex::new(speakers));
-  let (open, detector) = (AtomicUsize::new(0), detector.map(|d| Mutex::new(Some(d))));
-  let server =
-    Server { models, extra, speakers, detector, backend: on, device, hotwords, clean, key, open };
+  let extra = Mutex::new(Extra { last: None, used: Vec::new() });
+  let speakers = Slot::new(crate::DIARIZER, speakers);
+  let detector = Slot::new(crate::DETECTOR, detector);
+  let open = AtomicUsize::new(0);
+  let server = Server {
+    models,
+    extra,
+    speakers,
+    detector,
+    vad_default: vad,
+    backend: on,
+    device,
+    hotwords,
+    clean,
+    key,
+    open,
+  };
 
   std::thread::scope(|s| {
     if let Some(after) = unload {
@@ -256,15 +290,17 @@ pub fn serve(args: &[&str]) -> Result<()> {
       s.spawn(move || {
         loop {
           std::thread::sleep(Duration::from_secs(1));
-          for (_, _, m) in &server.models {
-            free(&mut m.lock().unwrap_or_else(PoisonError::into_inner), after);
+          for g in &server.models {
+            g.slot.free_idle(after);
           }
 
-          free(&mut server.extra.lock().unwrap_or_else(PoisonError::into_inner).last, after);
-          free(&mut server.speakers.lock().unwrap_or_else(PoisonError::into_inner), after);
-          if let Some(d) = &server.detector {
-            free(&mut d.lock().unwrap_or_else(PoisonError::into_inner), after);
+          let mut extra = server.extra.lock().unwrap_or_else(PoisonError::into_inner);
+          if let Some(name) = extra.last.as_ref().map(|e| e.item.info.name) {
+            free_entry(&mut extra.last, name, after);
           }
+          drop(extra);
+          server.speakers.free_idle(after);
+          server.detector.free_idle(after);
         }
       });
     }
@@ -274,14 +310,14 @@ pub fn serve(args: &[&str]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(100)); // out of file handles: let some close
         continue;
       };
-      let (open, slot) = (server.open.fetch_add(1, Ordering::Relaxed), Slot(&server.open));
+      let (open, conn) = (server.open.fetch_add(1, Ordering::Relaxed), Conn(&server.open));
       if open >= 2 * MAX_CONNECTIONS {
         continue;
       }
 
       let server = &server;
       let thread = std::thread::Builder::new();
-      if let Err(e) = thread.spawn_scoped(s, move || server.connection(stream, open, slot)) {
+      if let Err(e) = thread.spawn_scoped(s, move || server.connection(stream, open, conn)) {
         eprintln!("starting a thread: {e}");
       }
     }
@@ -291,34 +327,32 @@ pub fn serve(args: &[&str]) -> Result<()> {
 
 fn load(info: &'static ModelInfo, path: &Path, on: Backend) -> Result<Arc<Loaded>> {
   let (model, timed) = (crate::load(path, on)?, models::timed(path));
-  Ok(Arc::new(Loaded { info, model, timed, used: Mutex::new(Instant::now()) }))
+  Ok(Arc::new(Loaded { info, model, timed }))
 }
 
 /// The diarization model at `path`, on the GPU `on` names also when the speech models run on the
 /// Neural Engine, as in `wavo run --diarize`.
-fn speakers(path: &Path, on: Backend) -> Result<Arc<Speakers>> {
+fn load_diarizer(path: &Path, on: Backend) -> Result<wavo::Diarizer> {
   let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
-  let diarizer =
-    wavo::Diarizer::load_with(path, on).with_context(|| format!("loading {}", path.display()))?;
-  Ok(Arc::new(Speakers { diarizer, used: Mutex::new(Instant::now()) }))
+  wavo::Diarizer::load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
-/// The voice activity detector at `path`, on the GPU as the diarization model.
-fn detector(path: &Path, on: Backend) -> Result<Arc<Detector>> {
-  let vad = Arc::new(crate::load_vad(path, on)?);
-  Ok(Arc::new(Detector { vad, used: Mutex::new(Instant::now()) }))
+fn load_cached<T>(name: &str, load: impl FnOnce(&Path) -> Result<T>) -> Res<Arc<T>> {
+  let not_found = || fail(404, format!("{name} is not downloaded; run: wavo pull {name}"));
+  let path = Hub::new().find(name).ok_or_else(not_found)?;
+  load(&path).map(Arc::new).map_err(|e| fail(500, format!("{e:#}")))
 }
 
 /// Frees the model in `slot` when no request holds it and none used it for `after`.
-fn free<T: Idle>(slot: &mut Option<Arc<T>>, after: Duration) {
-  let Some(m) = slot.as_ref() else { return };
-  if Arc::strong_count(m) > 1 {
-    return m.touch(); // a request uses it
+fn free_entry<T>(slot: &mut Option<Entry<T>>, name: &'static str, after: Duration) {
+  let Some(entry) = slot.as_mut() else { return };
+  if Arc::strong_count(&entry.item) > 1 {
+    return entry.touch(); // a request uses it
   }
 
-  let idle = m.used().lock().unwrap_or_else(PoisonError::into_inner).elapsed();
+  let idle = entry.used.elapsed();
   if idle >= after {
-    eprintln!("freed {}: no requests for {} s", m.name(), idle.as_secs());
+    eprintln!("freed {name}: no requests for {} s", idle.as_secs());
     *slot = None;
   }
 }
@@ -359,9 +393,9 @@ impl Write for Timed<'_> {
 }
 
 /// An open connection, counted until dropped.
-struct Slot<'a>(&'a AtomicUsize);
+struct Conn<'a>(&'a AtomicUsize);
 
-impl Drop for Slot<'_> {
+impl Drop for Conn<'_> {
   fn drop(&mut self) {
     self.0.fetch_sub(1, Ordering::Relaxed);
   }
@@ -372,7 +406,7 @@ impl Server {
   /// method, path, status, time and a note or the error. Then drains what the client still sends
   /// for a while, so that closing the socket doesn't reset the connection before the client
   /// reads the response.
-  fn connection(&self, stream: TcpStream, open: usize, _slot: Slot) {
+  fn connection(&self, stream: TcpStream, open: usize, _conn: Conn) {
     let (t, busy) = (Instant::now(), open >= MAX_CONNECTIONS);
     let limit = if busy { LINGER } else { TIMEOUT };
     // The head must come within `limit`, the body within `MAX_UPLOAD`.
@@ -413,6 +447,7 @@ impl Server {
     match (head.method.as_str(), head.path.as_str()) {
       ("GET", "/health") => Ok(self.health()),
       ("GET", "/status") => Ok(status()),
+      ("GET", "/models") => Ok(self.models()),
       ("GET", "/v1/models") => Ok(self.list()),
       ("POST", "/v1/audio/transcriptions") => self.transcribe(head, r, w),
       ("POST", "/asr") => self.asr(head, r, w),
@@ -421,47 +456,67 @@ impl Server {
     }
   }
 
-  /// The GPU, the loaded models (not one still loading) and any warning about the GPU.
+  /// The GPU, the loaded models (not one still loading), any warning about the GPU, and the
+  /// inference concurrency limit.
   fn health(&self) -> Reply {
     let device = &self.device;
-    let given = self.models.iter().filter_map(|(_, _, m)| m.try_lock().ok()?.clone());
+    let given = self.models.iter().filter_map(|g| g.slot.loaded_name());
     let extra = self.extra.try_lock().map(|x| x.used.iter().filter_map(Weak::upgrade).collect());
     let extra: Vec<_> = extra.unwrap_or_default();
-    let speakers = self.speakers.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.name()));
-    let detector =
-      self.detector.as_ref().and_then(|d| d.try_lock().ok()?.as_ref().map(|d| d.name()));
-    let names = given.chain(extra).map(|m| m.info.name).chain(speakers).chain(detector);
-    let names: Vec<String> = names.map(quote).collect();
-    let warning = device.warning().map(|w| quote(&w)).unwrap_or_default();
-    let (device, names) = (quote(&device.to_string()), names.join(", "));
-    let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
-    let body = format!("{{\"status\": \"ok\", {fields}}}\n");
-    Reply { content_type: JSON, body, note: String::new() }
+    let extra_names = extra.iter().map(|m| m.info.name);
+    let speakers = self.speakers.loaded_name();
+    let detector = self.detector.loaded_name();
+    let names: Vec<&str> = given.chain(extra_names).chain(speakers).chain(detector).collect();
+    let warning = device.warning();
+    health(&device.to_string(), &names, warning.as_deref())
+  }
+
+  /// Whether `m` runs on the backend served.
+  fn fits(&self, m: &ModelInfo) -> bool {
+    self.backend != Backend::NeuralEngine || m.neural_engine()
+  }
+
+  /// The downloaded speech-to-text models, the ones given on the command line first (using each
+  /// CLI-given model's pinned `ModelInfo` when it shares a name with a newer cache revision).
+  fn downloaded(&self) -> Vec<&'static ModelInfo> {
+    let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
+    let mut found: Vec<_> = found
+      .filter(|m| !m.diarization() && !m.vad())
+      .map(|m| self.models.iter().find(|x| x.info.name == m.name).map_or(m, |x| x.info))
+      .collect();
+    let given = |m: &ModelInfo| self.models.iter().position(|x| x.info.name == m.name);
+    found.sort_by_key(|m| given(m).unwrap_or(usize::MAX));
+    found
   }
 
   /// The downloaded models in OpenAI's list format, the ones given on the command line first.
   fn list(&self) -> Reply {
-    let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
-    let mut found: Vec<_> = found.filter(|m| !m.diarization() && !m.vad()).collect();
-    let given = |m: &ModelInfo| self.models.iter().position(|x| x.0.name == m.name);
-    found.sort_by_key(|m| given(m).unwrap_or(usize::MAX));
-    let model = |m: &ModelInfo| {
-      let (id, owner) = (quote(m.name), quote(m.owner));
-      format!("{{\"id\": {id}, \"object\": \"model\", \"created\": 0, \"owned_by\": {owner}}}")
-    };
-    let data: Vec<String> = found.into_iter().map(model).collect();
-    let body = format!("{{\"object\": \"list\", \"data\": [{}]}}\n", data.join(", "));
-    Reply { content_type: JSON, body, note: String::new() }
+    Reply { content_type: JSON, body: openai_models_json(&self.downloaded()), note: String::new() }
+  }
+
+  /// The downloaded models with wavo's static capability metadata, the ones given on the command
+  /// line first. Loads no models.
+  fn models(&self) -> Reply {
+    let default = self.models.first().map(|m| m.info.name);
+    Reply {
+      content_type: JSON,
+      body: wavo_models_json(&self.downloaded(), default),
+      note: String::new(),
+    }
   }
 
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
-  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, and `clean`, `true` or
-  /// `false`, which replaces `--clean`. The rest is ignored,
+  /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, `clean`, `vad`,
+  /// `diarize`, `window_ms` (or `segment` in seconds; `0` runs one pass), and optional `channel`
+  /// (`mix|center|auto-center`, via query param or form field). The rest is ignored,
   /// `prompt` too: free text for Whisper, split into terms it would boost arbitrary words.
   fn transcribe(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
+    let query_channel = http::query(&head.query, "channel").filter(|v| !v.is_empty());
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
     let field = |name| field(&body, &parts, name);
+    let form_channel = field("channel")?;
+    let channel = parse_channel(query_channel.or(form_channel.as_deref()))?;
     if field("stream")?.is_some_and(|s| s == "true") {
       return Err(fail(400, "stream=true is not supported: the response holds the whole text"));
     }
@@ -482,66 +537,87 @@ impl Server {
       }
       None => self.hotwords.clone(),
     };
-    options.clean = match field("clean")?.as_deref() {
-      Some("true") => true,
-      Some("false") => false,
-      None | Some("") => self.clean,
-      Some(v) => return Err(fail(400, format!("clean {v:?} is not true or false"))),
-    };
+    options.clean = parse_bool("clean", field("clean")?.as_deref())?.unwrap_or(self.clean);
+    let use_vad = parse_bool("vad", field("vad")?.as_deref())?.unwrap_or(self.vad_default);
+    let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
+    if use_vad && segment_ms == Some(0) {
+      return Err(fail(
+        400,
+        "window_ms=0 runs one pass, and vad=true cuts the audio: drop one of them",
+      ));
+    }
+    let diarize_flag = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false);
+    let diarize = diarize_flag || format == "diarized_json";
 
     let name = field("model")?.unwrap_or_default();
-    // Before a model loads: Moonshine's tokens have no times to give words their speakers.
-    let info = wanted(&name).unwrap_or(self.models[0].0);
-    let diarize = format == "diarized_json";
-    if diarize && matches!(info.family, "Moonshine" | "Cohere" | "Qwen3-ASR") {
-      let name = info.name;
-      let e = format!("diarized_json needs the time of each word, which {name} doesn't give");
-      return Err(fail(400, e + ": use Parakeet, GigaAM or Whisper"));
-    }
-
-    let model = self.pick(&name)?;
-    let speakers = if diarize { Some(self.speakers()?) } else { None };
-    let _detector = self.vad(&mut options)?;
-    let pcm = decode(body, &parts, "file", false)?;
+    let model = self.select(&name, options.language.as_deref(), diarize)?;
+    let speakers =
+      if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
+    // Holding `Arc<Vad>` inside `options.vad` keeps it alive against `--unload-after` eviction.
+    options.vad = self.vad(use_vad)?;
+    let pcm = decode(body, &parts, "file", false, channel)?;
     let turns = match speakers {
-      Some(s) => Some(s.diarizer.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
+      Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    reply(&model, &pcm, &options, &format, turns.as_deref(), false)
+    reply(&model, &pcm, &options, segment_ms, &format, diarize, turns.as_deref())
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
-  /// in the query `language`, `output` (txt, srt, vtt or json) and `encode` (`false` for raw
-  /// 16 kHz mono 16-bit PCM). The first model answers; `task=translate` fails, the rest is ignored.
+  /// in the query `language`, `output` (txt, srt, vtt, json, verbose_json or diarized_json),
+  /// `encode` (`false` for raw 16 kHz mono 16-bit PCM), and optional `channel`, `model`,
+  /// `hotwords`, `clean`, `vad`, `diarize`, `window_ms`, `segment`. `task=translate` fails.
   fn asr(&self, head: &Head, r: &mut impl BufRead, w: &mut impl Write) -> Res<Reply> {
-    let query = |key| http::query(&head.query, key).filter(|v| !v.is_empty());
+    let raw_query = |key| http::query(&head.query, key).map(unescape_query);
+    let query = |key| raw_query(key).filter(|v| !v.is_empty());
     if query("task").is_some_and(|t| t != "transcribe") {
       return Err(fail(400, "only task=transcribe is supported: wavo doesn't translate"));
     }
 
-    let output = query("output").unwrap_or("txt");
+    let output = query("output").unwrap_or_else(|| "txt".to_string());
     let Some(&(_, format)) = ASR_FORMATS.iter().find(|f| f.0 == output) else {
-      return Err(fail(400, format!("output {output:?} is not one of txt, srt, vtt, json")));
-    };
-    let model = &self.given(0)?;
-    let listed = |c: &&str| model.model.languages().iter().any(|l| l == c);
-    if let Some(code) = query("language").filter(|c| !listed(c)) {
-      let name = model.info.name;
       return Err(fail(
         400,
-        format!("{name} doesn't transcribe {code:?}: serve a model that does"),
+        format!("output {output:?} is not one of txt, srt, vtt, json, verbose_json, diarized_json"),
+      ));
+    };
+    let channel = channel_mode(head)?;
+    let use_vad = parse_bool("vad", query("vad").as_deref())?.unwrap_or(self.vad_default);
+    let segment_ms = parse_window(query("window_ms").as_deref(), query("segment").as_deref())?;
+    if use_vad && segment_ms == Some(0) {
+      return Err(fail(
+        400,
+        "window_ms=0 runs one pass, and vad=true cuts the audio: drop one of them",
       ));
     }
+    let diarize = parse_bool("diarize", query("diarize").as_deref())?.unwrap_or(false)
+      || format == "diarized_json";
+    let model_name = query("model").unwrap_or_default();
+    let model = self.select(&model_name, query("language").as_deref(), diarize)?;
 
     let mut options = wavo::Options::default();
-    options.language = query("language").map(str::to_string);
-    options.hotwords.clone_from(&self.hotwords);
-    options.clean = self.clean;
-    let _detector = self.vad(&mut options)?;
+    options.language = query("language");
+    options.hotwords = match raw_query(HOTWORDS_FIELD) {
+      Some(terms) => {
+        let mut list = Vec::new();
+        crate::add_terms(&mut list, &terms.replace(',', "\n"));
+        list
+      }
+      None => self.hotwords.clone(),
+    };
+    options.clean = parse_bool("clean", query("clean").as_deref())?.unwrap_or(self.clean);
+    let speakers =
+      if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
+    options.vad = self.vad(use_vad)?;
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm = decode(body, &parts, "audio_file", query("encode") == Some("false"))?;
-    reply(model, &pcm, &options, format, None, true)
+    let pcm =
+      decode(body, &parts, "audio_file", query("encode").as_deref() == Some("false"), channel)?;
+    let turns = match speakers {
+      Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
+      None => None,
+    };
+    reply(&model, &pcm, &options, segment_ms, format, diarize, turns.as_deref())
   }
 
   /// `POST /detect-language` of whisper-asr-webservice, as Bazarr calls it: the form field
@@ -555,7 +631,7 @@ impl Server {
     let raw = http::query(&head.query, "encode") == Some("false");
     let body = http::body(r, w, head, MAX_BODY)?;
     let parts = http::multipart(head.header("content-type").unwrap_or_default(), &body)?;
-    let pcm = decode(body, &parts, "audio_file", raw)?;
+    let pcm = decode(body, &parts, "audio_file", raw, audio::ChannelMode::Mix)?;
     let failed = |e: wavo::Error| fail(500, format!("detecting the language: {e}"));
     let detect = |m: &Loaded| m.model.detect_language(&pcm);
     let by = &self.given(0)?;
@@ -588,74 +664,108 @@ impl Server {
     Ok(Reply { content_type: JSON, body, note })
   }
 
-  /// The model a request's `model` names: one given on the command line, else another loaded
-  /// one, else a downloaded one, loaded. 404 for a model not downloaded.
-  fn pick(&self, name: &str) -> Res<Arc<Loaded>> {
-    let Some(m) = wanted(name) else { return self.given(0) };
+  /// Picks and validates the model for `name`, optional `language`, and `diarize`.
+  ///
+  /// An explicit known wavo model (`wanted(name)`) is used directly (404 if not downloaded) and
+  /// checked against its GGUF `languages()`. Otherwise (`""`, `"auto"`, or an OpenAI alias such as
+  /// `"whisper-1"`): without `language`, uses the first CLI-given model; with `language` and
+  /// `name == "auto"`, picks the lowest-WER downloaded model for it; with `language` and any other
+  /// default/alias, prefers the first CLI-given model that lists it, then falls back to the
+  /// lowest-WER downloaded model (or a CLI-given fine-tune whose GGUF carries `language`).
+  fn select(&self, name: &str, language: Option<&str>, diarize: bool) -> Res<Arc<Loaded>> {
+    if let Some(m) = wanted(name) {
+      let info =
+        self.models.iter().find(|x| x.info == m || x.info.name == name).map_or(m, |x| x.info);
+      check_diarize(info, diarize)?;
+      let model = self.pick_info(info, name)?;
+      check_language(model.info.name, model.model.languages(), language)?;
+      return Ok(model);
+    }
+
+    let Some(code) = language else {
+      check_diarize(self.models[0].info, diarize)?;
+      return self.given(0);
+    };
+
+    let given: Vec<&'static ModelInfo> = self.models.iter().map(|x| x.info).collect();
+    let downloaded: Vec<&'static ModelInfo> =
+      self.downloaded().into_iter().filter(|m| self.fits(m)).collect();
+    let prefer_given = name != "auto";
+    if let Some(m) = choose_by_language(&given, &downloaded, code, diarize, prefer_given) {
+      let model = self.pick_info(m, m.name)?;
+      check_language(model.info.name, model.model.languages(), Some(code))?;
+      return Ok(model);
+    }
+
+    // Fine-tunes such as whisper-turbo-he list only their target language in `ModelInfo::langs`,
+    // while their GGUF carries all base-model languages (cached at startup in `Given`).
+    if let Some(i) = self
+      .models
+      .iter()
+      .position(|g| (!diarize || supports_diarize(g.info)) && g.langs.iter().any(|l| l == code))
+    {
+      return self.given(i);
+    }
+
+    if diarize {
+      if let Some(m) = choose_by_language(&given, &downloaded, code, false, prefer_given) {
+        check_diarize(m, true)?;
+      }
+      if let Some(g) = self.models.iter().find(|g| g.langs.iter().any(|l| l == code)) {
+        check_diarize(g.info, true)?;
+      }
+    }
+
+    let catalog: Vec<&'static ModelInfo> = hub::MODELS.iter().filter(|m| self.fits(m)).collect();
+    match choose_by_language(&[], &catalog, code, diarize, false) {
+      Some(m) => {
+        Err(fail(404, format!("no downloaded model transcribes {code}; run: wavo pull {}", m.name)))
+      }
+      None => Err(fail(400, format!("no model transcribes {code:?}"))),
+    }
+  }
+
+  /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
+  /// downloaded.
+  fn pick_info(&self, m: &'static ModelInfo, name: &str) -> Res<Arc<Loaded>> {
     // The model itself, a custom one at its commit as a link may name another revision of its
     // file, or the one listed under that id.
-    if let Some(i) = self.models.iter().position(|x| x.0 == m || x.0.name == name) {
+    if let Some(i) = self.models.iter().position(|x| x.info == m || x.info.name == name) {
       return self.given(i);
     }
 
     let mut extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner);
-    let loaded = extra.get(|x| x.info == m, || self.fetch(m, name))?;
-    loaded.touch();
-    Ok(loaded)
+    extra.get(|x| x.info == m, || self.fetch(m, name))
   }
 
   /// The `i`th model given on the command line, loaded again from its file when it was freed.
   fn given(&self, i: usize) -> Res<Arc<Loaded>> {
-    let (info, path, slot) = &self.models[i];
-    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(m) = &*slot {
-      m.touch();
-      return Ok(m.clone());
-    }
-
-    let name = info.name;
-    if !path.is_file() {
-      return Err(fail(404, format!("{name} is not downloaded; run: wavo pull {name}")));
-    }
-    let loaded = load(info, path, self.backend).map_err(|e| fail(500, format!("{e:#}")))?;
-    Ok(slot.insert(loaded).clone())
+    let g = &self.models[i];
+    g.slot.get_or_load(|| {
+      let name = g.info.name;
+      if !g.path.is_file() {
+        return Err(fail(404, format!("{name} is not downloaded; run: wavo pull {name}")));
+      }
+      load(g.info, &g.path, self.backend).map_err(|e| fail(500, format!("{e:#}")))
+    })
   }
 
   /// The diarization model, loaded again from the cache when it isn't; 404 when it is not
   /// downloaded.
-  fn speakers(&self) -> Res<Arc<Speakers>> {
-    let mut slot = self.speakers.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(s) = &*slot {
-      s.touch();
-      return Ok(s.clone());
-    }
-
-    let name = crate::DIARIZER;
-    let not_found = || fail(404, format!("{name} is not downloaded; run: wavo pull {name}"));
-    let path = Hub::new().find(name).ok_or_else(not_found)?;
-    let loaded = speakers(&path, self.backend).map_err(|e| fail(500, format!("{e:#}")))?;
-    Ok(slot.insert(loaded).clone())
+  fn speakers(&self) -> Res<Arc<wavo::Diarizer>> {
+    self.speakers.get_or_load(|| load_cached(crate::DIARIZER, |p| load_diarizer(p, self.backend)))
   }
 
-  /// With `--vad`, the voice activity detector in `options`, loaded again from the cache when it
-  /// was freed; 404 when it is not downloaded. Hold the result while `options` is used.
-  fn vad(&self, options: &mut wavo::Options) -> Res<Option<Arc<Detector>>> {
-    let Some(slot) = &self.detector else { return Ok(None) };
-    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    let d = match &*slot {
-      Some(d) => d.clone(),
-      None => {
-        let name = crate::DETECTOR;
-        let not_found = || fail(404, format!("{name} is not downloaded; run: wavo pull {name}"));
-        let path = Hub::new().find(name).ok_or_else(not_found)?;
-        let loaded = detector(&path, self.backend).map_err(|e| fail(500, format!("{e:#}")))?;
-        slot.insert(loaded).clone()
-      }
-    };
-
-    d.touch();
-    options.vad = Some(d.vad.clone());
-    Ok(Some(d))
+  /// When `enabled`, loads the voice activity detector from the cache on demand; 404 when it is
+  /// not downloaded.
+  fn vad(&self, enabled: bool) -> Res<Option<Arc<wavo::Vad>>> {
+    if !enabled {
+      return Ok(None);
+    }
+    self
+      .detector
+      .get_or_load(|| load_cached(crate::DETECTOR, |p| crate::load_vad(p, self.backend)))
+      .map(Some)
   }
 
   /// Loads a downloaded model from the cache by the `name` a request gave, which `Hub::find` takes
@@ -670,7 +780,7 @@ impl Server {
 /// The models loaded on request: the last one asked for stays loaded (with `--unload-after`, until
 /// it is idle that long), the others only while requests use them.
 struct Extra<T> {
-  last: Option<Arc<T>>,
+  last: Option<Entry<T>>,
   used: Vec<Weak<T>>,
 }
 
@@ -688,7 +798,7 @@ impl<T> Extra<T> {
         loaded
       }
     };
-    self.last = Some(loaded.clone());
+    self.last = Some(Entry::new(loaded.clone()));
     Ok(loaded)
   }
 }
@@ -712,9 +822,32 @@ fn wanted(name: &str) -> Option<&'static ModelInfo> {
   (!m.diarization() && !m.vad()).then_some(m)
 }
 
+/// Parses the optional `channel` query parameter (`mix`, `center`, or `auto-center`).
+fn channel_mode(head: &Head) -> Res<audio::ChannelMode> {
+  parse_channel(http::query(&head.query, "channel"))
+}
+
+/// Parses an optional `channel` value (`mix`, `center`, or `auto-center`).
+fn parse_channel(value: Option<&str>) -> Res<audio::ChannelMode> {
+  match value.filter(|v| !v.is_empty()) {
+    None | Some("mix") => Ok(audio::ChannelMode::Mix),
+    Some("center") => Ok(audio::ChannelMode::Center),
+    Some("auto-center") => Ok(audio::ChannelMode::AutoCenter),
+    Some(other) => {
+      Err(fail(400, format!("channel {other:?} is not one of mix, center, auto-center")))
+    }
+  }
+}
+
 /// The audio of the form field `name`: a file, or with `raw` 16 kHz mono 16-bit PCM. Takes the
 /// body to decode it without a copy.
-fn decode(mut body: Vec<u8>, parts: &[Part], name: &str, raw: bool) -> Res<Vec<f32>> {
+fn decode(
+  mut body: Vec<u8>,
+  parts: &[Part],
+  name: &str,
+  raw: bool,
+  channel: audio::ChannelMode,
+) -> Res<Vec<f32>> {
   let file = parts.iter().find(|p| p.name == name);
   let file = file.ok_or_else(|| fail(400, format!("send the audio in the form field {name}")))?;
   if raw {
@@ -730,53 +863,108 @@ fn decode(mut body: Vec<u8>, parts: &[Part], name: &str, raw: bool) -> Res<Vec<f
   let ext = name.and_then(Path::extension).and_then(|e| e.to_str()).map(str::to_string);
   body.truncate(file.data.end);
   body.drain(..file.data.start);
-  audio::decode_bytes(body, ext.as_deref(), MAX_AUDIO).map_err(|e| {
-    match e.is::<audio::Unsupported>() {
-      true => fail(415, "the audio is not wav, mp3, m4a, flac or ogg (Vorbis): convert it first"),
-      false => fail(400, format!("decoding the audio: {e:#}")),
-    }
+  let decoded = match channel {
+    audio::ChannelMode::Mix => audio::decode_bytes(body, ext.as_deref(), MAX_AUDIO),
+    mode => audio::decode_bytes_with_mode(body, ext.as_deref(), MAX_AUDIO, mode).map(|s| s.pcm),
+  };
+  decoded.map_err(|e| match e.is::<audio::Unsupported>() {
+    true => fail(415, "the audio is not wav, mp3, m4a, flac or ogg (Vorbis): convert it first"),
+    false => fail(400, format!("decoding the audio: {e:#}")),
   })
 }
 
-/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` by the speakers of
-/// `turns`. With `lenient`, a language the model lists but can't be told (Parakeet v3 detects its
-/// own) is left to it: Bazarr names every audio track's language.
+/// Parses an optional boolean field (`"true"` or `"false"`); empty counts as omitted.
+fn parse_bool(name: &str, value: Option<&str>) -> Res<Option<bool>> {
+  match value {
+    None | Some("") => Ok(None),
+    Some("true") => Ok(Some(true)),
+    Some("false") => Ok(Some(false)),
+    Some(v) => Err(fail(400, format!("{name} {v:?} is not true or false"))),
+  }
+}
+
+/// Parses optional `window_ms` (milliseconds) or `segment` (seconds); `0` selects single-pass.
+fn parse_window(window_ms: Option<&str>, segment: Option<&str>) -> Res<Option<u32>> {
+  if let Some(raw) = window_ms.filter(|s| !s.is_empty()) {
+    let ms: u32 = raw
+      .parse()
+      .map_err(|_| fail(400, format!("window_ms {raw:?} is not a non-negative integer")))?;
+    return Ok(Some(ms));
+  }
+  if let Some(raw) = segment.filter(|s| !s.is_empty()) {
+    let secs: u32 = raw
+      .parse()
+      .map_err(|_| fail(400, format!("segment {raw:?} is not a non-negative integer")))?;
+    return Ok(Some(secs.saturating_mul(1000)));
+  }
+  Ok(None)
+}
+
+/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` (or `diarize`) by
+/// the speakers of `turns` (or native speakers on MOSS). Callers validate `o.language` with
+/// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
+/// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
+/// only once.
 fn reply(
   m: &Loaded,
   pcm: &[f32],
   o: &wavo::Options,
+  segment_ms: Option<u32>,
   format: &str,
+  diarize: bool,
   turns: Option<&[wavo::Turn]>,
-  lenient: bool,
 ) -> Res<Reply> {
-  let run = |o: &wavo::Options| split::transcribe(&m.model, pcm, None, o, |_, _| ());
-  let transcript = match run(o) {
-    Err(wavo::Error::Language(_)) if lenient => {
-      let mut o = o.clone();
-      o.language = None;
-      run(&o)
-    }
-    transcript => transcript,
+  let transcript = if o.language.is_some() && !m.model.takes_language() {
+    let mut o = o.clone();
+    o.language = None;
+    split::transcribe(&m.model, pcm, segment_ms, &o, |_, _| ())
+  } else {
+    split::transcribe(&m.model, pcm, segment_ms, o, |_, _| ())
   };
   let (t, starts) = transcript.map_err(|e| match e {
-    wavo::Error::Language(_) => fail(400, e.to_string()),
+    wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
     e => fail(500, format!("transcribing: {e}")),
   })?;
 
   let ms = (pcm.len() / 16) as u32;
-  let cues = || subtitles::cues(&t.tokens, &starts, ms, m.timed);
+  let speaker_utterances = || {
+    let mut utterances = t.utterances(turns.unwrap_or_default());
+    if !m.timed && !m.model.has_speakers() {
+      output::stretch(&mut utterances, ms);
+    }
+    utterances
+  };
+  let cues = || {
+    if m.model.has_speakers() && !t.utterances.is_empty() {
+      subtitles::utterance_cues(&t.utterances)
+    } else if diarize {
+      let utterances = speaker_utterances();
+      subtitles::speaker_cues(&t.tokens, &starts, &utterances, ms, m.timed)
+    } else {
+      subtitles::cues(&t.tokens, &starts, ms, m.timed)
+    }
+  };
   let (content_type, body) = match format {
+    "json" if diarize => {
+      let utterances = speaker_utterances();
+      (JSON, output::json(&t, Some(&utterances)) + "\n")
+    }
     "json" => (JSON, format!("{{\"text\": {}}}\n", quote(&t.text))),
+    "text" if diarize => {
+      let utterances = speaker_utterances();
+      let body = if utterances.is_empty() {
+        format!("{}\n", t.text)
+      } else {
+        output::by_speaker(&utterances)
+      };
+      (TEXT, body)
+    }
     "text" => (TEXT, format!("{}\n", t.text)),
     "srt" => (TEXT, subtitles::srt(&cues())),
     "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
     "diarized_json" => {
-      let mut utterances = t.utterances(turns.unwrap_or_default());
-      if !m.timed {
-        output::stretch(&mut utterances, ms);
-      }
-
-      (JSON, output::diarized_json(&t.text, &utterances, ms) + "\n")
+      let utterances = speaker_utterances();
+      (JSON, output::diarized_json(&t.text, &utterances, &t.events, ms) + "\n")
     }
     _ => {
       // The language the model wrote in, else the one asked for (Parakeet v3 doesn't say).
@@ -786,6 +974,140 @@ fn reply(
   };
   let note = format!("{}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
   Ok(Reply { content_type, body, note })
+}
+
+/// Serializes `found` into OpenAI's strict `/v1/models` list JSON (`id`, `object`, `created`,
+/// `owned_by` only).
+fn openai_models_json(found: &[&ModelInfo]) -> String {
+  let model = |m: &&ModelInfo| {
+    let (id, owner) = (quote(m.name), quote(m.owner));
+    format!("{{\"id\": {id}, \"object\": \"model\", \"created\": 0, \"owned_by\": {owner}}}")
+  };
+  let data: Vec<String> = found.iter().map(model).collect();
+  format!("{{\"object\": \"list\", \"data\": [{}]}}\n", data.join(", "))
+}
+
+/// Serializes `found` into wavo's native `GET /models` JSON with static `ModelInfo` capabilities,
+/// marking `default` as the first CLI-served model.
+fn wavo_models_json(found: &[&ModelInfo], default: Option<&str>) -> String {
+  let model = |m: &&ModelInfo| {
+    let (id, family) = (quote(m.name), quote(m.family));
+    let langs: Vec<String> = m.langs.iter().map(|l| quote(l)).collect();
+    let langs = langs.join(", ");
+    let takes_lang = takes_language(m);
+    let word_times = m.word_times();
+    let hotwords = m.hotwords();
+    let speakers = m.speakers();
+    let punctuated = m.punctuated;
+    let is_default = default == Some(m.name);
+    format!(
+      "{{\"id\": {id}, \"family\": {family}, \"languages\": [{langs}], \
+       \"takes_language\": {takes_lang}, \"word_times\": {word_times}, \
+       \"hotwords\": {hotwords}, \"speakers\": {speakers}, \
+       \"punctuated\": {punctuated}, \"default\": {is_default}}}"
+    )
+  };
+  let models: Vec<String> = found.iter().map(model).collect();
+  format!("{{\"models\": [{}]}}\n", models.join(", "))
+}
+
+/// Whether `wavo::Model::takes_language` is true for `m`: models with language tokens or prompt
+/// hints (multilingual Whisper, Cohere Transcribe, Qwen3-ASR, MOSS) and single-language models.
+fn takes_language(m: &ModelInfo) -> bool {
+  let tokens = match m.family {
+    "Whisper" => !m.variant().ends_with(".en"),
+    "Cohere" | "Qwen3-ASR" | "MOSS" => true,
+    _ => false,
+  };
+  tokens || m.langs.len() == 1
+}
+
+/// Whether `m` provides word or segment timings usable for `diarized_json`.
+fn supports_diarize(m: &ModelInfo) -> bool {
+  !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR")
+}
+
+/// Rejects `diarized_json` / `diarize=true` before loading models whose tokens have no timings.
+fn check_diarize(m: &ModelInfo, diarize: bool) -> Res<()> {
+  if diarize && !supports_diarize(m) {
+    let name = m.name;
+    let e = format!("diarization needs the time of each word, which {name} doesn't give");
+    return Err(fail(400, e + ": use Parakeet, GigaAM, Whisper or MOSS"));
+  }
+  Ok(())
+}
+
+/// Picks a speech-to-text model supporting `code` from CLI-given and downloaded models. When
+/// `prefer_given` is true, the first CLI-given model listing `code` wins; otherwise (`model=auto`),
+/// the lowest-WER candidate wins, breaking ties in favor of CLI-given models and then catalog
+/// order.
+fn choose_by_language(
+  given: &[&'static ModelInfo],
+  downloaded: &[&'static ModelInfo],
+  code: &str,
+  diarize: bool,
+  prefer_given: bool,
+) -> Option<&'static ModelInfo> {
+  let ok = |m: &&&ModelInfo| {
+    !m.diarization() && !m.vad() && (!diarize || supports_diarize(m)) && m.langs.contains(&code)
+  };
+  if prefer_given && let Some(&m) = given.iter().find(ok) {
+    return Some(m);
+  }
+
+  let mut pool: Vec<&'static ModelInfo> = given.to_vec();
+  for &m in downloaded {
+    if !pool.iter().any(|g| g.name == m.name) {
+      pool.push(m);
+    }
+  }
+  pool
+    .into_iter()
+    .enumerate()
+    .filter(|(_, m)| ok(&m))
+    .min_by(|(i, a), (j, b)| {
+      let wa = a.wer(code).unwrap_or(f32::INFINITY);
+      let wb = b.wer(code).unwrap_or(f32::INFINITY);
+      let a_extra = !given.iter().any(|g| g.name == a.name);
+      let b_extra = !given.iter().any(|g| g.name == b.name);
+      wa.total_cmp(&wb).then_with(|| a_extra.cmp(&b_extra)).then_with(|| i.cmp(j))
+    })
+    .map(|(_, m)| m)
+}
+
+/// Rejects a requested `language` that the model does not list in `languages`.
+fn check_language(name: &str, languages: &[String], code: Option<&str>) -> Res<()> {
+  let Some(code) = code.filter(|c| !languages.iter().any(|l| l == c)) else { return Ok(()) };
+  let msg = match languages.len() {
+    0 => format!("{name} doesn't transcribe {code:?}: the model lists no languages"),
+    _ => format!(
+      "{name} doesn't transcribe {code:?}: supported languages are {}",
+      languages.join(", ")
+    ),
+  };
+  Err(fail(400, msg))
+}
+
+/// Decodes a form-encoded query value: `+` becomes a space, `%XX` becomes a byte.
+fn unescape_query(raw: &str) -> String {
+  let bytes = raw.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    match (bytes[i], bytes.get(i + 1..i + 3)) {
+      (b'+', _) => out.push(b' '),
+      (b'%', Some(hex)) => match u8::from_str_radix(std::str::from_utf8(hex).unwrap_or(""), 16) {
+        Ok(b) => {
+          out.push(b);
+          i += 2;
+        }
+        Err(_) => out.push(b'%'),
+      },
+      (b, _) => out.push(b),
+    }
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
 }
 
 /// wavo's version, for Bazarr's Test Connection (whisper-asr-webservice's `GET /status`).
@@ -820,6 +1142,16 @@ fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
   token.len() == key.len() && diff == 0
 }
 
+/// Formats the `GET /health` response.
+fn health(device: &str, models: &[&str], warning: Option<&str>) -> Reply {
+  let names: Vec<String> = models.iter().copied().map(quote).collect();
+  let warning = warning.map(quote).unwrap_or_default();
+  let (device, names) = (quote(device), names.join(", "));
+  let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
+  let body = format!("{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}}}\n");
+  Reply { content_type: JSON, body, note: String::new() }
+}
+
 /// Writes `reply`, or the error in OpenAI's format: `{"error": {"message", "type"}}`.
 fn send(mut w: impl Write, reply: Res<Reply>) -> io::Result<()> {
   let e = match reply {
@@ -849,6 +1181,22 @@ mod tests {
   }
 
   #[test]
+  fn health_reports_max_concurrency() {
+    let reply = health("Test GPU", &["whisper-tiny"], None);
+    assert_eq!(reply.content_type, JSON);
+    assert_eq!(
+      reply.body,
+      "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1}\n"
+    );
+
+    let with_warning = health("llvmpipe", &[], Some("software GPU"));
+    assert_eq!(
+      with_warning.body,
+      "{\"status\": \"ok\", \"device\": \"llvmpipe\", \"models\": [], \"warnings\": [\"software GPU\"], \"max_concurrency\": 1}\n"
+    );
+  }
+
+  #[test]
   fn form_fields() {
     let body = format!("whisper-1{}", "x".repeat(257));
     let parts = |len: usize| [Part { name: "model".into(), filename: None, data: 0..len }];
@@ -866,10 +1214,25 @@ mod tests {
     let body = b"xx\x00\x80\xff\x7f\x01\x00\x07--".to_vec();
     let parts = [Part { name: "audio_file".into(), filename: None, data: 2..9 }];
     let pcm = vec![-1.0, 32767.0 / 32768.0, 1.0 / 32768.0];
-    assert_eq!(decode(body.clone(), &parts, "audio_file", true), Ok(pcm), "an odd byte dropped");
+    assert_eq!(
+      decode(body.clone(), &parts, "audio_file", true, audio::ChannelMode::Mix),
+      Ok(pcm),
+      "an odd byte dropped"
+    );
     let e = fail(400, "send the audio in the form field file");
-    assert_eq!(decode(body, &parts, "file", true), Err(e));
+    assert_eq!(decode(body, &parts, "file", true, audio::ChannelMode::Mix), Err(e));
     assert!(ASR_FORMATS.iter().all(|f| FORMATS.contains(&f.1)));
+    assert_eq!(parse_bool("vad", None), Ok(None));
+    assert_eq!(parse_bool("vad", Some("")), Ok(None));
+    assert_eq!(parse_bool("vad", Some("true")), Ok(Some(true)));
+    assert_eq!(parse_bool("vad", Some("false")), Ok(Some(false)));
+    assert!(parse_bool("vad", Some("yes")).is_err());
+    assert_eq!(parse_window(None, None), Ok(None));
+    assert_eq!(parse_window(Some("0"), None), Ok(Some(0)));
+    assert_eq!(parse_window(Some("45000"), Some("10")), Ok(Some(45_000)));
+    assert_eq!(parse_window(None, Some("60")), Ok(Some(60_000)));
+    assert!(parse_window(Some("-5"), None).is_err());
+    assert!(parse_window(None, Some("abc")).is_err());
   }
 
   /// A, B and A again while the first A is still in use share that A.
@@ -894,6 +1257,18 @@ mod tests {
     assert_eq!(extra.used.len(), 2);
     get(&mut extra, "c");
     assert_eq!((extra.used.len(), loads), (2, 4), "a was freed; a, b, b and c loaded");
+  }
+
+  #[test]
+  fn slot_keeps_in_use_entry_alive_until_dropped() {
+    let slot = Slot::new("m", None::<Arc<&'static str>>);
+    let held = slot.get_or_load(|| Ok(Arc::new("m"))).unwrap();
+    assert_eq!(slot.loaded_name(), Some("m"));
+    slot.free_idle(Duration::ZERO);
+    assert_eq!(slot.loaded_name(), Some("m"), "active caller keeps slot alive");
+    drop(held);
+    slot.free_idle(Duration::ZERO);
+    assert_eq!(slot.loaded_name(), None, "evicted once idle and unheld");
   }
 
   #[test]
@@ -940,5 +1315,200 @@ mod tests {
     }
     assert!(!authorized(Some("k3y"), Some("Basic k3y")));
     assert!(!authorized(Some("k3y"), Some("k3y")));
+  }
+
+  #[test]
+  fn models_list_and_capabilities() {
+    let pick = |name| hub::lookup(name).unwrap();
+    let list = [
+      pick("parakeet-ultra"),
+      pick("whisper-turbo"),
+      pick("whisper-tiny.en"),
+      pick("moonshine-tiny"),
+      pick("gigaam-v3"),
+      pick("gigaam-v4"),
+      pick("cohere-v2"),
+      pick("qwen3-asr-0.6b"),
+      pick("moss-transcribe"),
+    ];
+
+    // GET /v1/models stays strictly OpenAI-shaped (id, object, created, owned_by only).
+    let openai: serde_json::Value = serde_json::from_str(&openai_models_json(&list)).unwrap();
+    assert_eq!(openai["object"], "list");
+    for item in openai["data"].as_array().unwrap() {
+      let mut keys: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
+      keys.sort_unstable();
+      assert_eq!(keys, ["created", "id", "object", "owned_by"]);
+    }
+
+    // GET /models exposes wavo's static ModelInfo capabilities.
+    let body = wavo_models_json(&list, Some("parakeet-ultra"));
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let models = json["models"].as_array().unwrap();
+    let entry = |id: &str| models.iter().find(|m| m["id"] == id).unwrap();
+
+    let parakeet = entry("parakeet-ultra");
+    assert_eq!(parakeet["family"], "Parakeet");
+    assert_eq!(parakeet["languages"].as_array().unwrap().len(), 25);
+    assert!(parakeet["languages"].as_array().unwrap().iter().any(|l| l == "en"));
+    assert_eq!(parakeet["takes_language"], false);
+    assert_eq!(parakeet["word_times"], true);
+    assert_eq!(parakeet["hotwords"], true);
+    assert_eq!(parakeet["punctuated"], true);
+    assert_eq!(parakeet["default"], true);
+
+    let whisper = entry("whisper-turbo");
+    assert_eq!(whisper["family"], "Whisper");
+    assert_eq!(whisper["languages"].as_array().unwrap().len(), 100);
+    assert_eq!(whisper["takes_language"], true);
+    assert_eq!(whisper["word_times"], false);
+    assert_eq!(whisper["hotwords"], false);
+    assert_eq!(whisper["punctuated"], true);
+    assert_eq!(whisper["default"], false);
+
+    let whisper_en = entry("whisper-tiny.en");
+    assert_eq!(whisper_en["family"], "Whisper");
+    assert_eq!(whisper_en["languages"], serde_json::json!(["en"]));
+    assert_eq!(whisper_en["takes_language"], true);
+    assert_eq!(whisper_en["word_times"], false);
+    assert_eq!(whisper_en["default"], false);
+
+    let moonshine = entry("moonshine-tiny");
+    assert_eq!(moonshine["family"], "Moonshine");
+    assert_eq!(moonshine["languages"], serde_json::json!(["en"]));
+    assert_eq!(moonshine["takes_language"], true);
+    assert_eq!(moonshine["word_times"], false);
+    assert_eq!(moonshine["hotwords"], false);
+    assert_eq!(moonshine["default"], false);
+
+    let gigaam = entry("gigaam-v3");
+    assert_eq!(gigaam["family"], "GigaAM");
+    assert_eq!(gigaam["languages"], serde_json::json!(["ru"]));
+    assert_eq!(gigaam["takes_language"], true);
+    assert_eq!(gigaam["word_times"], true);
+    assert_eq!(gigaam["hotwords"], true);
+    assert_eq!(gigaam["default"], false);
+
+    let gigaam_v4 = entry("gigaam-v4");
+    assert_eq!(gigaam_v4["takes_language"], false);
+    assert_eq!(gigaam_v4["word_times"], true);
+
+    let cohere = entry("cohere-v2");
+    assert_eq!(cohere["family"], "Cohere");
+    assert_eq!(cohere["takes_language"], true);
+    assert_eq!(cohere["word_times"], false);
+
+    let qwen = entry("qwen3-asr-0.6b");
+    assert_eq!(qwen["family"], "Qwen3-ASR");
+    assert_eq!(qwen["takes_language"], true);
+    assert_eq!(qwen["word_times"], false);
+    assert_eq!(qwen["hotwords"], true);
+    assert_eq!(qwen["speakers"], false);
+
+    let moss = entry("moss-transcribe");
+    assert_eq!(moss["family"], "MOSS");
+    assert_eq!(moss["languages"].as_array().unwrap().len(), 32);
+    assert_eq!(moss["takes_language"], true);
+    assert_eq!(moss["word_times"], false);
+    assert_eq!(moss["hotwords"], true);
+    assert_eq!(moss["speakers"], true);
+  }
+
+  #[test]
+  fn language_routing() {
+    let pick = |name| hub::lookup(name).unwrap();
+    let downloaded = [
+      pick("parakeet-ultra"),
+      pick("parakeet-v3"),
+      pick("gigaam-v3"),
+      pick("whisper-tiny"),
+      pick("cohere-v2"),
+      pick("moonshine-tiny"),
+    ];
+
+    // Omitted/alias model keeps the first CLI-given model when it lists the language.
+    let given = [pick("parakeet-v3")];
+    let route = |code, diarize, prefer| {
+      choose_by_language(&given, &downloaded, code, diarize, prefer).map(|m| m.name)
+    };
+    assert_eq!(route("en", false, true), Some("parakeet-v3"));
+    assert_eq!(route("uk", false, true), Some("parakeet-v3"));
+    // When CLI-given models don't list the language, fall back to the lowest-WER downloaded model.
+    assert_eq!(route("ja", false, true), Some("cohere-v2"));
+    // diarized_json skips Cohere (no word/segment timings) and picks Whisper.
+    assert_eq!(route("ja", true, true), Some("whisper-tiny"));
+    assert_eq!(route("xx", false, true), None);
+
+    // model=auto picks the lowest-WER downloaded model regardless of CLI order.
+    assert_eq!(route("ru", false, false), Some("gigaam-v3"));
+    assert_eq!(route("en", false, false), Some("cohere-v2"));
+    assert_eq!(route("en", true, false), Some("parakeet-ultra"));
+
+    // Multiple CLI-given models: prefer_given picks the first given model listing the language.
+    let multi = [pick("gigaam-v3"), pick("parakeet-v3")];
+    assert_eq!(
+      choose_by_language(&multi, &downloaded, "en", false, true).map(|m| m.name),
+      Some("parakeet-v3")
+    );
+    assert_eq!(
+      choose_by_language(&multi, &downloaded, "ru", false, true).map(|m| m.name),
+      Some("gigaam-v3")
+    );
+
+    // Ties on unmeasured languages (WER = None) prefer CLI-given models, then catalog order.
+    let unmeasured = [pick("whisper-medium"), pick("whisper-large")];
+    assert_eq!(
+      choose_by_language(&[pick("whisper-large")], &unmeasured, "ja", false, false).map(|m| m.name),
+      Some("whisper-large")
+    );
+    assert_eq!(
+      choose_by_language(&[], &unmeasured, "ja", false, false).map(|m| m.name),
+      Some("whisper-medium")
+    );
+  }
+
+  #[test]
+  fn language_validation() {
+    let langs = ["en", "de", "uk"].map(String::from);
+    assert_eq!(check_language("parakeet-ultra", &langs, None), Ok(()));
+    assert_eq!(check_language("parakeet-ultra", &langs, Some("en")), Ok(()));
+    let err = check_language("parakeet-ultra", &langs, Some("ja")).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("parakeet-ultra"), "{}", err.message);
+    assert!(err.message.contains("ja"), "{}", err.message);
+    assert!(err.message.contains("en, de, uk"), "{}", err.message);
+
+    let empty: [String; 0] = [];
+    let err = check_language("m", &empty, Some("en")).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("no languages"), "{}", err.message);
+  }
+
+  #[test]
+  fn parses_channel_query_param() {
+    let head = |query: &str| Head {
+      method: "POST".into(),
+      path: "/v1/audio/transcriptions".into(),
+      query: query.into(),
+      headers: Vec::new(),
+    };
+    assert_eq!(channel_mode(&head("")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel_mode(&head("channel=")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel_mode(&head("channel=mix")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel_mode(&head("channel=center")).unwrap(), audio::ChannelMode::Center);
+    assert_eq!(
+      channel_mode(&head("language=en&channel=auto-center")).unwrap(),
+      audio::ChannelMode::AutoCenter
+    );
+    let err = channel_mode(&head("channel=bogus")).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("mix, center, auto-center"), "{}", err.message);
+  }
+
+  #[test]
+  fn unescapes_form_encoded_query_values() {
+    assert_eq!(unescape_query("mjc%2Fmodel.gguf"), "mjc/model.gguf");
+    assert_eq!(unescape_query("New+York,Quirk%20Quid"), "New York,Quirk Quid");
+    assert_eq!(unescape_query("100%+ok%ZZ"), "100% ok%ZZ");
   }
 }

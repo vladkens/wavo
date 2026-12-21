@@ -3,10 +3,12 @@
 //! (Parakeet v3 and ultra): whatlang's trigrams among the model's languages.
 
 /// ISO 639-1 codes, as the models name languages, and whatlang's ISO 639-3 ones: Parakeet's 25
-/// but Maltese, which whatlang lacks, and a few more of Whisper's.
+/// but Maltese, which whatlang lacks, and the other Whisper / MOSS codes whatlang supports
+/// (absent from whatlang 0.18: `mt`, `fil`, `ms`, `yue`).
 const CODES: &str = "en:eng ru:rus uk:ukr be:bel bg:bul de:deu fr:fra es:spa it:ita pt:por pl:pol \
   cs:ces sk:slk sl:slv hr:hrv nl:nld da:dan sv:swe fi:fin et:est lv:lav lt:lit hu:hun ro:ron \
-  el:ell he:heb ar:ara zh:cmn ja:jpn ko:kor";
+  el:ell he:heb ar:ara zh:cmn ja:jpn ko:kor \
+  fa:pes hi:hin id:ind mk:mkd th:tha tl:tgl tr:tur ur:urd vi:vie";
 
 /// Pairs of `CODES`.
 fn codes() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -71,6 +73,21 @@ mod tests {
     assert_eq!(said(""), None);
     // Outside the list: the closest within it.
     assert_eq!(language("Привет, как дела?", &codes(&["uk", "en"])).map(|l| l.0), Some("uk"));
+    let moss = codes(&["en", "fa", "hi", "id", "mk", "th", "tl", "tr", "ur", "vi"]);
+    assert_eq!(
+      language("Bugün hava çok güzel, dışarı çıkmak istiyorum.", &moss).map(|l| l.0),
+      Some("tr")
+    );
+    assert_eq!(language("วันนี้เป็นวันที่ดีมากสำหรับทุกคน", &moss).map(|l| l.0), Some("th"));
+    assert_eq!(language("आज मौसम बहुत अच्छा है और हम बाहर जा रहे हैं।", &moss).map(|l| l.0), Some("hi"));
+    assert_eq!(
+      language("Hôm nay trời rất đẹp và tôi muốn đi dạo.", &moss).map(|l| l.0),
+      Some("vi")
+    );
+    assert_eq!(
+      language("امروز هوا خیلی خوب است و ما بیرون می‌رویم.", &moss).map(|l| l.0),
+      Some("fa")
+    );
     assert_eq!(name("en"), "english");
     assert_eq!(name("uk"), "ukrainian");
     assert_eq!(name("zh"), "chinese");

@@ -5,7 +5,7 @@
 
 use std::fmt::Write;
 
-use wavo::{Transcript, Turn, Utterance};
+use wavo::{AcousticEvent, Transcript, Turn, Utterance};
 
 use crate::subtitles::{Cue, time};
 
@@ -24,21 +24,37 @@ pub fn json(t: &Transcript, utterances: Option<&[Utterance]>) -> String {
   }
 
   out += if t.tokens.is_empty() { "]" } else { "\n]" };
-  let Some(utterances) = utterances else { return out + "}" };
-
-  out += ", \"utterances\": [";
-  for (i, u) in utterances.iter().enumerate() {
-    let speaker = u.speaker.map_or("null".into(), |s| (s + 1).to_string());
-    let (sep, start, end, text) =
-      (if i == 0 { "" } else { "," }, u.start_ms, u.end_ms, quote(&u.text));
-    write!(
-      out,
-      "{sep}\n  {{\"speaker\": {speaker}, \"start_ms\": {start}, \"end_ms\": {end}, \"text\": {text}}}"
-    )
-    .unwrap();
+  if let Some(utterances) = utterances {
+    out += ", \"utterances\": [";
+    for (i, u) in utterances.iter().enumerate() {
+      let speaker = u.speaker.map_or("null".into(), |s| (s + 1).to_string());
+      let (sep, start, end, text) =
+        (if i == 0 { "" } else { "," }, u.start_ms, u.end_ms, quote(&u.text));
+      write!(
+        out,
+        "{sep}\n  {{\"speaker\": {speaker}, \"start_ms\": {start}, \"end_ms\": {end}, \"text\": {text}}}"
+      )
+      .unwrap();
+    }
+    out += if utterances.is_empty() { "]" } else { "\n]" };
   }
 
-  out + if utterances.is_empty() { "]}" } else { "\n]}" }
+  if !t.events.is_empty() {
+    out += ", \"events\": [";
+    for (i, e) in t.events.iter().enumerate() {
+      let speaker = e.speaker.map_or("null".into(), |s| (s + 1).to_string());
+      let (sep, start, end, label) =
+        (if i == 0 { "" } else { "," }, e.start_ms, e.end_ms, quote(&e.label));
+      write!(
+        out,
+        "{sep}\n  {{\"speaker\": {speaker}, \"start_ms\": {start}, \"end_ms\": {end}, \"label\": {label}}}"
+      )
+      .unwrap();
+    }
+    out += "\n]";
+  }
+
+  out + "}"
 }
 
 /// `Speaker 1: text` per utterance, one per line.
@@ -128,15 +144,27 @@ pub fn stretch(utterances: &mut [Utterance], audio_ms: u32) {
   utterances.iter_mut().zip(nexts).for_each(|(u, next)| u.end_ms = next.max(u.start_ms));
 }
 
+/// Speaker tag for `diarized_json`: `A`–`Z` for the first 26 speakers, then `S27`, `S28`, …
+fn speaker_tag(speaker: Option<u32>) -> String {
+  let s = speaker.unwrap_or(0);
+  if s < 26 { char::from(b'A' + s as u8).to_string() } else { format!("S{}", s + 1) }
+}
+
 /// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
-/// speakers as letters, `A` for the first to talk (and when there were no turns).
-pub fn diarized_json(text: &str, utterances: &[Utterance], audio_ms: u32) -> String {
+/// speakers as letters, `A` for the first to talk (and when there were no turns), plus non-speech
+/// `events` when present.
+pub fn diarized_json(
+  text: &str,
+  utterances: &[Utterance],
+  events: &[AcousticEvent],
+  audio_ms: u32,
+) -> String {
   let (duration, text) = (secs(audio_ms), quote(text));
   let mut out = format!(
     "{{\"task\": \"transcribe\", \"duration\": {duration}, \"text\": {text}, \"segments\": ["
   );
   for (i, u) in utterances.iter().enumerate() {
-    let speaker = char::from(b'A' + u.speaker.unwrap_or(0) as u8);
+    let speaker = speaker_tag(u.speaker);
     let (sep, start, end, text) =
       (if i == 0 { "" } else { "," }, secs(u.start_ms), secs(u.end_ms), quote(&u.text));
     write!(
@@ -147,7 +175,24 @@ pub fn diarized_json(text: &str, utterances: &[Utterance], audio_ms: u32) -> Str
     .unwrap();
   }
 
-  out + if utterances.is_empty() { "]}" } else { "\n]}" }
+  out += if utterances.is_empty() { "]" } else { "\n]" };
+  if !events.is_empty() {
+    out += ", \"events\": [";
+    for (i, e) in events.iter().enumerate() {
+      let speaker = speaker_tag(e.speaker);
+      let (sep, start, end, label) =
+        (if i == 0 { "" } else { "," }, secs(e.start_ms), secs(e.end_ms), quote(&e.label));
+      write!(
+        out,
+        "{sep}\n  {{\"speaker\": \"{speaker}\", \"start\": {start}, \"end\": {end}, \
+         \"label\": {label}}}"
+      )
+      .unwrap();
+    }
+    out += "\n]";
+  }
+
+  out + "}"
 }
 
 /// Milliseconds as exact decimal seconds: `1.5`, `0.04`, `2.0`.
@@ -233,7 +278,7 @@ mod tests {
     assert!(json(&t, Some(&none)).contains("\"speaker\": null"));
     // OpenAI's diarized_json: speakers as letters, times in seconds.
     assert_eq!(
-      diarized_json(&t.text, &u, 6000),
+      diarized_json(&t.text, &u, &[], 6000),
       "{\"task\": \"transcribe\", \"duration\": 6.0, \"text\": \"Hi. Yes. And then\", \
        \"segments\": [\
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.2, \
@@ -243,8 +288,30 @@ mod tests {
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_2\", \"start\": 4.0, \"end\": 4.4, \
        \"text\": \"And then\", \"speaker\": \"A\"}\n]}"
     );
-    assert!(diarized_json(&t.text, &none, 6000).contains("\"speaker\": \"A\""));
-    assert!(diarized_json("", &[], 40).ends_with("\"segments\": []}"));
+    assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"A\""));
+    assert!(diarized_json("", &[], &[], 40).ends_with("\"segments\": []}"));
+
+    // Acoustic events and speakers past Z.
+    let mut ev = AcousticEvent::default();
+    (ev.start_ms, ev.end_ms, ev.speaker, ev.label) = (500, 1200, Some(26), "laughter".into());
+    t.events.push(ev);
+    let rendered = json(&t, Some(&u));
+    assert!(
+      rendered.contains(
+        "\"events\": [\n  {\"speaker\": 27, \"start_ms\": 500, \"end_ms\": 1200, \"label\": \"laughter\"}\n]"
+      ),
+      "{rendered}"
+    );
+    let diar = diarized_json(&t.text, &u, &t.events, 6000);
+    assert!(
+      diar.contains(
+        "\"events\": [\n  {\"speaker\": \"S27\", \"start\": 0.5, \"end\": 1.2, \"label\": \"laughter\"}\n]"
+      ),
+      "{diar}"
+    );
+    assert_eq!(speaker_tag(Some(0)), "A");
+    assert_eq!(speaker_tag(Some(25)), "Z");
+    assert_eq!(speaker_tag(Some(26)), "S27");
 
     // Whisper's: each to the next one's start, the last to the audio's end.
     let mut u = u;
@@ -266,5 +333,45 @@ mod tests {
        \n  {\"speaker\": 2, \"start_ms\": 2000, \"end_ms\": 3600080}\n]}\n"
     );
     assert_eq!(turns(&[], true), "{\"turns\": []}\n");
+  }
+
+  #[test]
+  fn untimed_fallback_utterance_renders_in_subtitles_and_json() {
+    let mut t = Transcript::default();
+    t.text = "Straddling utterance. Plain fallback.".into();
+    t.tokens = tokens(&[("Straddling utterance.", 43_800)]);
+    let mut rescued = Utterance::default();
+    (rescued.speaker, rescued.start_ms, rescued.end_ms) = (Some(0), 43_800, 46_400);
+    (rescued.text, rescued.tokens) = ("Straddling utterance.".into(), 0..1);
+    let mut fallback = Utterance::default();
+    (fallback.start_ms, fallback.end_ms) = (45_000, 95_000);
+    (fallback.text, fallback.tokens) = ("Plain fallback.".into(), 1..1);
+    t.utterances = vec![rescued, fallback];
+
+    let cues = crate::subtitles::utterance_cues(&t.utterances);
+    assert_eq!(
+      srt(&cues),
+      "1\n00:00:43,800 --> 00:00:46,400\nStraddling utterance.\n\n\
+       2\n00:00:45,000 --> 00:01:35,000\nPlain fallback.\n\n"
+    );
+    assert_eq!(
+      crate::subtitles::vtt(&cues),
+      "WEBVTT\n\n00:00:43.800 --> 00:00:46.400\nStraddling utterance.\n\n\
+       00:00:45.000 --> 00:01:35.000\nPlain fallback.\n\n"
+    );
+    let verbose = verbose_json(&t, &cues, "en", 95_000);
+    assert!(verbose.contains("\"text\": \"Plain fallback.\", \"tokens\": []"), "{verbose}");
+    assert!(!verbose.contains("\"words\""), "{verbose}");
+    let rendered = json(&t, Some(&t.utterances));
+    assert!(
+      rendered.contains(
+        "{\"speaker\": null, \"start_ms\": 45000, \"end_ms\": 95000, \"text\": \"Plain fallback.\"}"
+      ),
+      "{rendered}"
+    );
+    assert_eq!(
+      by_speaker(&t.utterances),
+      "Speaker 1: Straddling utterance.\nSpeaker ?: Plain fallback.\n"
+    );
   }
 }

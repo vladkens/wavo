@@ -74,6 +74,7 @@
 //! | `cohere-v2` | `cohere-transcribe-2.0` | 2.35 GB | 14 languages | cased, punctuated |
 //! | `qwen3-asr-0.6b` | `Qwen3-ASR-0.6B` | 0.85 GB | 30 languages | cased, punctuated |
 //! | `qwen3-asr-1.7b` | `Qwen3-ASR-1.7B` | 2.19 GB | 30 languages | cased, punctuated |
+//! | `moss-transcribe` | `moss-transcribe` | 0.99 GB | 32 languages | cased, punctuated |
 //! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
 //!
@@ -311,6 +312,7 @@ mod hotwords;
 #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
 pub mod hub;
 mod moonshine;
+mod moss;
 mod parakeet;
 mod qwen3;
 mod sentencepiece;
@@ -331,7 +333,7 @@ use ane::Target;
 use error::bail;
 pub use error::{Error, Result};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
-pub use speakers::{Turn, Utterance};
+pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use vad::Vad;
 pub use words::Word;
@@ -391,6 +393,24 @@ pub fn cpu_path() -> &'static str {
   cpu::path()
 }
 
+/// The kernel tier `wavo debug` prints for `adapter`, and why it is not a faster tier; not part of
+/// the API.
+#[doc(hidden)]
+#[must_use]
+pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
+  gpu::debug_kernels(adapter)
+}
+
+/// Mark CLI transcription work as user initiated for macOS scheduling.
+///
+/// On Apple Silicon, QoS influences performance-core placement, but macOS controls core placement
+/// and does not guarantee a specific core. This is intended for the CLI's `run`, `serve`, and
+/// `bench` commands and is a no-op on other operating systems.
+#[doc(hidden)]
+pub fn cli_user_initiated_qos() {
+  cpu::cli_user_initiated_qos();
+}
+
 /// A speech-to-text model loaded on the GPU or the Neural Engine.
 ///
 /// Load it once with [`Model::load`], then call [`Model::transcribe`] for each recording. It is
@@ -408,6 +428,7 @@ enum Family {
   Moonshine(Box<moonshine::Moonshine>),
   Cohere(Box<cohere::Cohere>),
   Qwen3(Box<qwen3::Qwen3>),
+  Moss(Box<moss::Moss>),
 }
 
 /// A piece of the audio that [`Model::transcribe_long`] has transcribed, passed to its callback.
@@ -443,6 +464,13 @@ pub struct Transcript {
   /// speech. From [`Model::transcribe_long`], the language of most
   /// of the audio among the pieces with text; each [`Piece`] has its own.
   pub language: Option<String>,
+  /// Speaker-attributed utterances emitted directly by models that diarize jointly with
+  /// transcription (such as MOSS). Empty for models that only transcribe; use
+  /// [`Diarizer::diarize`] and [`Transcript::utterances`] for those.
+  pub utterances: Vec<Utterance>,
+  /// Non-speech acoustic events separated from spoken text by models that annotate them
+  /// (such as MOSS). Empty for models that don't emit event tags.
+  pub events: Vec<AcousticEvent>,
 }
 
 /// A spoken language [`Model::detect_language`] hears, with its probability.
@@ -612,6 +640,7 @@ const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
   ("parakeet", parakeet::ane::build),
   ("gigaam", gigaam::ane::build),
   ("cohere_v2", cohere::ane::build),
+  ("moss_transcribe_diarize", moss::ane::build),
 ];
 
 /// Whether the GPU wavo picks first is a hardware one.
@@ -626,11 +655,13 @@ fn program(arch: &str) -> Option<ane::Build> {
 
 /// The Neural Engine program of a GGUF's model, if it has one: none for the diarization model,
 /// whose GGUF names its architecture `parakeet` too, nor for the voice activity detector
-/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]).
+/// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]), nor for MOSS variants
+/// that exceed the Neural Engine's encoder budget ([`moss::ane::neural_engine`]).
 fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
   let arch = g.get::<&str>("general.architecture")?;
   let cohere = arch != "cohere_v2" || cohere::neural_engine(g);
-  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere))
+  let moss = arch != moss::ARCH || moss::ane::neural_engine(g);
+  Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere && moss))
 }
 
 /// What [`Model::prepare`] is doing, passed to its callback when each step starts.
@@ -722,14 +753,19 @@ impl Model {
 
   /// The model of a GGUF `speech_to_text` passed, its encoder on `target`.
   fn from_gguf(g: &gguf::Gguf, target: Target) -> Result<Self> {
-    let languages = g.optional_array::<&str>("general.languages")?;
-    let languages = languages.into_iter().map(str::to_string).collect();
-    let family = match speech_to_text(g)? {
+    let arch = speech_to_text(g)?;
+    let mut languages: Vec<String> =
+      g.optional_array::<&str>("general.languages")?.into_iter().map(str::to_string).collect();
+    if languages.is_empty() && arch == moss::ARCH {
+      languages = moss::LANGUAGES.iter().map(|&c| c.to_string()).collect();
+    }
+    let family = match arch {
       "gigaam" => Family::Gigaam(Box::new(gigaam::Gigaam::load(g, target)?)),
       "parakeet" => Family::Parakeet(Box::new(parakeet::Parakeet::load(g, target)?)),
       "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(g, target)?)),
       "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
       "cohere_v2" => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
+      "moss_transcribe_diarize" => Family::Moss(Box::new(moss::Moss::load(g, target)?)),
       _ => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
     };
     Ok(Self { family, languages })
@@ -796,7 +832,11 @@ impl Model {
     match &self.family {
       Family::Gigaam(m) => m.boost(hotwords),
       Family::Parakeet(m) => m.boost(hotwords),
-      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) | Family::Qwen3(_) => None,
+      Family::Whisper(_)
+      | Family::Moonshine(_)
+      | Family::Cohere(_)
+      | Family::Qwen3(_)
+      | Family::Moss(_) => None,
     }
   }
 
@@ -812,7 +852,7 @@ impl Model {
       None => None,
     };
 
-    if self.on_ane() && pcm.len() > ane::WINDOW {
+    if self.ane_window_clamped() && pcm.len() > ane::WINDOW {
       let pieces = split(pcm, (ane::WINDOW / 16) as u32).into_iter().map(|r| vec![r]).collect();
       return self.pieces(pcm, pieces, options, boost, |_| ControlFlow::Continue(()));
     }
@@ -841,6 +881,9 @@ impl Model {
         m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), options.clean)?
       }
       Family::Qwen3(m) => {
+        m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
+      }
+      Family::Moss(m) => {
         m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
       }
     };
@@ -914,14 +957,15 @@ impl Model {
   }
 
   /// The longest audio, in milliseconds, the model takes in one piece: 15 000 on the Neural
-  /// Engine, its fixed window; else the length it was trained on, 25 000 for GigaAM, 30 000 for
-  /// Whisper and Moonshine, 35 000 for Cohere Transcribe.
+  /// Engine for Parakeet, GigaAM and Cohere (their fixed window); else the length it was trained
+  /// on, 25 000 for GigaAM, 30 000 for Whisper and Moonshine, 35 000 for Cohere Transcribe,
+  /// 120 000 for MOSS (which encodes 30 s chunks on GPU, CPU and ANE).
   /// [`transcribe_long`](Self::transcribe_long) splits long audio into pieces of up to this length:
   /// Whisper and Cohere Transcribe run longer audio in pieces of it, the Neural Engine splits it at
   /// pauses, GigaAM and Moonshine on the GPU lose text past it and [`transcribe`](Self::transcribe)
   /// rejects 1.5 times it. `None` for Parakeet on the GPU and Qwen3-ASR, which have no such window.
   pub fn max_audio_ms(&self) -> Option<u32> {
-    if self.on_ane() {
+    if self.ane_window_clamped() {
       return Some((ane::WINDOW / 16) as u32);
     }
 
@@ -934,6 +978,8 @@ impl Model {
       Family::Moonshine(_) => Some(30_000),
       // Its pieces of long audio; `transcribe` takes any length in such pieces.
       Family::Cohere(_) => Some(35_000),
+      // Bounded overlapping windows keep KV-cache VRAM within 8 GiB while stitching speakers.
+      Family::Moss(_) => Some(moss::WINDOW_MS),
       Family::Parakeet(_) | Family::Qwen3(_) => None,
     }
   }
@@ -987,9 +1033,25 @@ impl Model {
     on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
     let mut window = options.window_ms.or(self.max_audio_ms()).unwrap_or(WINDOW_MS);
-    if self.on_ane() {
+    if self.ane_window_clamped() {
       // Within its window, so that no piece is split again out of `on_piece`'s sight.
       window = window.min((ane::WINDOW / 16) as u32);
+    }
+
+    if let Family::Moss(m) = &self.family {
+      let lang = match &options.language {
+        Some(code) => language(code, &self.languages, self.language_tokens())?
+          .map(|i| self.languages[i].as_str()),
+        None => None,
+      };
+      return match &options.vad {
+        None => m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece),
+        Some(vad) => {
+          let speech = vad.speech(pcm, window)?;
+          let pieces = vad::pack(speech, (window as usize).saturating_mul(16));
+          m.transcribe_pieces(pcm, &pieces, lang, &options.hotwords, on_piece)
+        }
+      };
     }
 
     let pieces = match &options.vad {
@@ -1030,6 +1092,8 @@ impl Model {
       };
       let mut transcript = self.transcribe_one(&audio, options, boost)?;
       shift(&mut transcript.tokens, &ranges);
+      shift_utterances(&mut transcript.utterances, &ranges);
+      shift_events(&mut transcript.events, &ranges);
       if on_piece(Piece { index, count, start_ms, transcript: &transcript }).is_break() {
         return Err(Error::Cancelled);
       }
@@ -1101,17 +1165,35 @@ impl Model {
     self.language_tokens() || self.languages.len() == 1
   }
 
-  /// Whether the model has a token per language to be told one with: multilingual Whisper.
+  /// Whether the model emits speaker-attributed [`Transcript::utterances`] directly without a
+  /// separate [`Diarizer`]: true for MOSS, false for the other families.
+  ///
+  /// ```no_run
+  /// let model = wavo::Model::load("moss-transcribe-q8_0.gguf")?;
+  /// assert!(model.has_speakers());
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn has_speakers(&self) -> bool {
+    matches!(self.family, Family::Moss(_))
+  }
+
+  /// Whether the model has a token or prompt hint per language to be told one with.
   fn language_tokens(&self) -> bool {
     match &self.family {
       Family::Whisper(m) => m.multilingual(),
-      Family::Cohere(_) | Family::Qwen3(_) => true,
+      Family::Cohere(_) | Family::Qwen3(_) | Family::Moss(_) => true,
       _ => false,
     }
   }
 
   fn on_ane(&self) -> bool {
     self.device().kind == DeviceKind::NeuralEngine
+  }
+
+  /// True for families whose Neural Engine program uses the fixed 15 s [`ane::WINDOW`]. MOSS
+  /// chunks internally into 30 s encoder chunks inside its own window.
+  fn ane_window_clamped(&self) -> bool {
+    self.on_ane() && !matches!(self.family, Family::Moss(_))
   }
 
   /// Where the model's encoder runs, as chosen at load: a GPU and the API it reaches it through,
@@ -1146,6 +1228,7 @@ impl Model {
       Family::Moonshine(m) => m.device(),
       Family::Cohere(m) => m.device(),
       Family::Qwen3(m) => m.device(),
+      Family::Moss(m) => m.device(),
     }
   }
 
@@ -1229,19 +1312,59 @@ impl Model {
   }
 }
 
-/// Token times in audio made of `ranges` of the whole, from the start of the whole: a time past
-/// the audio counts in the last range.
+/// Time `ms` in audio made of `ranges` of the whole, from the start of the whole: a time past
+/// the audio counts in the last range. Start times map a seam to the following range; end times
+/// use [`shift_ms_end`].
+fn shift_ms(ms: u32, ranges: &[Range<usize>]) -> u32 {
+  let mut at = ms as usize * 16;
+  for (i, r) in ranges.iter().enumerate() {
+    if at < r.len() || i + 1 == ranges.len() {
+      return ((r.start + at) / 16) as u32;
+    }
+    at -= r.len();
+  }
+  ms
+}
+
+/// End time `ms` in audio made of `ranges` of the whole, left-biased at seams so an endpoint at
+/// the end of one range stays at that range's end instead of jumping across removed silence.
+fn shift_ms_end(ms: u32, ranges: &[Range<usize>]) -> u32 {
+  let mut at = ms as usize * 16;
+  for (i, r) in ranges.iter().enumerate() {
+    if at <= r.len() || i + 1 == ranges.len() {
+      return ((r.start + at) / 16) as u32;
+    }
+    at -= r.len();
+  }
+  ms
+}
+
+/// Maps `[start_ms, end_ms]` from joined `ranges` back to the whole audio, keeping zero-duration
+/// annotations ordered at seams and positive-duration ends left-biased.
+pub(crate) fn shift_span(start_ms: u32, end_ms: u32, ranges: &[Range<usize>]) -> (u32, u32) {
+  let start = shift_ms(start_ms, ranges);
+  let end = if end_ms <= start_ms { start } else { shift_ms_end(end_ms, ranges).max(start) };
+  (start, end)
+}
+
+/// Token times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
   for t in tokens {
-    let mut at = t.start_ms as usize * 16;
-    for (i, r) in ranges.iter().enumerate() {
-      if at < r.len() || i + 1 == ranges.len() {
-        t.start_ms = ((r.start + at) / 16) as u32;
-        break;
-      }
+    t.start_ms = shift_ms(t.start_ms, ranges);
+  }
+}
 
-      at -= r.len();
-    }
+/// Utterance times in audio made of `ranges` of the whole, from the start of the whole.
+fn shift_utterances(utterances: &mut [Utterance], ranges: &[Range<usize>]) {
+  for u in utterances {
+    (u.start_ms, u.end_ms) = shift_span(u.start_ms, u.end_ms, ranges);
+  }
+}
+
+/// Acoustic event times in audio made of `ranges` of the whole, from the start of the whole.
+fn shift_events(events: &mut [AcousticEvent], ranges: &[Range<usize>]) {
+  for e in events {
+    (e.start_ms, e.end_ms) = shift_span(e.start_ms, e.end_ms, ranges);
   }
 }
 
@@ -1353,7 +1476,15 @@ impl Diarizer {
 }
 
 /// The `general.architecture` of each family [`Model::load`] takes.
-const ARCHS: &[&str] = &["gigaam", "parakeet", "whisper", "moonshine", "cohere_v2", "qwen3_asr"];
+const ARCHS: &[&str] = &[
+  "gigaam",
+  "parakeet",
+  "whisper",
+  "moonshine",
+  "cohere_v2",
+  "qwen3_asr",
+  "moss_transcribe_diarize",
+];
 
 /// The architecture of `g`, one of `ARCHS`; an error naming the loader of a diarization model or a
 /// voice activity detector, or the architectures wavo runs.
@@ -1375,8 +1506,8 @@ fn speech_to_text(g: &gguf::Gguf) -> Result<&str> {
 pub(crate) fn supported(arch: &str) -> Result<()> {
   if !ARCHS.contains(&arch) {
     bail!(
-      "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2 and \
-       qwen3_asr are supported"
+      "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
+       qwen3_asr and moss_transcribe_diarize are supported"
     );
   }
   Ok(())
@@ -1401,6 +1532,8 @@ pub(crate) struct Facts {
   pub word_times: bool,
   /// Whether it has a Neural Engine program ([`Model::prepare`]).
   pub neural_engine: bool,
+  /// Whether it emits speaker-attributed utterances directly ([`Model::has_speakers`]).
+  pub speakers: bool,
 }
 
 /// `Model::load`'s checks of every metadata key and tensor shape on `g`'s header alone, its
@@ -1410,7 +1543,10 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
   let g = g.without_data();
   let model = Model::from_gguf(&g, Target::Cpu)?;
   let string = |key| Ok::<_, Error>(g.optional::<&str>(key)?.map(str::to_string));
-  let tokens = g.optional_array::<&str>("tokenizer.ggml.tokens")?;
+  let mut tokens = g.optional_array::<&str>("tokenizer.ggml.tokens")?;
+  if tokens.is_empty() {
+    tokens = g.optional_array::<&str>("tokenizer.tokens")?;
+  }
   let marks = |c: char| c.is_uppercase() || ".,?!。，？！".contains(c);
   Ok(Facts {
     arch: speech_to_text(&g)?.into(),
@@ -1419,11 +1555,12 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
     punctuated: tokens.iter().any(|t| t.chars().any(marks)),
     hotwords: match &model.family {
       Family::Gigaam(m) => m.rnnt(),
-      Family::Parakeet(_) | Family::Qwen3(_) => true,
+      Family::Parakeet(_) | Family::Qwen3(_) | Family::Moss(_) => true,
       Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) => false,
     },
     word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
     neural_engine: program_of(&g)?.is_some(),
+    speakers: model.has_speakers(),
     languages: model.languages,
   })
 }
@@ -1555,5 +1692,16 @@ mod tests {
     shift(&mut tokens, &[16_000..32_000, 48_000..64_000]);
     let starts: Vec<u32> = tokens.iter().map(|t| t.start_ms).collect();
     assert_eq!(starts, [1000, 1500, 3000, 3999, 4500]);
+
+    let ranges = [16_000..32_000, 48_000..64_000];
+    let mut utts = vec![
+      Utterance { speaker: Some(0), start_ms: 0, end_ms: 1000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1000, end_ms: 2000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1000, end_ms: 1000, ..Default::default() },
+    ];
+    shift_utterances(&mut utts, &ranges);
+    assert_eq!((utts[0].start_ms, utts[0].end_ms), (1000, 2000));
+    assert_eq!((utts[1].start_ms, utts[1].end_ms), (3000, 4000));
+    assert_eq!((utts[2].start_ms, utts[2].end_ms), (3000, 3000));
   }
 }
