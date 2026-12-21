@@ -64,12 +64,17 @@ fn chunk(rows: usize) -> usize {
   rows.div_ceil(4 * super::threads()).max(1)
 }
 
-/// Mean and 1/√(variance + 1e-5) of a row.
-fn moments(x: &[f32]) -> (f32, f32) {
+/// Mean and 1/√(variance + eps) of a row.
+fn moments_eps(x: &[f32], eps: f32) -> (f32, f32) {
   let n = x.len() as f32;
   let mean = sum(x.iter().copied()) / n;
   let var = sum(x.iter().map(|v| (v - mean) * (v - mean))) / n;
-  (mean, 1.0 / (var + 1e-5).sqrt())
+  (mean, 1.0 / (var + eps).sqrt())
+}
+
+/// Mean and 1/√(variance + 1e-5) of a row.
+fn moments(x: &[f32]) -> (f32, f32) {
+  moments_eps(x, 1e-5)
 }
 
 /// A sum in 8 lanes, which vectorizes.
@@ -87,15 +92,28 @@ fn sum(v: impl Iterator<Item = f32>) -> f32 {
 /// embedding (NEOX split-half rotation inside each head) into `yr`.
 pub fn layer_norm(
   x: &[f32],
+  wb: (&[f32], &[f32]),
+  y: &mut [f32],
+  rope: Option<(&[f32], &mut [f32], usize)>,
+) {
+  layer_norm_eps(x, wb, y, rope, 1e-5);
+}
+
+/// LayerNorm (with caller-supplied `eps`) of the rows of `x` into `y`, both `[rows][w.len()]`;
+/// with `rope` (a table `[t][cos | sin]` of head_dim / 2 frequencies each, `yr`, head_dim) also
+/// the same with rotary embedding (NEOX split-half rotation inside each head) into `yr`.
+pub fn layer_norm_eps(
+  x: &[f32],
   (w, b): (&[f32], &[f32]),
   y: &mut [f32],
   rope: Option<(&[f32], &mut [f32], usize)>,
+  eps: f32,
 ) {
   let cols = w.len();
   let rows = chunk(x.len() / cols);
   let norm = |x: &[f32], y: &mut [f32]| {
     for (x, y) in x.chunks_exact(cols).zip(y.chunks_exact_mut(cols)) {
-      let (mean, rstd) = moments(x);
+      let (mean, rstd) = moments_eps(x, eps);
       for (((y, x), w), b) in y.iter_mut().zip(x).zip(w).zip(b) {
         *y = (x - mean) * rstd * w + b;
       }

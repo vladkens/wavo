@@ -989,6 +989,11 @@ const MOSS: &[&str] =
   &["jfk", "dots", "jobs-silence", "sortformer-2spk-mix", "multitalker-2spk-mix"];
 
 #[test]
+fn moss_transcribe_cpu() {
+  check_on("moss-transcribe", wavo::Backend::Cpu, &["jfk", "jobs-silence", "sortformer-2spk-mix"]);
+}
+
+#[test]
 fn moss_transcribe() {
   check("moss-transcribe", MOSS);
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);

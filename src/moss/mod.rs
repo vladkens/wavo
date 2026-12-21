@@ -26,8 +26,27 @@ use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
 use crate::{Device, Piece, Transcript};
 
+mod cpu;
 mod long;
 pub(crate) mod parse;
+
+fn lm_layer_name(i: usize, n: &str) -> String {
+  let mapped = match n {
+    "norm_attn" => "attn_norm.weight",
+    "attn.q" => "attn_q.weight",
+    "attn.k" => "attn_k.weight",
+    "attn.v" => "attn_v.weight",
+    "attn.q_norm" => "attn_q_norm.weight",
+    "attn.k_norm" => "attn_k_norm.weight",
+    "attn.o" => "attn_o.weight",
+    "norm_ffn" => "ffn_norm.weight",
+    "ffn.up" => "ffn_up.weight",
+    "ffn.gate" => "ffn_gate.weight",
+    "ffn.down" => "ffn_down.weight",
+    other => other,
+  };
+  format!("qwen3.blk.{i}.{mapped}")
+}
 
 pub(crate) const ARCH: &str = "moss_transcribe_diarize";
 /// Default window for [`crate::Model::transcribe_long`] (2 min: 4 encoder chunks, ~1.6 GiB VRAM).
@@ -579,7 +598,7 @@ pub struct Moss {
   prefix: Vec<u32>,
   suffix: Vec<u32>,
   max_ctx: usize,
-  backend: Backend<OnGpu, ()>,
+  backend: Backend<OnGpu, cpu::OnCpu>,
 }
 
 impl Moss {
@@ -592,9 +611,6 @@ impl Moss {
     let bins = cfg.frontend.n_fft / 2 + 1;
     let mel_tensor = g.tensor("mel_filters", &[bins, cfg.audio.mel_bins])?;
     let header_only = !mel_tensor.has_data();
-    if matches!(target, Target::Cpu) && !header_only {
-      bail!("MOSS currently requires a GPU");
-    }
     let filters = mel_tensor.to_f32()?;
     let window = periodic_hann(N_FFT);
     let frontend =
@@ -658,23 +674,7 @@ impl Moss {
           cfg.text.vocab_size,
           "token_embd.weight",
           "qwen3.output_norm.weight",
-          |i, n| {
-            let mapped = match n {
-              "norm_attn" => "attn_norm.weight",
-              "attn.q" => "attn_q.weight",
-              "attn.k" => "attn_k.weight",
-              "attn.v" => "attn_v.weight",
-              "attn.q_norm" => "attn_q_norm.weight",
-              "attn.k_norm" => "attn_k_norm.weight",
-              "attn.o" => "attn_o.weight",
-              "norm_ffn" => "ffn_norm.weight",
-              "ffn.up" => "ffn_up.weight",
-              "ffn.gate" => "ffn_gate.weight",
-              "ffn.down" => "ffn_down.weight",
-              other => other,
-            };
-            format!("qwen3.blk.{i}.{mapped}")
-          },
+          lm_layer_name,
         );
         (enc.join().unwrap(), adp.join().unwrap(), lm)
       });
@@ -683,10 +683,7 @@ impl Moss {
     };
     let (tok_res, backend) = std::thread::scope(|s| {
       let tok = s.spawn(load_tok);
-      let backend = Backend::new(target, gpu, || {
-        cfg.check_layer_tensors(g)?;
-        Ok(())
-      });
+      let backend = Backend::new(target, gpu, || cpu::OnCpu::load(g, &cfg, lm_cfg, header_only));
       (tok.join().unwrap(), backend)
     });
     let (tok, merges, im_start, im_end, audio_end, prefix, suffix) = tok_res?;
@@ -817,7 +814,8 @@ impl Moss {
     let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
     let ids = match &self.backend {
       Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel_all, &chunk_toks, &plan, budget)?,
-      _ => bail!("MOSS currently requires a GPU"),
+      Backend::Cpu(on) => on.run(&self.cfg, &mel_all, &chunk_toks, &plan, budget)?,
+      Backend::Ane(_) => unreachable!("MOSS has no Neural Engine program"),
     };
     let tok_ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
     let pieces =
