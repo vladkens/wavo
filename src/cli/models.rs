@@ -31,7 +31,8 @@ pub fn custom(m: &ModelInfo) -> String {
     None => format!("({})", m.variant()),
   };
   let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
-  let has = [(m.word_times(), "word times"), (m.hotwords(), "hotwords")];
+  let has =
+    [(m.word_times(), "word times"), (m.hotwords(), "hotwords"), (m.speakers(), "speakers")];
   let ane = [(m.neural_engine(), "Neural Engine")];
   let has: Vec<&str> = has.iter().chain(&ane).filter(|x| x.0).map(|x| x.1).collect();
   let has = if has.is_empty() { String::new() } else { format!("; {}", has.join(", ")) };
@@ -51,6 +52,11 @@ pub fn diarization(path: &Path) -> bool {
 /// Whether the model file is a voice activity detector: `stt.gigaam.head_kind` is `vad`.
 pub fn detector(path: &Path) -> bool {
   meta(path, "stt.gigaam.head_kind").as_deref() == Some("vad")
+}
+
+/// Whether the model file emits speaker-attributed utterances directly (MOSS).
+pub fn speakers(path: &Path) -> bool {
+  architecture(path).as_deref() == Some("moss_transcribe_diarize")
 }
 
 /// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other
@@ -73,12 +79,12 @@ fn meta(path: &Path, key: &str) -> Option<String> {
   None
 }
 
-/// Whether the model times its tokens: not Whisper, which times segments, nor Moonshine, Cohere
-/// Transcribe and Qwen3-ASR, which time pieces.
+/// Whether the model times its tokens: not Whisper or MOSS, which time segments, nor Moonshine,
+/// Cohere Transcribe and Qwen3-ASR, which time pieces.
 pub fn timed(path: &Path) -> bool {
   !matches!(
     architecture(path).as_deref(),
-    Some("whisper" | "moonshine" | "cohere_v2" | "qwen3_asr")
+    Some("whisper" | "moonshine" | "cohere_v2" | "qwen3_asr" | "moss_transcribe_diarize")
   )
 }
 

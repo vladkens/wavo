@@ -97,7 +97,7 @@ fn check_languages(name: &str, model: &wavo::Model) {
   // the ones they hear (Qwen3-ASR names it with speech); the transcript of nothing names the same.
   let ranked = model.detect_language(&[]).unwrap();
   let language = model.transcribe(&[]).unwrap().language;
-  let cohere = matches!(wavo::hub::lookup(name).unwrap().family, "Cohere" | "Qwen3-ASR");
+  let cohere = matches!(wavo::hub::lookup(name).unwrap().family, "Cohere" | "Qwen3-ASR" | "MOSS");
   match codes {
     [only] => {
       assert_eq!(ranked.len(), 1, "{name}: detect_language");
@@ -983,6 +983,125 @@ fn qwen3_asr_0_6b() {
 fn qwen3_asr_1_7b() {
   check("Qwen3-ASR-1.7B", QWEN3_ASR);
   heard("Qwen3-ASR-1.7B", &[("jfk", "en"), ("zh-short", "zh"), ("yue", "yue")]);
+}
+
+const MOSS: &[&str] =
+  &["jfk", "dots", "jobs-silence", "sortformer-2spk-mix", "multitalker-2spk-mix"];
+
+#[test]
+fn moss_transcribe() {
+  check("moss-transcribe", MOSS);
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path("moss-transcribe"), wavo::Backend::Gpu).unwrap();
+  assert!(model.has_speakers());
+  assert_eq!(model.max_audio_ms(), Some(120_000));
+
+  // Pure silence yields an empty transcript (no assistant refusal leakage).
+  let silent = model.transcribe(&vec![0.0f32; 16_000 * 10]).unwrap();
+  assert!(silent.text.is_empty() && silent.utterances.is_empty() && silent.events.is_empty());
+
+  // Prompt hints (language + hotwords) execute cleanly and produce structured utterances.
+  let jfk = read_sample("jfk");
+  let mut opts = wavo::Options::default();
+  opts.language = Some("en".into());
+  opts.hotwords = vec!["Americans".into(), "country".into()];
+  let hinted = model.transcribe_with(&jfk, &opts).unwrap();
+  assert_eq!(hinted.language.as_deref(), Some("en"));
+  assert!(!hinted.text.is_empty() && !hinted.utterances.is_empty());
+
+  // Multi-window overlapping inference with cross-window speaker stitching and cancellation.
+  let multi = read_sample("nemotron3-diar-8spk-mix-trunc");
+  let mut long_opts = wavo::Options::default();
+  long_opts.window_ms = Some(45_000);
+  let mut pieces = 0usize;
+  let stitched = model
+    .transcribe_long(&multi, &long_opts, |p| {
+      pieces += 1;
+      assert!(p.count >= 2);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+  assert!(pieces >= 2);
+  assert!(!stitched.text.is_empty());
+  assert!(stitched.utterances.len() >= 10);
+  // Utterances carry multiple distinct speakers across windows.
+  let speakers: std::collections::BTreeSet<u32> =
+    stitched.utterances.iter().filter_map(|u| u.speaker).collect();
+  assert!(speakers.len() >= 4, "expected >=4 stitched speakers, got {speakers:?}");
+
+  // Cancellation stops cleanly after the first window.
+  let mut seen = 0usize;
+  let cancelled = model.transcribe_long(&multi, &long_opts, |_| {
+    seen += 1;
+    ControlFlow::Break(())
+  });
+  assert!(matches!(cancelled, Err(wavo::Error::Cancelled)) && seen == 1);
+
+  // Drop the GPU model before spawning `wavo serve moss-transcribe` so 8 GiB VRAM stays clear.
+  drop(model);
+  #[cfg(feature = "cli")]
+  {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wavo"))
+      .args(["serve", "moss-transcribe", "--backend", "gpu", "--port", "0"])
+      .stderr(Stdio::piped())
+      .spawn()
+      .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut lines = BufReader::new(stderr).lines();
+    let url = lines
+      .by_ref()
+      .map(Result::unwrap)
+      .find_map(|l| l.strip_prefix("listening on ").map(str::to_string))
+      .expect("wavo serve moss-transcribe exited before listening");
+    std::thread::spawn(move || lines.for_each(drop));
+
+    let jfk_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("3rd/transcribe.cpp/samples/jfk.wav");
+    let prod_path =
+      Path::new(env!("CARGO_MANIFEST_DIR")).join("3rd/transcribe.cpp/samples/product-names.wav");
+    let curl = |path: &str, fields: &[&str]| {
+      let mut cmd = Command::new("curl");
+      cmd.args(["-sS", "--fail-with-body"]).args(fields.iter().flat_map(|f| ["-F", f]));
+      let out = cmd.arg(format!("{url}{path}")).output().unwrap();
+      assert!(out.status.success(), "{}: {}", path, String::from_utf8_lossy(&out.stderr));
+      String::from_utf8(out.stdout).unwrap()
+    };
+
+    let jfk_f = format!("file=@{}", jfk_path.display());
+    let prod_f = format!("file=@{}", prod_path.display());
+    let diar = curl(
+      "/v1/audio/transcriptions",
+      &[&jfk_f, "model=moss-transcribe", "response_format=diarized_json", "window_ms=0"],
+    );
+    assert!(diar.contains("\"speaker\": \"A\"") && diar.contains("\"start\": 0.28"), "{diar}");
+
+    let hinted_http = curl(
+      "/v1/audio/transcriptions",
+      &[
+        &prod_f,
+        "model=moss-transcribe",
+        "language=en",
+        "hotwords=QuirkQuid,P3-Quattro",
+        "diarize=true",
+        "response_format=text",
+      ],
+    );
+    assert!(
+      hinted_http.contains("Speaker 1:") && hinted_http.contains("QuirkQuid"),
+      "{hinted_http}"
+    );
+
+    let asr_diar = curl(
+      "/asr?model=moss-transcribe&language=en&output=diarized_json&vad=false",
+      &[&format!("audio_file=@{}", jfk_path.display())],
+    );
+    assert!(asr_diar.contains("\"speaker\": \"A\""), "{asr_diar}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+  }
 }
 
 /// The language the transcript of each sample names, untold, is the expected one.

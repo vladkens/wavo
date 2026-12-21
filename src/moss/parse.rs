@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use crate::{Token, Transcript, Turn};
+use crate::{AcousticEvent, Token, Transcript, Turn, Utterance};
 
 const MAX_TIMESTAMP_CHARS: usize = 32;
 const MAX_SPEAKER_CHARS: usize = 16;
@@ -389,6 +389,17 @@ pub(crate) fn parse_with(text: &str, opts: ParseOptions) -> Vec<Segment> {
   out
 }
 
+/// Maps parsed speaker IDs to 0-based indices (`S01` -> `0`, `S02` -> `1`, or dense first-seen
+/// indices when `S00` appears).
+fn resolve_speaker(speaker: SpeakerId, has_zero: bool, map: &mut HashMap<SpeakerId, u32>) -> u32 {
+  if has_zero {
+    let next = map.len() as u32;
+    *map.entry(speaker).or_insert(next)
+  } else {
+    speaker.0 - 1
+  }
+}
+
 /// Converts parsed segments into Wavo's 0-based [`Turn`]s.
 ///
 /// Segments with zero length (`start_ms == end_ms`) are skipped. When all speakers are 1-based
@@ -403,26 +414,37 @@ pub(crate) fn to_turns(segments: &[Segment]) -> Vec<Turn> {
     if seg.end_ms <= seg.start_ms {
       continue;
     }
-    let speaker = if has_zero {
-      let next = map.len() as u32;
-      *map.entry(seg.speaker).or_insert(next)
-    } else {
-      seg.speaker.0 - 1
-    };
+    let speaker = resolve_speaker(seg.speaker, has_zero, &mut map);
     out.push(Turn { speaker, start_ms: seg.start_ms, end_ms: seg.end_ms });
   }
   out
 }
 
-/// Converts parsed segments into a [`Transcript`] using segment-level tokens only.
+/// Converts parsed segments into a [`Transcript`] using segment-level tokens, native
+/// [`Utterance`]s, and separated [`AcousticEvent`]s.
 ///
 /// Spoken dialogue text is joined with spaces while acoustic events stay out of
-/// [`Transcript::text`]. Each non-empty segment becomes one [`Token`] with `start_ms` set to the
-/// segment's start time; word-level timestamps are never invented.
+/// [`Transcript::text`] and are returned in [`Transcript::events`]. Each non-empty dialogue
+/// segment becomes one [`Token`] (at segment `start_ms`) and one [`Utterance`] carrying the
+/// segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are never
+/// invented.
 pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> Transcript {
+  let has_zero = segments.iter().any(|s| s.speaker.0 == 0);
+  let mut map: HashMap<SpeakerId, u32> = HashMap::new();
   let mut text = String::new();
   let mut tokens = Vec::new();
+  let mut utterances = Vec::new();
+  let mut events = Vec::new();
   for seg in segments {
+    let speaker = Some(resolve_speaker(seg.speaker, has_zero, &mut map));
+    for ev in &seg.events {
+      events.push(AcousticEvent {
+        start_ms: seg.start_ms,
+        end_ms: seg.end_ms,
+        speaker,
+        label: ev.label.clone(),
+      });
+    }
     if seg.text.is_empty() {
       continue;
     }
@@ -430,9 +452,17 @@ pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> T
       text.push(' ');
     }
     text.push_str(&seg.text);
+    let idx = tokens.len();
     tokens.push(Token { id: 0, piece: seg.text.clone(), start_ms: seg.start_ms });
+    utterances.push(Utterance {
+      speaker,
+      start_ms: seg.start_ms,
+      end_ms: seg.end_ms,
+      text: seg.text.clone(),
+      tokens: idx..idx + 1,
+    });
   }
-  Transcript { text, tokens, language }
+  Transcript { text, tokens, language, utterances, events }
 }
 
 fn is_timestamp_char(ch: char) -> bool {
@@ -784,7 +814,8 @@ mod tests {
       ]
     );
 
-    // Transcript conversion excludes acoustic events and empty-dialogue segments.
+    // Transcript conversion excludes acoustic events from text, exposes them in `events`, and
+    // preserves speaker-attributed segment utterances with exact `[start_ms, end_ms]`.
     let tr = to_transcript(&got, Some("en".into()));
     assert_eq!(tr.text, "Hello world, thanks! Quoted [S02] stays");
     assert_eq!(tr.language.as_deref(), Some("en"));
@@ -793,6 +824,34 @@ mod tests {
       [
         Token { id: 0, piece: "Hello world, thanks!".into(), start_ms: 0 },
         Token { id: 0, piece: "Quoted [S02] stays".into(), start_ms: 5500 },
+      ]
+    );
+    assert_eq!(
+      tr.utterances,
+      [
+        Utterance {
+          speaker: Some(0),
+          start_ms: 0,
+          end_ms: 3500,
+          text: "Hello world, thanks!".into(),
+          tokens: 0..1,
+        },
+        Utterance {
+          speaker: Some(0),
+          start_ms: 5500,
+          end_ms: 6500,
+          text: "Quoted [S02] stays".into(),
+          tokens: 1..2,
+        },
+      ]
+    );
+    assert_eq!(
+      tr.events,
+      [
+        AcousticEvent { start_ms: 0, end_ms: 3500, speaker: Some(0), label: "laughter".into() },
+        AcousticEvent { start_ms: 0, end_ms: 3500, speaker: Some(0), label: "applause".into() },
+        AcousticEvent { start_ms: 0, end_ms: 3500, speaker: Some(0), label: "music".into() },
+        AcousticEvent { start_ms: 4000, end_ms: 5000, speaker: Some(1), label: "cough".into() },
       ]
     );
   }

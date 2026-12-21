@@ -74,6 +74,7 @@
 //! | `cohere-v2` | `cohere-transcribe-2.0` | 2.35 GB | 14 languages | cased, punctuated |
 //! | `qwen3-asr-0.6b` | `Qwen3-ASR-0.6B` | 0.85 GB | 30 languages | cased, punctuated |
 //! | `qwen3-asr-1.7b` | `Qwen3-ASR-1.7B` | 2.19 GB | 30 languages | cased, punctuated |
+//! | `moss-transcribe` | `moss-transcribe` | 0.99 GB | 32 languages | cased, punctuated |
 //! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
 //!
@@ -332,7 +333,7 @@ use ane::Target;
 use error::bail;
 pub use error::{Error, Result};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
-pub use speakers::{Turn, Utterance};
+pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use vad::Vad;
 pub use words::Word;
@@ -463,6 +464,13 @@ pub struct Transcript {
   /// speech. From [`Model::transcribe_long`], the language of most
   /// of the audio among the pieces with text; each [`Piece`] has its own.
   pub language: Option<String>,
+  /// Speaker-attributed utterances emitted directly by models that diarize jointly with
+  /// transcription (such as MOSS). Empty for models that only transcribe; use
+  /// [`Diarizer::diarize`] and [`Transcript::utterances`] for those.
+  pub utterances: Vec<Utterance>,
+  /// Non-speech acoustic events separated from spoken text by models that annotate them
+  /// (such as MOSS). Empty for models that don't emit event tags.
+  pub events: Vec<AcousticEvent>,
 }
 
 /// A spoken language [`Model::detect_language`] hears, with its probability.
@@ -742,9 +750,13 @@ impl Model {
 
   /// The model of a GGUF `speech_to_text` passed, its encoder on `target`.
   fn from_gguf(g: &gguf::Gguf, target: Target) -> Result<Self> {
-    let languages = g.optional_array::<&str>("general.languages")?;
-    let languages = languages.into_iter().map(str::to_string).collect();
-    let family = match speech_to_text(g)? {
+    let arch = speech_to_text(g)?;
+    let mut languages: Vec<String> =
+      g.optional_array::<&str>("general.languages")?.into_iter().map(str::to_string).collect();
+    if languages.is_empty() && arch == moss::ARCH {
+      languages = moss::LANGUAGES.iter().map(|&c| c.to_string()).collect();
+    }
+    let family = match arch {
       "gigaam" => Family::Gigaam(Box::new(gigaam::Gigaam::load(g, target)?)),
       "parakeet" => Family::Parakeet(Box::new(parakeet::Parakeet::load(g, target)?)),
       "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(g, target)?)),
@@ -868,7 +880,9 @@ impl Model {
       Family::Qwen3(m) => {
         m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
       }
-      Family::Moss(m) => m.transcribe(pcm)?,
+      Family::Moss(m) => {
+        m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
+      }
     };
 
     if let (None, [only]) = (&transcript.language, &self.languages[..]) {
@@ -960,7 +974,9 @@ impl Model {
       Family::Moonshine(_) => Some(30_000),
       // Its pieces of long audio; `transcribe` takes any length in such pieces.
       Family::Cohere(_) => Some(35_000),
-      Family::Parakeet(_) | Family::Qwen3(_) | Family::Moss(_) => None,
+      // Bounded overlapping windows keep KV-cache VRAM within 8 GiB while stitching speakers.
+      Family::Moss(_) => Some(moss::WINDOW_MS),
+      Family::Parakeet(_) | Family::Qwen3(_) => None,
     }
   }
 
@@ -1018,6 +1034,15 @@ impl Model {
       window = window.min((ane::WINDOW / 16) as u32);
     }
 
+    if let (Family::Moss(m), None) = (&self.family, &options.vad) {
+      let lang = match &options.language {
+        Some(code) => language(code, &self.languages, self.language_tokens())?
+          .map(|i| self.languages[i].as_str()),
+        None => None,
+      };
+      return m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece);
+    }
+
     let pieces = match &options.vad {
       None => split(pcm, window).into_iter().map(|r| vec![r]).collect(),
       Some(vad) => {
@@ -1056,6 +1081,8 @@ impl Model {
       };
       let mut transcript = self.transcribe_one(&audio, options, boost)?;
       shift(&mut transcript.tokens, &ranges);
+      shift_utterances(&mut transcript.utterances, &ranges);
+      shift_events(&mut transcript.events, &ranges);
       if on_piece(Piece { index, count, start_ms, transcript: &transcript }).is_break() {
         return Err(Error::Cancelled);
       }
@@ -1127,11 +1154,17 @@ impl Model {
     self.language_tokens() || self.languages.len() == 1
   }
 
-  /// Whether the model has a token per language to be told one with: multilingual Whisper.
+  /// Whether the model emits speaker-attributed [`Transcript::utterances`] directly without a
+  /// separate [`Diarizer`]: true for MOSS, false for the other families.
+  pub fn has_speakers(&self) -> bool {
+    matches!(self.family, Family::Moss(_))
+  }
+
+  /// Whether the model has a token or prompt hint per language to be told one with.
   fn language_tokens(&self) -> bool {
     match &self.family {
       Family::Whisper(m) => m.multilingual(),
-      Family::Cohere(_) | Family::Qwen3(_) => true,
+      Family::Cohere(_) | Family::Qwen3(_) | Family::Moss(_) => true,
       _ => false,
     }
   }
@@ -1256,19 +1289,39 @@ impl Model {
   }
 }
 
-/// Token times in audio made of `ranges` of the whole, from the start of the whole: a time past
+/// Time `ms` in audio made of `ranges` of the whole, from the start of the whole: a time past
 /// the audio counts in the last range.
+fn shift_ms(ms: u32, ranges: &[Range<usize>]) -> u32 {
+  let mut at = ms as usize * 16;
+  for (i, r) in ranges.iter().enumerate() {
+    if at < r.len() || i + 1 == ranges.len() {
+      return ((r.start + at) / 16) as u32;
+    }
+    at -= r.len();
+  }
+  ms
+}
+
+/// Token times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
   for t in tokens {
-    let mut at = t.start_ms as usize * 16;
-    for (i, r) in ranges.iter().enumerate() {
-      if at < r.len() || i + 1 == ranges.len() {
-        t.start_ms = ((r.start + at) / 16) as u32;
-        break;
-      }
+    t.start_ms = shift_ms(t.start_ms, ranges);
+  }
+}
 
-      at -= r.len();
-    }
+/// Utterance times in audio made of `ranges` of the whole, from the start of the whole.
+fn shift_utterances(utterances: &mut [Utterance], ranges: &[Range<usize>]) {
+  for u in utterances {
+    u.start_ms = shift_ms(u.start_ms, ranges);
+    u.end_ms = shift_ms(u.end_ms, ranges);
+  }
+}
+
+/// Acoustic event times in audio made of `ranges` of the whole, from the start of the whole.
+fn shift_events(events: &mut [AcousticEvent], ranges: &[Range<usize>]) {
+  for e in events {
+    e.start_ms = shift_ms(e.start_ms, ranges);
+    e.end_ms = shift_ms(e.end_ms, ranges);
   }
 }
 
@@ -1436,6 +1489,8 @@ pub(crate) struct Facts {
   pub word_times: bool,
   /// Whether it has a Neural Engine program ([`Model::prepare`]).
   pub neural_engine: bool,
+  /// Whether it emits speaker-attributed utterances directly ([`Model::has_speakers`]).
+  pub speakers: bool,
 }
 
 /// `Model::load`'s checks of every metadata key and tensor shape on `g`'s header alone, its
@@ -1445,7 +1500,10 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
   let g = g.without_data();
   let model = Model::from_gguf(&g, Target::Cpu)?;
   let string = |key| Ok::<_, Error>(g.optional::<&str>(key)?.map(str::to_string));
-  let tokens = g.optional_array::<&str>("tokenizer.ggml.tokens")?;
+  let mut tokens = g.optional_array::<&str>("tokenizer.ggml.tokens")?;
+  if tokens.is_empty() {
+    tokens = g.optional_array::<&str>("tokenizer.tokens")?;
+  }
   let marks = |c: char| c.is_uppercase() || ".,?!。，？！".contains(c);
   Ok(Facts {
     arch: speech_to_text(&g)?.into(),
@@ -1454,11 +1512,12 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
     punctuated: tokens.iter().any(|t| t.chars().any(marks)),
     hotwords: match &model.family {
       Family::Gigaam(m) => m.rnnt(),
-      Family::Parakeet(_) | Family::Qwen3(_) => true,
-      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) | Family::Moss(_) => false,
+      Family::Parakeet(_) | Family::Qwen3(_) | Family::Moss(_) => true,
+      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) => false,
     },
     word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
     neural_engine: program_of(&g)?.is_some(),
+    speakers: model.has_speakers(),
     languages: model.languages,
   })
 }

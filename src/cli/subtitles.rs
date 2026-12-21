@@ -351,6 +351,21 @@ pub fn speaker_cues(
   out
 }
 
+/// Subtitle cues directly from segment-timed [`Utterance`]s (such as MOSS), preserving their exact
+/// `[start_ms, end_ms]` spans without stretching or synthesizing word times.
+pub fn utterance_cues(utterances: &[Utterance]) -> Vec<Cue> {
+  utterances
+    .iter()
+    .map(|u| Cue {
+      start: u.start_ms,
+      end: u.end_ms.max(u.start_ms),
+      text: u.text.clone(),
+      tokens: u.tokens.clone(),
+      words: Vec::new(),
+    })
+    .collect()
+}
+
 /// SubRip subtitles: numbered cues with times like `00:00:01,500`.
 pub fn srt(cues: &[Cue]) -> String {
   let mut out = String::new();

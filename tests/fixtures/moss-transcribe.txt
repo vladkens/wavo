@@ -1,0 +1,41 @@
+## jfk
+text: And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.
+segments: 3
+  [   0.28 ->    2.32] And so, my fellow Americans,
+  [   3.22 ->    7.71] ask not what your country can do for you,
+  [   8.12 ->   10.59] ask what you can do for your country.
+
+## dots
+text: Of course, it was impossible to connect the dots looking forward when I was in college. But it was very, very clear looking backwards 10 years later. Again, you can't connect the dots looking forward. You can only connect them looking backwards. So you have to trust that the dots will somehow connect in your future. You have to trust in something, your gut, destiny, life, karma, whatever. Because believing that the dots will connect down the road will give you the confidence to follow your heart, even when it leads you off the well-worn path. And that will make all the difference.
+segments: 10
+  [   0.42 ->    4.65] Of course, it was impossible to connect the dots looking forward when I was in college.
+  [   5.13 ->    8.41] But it was very, very clear looking backwards 10 years later.
+  [   9.18 ->   11.94] Again, you can't connect the dots looking forward.
+  [  12.12 ->   14.31] You can only connect them looking backwards.
+  [  14.88 ->   18.18] So you have to trust that the dots will somehow connect in your future.
+  [  18.66 ->   23.07] You have to trust in something, your gut, destiny, life, karma, whatever.
+  [  23.73 ->   26.43] Because believing that the dots will connect down the road
+  [  27.06 ->   29.31] will give you the confidence to follow your heart,
+  [  29.76 ->   32.19] even when it leads you off the well-worn path.
+  [  32.61 ->   34.29] And that will make all the difference.
+
+## jobs-silence
+text: (empty)
+
+## sortformer-2spk-mix
+text: And so, my fellow Americans. 开放时间早上九点 And so, my fellow Americans. 开放时间早上九点
+segments: 4
+  [   0.25 ->    2.32] And so, my fellow Americans.
+  [   4.13 ->    6.64] 开放时间早上九点
+  [   7.21 ->    9.24] And so, my fellow Americans.
+  [   9.61 ->   11.98] 开放时间早上九点
+
+## multitalker-2spk-mix
+text: And so, my fellow Americans, ask not When I was young, there was an amazing publication called The Whole What your country can do for you, ask what you can do for your country.
+segments: 6
+  [   0.28 ->    2.42] And so, my fellow Americans,
+  [   3.21 ->    4.52] ask not
+  [   5.14 ->    6.34] When I was young,
+  [   6.76 ->    9.44] there was an amazing publication called The Whole
+  [   9.44 ->   11.74] What your country can do for you,
+  [  12.11 ->   14.01] ask what you can do for your country.

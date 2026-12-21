@@ -170,7 +170,12 @@ impl Moonshine {
     let pieces = self.tok.pieces(&ids);
     let text = sentencepiece::text(&pieces);
     let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms: 0 };
-    Ok(Transcript { text, tokens: ids.iter().zip(pieces).map(token).collect(), language: None })
+    Ok(Transcript {
+      text,
+      tokens: ids.iter().zip(pieces).map(token).collect(),
+      language: None,
+      ..Default::default()
+    })
   }
 
   /// As the reference's loop: `step(token, pos)` gives the token after `token` at `pos`, from `<s>`

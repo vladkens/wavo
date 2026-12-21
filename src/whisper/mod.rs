@@ -260,7 +260,7 @@ impl Whisper {
       seek += if advance == 0 { frames } else { advance };
     }
     let text = tokenizer::trim(&String::from_utf8_lossy(&text)).to_string();
-    Ok((Transcript { text, tokens, language: None }, language))
+    Ok((Transcript { text, tokens, language: None, ..Default::default() }, language))
   }
 
   /// The logits of the language tokens on SOT, in the order of `general.languages`, and the
