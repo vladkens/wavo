@@ -391,6 +391,14 @@ pub fn cpu_path() -> &'static str {
   cpu::path()
 }
 
+/// The kernel tier `wavo debug` prints for `adapter`, and why it is not a faster tier; not part of
+/// the API.
+#[doc(hidden)]
+#[must_use]
+pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
+  gpu::debug_kernels(adapter)
+}
+
 /// A speech-to-text model loaded on the GPU or the Neural Engine.
 ///
 /// Load it once with [`Model::load`], then call [`Model::transcribe`] for each recording. It is

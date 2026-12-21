@@ -240,6 +240,99 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-12-20, all models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV PHOENIX,
+  portable `shader-f16`): in `gemm_f16.wgsl`, deferred prefetch conversions (`nav0`/`nav1` kept as
+  `vec4<f32>`, `scales_u32` unpack after the `kq` loop, `nw0`/`nw1` kept as `vec4<f32>` in
+  `gemm_w_f32`) and dropped redundant `if (n < p.n)` guards (weights and scales are zero-padded to
+  `rows.next_multiple_of(64)`). `wavo bench` A/B/A vs `3d4ff64` (warm median ms): RX 5700 XT
+  `gigaam-v3` `ru` `20.0 / 19.1 / 20.3` (−5.2%), `ru-long` `98.0 / 97.1 / 97.2` (−0.5%),
+  `parakeet-ultra` `jfk` `66.3 / 63.1 / 66.6` (−5.0%), `dots` `197.8 / 200.9 / 199.5` (+1.1%),
+  `whisper-turbo` `jfk` `367.4 / 362.2 / 367.2` (−1.4%); Radeon 760M `ru` `55.4 / 51.2 / 56.4`
+  (−8.4%), `ru-long` `320.5 / 300.0 / 323.7` (−6.9%), `jfk` `211.4 / 187.9 / 211.1` (−11.1%),
+  `dots` `506.9 / 482.5 / 499.8` (−4.1%), `whisper-turbo` `jfk` `1564.7 / 1468.9 / 1579.7`
+  (−6.6%). Layering paired odd-step `scales_u32` reload skipping in `gemm_q8` (`if ((s_idx & 1u)
+  == 0u)`) further improved RX 5700 XT `whisper-turbo` `jfk` `364.0 / 354.7 / 362.0` (−2.3%) and
+  `ru-long` `95.7 / 95.0 / 96.1` (−0.9%), within noise on 760M. Layering grid-aware
+  `use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64)` cut RX 5700 XT `gigaam-v3`
+  `ru-short` `37.7 / 34.8 / 38.6` (−8.8%), with +2.4% (`105.6 / 108.4 / 106.2`) on 8-CU 760M.
+  Kept. Rejected `override AT_LEN = 512u` for `ROWS = 32` (`16 → 12 KiB` LDS): flat on both GPUs
+  (`ru` `19.1 / 19.5 / 19.5`, `ru-short` `38.3 / 38.5 / 37.7` on 5700 XT) because `shaderstats`
+  stayed at `VGPRs: 64` (`Pre-Sched: 54`), capping occupancy before LDS.
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): peeled the final K step out of `gemm_q8`, `gemm_w_f16`, and `gemm_w_f32` in
+  `gemm_f16.wgsl` (with an early `total_steps == 0u` guard) to drop both `next_step < total_steps`
+  branches and the conditional trailing barrier inside the loop. `--profile` call 2 GPU timestamps
+  (unpeeled → peeled, ms, `gemm` sum): with `cswave32`, Parakeet Ultra
+  `dots` `89.973 → 88.889` (`gemm_q8` `78.680 → 77.939`, `gemm_w_f16` `10.515 → 10.170`), `jfk`
+  `41.559 → 41.367`, GigaAM v3 `ru-long` `55.260 → 54.574`; on Wave64, `dots` `98.651 → 96.670`
+  (−2.0%), `jfk` `43.220 → 42.911`, `ru-long` `61.237 → 60.060` (−1.9%). Kept. Rejected on the same
+  GPU (all regressed `gemm_q8` on `dots` with `cswave32` vs `78.6–79.0 ms`): double-buffered 64×128
+  tiles (`24 KiB` LDS, `100` VGPRs, `94.5 ms`, halved WGs/WGP and grid parallelism), single-buffered
+  64×128 tiles (`12 KiB` LDS, `93.3 ms`), `workgroup_size(128)` 4×8 tiling on 64×64 (`84.5 ms`,
+  halved wave occupancy, `7413` ACO instructions), and `wt` column XOR-swizzle `col ^ (kw << 3u)`
+  combined with peeling (`78.36` vs `77.94 ms` peel-only).
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): added `gemm_f16.wgsl` for portable adapters with `shader-f16` (double-
+  buffered `vec4<f16>` LDS, prefetch + one barrier per K step, `at` stride 8, streamed `b0..b3`,
+  `tile_origin` row-tile pairing at `ROWS = 64` for `n >= 1024 && k >= 1024`, and adaptive 32-row
+  tiles for `m <= 128 || (m <= 224 && m.div_ceil(32) * 32 < m.div_ceil(64) * 64)`). `wavo bench -n 10`
+  A/B/A vs `v0.10.0` (`7305df3`, `--device 0`, warm median ms): Parakeet Ultra `dots` `257.0 / 202.6 /
+  255.6` (−20.9%, with `cswave32` `250.9 / 196.3 / 250.7`, −21.7%), `jfk` `110.2 / 65.5 / 110.8`
+  (−40.7%); GigaAM v3 `ru-long` `143.0 / 102.8 / 143.4` (−28.2%). `gpu::tests` pass on RX 5700 XT
+  and Radeon 760M; smoke models + `parakeet_ultra` match fixtures exactly. Kept.
+
+- 2026-11-30, Radeon 760M (RADV PHOENIX): schedule two output row tiles together so adjacent
+  workgroups read the same weights. Enable for cooperative GEMMs when N and K are both at least
+  1024. `wavo bench -n 10` A/B/A against the Wave64 staging branch, Q8_0 warm medians in ms:
+  Parakeet Ultra `jfk` 131.1 / 112.9 / 130.3 and `dots` 394.2 / 366.6 / 398.7, GigaAM v3
+  `ru-long` 192.0 / 192.4 / 193.1. All three transcripts matched byte for byte.
+
+- 2026-11-30, all models, AMD Radeon 760M (RADV PHOENIX, Wave64): padded `gemm_fast.wgsl` shared
+  fragment stride on wide tiles (`TF = F + 4 = 20` halfs when `WIDE`) to eliminate LDS bank
+  conflicts, halved `ct` to `8 * F * F` floats flushed in two quadrant halves (`flush2`, keeping
+  total LDS at 28 KiB, 2 workgroups/WGP), and widened `KS >= 32` staging to 8 activations (`stage_a8`),
+  16 `Q8_0`/`F16` weights (`stage_q8_16`/`stage_w16_f16`), or 8 `F32` weights (`stage_f32_8`) per thread. `wavo bench -n 10`
+  A/B/A against `feat/radv-wave64-wmma` (`--device 1`): Parakeet Ultra `dots` `466.9 / 402.2 / 465.0`
+  (−13.7%), `jfk` `185.7 / 159.7 / 184.7` (−13.8%); GigaAM v3 `ru-long` `232.4 / 199.8 / 236.4`
+  (−14.8%); Whisper Turbo `jfk` `1251.9 / 1094.2 / 1287.7` (−13.8%) ms. Rejected on 760M: `TF = F + 2`
+  (36-byte unaligned stride, Q8 `244 -> 369` ms), `pa[4]+pw[4]` software prefetch (232 VGPRs, Q8
+  `244 -> 390` ms), `ct = 4 * F * F` (81 KiB L1I overflow, Q8 `244 -> 266` ms), `ROWS = 64, KS = 64`
+  (doubled W reads, Q8 `244 -> 317` ms), and `subgroupShuffle` on `Q8_0` scales (`190 -> 203` ms in
+  `--profile`). Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, all models, AMD Radeon 760M Graphics (RADV PHOENIX, Mesa 26.3.1, GFX1103): enabled
+  16×16 F16→F32 cooperative matrices (`gemm_fast.wgsl`, `flash_f16.wgsl`) in Wave64 (`WG = 256`,
+  probe `[64.0, 4.0]`), made `subgroup.wgsl` (`group_sums` via 5-step `subgroupShuffleXor`,
+  `reduce` via `subgroupAdd(1u)` and subgroup-reduced partials when `count <= width`) safe on
+  64-lane waves, set `KS = 32` at `F = 16, wave = 64`, and tuned `tile_rows` for 8-CU
+  `IntegratedGpu` (`cols * m4 < 8` fallback, `ROWS = 128` when `m8 * cols >= 16 && m8 * 4 <= m4 * 3`). `wavo bench -n 10` A/B/A against `main` (`--device 1`):
+  Parakeet Ultra `jfk` `210.0 / 158.7 / 213.8`, `dots` `626.8 / 473.1 / 626.0`; GigaAM v3 `ru-short`
+  `120.8 / 84.9 / 117.6`, `ru-long` `346.0 / 233.3 / 345.9`; Whisper Turbo `jfk` `1886.8 / 1160.7 /
+  1859.0`; Moonshine Base `dots` `299.3 / 266.6 / 298.7` ms. Transcripts on 760M match `main`
+  byte-for-byte across all four families. Kept.
+
+- 2026-11-21, Apple M1 (Metal), `gemm_fast.wgsl` cooperative staging:
+  - Keeping F16 weights directly in `f16` via a dedicated `gemm_f16` module variant reading
+    `@group(0) @binding(3) wf16: array<vec4<f16>>` instead of `unpack2x16float` + `f16(...)`
+    (Naga 30.0.2 rejects `bitcast<vec2<f16>>(u32)` because `bitcast` preserves 32-bit element
+    width): `gpu::tests::gemm` and smoke + `whisper_large_v3_turbo` fixtures exact; M1 warm
+    medians within noise (`gigaam-v3` `ru-long` 409.5 vs 409.6 ms; `parakeet-v3` `jfk` 285.5 /
+    291.8 / 276.7 ms, min 272.4 / 271.8 / 262.4 ms). Kept (avoids redundant f16→f32→f16
+    conversions in `stage_w_f16`).
+  - Contiguous K staging (`STRIDE = KS + 8` row stride, `coopLoad<BM>` transpose for W instead of
+    scalar scatter in `stage_w`): fixtures exact, but slower on M1 Metal (`gigaam-v3` `ru-long`
+    A/B/A 458.2 / 482.2 / 457.0 ms, +5.2%; `parakeet-v3` `jfk` 293.4 / 305.9 / 281.2 ms, min
+    273.0 / 285.5 / 273.7 ms). Rejected on M1 Metal (`simdgroup_load` with transpose and padded
+    shared-memory stride cost more than the pre-transposed fragment staging).
+
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0), portable GEMM (`gemm.wgsl`) on RX 5700 XT
+  (RADV NAVI10): staged the rounded weight tile as f16 pairs (`wt16`, 8 KiB vs 16 KiB LDS) for
+  every weight type. `wavo bench -n 10` A/B/A (warm median ms): Parakeet Ultra `jfk` `113.4 / 108.9 /
+  112.4`, GigaAM v3 `ru-long` `140.8 / 128.3 / 142.7`. Kept for portable adapters without
+  `shader-f16`.
+
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
   the rejection of rounding `a` in the 2026-10-09 entry on rounding W below, now that a fixture
@@ -377,6 +470,50 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-20, GigaAM v3 / Moonshine Tiny / Whisper Turbo, AMD Radeon RX 5700 XT and Radeon 760M:
+  - Rejected `flash_sg.wgsl` dead-column skipping for `head_dim < 64`: runtime-bound
+    `min(h4, 8u)` / `min(h4 - 8u, 8u)` regressed `whisper-turbo` `jfk` (`355.9 / 360.8 / 356.7` ms
+    on 5700 XT, `1510.2 / 1532.6 / 1509.3` ms on 760M); constant-bound `if (h4 > 8u)` (`0..4`) and
+    `if (h4 > 12u)` (`4..8`) chunks with guarded `vb` still regressed `whisper-turbo` `jfk` on
+    5700 XT (`356.3 / 359.6 / 354.9` ms) and `moonshine-tiny` `dots` on 760M (`247.4 / 257.4 /
+    245.4` ms).
+  - Rejected unrolling `relative_f16.wgsl`'s `c0` loop into 4 blocks with streamed `qv`: stayed at
+    `VGPRs: 128` while nearly doubling code size (`23028 → 44724 B`), with no gain on
+    `parakeet-ultra` `dots` (`221.9 / 225.6 / 224.7` ms on 5700 XT, `502.4 / 512.3 / 490.8` ms on
+    760M).
+
+- 2026-12-19, GigaAM v3 RNN-T (`ru-long.wav`, `head_dim = 64`), AMD Radeon RX 5700 XT (RADV
+  NAVI10): added `flash_sg.wgsl` for non-cooperative adapters with `SUBGROUP` and
+  `subgroup_min_size >= 8` (register-hoisted `f16`-packed queries shared via `subgroupShuffle`,
+  `f16`-packed `k`/`v` tiles in `8 KiB` total LDS, single-barrier `k` staging, `exp2` softmax, and
+  8-lane `subgroupShuffleXor` reductions; probe checks `subgroupAll((sg_lane & 7u) == l.x)` and
+  `width >= 8 && width * count == 128`). `shaderstats`: `8192 B` LDS, `0` spills, `0` scratch,
+  `1926` instructions. `--profile` call 2 GPU timestamps (portable → `flash_sg`, `flash` ms):
+  `11.947 → 7.903` (`cswave32`, −33.8%) and `11.959 → 7.902` (Wave64, −33.9%).
+  `gpu::tests::attention` passes on Wave64, `cswave32`, and `portable`; GigaAM v3 RNN-T/CTC,
+  Moonshine Tiny, and Whisper Tiny match fixtures exactly. Kept.
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): hoisted `(q + u, q + v)` out of the `j0` key loop into registers (`Q4` per lane, shared
+  across the 8 key lanes via `subgroupShuffle` on 1D `@workgroup_size(128)`), reused `rr2` for
+  `stage_v`, and dropped `rq` (`14 → 10 KiB` LDS, `0` spills, probe checks
+  `subgroupAll((sg_lane & 7u) == l.x)`). `--profile` call 2 GPU timestamps (shared-`rq` →
+  register-hoisted, `relative` ms): RX 5700 XT `dots` `13.271 → 8.387` (`cswave32`, −36.8%) and
+  `13.49 → 8.489` (Wave64, −37.1%), `jfk` `2.372 → 2.148` (`cswave32`) and `2.396 → 2.148` (Wave64);
+  Radeon 760M Wave64 `dots` `48.063 → 23.093` (**−52.0%**), `jfk` `5.597 → 4.441` (−20.7%). Kept.
+  Rejected switching `relative_f16.wgsl` to `enable f16;` (`vec4<f16>` LDS and registers): slightly
+  slower on RX 5700 XT (`8.387 → 8.608` `cswave32`, `8.489 → 8.566` Wave64) and tied on 760M
+  (`23.093 → 23.024`).
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): added `relative_f16.wgsl` (`f16`-packed shared tiles with `rr2` 64-bit position row
+  packing, `exp2` softmax, and 8-lane `subgroupShuffleXor` reductions) for both `F = 16`
+  cooperative-matrix adapters and non-cooperative subgroup-capable adapters (`SUBGROUP`,
+  `subgroup_min_size >= 8`, probed for `width >= 8 && width * count == 128`). `wavo bench -n 10`
+  A/B/A (`WAVO_KERNELS=portable` / this / `portable`) on Parakeet Ultra `dots`: RX 5700 XT warm
+  median `255.1 / 244.0 / 255.1` (min `253.2 / 243.4 / 254.0`, −11.1 ms / −4.4%), Radeon 760M min
+  `544.7 / 529.0 / 546.1` (−16.4 ms). `gpu::tests` and Parakeet fixtures match on both GPUs. Kept.
+
 - 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
   A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
   (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
@@ -386,6 +523,28 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
   pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
   vs 197, `dots` 669 vs 689 ms.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): replaced
+  `flash_f16.wgsl`'s per-key conditional `sc` loads and second `sc` read in the softmax loop with
+  branchless `vec4<f32>` LDS loads into `sv: array<vec4<f32>, KEYS / 4>`, `select` masking by
+  `lim`, and contiguous 4-half `kv` writes (removing the per-key `s_cbranch_execz` / `lgkmcnt(0)`
+  stalls in RADV's ISA), and narrowed `KS`/`KV` from `72`/`40` to `68`/`36` (`VT = 2304`,
+  `kv: array<f16, 4608>`, 1 KiB less LDS) for 16-row conflict-free 8-byte strides. `wavo bench`
+  A/B/A (`--device 760M`): GigaAM v3 Q8_0 `ru-long` (`-n 10`) `174.9 / 168.9 / 175.5` (min
+  `173.1 / 166.9 / 173.7`), Moonshine Base `dots` (`-n 10`) `243.8 / 229.5 / 252.8` (min
+  `233.0 / 227.6 / 234.1`) ms. Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
+  `flash_f16.wgsl` from 64-key to 32-key blocks (`KV = 40`, `SS = 36`), aliased `kt`/
+  `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
+  to 3 workgroups/WGP; 104 VGPRs), changed `put_v` to write transposed `[64][KV]` so `pv()` reads
+  columns contiguously with `coopLoad<BM>`, and switched softmax to `exp2` with pre-scaled logits
+  and a `j0 > 0` rescale guard. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  `whisper-turbo` `jfk` `1332.2 / 1211.1 / 1303.6` (min `1321.2 / 1205.4 / 1297.8`, −8.1%),
+  `gigaam-v3` `ru-long` `231.3 / 221.7 / 231.6` (min `227.9 / 218.0 / 226.2`, −4.2%),
+  `moonshine-base` `dots` `258.4 / 253.6 / 261.5` (min `257.3 / 251.3 / 258.4`, −2.4%) ms. A 24 KiB
+  2-WGP layout regressed Whisper `flash` (`277 -> 402` ms in `--profile`). Byte-identical transcripts
+  across Whisper Turbo, GigaAM v3, GigaAM v3 e2e-ctc, and Moonshine Base. Kept.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
