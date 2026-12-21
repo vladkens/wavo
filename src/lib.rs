@@ -1328,6 +1328,14 @@ fn shift_ms_end(ms: u32, ranges: &[Range<usize>]) -> u32 {
   ms
 }
 
+/// Maps `[start_ms, end_ms]` from joined `ranges` back to the whole audio, keeping zero-duration
+/// annotations ordered at seams and positive-duration ends left-biased.
+pub(crate) fn shift_span(start_ms: u32, end_ms: u32, ranges: &[Range<usize>]) -> (u32, u32) {
+  let start = shift_ms(start_ms, ranges);
+  let end = if end_ms <= start_ms { start } else { shift_ms_end(end_ms, ranges).max(start) };
+  (start, end)
+}
+
 /// Token times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
   for t in tokens {
@@ -1338,16 +1346,14 @@ fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
 /// Utterance times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift_utterances(utterances: &mut [Utterance], ranges: &[Range<usize>]) {
   for u in utterances {
-    u.start_ms = shift_ms(u.start_ms, ranges);
-    u.end_ms = shift_ms_end(u.end_ms, ranges);
+    (u.start_ms, u.end_ms) = shift_span(u.start_ms, u.end_ms, ranges);
   }
 }
 
 /// Acoustic event times in audio made of `ranges` of the whole, from the start of the whole.
 fn shift_events(events: &mut [AcousticEvent], ranges: &[Range<usize>]) {
   for e in events {
-    e.start_ms = shift_ms(e.start_ms, ranges);
-    e.end_ms = shift_ms_end(e.end_ms, ranges);
+    (e.start_ms, e.end_ms) = shift_span(e.start_ms, e.end_ms, ranges);
   }
 }
 
@@ -1680,9 +1686,11 @@ mod tests {
     let mut utts = vec![
       Utterance { speaker: Some(0), start_ms: 0, end_ms: 1000, ..Default::default() },
       Utterance { speaker: Some(1), start_ms: 1000, end_ms: 2000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1000, end_ms: 1000, ..Default::default() },
     ];
     shift_utterances(&mut utts, &ranges);
     assert_eq!((utts[0].start_ms, utts[0].end_ms), (1000, 2000));
     assert_eq!((utts[1].start_ms, utts[1].end_ms), (3000, 4000));
+    assert_eq!((utts[2].start_ms, utts[2].end_ms), (3000, 3000));
   }
 }

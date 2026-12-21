@@ -123,7 +123,7 @@ pub(crate) struct StreamParser {
   end_ms: Option<u32>,
   end_token: String,
   speaker: Option<SpeakerId>,
-  last_sig: Option<(SpeakerId, String)>,
+  last_sig: Option<(SpeakerId, String, Vec<String>)>,
   repeat_run: usize,
   loop_detected: bool,
 }
@@ -351,7 +351,7 @@ impl StreamParser {
       return;
     }
     if let Some(limit) = self.opts.max_repeats {
-      let sig = (speaker, text.clone());
+      let sig = (speaker, text.clone(), events.iter().map(|e| e.label.clone()).collect());
       if self.last_sig.as_ref() == Some(&sig) {
         self.repeat_run += 1;
         if self.repeat_run > limit {
@@ -971,5 +971,27 @@ mod tests {
     let global = to_transcript(&segs, None);
     assert_eq!(global.utterances[0].speaker, Some(1));
     assert_eq!(global.utterances[1].speaker, Some(0));
+  }
+
+  #[test]
+  fn distinct_events_do_not_trigger_repetition_limit() {
+    let raw = "[0.0][S01][music][0.5][0.6][S01][laughter][1.0]\
+               [1.1][S01][applause][1.5][1.6][S01][cough][2.0]\
+               [2.1][S01]Still speaking.[3.0]";
+    let mut parser = StreamParser::new(ParseOptions { max_repeats: Some(3), ..Default::default() });
+    let mut segs = parser.feed(raw);
+    segs.extend(parser.close());
+    assert!(!parser.loop_detected());
+    assert_eq!(segs.len(), 5);
+    assert_eq!(segs[4].text, "Still speaking.");
+
+    // Identical repeated events still trigger the repetition guard.
+    let loop_raw = "[0.0][S01][laughter][0.2][0.3][S01][laughter][0.5]\
+                    [0.6][S01][laughter][0.8][0.9][S01][laughter][1.1]";
+    let mut lp = StreamParser::new(ParseOptions { max_repeats: Some(3), ..Default::default() });
+    let mut lsegs = lp.feed(loop_raw);
+    lsegs.extend(lp.close());
+    assert!(lp.loop_detected());
+    assert_eq!(lsegs.len(), 3);
   }
 }

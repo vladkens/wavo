@@ -586,8 +586,10 @@ pub(super) fn transcribe_long(
         };
         if !text.is_empty() {
           piece_transcript.text = text;
-          last_fallback = Some(trimmed.to_string());
         }
+        last_fallback = Some(trimmed.to_string());
+      } else {
+        last_fallback = None;
       }
     } else {
       last_fallback = None;
@@ -599,7 +601,7 @@ pub(super) fn transcribe_long(
       return Err(Error::Cancelled);
     }
 
-    crate::split::append(&mut out, piece_transcript, false);
+    crate::split::append(&mut out, piece_transcript, true);
     prev_all_global = global_segs;
     prev_emitted = kept;
     prev_deferred = next_deferred;
@@ -641,8 +643,7 @@ pub(super) fn transcribe_pieces(
         if let Some(&g_spk) = mapping.get(&seg.speaker) {
           seg.speaker = g_spk;
         }
-        seg.start_ms = crate::shift_ms(seg.start_ms, ranges);
-        seg.end_ms = crate::shift_ms_end(seg.end_ms, ranges);
+        (seg.start_ms, seg.end_ms) = crate::shift_span(seg.start_ms, seg.end_ms, ranges);
         seg
       })
       .collect();
@@ -656,7 +657,7 @@ pub(super) fn transcribe_pieces(
     if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
       return Err(Error::Cancelled);
     }
-    crate::split::append(&mut out, piece_transcript, false);
+    crate::split::append(&mut out, piece_transcript, true);
   }
   Ok(out)
 }

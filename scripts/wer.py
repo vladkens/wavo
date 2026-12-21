@@ -150,7 +150,7 @@ english = EnglishTextNormalizer()
 
 def models() -> dict[str, dict]:
     """`hub::MODELS`: each model's languages and family, so this list can't drift from wavo's."""
-    source = (REPO / "src" / "hub" / "mod.rs").read_text()
+    source = (REPO / "src" / "hub" / "mod.rs").read_text(encoding="utf-8")
     lists = {
         name: re.findall(r'"([^"]+)"', body)
         for name, body in re.findall(r"static (\w+): &\[&str\] =\s*&\[(.*?)\];", source, re.S)
@@ -158,7 +158,7 @@ def models() -> dict[str, dict]:
     for name, mod, const in re.findall(
         r"static (\w+): &\[&str\] = &crate::(\w+)::(\w+);", source
     ):
-        other = (REPO / "src" / mod / "mod.rs").read_text()
+        other = (REPO / "src" / mod / "mod.rs").read_text(encoding="utf-8")
         if m := re.search(rf"const {const}: \[&str; \d+\] = \[(.*?)\];", other, re.S):
             lists[name] = re.findall(r'"([^"]+)"', m.group(1))
     found = re.findall(r'ModelInfo \{ name: "([^"]+)".*?langs: (\w+),.*?family: "([^"]+)"', source)

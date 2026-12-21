@@ -241,6 +241,13 @@ impl Config {
         frontend.nb_max_frames
       );
     }
+    if audio.max_src_pos == 0 || frontend.nb_max_frames != audio.max_src_pos.saturating_mul(2) {
+      bail!(
+        "mtd.feat.nb_max_frames ({}) does not match 2 * mtd.audio.max_src_pos ({})",
+        frontend.nb_max_frames,
+        audio.max_src_pos
+      );
+    }
     if audio.mel_bins == 0 || audio.mel_bins != frontend.feature_size {
       bail!(
         "mtd.audio.mel_bins ({}) does not match mtd.feat.feature_size ({})",
@@ -1462,6 +1469,7 @@ mod tests {
       builder_with(&[("mtd.adaptor_input_dim", Val::U32(2048))]),
       builder_with(&[("mtd.feat.feature_size", Val::U32(128))]),
       builder_with(&[("mtd.feat.n_samples", Val::U32(0))]),
+      builder_with(&[("mtd.feat.nb_max_frames", Val::U32(1))]),
       builder_with(&[("mtd.adaptor_norm_eps", Val::F32(0.0))]),
       builder_with(&[("mtd.time_marker_every_seconds", Val::U32(0))]),
       builder_with(&[("mtd.audio_token_id", Val::U32(200_000))]),

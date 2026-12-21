@@ -679,6 +679,9 @@ fn run(args: &[&str]) -> Result<()> {
     }
     (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
     (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
+    (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
+      format!("{}\n", transcript.text)
+    }
     (None, Some(u)) => output::by_speaker(u),
     (None, None) if transcript.text.is_empty() => String::new(),
     (None, None) => format!("{}\n", transcript.text),
