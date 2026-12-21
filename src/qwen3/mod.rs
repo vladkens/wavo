@@ -9,7 +9,7 @@
 //! (`transcribe-repetition-guard.h`). The audio goes in one pass, up to the context of 65 536
 //! tokens (83 minutes); the text has no timestamps.
 
-mod cpu;
+pub(crate) mod cpu;
 mod encoder;
 pub(crate) mod lm;
 
@@ -538,7 +538,7 @@ fn sinusoids(d: usize, rows: usize) -> Vec<f32> {
 }
 
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-fn argmax(logits: &[f32]) -> u32 {
+pub(crate) fn argmax(logits: &[f32]) -> u32 {
   (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best }) as u32
 }
 

@@ -100,11 +100,26 @@ pub struct Cache {
 
 impl Lm {
   pub fn load(g: &Gguf, cfg: lm::Config, vocab: usize) -> Result<Self> {
+    Self::load_with(g, cfg, vocab, "dec.token_embd.weight", "dec.output_norm.weight", |i, n| {
+      format!("dec.blocks.{i}.{n}.weight")
+    })
+  }
+
+  /// Loads a Qwen3 LM whose tensors follow custom names (`layer_name(i, key)` receives
+  /// `norm_attn`, `attn.q`, `attn.k`, `attn.v`, `attn.q_norm`, `attn.k_norm`, `attn.o`,
+  /// `norm_ffn`, `ffn.up`, `ffn.gate`, `ffn.down`).
+  pub fn load_with(
+    g: &Gguf,
+    cfg: lm::Config,
+    vocab: usize,
+    embed_name: &str,
+    norm_name: &str,
+    layer_name: impl Fn(usize, &str) -> String + Sync,
+  ) -> Result<Self> {
     cfg.check()?;
     let (d, f) = (cfg.d, cfg.d_ff);
     let layer = |i: usize| {
-      let p = |n: &str| format!("dec.blocks.{i}.{n}.weight");
-      let w = |n: &str, dims: &[usize]| g.tensor(&p(n), dims);
+      let w = |n: &str, dims: &[usize]| g.tensor(&layer_name(i, n), dims);
       let qkv =
         [w("attn.q", &[d, cfg.q()])?, w("attn.k", &[d, cfg.kv()])?, w("attn.v", &[d, cfg.kv()])?];
       Ok(Layer {
@@ -120,10 +135,10 @@ impl Lm {
     };
     let (layers, embed) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layer));
-      let embed = linear(g, "dec.token_embd", &[d, vocab], false);
+      let embed = Linear::new(&[g.tensor(embed_name, &[d, vocab])?], Vec::new());
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
-    let norm = g.tensor("dec.output_norm.weight", &[d])?.to_f32()?;
+    let norm = g.tensor(norm_name, &[d])?.to_f32()?;
     Ok(Self { cfg, vocab, layers, norm, embed })
   }
 
