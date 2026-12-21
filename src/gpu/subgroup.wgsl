@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Subgroup versions of the decoder kernels' reductions: `Gpu::decoder` puts each in place of the
-// function of the same name in gemm.wgsl, decode.wgsl and ops.wgsl on GPUs with 32-lane or
-// 64-lane subgroups.
+// function of the same name in gemm.wgsl, decode.wgsl and ops.wgsl on GPUs with the fast tier,
+// supporting both 32-lane and 64-lane subgroups.
 
 fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
   if (subgroupAdd(1u) == 32u) {

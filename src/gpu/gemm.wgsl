@@ -56,9 +56,19 @@ fn scale(block: u32) -> f32 {
 }
 
 // The [ROWS][32] tile of a as [row][k quad], rows padded to 9 quads against bank conflicts; the
-// [32][128] tile of W as [k][column quad].
+// [32][128] tile of W as [k][column quad], packed as f16 pairs when weights fit binary16 (the
+// exponent-preserving fallback replaces these with `array<vec4<f32>, 1024>`).
 var<workgroup> at: array<vec4<f32>, 576>;
-var<workgroup> wt: array<vec4<f32>, 1024>;
+var<workgroup> wt16: array<vec2<u32>, 1024>;
+
+fn store_wt(i: u32, v: vec4<f32>) {
+  wt16[i] = vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));
+}
+
+fn load_wt(i: u32) -> vec4<f32> {
+  let p = wt16[i];
+  return vec4(unpack2x16float(p.x), unpack2x16float(p.y));
+}
 
 // GELU with erf as ggml-metal computes it: `erf_approx` (Abramowitz–Stegun 7.1.26) in
 // ggml/src/ggml-metal/kernels/common.h, `0.5·x·(1 + erf(x/√2))` in unary.metal.
@@ -201,15 +211,15 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (ROWS == 64u) {
       at[(r + 32u) * 9u + kq / 4u] = f.a1;
     }
-    // W transposed to [k][column quad].
+    // W transposed to [k][column quad], packed as two f16 pairs per quad.
     let x0 = w_floats(f.w0);
     let x1 = w_floats(f.w1);
     let x2 = w_floats(f.w2);
     let x3 = w_floats(f.w3);
-    wt[kq * 32u + r] = vec4(x0.x, x1.x, x2.x, x3.x);
-    wt[(kq + 1u) * 32u + r] = vec4(x0.y, x1.y, x2.y, x3.y);
-    wt[(kq + 2u) * 32u + r] = vec4(x0.z, x1.z, x2.z, x3.z);
-    wt[(kq + 3u) * 32u + r] = vec4(x0.w, x1.w, x2.w, x3.w);
+    store_wt(kq * 32u + r, vec4(x0.x, x1.x, x2.x, x3.x));
+    store_wt((kq + 1u) * 32u + r, vec4(x0.y, x1.y, x2.y, x3.y));
+    store_wt((kq + 2u) * 32u + r, vec4(x0.z, x1.z, x2.z, x3.z));
+    store_wt((kq + 3u) * 32u + r, vec4(x0.w, x1.w, x2.w, x3.w));
     if (k0 + 32u < p.k) {
       f = fetch(m0, n0, k0 + 32u, lid);
     }
@@ -224,8 +234,8 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         a3 = at[(ty + 48u) * 9u + kq];
       }
       for (var j = 0u; j < 4u; j++) {
-        let b0 = wt[(4u * kq + j) * 32u + tx];
-        let b1 = wt[(4u * kq + j) * 32u + 16u + tx];
+        let b0 = load_wt((4u * kq + j) * 32u + tx);
+        let b1 = load_wt((4u * kq + j) * 32u + 16u + tx);
         c00 += a0[j] * b0;
         c01 += a0[j] * b1;
         c10 += a1[j] * b0;
