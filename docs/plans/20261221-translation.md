@@ -12,12 +12,19 @@ CLI, and `serve` changes require maintainer approval before shipping.
 - [ ] Licensed paired evaluation set (clean text + Wavo transcripts, including short speech,
       unpunctuated/lowercased text, names, numbers, negation, silence, mixed-silence language
       drift, and long subtitle cases); keep audio out of the repo.
-- [ ] Model selection: compare a small redistributable Qwen3-compatible text MT GGUF (reusing
-      `src/qwen3/lm.rs` + `src/qwen3/cpu.rs` and Qwen BPE in `src/whisper/tokenizer.rs`)
-      against MADLAD-400 3B (T5 encoder-decoder, needs encoder + cross-attention +
-      SentencePiece parity), with NLLB-200 distilled 600M (CC-BY-NC-4.0) and Canary-1B v2
-      (audio-only) as research comparators; record license, pinned revision, quant format, chrF,
-      human errors, cold load, first result, throughput, and peak combined ASR+MT memory.
+- [ ] Model selection: compare modern small text MT GGUFs (`Hy-MT3-1.8B` Apache-2.0, 102 langs,
+      `1.78 GiB` Q8_0, `HunYuanDenseV1` — close to `src/qwen3/lm.rs` except RoPE-before-QK-norm
+      and Hunyuan BPE pre-tokenizer; `Hy-MT2-1.8B` regression baseline; `Index-Translate-2B`
+      subtitle-specialized hybrid attention, `1.93 GiB` Q8_0; `Riva-Translate-4B-Instruct-v2`
+      dense Mistral-NeMo, `4.14 GiB` Q8_0, no HE) with `Qwen3-4B-Instruct-2507` (`3.99 GiB` Q8_0)
+      as a zero-arch control on existing `src/qwen3/{lm,cpu}.rs` and Qwen2 BPE. Keep
+      MADLAD-400 3B (T5 encoder-decoder), `TranslateGemma-4B` (gated Gemma Terms), `Tower+ 2B`
+      (noncommercial), `Translate Gemma 4 Sub E2B` (Apache-2.0, Q4_K_XL only), `Canary-1B-v2`
+      (direct RU↔EN speech MT, `1.07 GiB` Q8_0), and `Index-Echo-S2TT-2B` / `OWSM v4 1B` /
+      `PDO_S2TT` as benchmark comparators or watch items; separate personal local evaluation from
+      upstream default-pin redistribution. Record license, pinned revision, quant format, chrF,
+      human errors, cold load, first result, throughput (greedy vs recommended sampling), and
+      peak combined ASR+MT memory.
 - [ ] Loader & tokenizer parity: validate GGUF metadata/shapes once at load, match reference
       tokenization (Unicode, byte fallback, whitespace, language/control tokens, EOS) for the
       chosen architecture.
