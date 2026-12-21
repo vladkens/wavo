@@ -13,6 +13,8 @@
 
 `wavo` turns speech into text on your own machine, on the GPU or a Mac's Neural Engine. Give it a recording of any length, from a voice note to a two-hour meeting, and get the text with timestamps. It runs the open models that [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) publishes, as a command-line tool with an ollama-like model manager or as a pure Rust library.
 
+> **Fork note:** This is a public fork of [vladkens/wavo](https://github.com/vladkens/wavo). I'd honestly rather not maintain a fork, but I gotta get work done. Anything upstream wants goes back there as fast as it'll be taken, and `main` merges `vladkens/wavo` weekly.
+
 **Looking for dictation?** [Wavo](https://github.com/vladkens/wavo-app) is the desktop app built on this library, for macOS, Windows and Linux: hold a hotkey, speak, and the text lands where you were typing. Report the app's bugs [there](https://github.com/vladkens/wavo-app/issues).
 
 ## 🌟 Features
