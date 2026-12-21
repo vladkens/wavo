@@ -162,6 +162,7 @@ pub enum OnCpu {
 
 impl OnCpu {
   pub fn load(g: &Gguf, cfg: &Config, lm_cfg: LmConfig, header_only: bool) -> Result<Self> {
+    lm_cfg.check()?;
     if header_only {
       cfg.check_layer_tensors(g)?;
       return Ok(Self::HeaderOnly);

@@ -3722,14 +3722,15 @@ mod tests {
       check_gemm_exponent(gpu);
     }
     // Explicitly exercise every applicable portable GEMM mode on the active adapter.
-    let mut plans = vec![
-      KernelPlan::Portable(PortableTile::Rows64),
-      KernelPlan::Portable(PortableTile::Rows32),
-      KernelPlan::Portable(PortableTile::Cpu),
-    ];
     let ad = adapter().unwrap();
     let info = ad.get_info();
     let facts = AdapterFacts::from_adapter(&ad, &info);
+    let mut plans: Vec<KernelPlan> =
+      [PortableTile::Rows64, PortableTile::Rows32, PortableTile::Cpu]
+        .into_iter()
+        .filter(|t| Forced::Portable(*t).check(&facts, &info.name).is_ok())
+        .map(KernelPlan::Portable)
+        .collect();
     if facts.features.contains(wgpu::Features::SHADER_F16) {
       plans.push(KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false });
     }

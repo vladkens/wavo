@@ -233,6 +233,13 @@ impl Config {
         frontend.hop
       );
     }
+    if frontend.n_samples == 0 || frontend.nb_max_frames == 0 {
+      bail!(
+        "invalid mtd.feat window: n_samples={}, nb_max_frames={}",
+        frontend.n_samples,
+        frontend.nb_max_frames
+      );
+    }
     if audio.mel_bins == 0 || audio.mel_bins != frontend.feature_size {
       bail!(
         "mtd.audio.mel_bins ({}) does not match mtd.feat.feature_size ({})",
@@ -792,7 +799,7 @@ impl Moss {
       }
       return Ok(Transcript { language: lang, ..Default::default() });
     }
-    Ok(parse::to_transcript(&segments, lang))
+    Ok(parse::to_transcript_with(&segments, lang, true))
   }
 
   /// Transcribes audio of any length in overlapping windows centered on quiet pauses, stitching
@@ -806,6 +813,19 @@ impl Moss {
     on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
     long::transcribe_long(self, pcm, window_ms, language, hotwords, on_piece)
+  }
+
+  /// Transcribes pre-segmented VAD pieces while reconciling speaker IDs across pieces and mapping
+  /// timestamps back into the original audio.
+  pub fn transcribe_pieces(
+    &self,
+    pcm: &[f32],
+    pieces: &[Vec<std::ops::Range<usize>>],
+    language: Option<&str>,
+    hotwords: &[String],
+    on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
+  ) -> Result<Transcript> {
+    long::transcribe_pieces(self, pcm, pieces, language, hotwords, on_piece)
   }
 
   /// Builds the prompt suffix for `language` and `hotwords`, borrowing the cached default when
@@ -837,38 +857,10 @@ impl Moss {
     let max_src = self.cfg.audio.max_src_pos;
 
     let chunks_pcm: Vec<&[f32]> = pcm.chunks(chunk_samples).collect();
-    let mels_per_chunk: Vec<(Vec<f32>, usize)> = if chunks_pcm.len() > 1 {
-      std::thread::scope(|s| {
-        let handles: Vec<_> = chunks_pcm
-          .iter()
-          .map(|&chunk| {
-            s.spawn(move || {
-              let mut mel = self.frontend.compute(chunk);
-              mel.resize(mel_frames * mels, 0.0);
-              let toks = ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge);
-              (mel, toks)
-            })
-          })
-          .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-      })
-    } else {
-      chunks_pcm
-        .iter()
-        .map(|&chunk| {
-          let mut mel = self.frontend.compute(chunk);
-          mel.resize(mel_frames * mels, 0.0);
-          let toks = ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge);
-          (mel, toks)
-        })
-        .collect()
-    };
-    let mut mel_all = Vec::with_capacity(chunks_pcm.len() * mel_frames * mels);
-    let mut chunk_toks = Vec::with_capacity(chunks_pcm.len());
-    for (mel, toks) in mels_per_chunk {
-      mel_all.extend_from_slice(&mel);
-      chunk_toks.push(toks);
-    }
+    let chunk_toks: Vec<usize> = chunks_pcm
+      .iter()
+      .map(|chunk| ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge))
+      .collect();
     let total_audio: usize = chunk_toks.iter().sum();
     let suffix = self.prompt_suffix(language, hotwords);
     let plan = build_plan(&self.cfg, &self.prefix, &suffix, total_audio);
@@ -879,6 +871,44 @@ impl Moss {
           / self.cfg.audio_tokens_per_second as f64
           * 1000.0) as u32;
       return Err(Error::AudioTooLong { ms, max_ms: approx_max_ms });
+    }
+    let mels_per_chunk: Vec<Vec<f32>> = if chunks_pcm.len() > 1 {
+      let workers = chunks_pcm.len().min(4);
+      let next = std::sync::atomic::AtomicUsize::new(0);
+      let slots: Vec<std::sync::Mutex<Vec<f32>>> =
+        (0..chunks_pcm.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+      std::thread::scope(|s| {
+        for _ in 0..workers {
+          s.spawn(|| {
+            loop {
+              let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+              if i >= chunks_pcm.len() {
+                break;
+              }
+              let mut mel = self.frontend.compute(chunks_pcm[i]);
+              mel.resize(mel_frames * mels, 0.0);
+              *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = mel;
+            }
+          });
+        }
+      });
+      slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect()
+    } else {
+      chunks_pcm
+        .iter()
+        .map(|&chunk| {
+          let mut mel = self.frontend.compute(chunk);
+          mel.resize(mel_frames * mels, 0.0);
+          mel
+        })
+        .collect()
+    };
+    let mut mel_all = Vec::with_capacity(chunks_pcm.len() * mel_frames * mels);
+    for mel in mels_per_chunk {
+      mel_all.extend_from_slice(&mel);
     }
     let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
     let max_duration_ms = Some((pcm.len() as u64).div_ceil(16) as u32 + 10_000);
@@ -1382,6 +1412,7 @@ mod tests {
       builder_with(&[("general.architecture", Val::Str("qwen3_asr"))]),
       builder_with(&[("mtd.adaptor_input_dim", Val::U32(2048))]),
       builder_with(&[("mtd.feat.feature_size", Val::U32(128))]),
+      builder_with(&[("mtd.feat.n_samples", Val::U32(0))]),
       builder_with(&[("mtd.adaptor_norm_eps", Val::F32(0.0))]),
       builder_with(&[("mtd.time_marker_every_seconds", Val::U32(0))]),
       builder_with(&[("mtd.audio_token_id", Val::U32(200_000))]),

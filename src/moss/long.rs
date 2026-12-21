@@ -19,6 +19,9 @@ const MIN_OVERLAP_SCORE: f64 = 150.0;
 const MIN_PROFILE_FRAMES: usize = 50;
 /// Minimum cosine similarity between zero-mean mel centroids for cross-gap speaker linking.
 const MIN_PROFILE_COS: f64 = 0.90;
+/// Minimum Pearson correlation across mel bins when a sole speaker centroid matches the global
+/// speech background (making `centered_cosine` degenerate at 0).
+const MIN_SINGLE_COS: f64 = 0.95;
 /// Cosine threshold above which two existing global centroids are treated as the same voice cluster
 /// so duplicate centroids do not block each other's margin check.
 const SAME_CLUSTER_COS: f64 = 0.85;
@@ -28,8 +31,6 @@ const CLUSTER_TIE_SLACK: f64 = 0.02;
 const MIN_PROFILE_MARGIN: f64 = 0.05;
 /// Temporal slack around a cut point when deduplicating segments jittered across the boundary.
 const DEDUP_SLACK_MS: u32 = 3_000;
-/// Maximum gap (ms) between two boundary segments still considered potential duplicates.
-const DEDUP_GAP_MS: u32 = 500;
 /// Minimum text similarity for a boundary duplicate match.
 const DEDUP_TEXT_SIM: f64 = 0.65;
 
@@ -168,6 +169,32 @@ fn centered_cosine(a: &[f64], b: &[f64], bg: &[f64]) -> f64 {
   dot / (na.sqrt() * nb.sqrt())
 }
 
+/// Pearson correlation across mel bins (mean-centered per vector), used when only one stored
+/// speaker exists so `gp - bg` is degenerate.
+fn bin_centered_cosine(a: &[f64], b: &[f64]) -> f64 {
+  if a.is_empty() || a.len() != b.len() {
+    return 0.0;
+  }
+  let ma = a.iter().sum::<f64>() / a.len() as f64;
+  let mb = b.iter().sum::<f64>() / b.len() as f64;
+  let (mut dot, mut na, mut nb) = (0.0, 0.0, 0.0);
+  for (&av, &bv) in a.iter().zip(b) {
+    let da = av - ma;
+    let db = bv - mb;
+    dot += da * db;
+    na += da * da;
+    nb += db * db;
+  }
+  if na <= 1e-12 || nb <= 1e-12 {
+    return 0.0;
+  }
+  dot / (na.sqrt() * nb.sqrt())
+}
+
+fn centered_norm_sq(a: &[f64], bg: &[f64]) -> f64 {
+  a.iter().zip(bg).map(|(&av, &gv)| (av - gv) * (av - gv)).sum()
+}
+
 /// Normalized word/character overlap similarity in `[0.0, 1.0]` for boundary matching & dedup.
 fn text_similarity(a: &str, b: &str) -> f64 {
   let norm = |s: &str| -> Vec<String> {
@@ -290,6 +317,10 @@ impl SpeakerTracker {
         .iter()
         .map(|gp| (gp.frames >= MIN_PROFILE_FRAMES).then(|| gp.mean()))
         .collect();
+      let active_count = means.iter().filter(|m| m.is_some()).count();
+      let single_degenerate = active_count == 1
+        && means.iter().flatten().next().is_some_and(|gm| centered_norm_sq(gm, &bg) <= 1e-6);
+      let min_cos = if single_degenerate { MIN_SINGLE_COS } else { MIN_PROFILE_COS };
       let mut candidates: Vec<(f64, SpeakerId, SpeakerId)> = Vec::new();
       for &l_spk in &local_speakers {
         if mapping.contains_key(&l_spk) {
@@ -309,7 +340,12 @@ impl SpeakerTracker {
             continue;
           }
           if let Some(gm) = gm {
-            scored.push((idx, centered_cosine(&lm, gm, &bg)));
+            let cos = if single_degenerate {
+              bin_centered_cosine(&lm, gm)
+            } else {
+              centered_cosine(&lm, gm, &bg)
+            };
+            scored.push((idx, cos));
           }
         }
         let Some(&(best_idx, best_cos)) =
@@ -317,7 +353,7 @@ impl SpeakerTracker {
         else {
           continue;
         };
-        if best_cos < MIN_PROFILE_COS {
+        if best_cos < min_cos {
           continue;
         }
         let best_mean = means[best_idx].as_deref().unwrap();
@@ -346,7 +382,7 @@ impl SpeakerTracker {
           .fold(f64::NEG_INFINITY, f64::max);
         let margin_ok = second_distinct == f64::NEG_INFINITY
           || chosen_cos - second_distinct >= MIN_PROFILE_MARGIN;
-        if chosen_cos >= MIN_PROFILE_COS && margin_ok {
+        if chosen_cos >= min_cos && margin_ok {
           candidates.push((chosen_cos, SpeakerId(chosen_idx as u32 + 1), l_spk));
         }
       }
@@ -383,17 +419,43 @@ impl SpeakerTracker {
 }
 
 /// Filters `cur_global` to the segments owned by this window (`cut_left_ms..cut_right_ms` by
-/// midpoint) and drops boundary duplicates already emitted near `cut_left_ms`.
+/// midpoint), holding back segments that straddle `cut_right_ms` so opposite-direction jitter
+/// across a boundary never drops an utterance predicted in both windows.
+///
+/// Returns `(kept, deferred_for_next)`.
 fn select_kept_segments(
   cur_global: &[Segment],
   emitted_prev: &[Segment],
+  deferred_prev: &[Segment],
   cut_left_ms: Option<u32>,
   cut_right_ms: Option<u32>,
-) -> Vec<Segment> {
+) -> (Vec<Segment>, Vec<Segment>) {
   let mut kept = Vec::new();
+  let mut deferred = Vec::new();
+
+  // Rescue any segment held back from the previous window if this window either missed it or
+  // jittered its midpoint back below `cut_left_ms`.
+  for def in deferred_prev {
+    let owned_here = cur_global.iter().any(|c| {
+      let mid = c.start_ms / 2 + c.end_ms / 2;
+      cut_left_ms.is_none_or(|cut| mid >= cut) && is_same_occurrence(c, def)
+    });
+    if !owned_here {
+      kept.push(def.clone());
+    }
+  }
+
   for seg in cur_global {
     let mid = seg.start_ms / 2 + seg.end_ms / 2;
-    if cut_left_ms.is_some_and(|c| mid < c) || cut_right_ms.is_some_and(|c| mid >= c) {
+    if cut_left_ms.is_some_and(|c| mid < c) {
+      continue;
+    }
+    if let Some(cut) = cut_right_ms
+      && mid >= cut
+    {
+      if seg.start_ms < cut {
+        deferred.push(seg.clone());
+      }
       continue;
     }
     if let Some(cut) = cut_left_ms
@@ -404,31 +466,45 @@ fn select_kept_segments(
     }
     kept.push(seg.clone());
   }
-  kept
+  kept.sort_by_key(|s| (s.start_ms, s.end_ms));
+  (kept, deferred)
+}
+
+fn is_same_occurrence(a: &Segment, b: &Segment) -> bool {
+  if a.speaker != b.speaker {
+    return false;
+  }
+  let overlap = a.end_ms.min(b.end_ms).saturating_sub(a.start_ms.max(b.start_ms));
+  if overlap == 0 {
+    return false;
+  }
+  if !a.text.is_empty() && !b.text.is_empty() {
+    text_similarity(&a.text, &b.text) >= DEDUP_TEXT_SIM
+  } else {
+    a.text.is_empty() && b.text.is_empty() && a.events == b.events
+  }
 }
 
 fn is_boundary_duplicate(seg: &Segment, emitted_prev: &[Segment]) -> bool {
-  for prev in emitted_prev {
-    let overlap = seg.end_ms.min(prev.end_ms).saturating_sub(seg.start_ms.max(prev.start_ms));
-    let gap =
-      seg.start_ms.saturating_sub(prev.end_ms).max(prev.start_ms.saturating_sub(seg.end_ms));
-    if overlap == 0 && gap > DEDUP_GAP_MS {
-      continue;
-    }
-    if !seg.text.is_empty() && !prev.text.is_empty() {
-      let sim = text_similarity(&seg.text, &prev.text);
-      if sim >= DEDUP_TEXT_SIM {
-        return true;
-      }
-    } else if seg.text.is_empty()
-      && prev.text.is_empty()
-      && seg.speaker == prev.speaker
-      && seg.events == prev.events
-    {
-      return true;
+  emitted_prev.iter().any(|prev| is_same_occurrence(seg, prev))
+}
+
+/// Drops any trailing prefix of `cur` that duplicates the tail of `prev` (case-insensitive word
+/// match) so untimed plain-text fallbacks from overlapping windows avoid repeating boundary words.
+fn dedup_plain_overlap(prev: &str, cur: &str) -> String {
+  let prev_words: Vec<&str> = prev.split_whitespace().collect();
+  let cur_words: Vec<&str> = cur.split_whitespace().collect();
+  let max_k = prev_words.len().min(cur_words.len());
+  for k in (1..=max_k).rev() {
+    let matches = prev_words[prev_words.len() - k..]
+      .iter()
+      .zip(&cur_words[..k])
+      .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    if matches {
+      return cur_words[k..].join(" ");
     }
   }
-  false
+  cur.to_string()
 }
 
 /// Runs overlapping windowed MOSS inference with cross-window speaker stitching.
@@ -459,13 +535,15 @@ pub(super) fn transcribe_long(
   let mut tracker = SpeakerTracker::new(mels);
   let mut prev_all_global: Vec<Segment> = Vec::new();
   let mut prev_emitted: Vec<Segment> = Vec::new();
+  let mut prev_deferred: Vec<Segment> = Vec::new();
   let mut prev_win_end_ms: u32 = 0;
+  let mut last_fallback: Option<String> = None;
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
   for (index, win) in windows.iter().enumerate() {
     let win_start_ms = (win.samples.start / 16) as u32;
     let win_end_ms = (win.samples.end / 16) as u32;
-    let (_, raw_segs, mel_all) =
+    let (raw, raw_segs, mel_all) =
       moss.infer_window(&pcm[win.samples.clone()], language, hotwords)?;
     let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
 
@@ -491,8 +569,29 @@ pub(super) fn transcribe_long(
       })
       .collect();
 
-    let kept = select_kept_segments(&global_segs, &prev_emitted, win.cut_left_ms, win.cut_right_ms);
-    let piece_transcript = to_transcript(&kept, lang_owned.clone());
+    let (kept, next_deferred) = select_kept_segments(
+      &global_segs,
+      &prev_emitted,
+      &prev_deferred,
+      win.cut_left_ms,
+      win.cut_right_ms,
+    );
+    let mut piece_transcript = to_transcript(&kept, lang_owned.clone());
+    if global_segs.is_empty() && kept.is_empty() {
+      let trimmed = raw.trim();
+      if !trimmed.is_empty() && !super::is_unstructured_artifact(trimmed) {
+        let text = match last_fallback.as_deref() {
+          Some(prev) => dedup_plain_overlap(prev, trimmed),
+          None => trimmed.to_string(),
+        };
+        if !text.is_empty() {
+          piece_transcript.text = text;
+          last_fallback = Some(trimmed.to_string());
+        }
+      }
+    } else {
+      last_fallback = None;
+    }
     let piece_start_ms = win.cut_left_ms.unwrap_or(0);
     if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
       .is_break()
@@ -503,9 +602,62 @@ pub(super) fn transcribe_long(
     crate::split::append(&mut out, piece_transcript, false);
     prev_all_global = global_segs;
     prev_emitted = kept;
+    prev_deferred = next_deferred;
     prev_win_end_ms = win_end_ms;
   }
 
+  Ok(out)
+}
+
+/// Transcribes pre-segmented VAD pieces while reconciling speaker IDs across pieces and mapping
+/// local timestamps back into the original audio (left-biased for end times at seams).
+pub(super) fn transcribe_pieces(
+  moss: &Moss,
+  pcm: &[f32],
+  pieces: &[Vec<Range<usize>>],
+  language: Option<&str>,
+  hotwords: &[String],
+  mut on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
+) -> Result<Transcript> {
+  let count = pieces.len();
+  let lang_owned = language.map(str::to_string);
+  let mels = moss.cfg.audio.mel_bins;
+  let mel_frames = moss.cfg.frontend.nb_max_frames;
+  let mut tracker = SpeakerTracker::new(mels);
+  let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
+
+  for (index, ranges) in pieces.iter().enumerate() {
+    let start_ms = (ranges[0].start / 16) as u32;
+    let audio: std::borrow::Cow<'_, [f32]> = match &ranges[..] {
+      [r] => std::borrow::Cow::Borrowed(&pcm[r.clone()]),
+      _ => std::borrow::Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect()),
+    };
+    let (raw, raw_segs, mel_all) = moss.infer_window(&audio, language, hotwords)?;
+    let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+    let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
+    let global_segs: Vec<Segment> = raw_segs
+      .into_iter()
+      .map(|mut seg| {
+        if let Some(&g_spk) = mapping.get(&seg.speaker) {
+          seg.speaker = g_spk;
+        }
+        seg.start_ms = crate::shift_ms(seg.start_ms, ranges);
+        seg.end_ms = crate::shift_ms_end(seg.end_ms, ranges);
+        seg
+      })
+      .collect();
+    let mut piece_transcript = to_transcript(&global_segs, lang_owned.clone());
+    if global_segs.is_empty() {
+      let trimmed = raw.trim();
+      if !trimmed.is_empty() && !super::is_unstructured_artifact(trimmed) {
+        piece_transcript.text = trimmed.to_string();
+      }
+    }
+    if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
+      return Err(Error::Cancelled);
+    }
+    crate::split::append(&mut out, piece_transcript, false);
+  }
   Ok(out)
 }
 
@@ -574,7 +726,7 @@ mod tests {
     let map0 = tracker.reconcile(&[], &w0, &empty_prof, &empty_bg, None);
     assert_eq!(map0[&SpeakerId(1)], SpeakerId(1));
     assert_eq!(map0[&SpeakerId(2)], SpeakerId(2));
-    let kept0 = select_kept_segments(&w0, &[], None, Some(45_000));
+    let (kept0, def0) = select_kept_segments(&w0, &[], &[], None, Some(45_000));
     assert_eq!(kept0.len(), 2); // 44.8-48.0 midpoint is 46.4 >= 45.0 -> owned by window 1.
 
     // Window 1 swaps speaker numbering: local S01 is global 2, local S02 is global 1, plus new S03.
@@ -596,7 +748,7 @@ mod tests {
         s
       })
       .collect();
-    let kept1 = select_kept_segments(&w1_global, &kept0, Some(45_000), None);
+    let (kept1, _) = select_kept_segments(&w1_global, &kept0, &def0, Some(45_000), None);
     assert_eq!(kept1.len(), 2);
     assert_eq!(kept1[0].speaker, SpeakerId(2));
     assert_eq!(kept1[0].text, "Thanks for having me.");
@@ -638,9 +790,63 @@ mod tests {
       seg(44_200, 46_000, 1, "This line landed near the cut."),
       seg(47_000, 49_500, 2, "Completely different next line."),
     ];
-    let kept = select_kept_segments(&cur, &prev, Some(45_000), None);
+    let (kept, _) = select_kept_segments(&cur, &prev, &[], Some(45_000), None);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].text, "Completely different next line.");
+  }
+
+  #[test]
+  fn opposite_jitter_preserves_one_copy_and_distinct_yes_kept() {
+    // Window 0 mid = 45_100 >= 45_000 (deferred), window 1 mid = 44_900 < 45_000 (would drop).
+    let w0 = [seg(43_800, 46_400, 1, "Straddling utterance.")];
+    let (kept0, def0) = select_kept_segments(&w0, &[], &[], None, Some(45_000));
+    assert!(kept0.is_empty());
+    assert_eq!(def0.len(), 1);
+
+    let w1 = [seg(43_600, 46_200, 1, "Straddling utterance.")];
+    let (kept1, _) = select_kept_segments(&w1, &kept0, &def0, Some(45_000), None);
+    assert_eq!(kept1.len(), 1);
+    assert_eq!(kept1[0].text, "Straddling utterance.");
+
+    // Distinct adjacent "Yes" from a different speaker with disjoint interval must be kept.
+    let prev = [seg(44_500, 44_900, 1, "Yes")];
+    let cur = [seg(45_100, 45_400, 2, "Yes")];
+    let (kept, _) = select_kept_segments(&cur, &prev, &[], Some(45_000), None);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].speaker, SpeakerId(2));
+
+    assert_eq!(dedup_plain_overlap("hello world again", "world again next"), "next");
+  }
+
+  #[test]
+  fn single_speaker_background_degeneracy_relinks_same_voice_only() {
+    let mut tracker = SpeakerTracker::new(4);
+    let voice_a = [0.9f32, -0.5, 0.4, -0.2];
+    let voice_b = [-0.6f32, 0.8, -0.3, 0.5];
+
+    // Window 0 has a single speaker, so `global_speech` equals speaker 1's centroid.
+    let mut prof0 = HashMap::new();
+    prof0.insert(SpeakerId(1), constant_profile(&voice_a, 80));
+    let bg0 = constant_profile(&voice_a, 80);
+    let w0 = [seg(0, 4_000, 1, "Solo speaker")];
+    tracker.reconcile(&[], &w0, &prof0, &bg0, None);
+
+    // Same voice returning after a gap must still map to S1.
+    let mut prof1 = HashMap::new();
+    prof1.insert(SpeakerId(1), constant_profile(&[0.88f32, -0.48, 0.42, -0.19], 70));
+    let bg1 = constant_profile(&[0.88f32, -0.48, 0.42, -0.19], 70);
+    let map_same = tracker.reconcile(&[], &[seg(60_000, 64_000, 1, "Again")], &prof1, &bg1, None);
+    assert_eq!(map_same[&SpeakerId(1)], SpeakerId(1));
+
+    // A genuinely different voice must still get a fresh ID (S2).
+    let mut tracker2 = SpeakerTracker::new(4);
+    tracker2.reconcile(&[], &w0, &prof0, &bg0, None);
+    let mut prof_other = HashMap::new();
+    prof_other.insert(SpeakerId(1), constant_profile(&voice_b, 70));
+    let bg_other = constant_profile(&voice_b, 70);
+    let map_other =
+      tracker2.reconcile(&[], &[seg(60_000, 64_000, 1, "Other")], &prof_other, &bg_other, None);
+    assert_eq!(map_other[&SpeakerId(1)], SpeakerId(2));
   }
 
   #[test]

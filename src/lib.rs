@@ -1024,13 +1024,20 @@ impl Model {
       window = window.min((ane::WINDOW / 16) as u32);
     }
 
-    if let (Family::Moss(m), None) = (&self.family, &options.vad) {
+    if let Family::Moss(m) = &self.family {
       let lang = match &options.language {
         Some(code) => language(code, &self.languages, self.language_tokens())?
           .map(|i| self.languages[i].as_str()),
         None => None,
       };
-      return m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece);
+      return match &options.vad {
+        None => m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece),
+        Some(vad) => {
+          let speech = vad.speech(pcm, window)?;
+          let pieces = vad::pack(speech, (window as usize).saturating_mul(16));
+          m.transcribe_pieces(pcm, &pieces, lang, &options.hotwords, on_piece)
+        }
+      };
     }
 
     let pieces = match &options.vad {
@@ -1286,11 +1293,25 @@ impl Model {
 }
 
 /// Time `ms` in audio made of `ranges` of the whole, from the start of the whole: a time past
-/// the audio counts in the last range.
+/// the audio counts in the last range. Start times map a seam to the following range; end times
+/// use [`shift_ms_end`].
 fn shift_ms(ms: u32, ranges: &[Range<usize>]) -> u32 {
   let mut at = ms as usize * 16;
   for (i, r) in ranges.iter().enumerate() {
     if at < r.len() || i + 1 == ranges.len() {
+      return ((r.start + at) / 16) as u32;
+    }
+    at -= r.len();
+  }
+  ms
+}
+
+/// End time `ms` in audio made of `ranges` of the whole, left-biased at seams so an endpoint at
+/// the end of one range stays at that range's end instead of jumping across removed silence.
+fn shift_ms_end(ms: u32, ranges: &[Range<usize>]) -> u32 {
+  let mut at = ms as usize * 16;
+  for (i, r) in ranges.iter().enumerate() {
+    if at <= r.len() || i + 1 == ranges.len() {
       return ((r.start + at) / 16) as u32;
     }
     at -= r.len();
@@ -1309,7 +1330,7 @@ fn shift(tokens: &mut [Token], ranges: &[Range<usize>]) {
 fn shift_utterances(utterances: &mut [Utterance], ranges: &[Range<usize>]) {
   for u in utterances {
     u.start_ms = shift_ms(u.start_ms, ranges);
-    u.end_ms = shift_ms(u.end_ms, ranges);
+    u.end_ms = shift_ms_end(u.end_ms, ranges);
   }
 }
 
@@ -1317,7 +1338,7 @@ fn shift_utterances(utterances: &mut [Utterance], ranges: &[Range<usize>]) {
 fn shift_events(events: &mut [AcousticEvent], ranges: &[Range<usize>]) {
   for e in events {
     e.start_ms = shift_ms(e.start_ms, ranges);
-    e.end_ms = shift_ms(e.end_ms, ranges);
+    e.end_ms = shift_ms_end(e.end_ms, ranges);
   }
 }
 
@@ -1645,5 +1666,14 @@ mod tests {
     shift(&mut tokens, &[16_000..32_000, 48_000..64_000]);
     let starts: Vec<u32> = tokens.iter().map(|t| t.start_ms).collect();
     assert_eq!(starts, [1000, 1500, 3000, 3999, 4500]);
+
+    let ranges = [16_000..32_000, 48_000..64_000];
+    let mut utts = vec![
+      Utterance { speaker: Some(0), start_ms: 0, end_ms: 1000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1000, end_ms: 2000, ..Default::default() },
+    ];
+    shift_utterances(&mut utts, &ranges);
+    assert_eq!((utts[0].start_ms, utts[0].end_ms), (1000, 2000));
+    assert_eq!((utts[1].start_ms, utts[1].end_ms), (3000, 4000));
   }
 }

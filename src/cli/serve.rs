@@ -561,15 +561,15 @@ impl Server {
     let diarize =
       parse_bool("diarize", query("diarize"))?.unwrap_or(false) || format == "diarized_json";
 
-    let model_name = query("model").unwrap_or_default();
-    let info = wanted(model_name).unwrap_or(self.models[0].0);
+    let model_name = query("model").map(unescape_query).unwrap_or_default();
+    let info = wanted(&model_name).unwrap_or(self.models[0].0);
     if diarize && matches!(info.family, "Moonshine" | "Cohere" | "Qwen3-ASR") {
       let name = info.name;
       let e = format!("diarization needs the time of each word, which {name} doesn't give");
       return Err(fail(400, e + ": use Parakeet, GigaAM, Whisper or MOSS"));
     }
 
-    let model = if model_name.is_empty() { self.given(0)? } else { self.pick(model_name)? };
+    let model = if model_name.is_empty() { self.given(0)? } else { self.pick(&model_name)? };
     let listed = |c: &&str| model.model.languages().iter().any(|l| l == c);
     if let Some(code) = query("language").filter(|c| !listed(c)) {
       let name = model.info.name;
@@ -581,7 +581,7 @@ impl Server {
 
     let mut options = wavo::Options::default();
     options.language = query("language").map(str::to_string);
-    options.hotwords = match http::query(&head.query, HOTWORDS_FIELD) {
+    options.hotwords = match http::query(&head.query, HOTWORDS_FIELD).map(unescape_query) {
       Some(terms) => {
         let mut list = Vec::new();
         crate::add_terms(&mut list, &terms.replace(',', "\n"));
@@ -879,7 +879,15 @@ fn reply(
       (JSON, output::json(&t, Some(&utterances)) + "\n")
     }
     "json" => (JSON, format!("{{\"text\": {}}}\n", quote(&t.text))),
-    "text" if diarize => (TEXT, output::by_speaker(&speaker_utterances())),
+    "text" if diarize => {
+      let utterances = speaker_utterances();
+      let body = if utterances.is_empty() {
+        format!("{}\n", t.text)
+      } else {
+        output::by_speaker(&utterances)
+      };
+      (TEXT, body)
+    }
     "text" => (TEXT, format!("{}\n", t.text)),
     "srt" => (TEXT, subtitles::srt(&cues())),
     "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
@@ -895,6 +903,28 @@ fn reply(
   };
   let note = format!("{}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
   Ok(Reply { content_type, body, note })
+}
+
+/// Decodes a form-encoded query value: `+` becomes a space, `%XX` becomes a byte.
+fn unescape_query(raw: &str) -> String {
+  let bytes = raw.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    match (bytes[i], bytes.get(i + 1..i + 3)) {
+      (b'+', _) => out.push(b' '),
+      (b'%', Some(hex)) => match u8::from_str_radix(std::str::from_utf8(hex).unwrap_or(""), 16) {
+        Ok(b) => {
+          out.push(b);
+          i += 2;
+        }
+        Err(_) => out.push(b'%'),
+      },
+      (b, _) => out.push(b),
+    }
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
 }
 
 /// wavo's version, for Bazarr's Test Connection (whisper-asr-webservice's `GET /status`).
@@ -1060,5 +1090,12 @@ mod tests {
     }
     assert!(!authorized(Some("k3y"), Some("Basic k3y")));
     assert!(!authorized(Some("k3y"), Some("k3y")));
+  }
+
+  #[test]
+  fn unescapes_form_encoded_query_values() {
+    assert_eq!(unescape_query("mjc%2Fmodel.gguf"), "mjc/model.gguf");
+    assert_eq!(unescape_query("New+York,Quirk%20Quid"), "New York,Quirk Quid");
+    assert_eq!(unescape_query("100%+ok%ZZ"), "100% ok%ZZ");
   }
 }

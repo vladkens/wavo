@@ -425,11 +425,20 @@ pub(crate) fn to_turns(segments: &[Segment]) -> Vec<Turn> {
 ///
 /// Spoken dialogue text is joined with spaces while acoustic events stay out of
 /// [`Transcript::text`] and are returned in [`Transcript::events`]. Each non-empty dialogue
-/// segment becomes one [`Token`] (at segment `start_ms`) and one [`Utterance`] carrying the
-/// segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are never
-/// invented.
-pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> Transcript {
-  let has_zero = segments.iter().any(|s| s.speaker.0 == 0);
+/// segment becomes one [`Token`] (at segment `start_ms`, with a leading space after the first
+/// segment so [`Transcript::words`] preserves segment boundaries) and one [`Utterance`] carrying
+/// the segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are
+/// never invented.
+///
+/// When `renumber_first_seen` is `true`, speakers are assigned dense 0-based indices in order of
+/// first appearance (single-window output). Pass `false` when speaker IDs have already been
+/// reconciled across windows.
+pub(crate) fn to_transcript_with(
+  segments: &[Segment],
+  language: Option<String>,
+  renumber_first_seen: bool,
+) -> Transcript {
+  let has_zero = renumber_first_seen || segments.iter().any(|s| s.speaker.0 == 0);
   let mut map: HashMap<SpeakerId, u32> = HashMap::new();
   let mut text = String::new();
   let mut tokens = Vec::new();
@@ -448,12 +457,15 @@ pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> T
     if seg.text.is_empty() {
       continue;
     }
-    if !text.is_empty() {
+    let piece = if text.is_empty() {
+      seg.text.clone()
+    } else {
       text.push(' ');
-    }
+      format!(" {}", seg.text)
+    };
     text.push_str(&seg.text);
     let idx = tokens.len();
-    tokens.push(Token { id: 0, piece: seg.text.clone(), start_ms: seg.start_ms });
+    tokens.push(Token { id: 0, piece, start_ms: seg.start_ms });
     utterances.push(Utterance {
       speaker,
       start_ms: seg.start_ms,
@@ -463,6 +475,12 @@ pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> T
     });
   }
   Transcript { text, tokens, language, utterances, events }
+}
+
+/// Converts parsed segments into a [`Transcript`], keeping reconciled 1-based global speaker IDs
+/// (`S01` -> `0`, `S02` -> `1`, or dense first-seen indices when `S00` appears).
+pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> Transcript {
+  to_transcript_with(segments, language, false)
 }
 
 fn is_timestamp_char(ch: char) -> bool {
@@ -823,7 +841,7 @@ mod tests {
       tr.tokens,
       [
         Token { id: 0, piece: "Hello world, thanks!".into(), start_ms: 0 },
-        Token { id: 0, piece: "Quoted [S02] stays".into(), start_ms: 5500 },
+        Token { id: 0, piece: " Quoted [S02] stays".into(), start_ms: 5500 },
       ]
     );
     assert_eq!(
@@ -933,5 +951,25 @@ mod tests {
       got.extend(parser.close());
       assert_eq!(got, expected, "mismatch with char chunk width {width}");
     }
+  }
+
+  #[test]
+  fn transcript_preserves_separators_and_first_seen_order() {
+    let segs = parse("[0.0][S02]Hello[0.4][0.5][S01]world[0.9]");
+    let ordered = to_transcript_with(&segs, None, true);
+    assert_eq!(ordered.text, "Hello world");
+    assert_eq!(ordered.tokens[0].piece, "Hello");
+    assert_eq!(ordered.tokens[1].piece, " world");
+    assert_eq!(ordered.utterances[0].speaker, Some(0));
+    assert_eq!(ordered.utterances[1].speaker, Some(1));
+    assert_eq!(
+      ordered.words().into_iter().map(|w| w.text).collect::<Vec<_>>(),
+      vec!["Hello", "world"]
+    );
+
+    // Reconciled global IDs stay unchanged when `renumber_first_seen` is false.
+    let global = to_transcript(&segs, None);
+    assert_eq!(global.utterances[0].speaker, Some(1));
+    assert_eq!(global.utterances[1].speaker, Some(0));
   }
 }

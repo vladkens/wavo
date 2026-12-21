@@ -224,6 +224,33 @@ fn combine(
     }
     return;
   }
+  if (parts > 256u) {
+    if (lid == 0u) {
+      var m = -3.0e38;
+      for (var c = 0u; c < parts; c++) {
+        m = max(m, cb_part[base + c * stride + hd]);
+      }
+      var l = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        let at = base + c * stride + hd;
+        l += exp(cb_part[at] - m) * cb_part[at + 1u];
+      }
+      cb_w[0] = m;
+      cb_w[1] = 1.0 / l;
+    }
+    workgroupBarrier();
+    if (lid < hd) {
+      let m = cb_w[0];
+      let inv = cb_w[1];
+      var o = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        let w = exp(cb_part[base + c * stride + hd] - m) * inv;
+        o += w * cb_part[base + c * stride + lid];
+      }
+      cb_o[(p.src * num_workgroups.x + head) * hd + lid] = o;
+    }
+    return;
+  }
   if (lid == 0u) {
     var m = -3.0e38;
     for (var c = 0u; c < parts; c++) {
