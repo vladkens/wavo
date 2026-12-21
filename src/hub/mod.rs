@@ -632,10 +632,11 @@ impl Hub {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub fn lookup(&self, name: &str) -> Result<&'static ModelInfo> {
-    if let Ok(m) = lookup(name) {
-      return Ok(m);
-    }
-    let Some(l) = link::parse(name) else { return lookup(name) };
+    let err = match lookup(name) {
+      Ok(m) => return Ok(m),
+      Err(e) => e,
+    };
+    let Some(l) = link::parse(name) else { return Err(err) };
     match custom::built_in(&l) {
       Some(m) => Ok(m),
       None => self.cached_model(&l, name),

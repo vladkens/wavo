@@ -61,12 +61,13 @@ impl Remote {
     };
     let status = resp.status().as_u16();
     let text = resp.into_body().with_config().limit(MAX_LISTING).read_to_string();
-    let json = text.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let json = text.as_deref().ok().and_then(|t| serde_json::from_str::<Value>(t).ok());
     if status >= 400 {
       let said = json.as_ref().and_then(|j| Some(field(j, "error")?.as_str()?.to_owned()));
       return Err(Error::Hub(self.denied(repo, status, said)));
     }
 
+    text.map_err(|e| cache::http(&url, e))?;
     let bad = |what: &str| Error::Hub(format!("{url}: {what}"));
     let json = json.ok_or_else(|| bad("not JSON"))?;
     let id = field(&json, "id").and_then(Value::as_str).map(str::to_owned);
@@ -128,6 +129,9 @@ impl Remote {
       let (file, listed) = (&pin.file, pin.size);
       return Err(Error::Hub(format!("{file}: {size} bytes, the Hub's list said {listed}")));
     }
+    if size == 0 {
+      return Err(Error::Hub(format!("{}: empty file", pin.file)));
+    }
 
     let (mut head, mut want, mut arch) = (Vec::new(), FIRST.min(size), None);
     loop {
@@ -142,7 +146,10 @@ impl Remote {
       match Gguf::from_head(&head, size) {
         Ok(g) => return Ok(g),
         Err(Parse::Short(need)) => {
-          want = (need as u64).max(2 * head.len() as u64).min(size).min(gguf::MAX_HEADER as u64)
+          want = (need as u64).max(2 * head.len() as u64).min(size).min(gguf::MAX_HEADER as u64);
+          if want <= head.len() as u64 {
+            return Err(Error::Hub(format!("{}: truncated header", pin.file)));
+          }
         }
         Err(Parse::Bad(e)) => return Err(e),
       }
@@ -153,6 +160,9 @@ impl Remote {
   /// sends the whole file: the bytes before are skipped and the rest isn't read.
   fn read(&self, url: &str, head: &mut Vec<u8>, want: u64) -> Result<()> {
     let from = head.len() as u64;
+    if want <= from {
+      return Ok(());
+    }
     let req = self.agent.get(url).header("Range", format!("bytes={from}-{}", want - 1));
     let resp =
       cache::check(url, req.header("Accept-Encoding", "identity").call()).map_err(|f| f.0)?;
@@ -180,4 +190,51 @@ impl Remote {
 /// The value of `key` in a JSON object.
 fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
   v.get(key)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::io::{BufRead, BufReader, Write};
+  use std::net::TcpListener;
+
+  use super::*;
+
+  #[test]
+  fn rejects_zero_size_remote_gguf_without_underflow() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let sha = "0".repeat(64);
+    let sha_reply = sha.clone();
+    std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      let mut reader = BufReader::new(stream.try_clone().unwrap());
+      loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+          break;
+        }
+      }
+      let reply = format!(
+        "HTTP/1.1 200 OK\r\nX-Repo-Commit: {}\r\nX-Linked-Etag: \"{sha_reply}\"\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n",
+        "a".repeat(40)
+      );
+      let _ = stream.write_all(reply.as_bytes());
+    });
+
+    let remote = Remote { endpoint, token: None, agent: cache::agent(cache::IDLE) };
+    let pin = Pin {
+      repo: "o/r".into(),
+      file: "empty.gguf".into(),
+      commit: "a".repeat(40),
+      sha256: sha,
+      size: 0,
+    };
+    let Err(err) = remote.header(&pin) else { panic!("expected empty file error") };
+    assert!(err.to_string().contains("empty file"), "{err}");
+
+    let mut head = Vec::new();
+    assert!(remote.read("http://127.0.0.1:9/unused", &mut head, 0).is_ok());
+    assert!(head.is_empty());
+  }
 }
