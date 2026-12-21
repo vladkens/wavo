@@ -57,6 +57,25 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
   return r;
 }
 
+// Sum (or max) over a 128-thread workgroup. subgroup.wgsl has the fast version.
+fn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {
+  red[lid] = v;
+  workgroupBarrier();
+  for (var h = 64u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      if (is_max) {
+        red[lid] = max(red[lid], red[lid + h]);
+      } else {
+        red[lid] += red[lid + h];
+      }
+    }
+    workgroupBarrier();
+  }
+  let r = red[0];
+  workgroupBarrier();
+  return r;
+}
+
 // Workgroup (c, h, r): head h's query of row src + r (`stride` floats apart; R rows) against its
 // keys c·KEYS.. up to n − R + 1 + r (causal: the last row reads n), those of K/V head h / group: the
 // scores' maximum m, the sum l of exp(score − m) and the sum of exp(score − m)·V, as part
@@ -164,8 +183,6 @@ fn attend(
 @group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;
 
 var<workgroup> cb_w: array<f32, 256>;
-var<workgroup> cb_m: array<f32, 128>;
-var<workgroup> cb_l: array<f32, 128>;
 
 // One workgroup per head and row: attend's parts rescaled to their common maximum, summed and
 // normalized into o [rows][heads · head_dim] from row src on.
@@ -194,29 +211,10 @@ fn combine(
       mc = cb_part[at];
       lc = cb_part[at + 1u];
     }
-    cb_m[lid] = mc;
-    workgroupBarrier();
-    for (var step = 64u; step > 0u; step >>= 1u) {
-      if (lid < step) {
-        cb_m[lid] = max(cb_m[lid], cb_m[lid + step]);
-      }
-      workgroupBarrier();
-    }
-    let m = cb_m[0];
-    var w = 0.0;
-    if (lid < parts) {
-      w = exp(mc - m);
-    }
+    let m = reduce128(mc, lid, true);
+    let w = select(0.0, exp(mc - m), lid < parts);
     cb_w[lid] = w;
-    cb_l[lid] = w * lc;
-    workgroupBarrier();
-    for (var step = 64u; step > 0u; step >>= 1u) {
-      if (lid < step) {
-        cb_l[lid] += cb_l[lid + step];
-      }
-      workgroupBarrier();
-    }
-    let inv = 1.0 / cb_l[0];
+    let inv = 1.0 / reduce128(w * lc, lid, false);
     if (lid < hd) {
       var o = 0.0;
       for (var c = 0u; c < parts; c++) {
