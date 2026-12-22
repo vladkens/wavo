@@ -35,34 +35,6 @@ fn g4_gelu(x: f32) -> f32 {
   return 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)));
 }
 
-fn g4_max(v: f32, lid: u32) -> f32 {
-  g4_red[lid] = v;
-  workgroupBarrier();
-  for (var s = 32u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      g4_red[lid] = max(g4_red[lid], g4_red[lid + s]);
-    }
-    workgroupBarrier();
-  }
-  let r = g4_red[0];
-  workgroupBarrier();
-  return r;
-}
-
-fn g4_sum(v: f32, lid: u32) -> f32 {
-  g4_red[lid] = v;
-  workgroupBarrier();
-  for (var s = 32u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      g4_red[lid] += g4_red[lid + s];
-    }
-    workgroupBarrier();
-  }
-  let r = g4_red[0];
-  workgroupBarrier();
-  return r;
-}
-
 // o = gelu(a) · b[row · p.b + p.c + i] for p.a columns of p rows: the FFN's GeGLU (stride p.b = p.a,
 // offset 0) and the PLE gate (one 256-wide slice of the per-layer rows).
 @compute @workgroup_size(256)

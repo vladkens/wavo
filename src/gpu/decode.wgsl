@@ -41,42 +41,8 @@ var<workgroup> red: array<f32, 256>;
 var<workgroup> rv: array<vec2<f32>, 256>;
 
 // Sum (or max) over the 256-thread workgroup. subgroup.wgsl has the fast version.
-fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var h = 128u; h > 0u; h >>= 1u) {
-    if (lid < h) {
-      if (is_max) {
-        red[lid] = max(red[lid], red[lid + h]);
-      } else {
-        red[lid] += red[lid + h];
-      }
-    }
-    workgroupBarrier();
-  }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
-}
 
 // Sum (or max) over a 128-thread workgroup. subgroup.wgsl has the fast version.
-fn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var h = 64u; h > 0u; h >>= 1u) {
-    if (lid < h) {
-      if (is_max) {
-        red[lid] = max(red[lid], red[lid + h]);
-      } else {
-        red[lid] += red[lid + h];
-      }
-    }
-    workgroupBarrier();
-  }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
-}
 
 // Workgroup (c, h, r): head h's query of row src + r (`stride` floats apart; R rows) against its
 // keys c·KEYS.. up to n − R + 1 + r (causal: the last row reads n), those of K/V head h / group: the

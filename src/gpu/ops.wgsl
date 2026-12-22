@@ -23,23 +23,6 @@ var<workgroup> row: array<f32, 1024>;
 
 // Sum (or max) over a 256-thread workgroup. subgroup.wgsl has the fast version, which the decoder's
 // LayerNorm uses.
-fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      if (is_max) {
-        red[lid] = max(red[lid], red[lid + s]);
-      } else {
-        red[lid] += red[lid + s];
-      }
-    }
-    workgroupBarrier();
-  }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
-}
 
 // LayerNorm (eps in p.scale) of row t, one workgroup per row. With head_dim > 0 it also writes the
 // normalized row with rotary embedding: NEOX split-half rotation inside each head, using a
