@@ -1,9 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Gemma 4 helpers: elementwise combine (GELU · up, residual add, PLE mix, logit softcap), a fused
+// Gemma 4 helpers: elementwise combine (GELU · up, residual add, PLE mix), a fused
 // RMSNorm + residual + scale, F16 KV packing and a portable causal attention over the packed
 // cache, with an optional sliding window. No subgroup operations, so every adapter (and FXC
-// through naga) compiles it; `Gpu::gemma4` swaps the reductions for subgroup ones where the
-// adapter has them.
+// through naga) compiles it; the reductions are subgroup ones where the adapter has them.
 
 // One immediate struct for all kernels: naga sizes a module's immediates from its first one.
 struct Params {
@@ -53,17 +52,6 @@ fn g4_ple(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   let i = (wg.y * 65535u + wg.x) * 256u + lid;
   if (i < p.a) {
     g4_c[i] = (g4_a[i] + g4_b[i] * bitcast<f32>(p.b)) * bitcast<f32>(p.c);
-  }
-}
-
-// o = cap · tanh((a + b) / cap): the final logit softcap, with b a zero row (a real binding keeps
-// every kernel on the same three-buffer interface). Greedy decode skips it: the cap is strictly
-// monotonic, so the argmax over the raw logits is the same.
-@compute @workgroup_size(256)
-fn g4_softcap(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x < p.a) {
-    let cap = bitcast<f32>(p.b);
-    g4_c[id.x] = tanh((g4_a[id.x] + g4_b[id.x]) / cap) * cap;
   }
 }
 

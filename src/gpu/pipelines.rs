@@ -1,9 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Lock-free on-demand specialization caches for weight-typed GPU pipelines.
 //!
-//! Replaces eager compilation of all 140 decoder weight variants and 20 fast-GEMM variants with
-//! `OnceLock`-backed per-weight slots: a loaded model compiles only the `(op, weight)` pipelines
-//! it actually dispatches, and warm lookups are a single array index plus atomic acquire load.
+//! Replaces eager compilation of all 140 decoder weight variants with `OnceLock`-backed
+//! per-weight slots: a loaded model compiles only the `(op, weight)` pipelines it actually
+//! dispatches, and warm lookups are a single array index plus atomic acquire load. The fast GEMM's
+//! per-weight pipelines are still compiled eagerly when their tier is probed.
 
 use std::sync::OnceLock;
 
@@ -18,12 +19,8 @@ impl LazyByWeight {
   }
 
   /// Returns the pipeline for `w`, compiling it once on first request.
-  pub(super) fn get_or_init(
-    &self,
-    w: GemmWeight,
-    init: impl FnOnce(GemmWeight) -> Pipeline,
-  ) -> &Pipeline {
-    self.0[w as usize].get_or_init(|| init(w))
+  pub(super) fn get_or_init(&self, w: GemmWeight, init: impl FnOnce() -> Pipeline) -> &Pipeline {
+    self.0[w as usize].get_or_init(init)
   }
 
   /// Number of weight specializations compiled so far (for diagnostics and tests).
@@ -42,6 +39,8 @@ pub(super) enum BatchCap {
 }
 
 impl BatchCap {
+  /// The tightest specialization for `rows`, which is 1..=8 because `dispatch_gemv_batch` chunks
+  /// `m` in eights; anything above 8 still gets `M8`.
   pub(super) const fn for_rows(rows: usize) -> Self {
     if rows <= 2 {
       Self::M2
@@ -75,6 +74,24 @@ pub(super) enum GemvOp {
 }
 
 impl GemvOp {
+  /// Number of distinct `(op, batch ceiling)` specializations.
+  pub(super) const COUNT: usize = 14;
+
+  /// This op's slot in [`GemvCache`]'s table; every variant maps to a distinct index below
+  /// [`Self::COUNT`].
+  const fn index(self) -> usize {
+    match self {
+      Self::Plain => 0,
+      Self::Wide => 1,
+      Self::WideRms => 2,
+      Self::WideRmsSwiGlu => 3,
+      Self::Embed => 4,
+      Self::Batch(c) => 5 + c as usize,
+      Self::BatchRms(c) => 8 + c as usize,
+      Self::BatchRmsSwiGlu(c) => 11 + c as usize,
+    }
+  }
+
   const fn entry(self) -> &'static str {
     match self {
       Self::Plain => "gemv",
@@ -91,7 +108,7 @@ impl GemvOp {
   const fn batch_cap(self) -> Option<BatchCap> {
     match self {
       Self::Batch(c) | Self::BatchRms(c) | Self::BatchRmsSwiGlu(c) => Some(c),
-      _ => None,
+      Self::Plain | Self::Wide | Self::WideRms | Self::WideRmsSwiGlu | Self::Embed => None,
     }
   }
 }
@@ -99,46 +116,21 @@ impl GemvOp {
 /// Lazy specialization cache for `gemm.wgsl`'s decoder entry points.
 pub(super) struct GemvCache {
   module: wgpu::ShaderModule,
-  plain: LazyByWeight,
-  wide: LazyByWeight,
-  wide_rms: LazyByWeight,
-  wide_rms_swiglu: LazyByWeight,
-  batch: [LazyByWeight; 3],
-  batch_rms: [LazyByWeight; 3],
-  batch_rms_swiglu: [LazyByWeight; 3],
-  embed: LazyByWeight,
+  slots: [LazyByWeight; GemvOp::COUNT],
 }
 
 impl GemvCache {
   pub(super) fn new(module: wgpu::ShaderModule) -> Self {
-    Self {
-      module,
-      plain: LazyByWeight::new(),
-      wide: LazyByWeight::new(),
-      wide_rms: LazyByWeight::new(),
-      wide_rms_swiglu: LazyByWeight::new(),
-      batch: [const { LazyByWeight::new() }; 3],
-      batch_rms: [const { LazyByWeight::new() }; 3],
-      batch_rms_swiglu: [const { LazyByWeight::new() }; 3],
-      embed: LazyByWeight::new(),
-    }
+    Self { module, slots: [const { LazyByWeight::new() }; GemvOp::COUNT] }
   }
 
   fn slot(&self, op: GemvOp) -> &LazyByWeight {
-    match op {
-      GemvOp::Plain => &self.plain,
-      GemvOp::Wide => &self.wide,
-      GemvOp::WideRms => &self.wide_rms,
-      GemvOp::WideRmsSwiGlu => &self.wide_rms_swiglu,
-      GemvOp::Batch(c) => &self.batch[c as usize],
-      GemvOp::BatchRms(c) => &self.batch_rms[c as usize],
-      GemvOp::BatchRmsSwiGlu(c) => &self.batch_rms_swiglu[c as usize],
-      GemvOp::Embed => &self.embed,
-    }
+    &self.slots[op.index()]
   }
 
   pub(super) fn get(&self, device: &wgpu::Device, op: GemvOp, w: GemmWeight) -> &Pipeline {
-    self.slot(op).get_or_init(w, |w| match op.batch_cap() {
+    let cap = op.batch_cap();
+    self.slot(op).get_or_init(w, || match cap {
       Some(cap) => super::pipeline(
         device,
         &self.module,
@@ -152,9 +144,6 @@ impl GemvCache {
   /// Total number of `(op, weight)` pipelines compiled so far (out of 140 possible).
   #[cfg(test)]
   pub(super) fn compiled_count(&self) -> usize {
-    let single = [&self.plain, &self.wide, &self.wide_rms, &self.wide_rms_swiglu, &self.embed];
-    let groups = [&self.batch, &self.batch_rms, &self.batch_rms_swiglu];
-    single.iter().map(|s| s.compiled_count()).sum::<usize>()
-      + groups.iter().flat_map(|g| g.iter()).map(LazyByWeight::compiled_count).sum::<usize>()
+    self.slots.iter().map(LazyByWeight::compiled_count).sum()
   }
 }

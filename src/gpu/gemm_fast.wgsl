@@ -11,7 +11,7 @@
 // 4F-row tiles serve short inputs, where 8F-row ones leave too few workgroups or too much padding.
 // A dispatch with m == 0 is a probe: it writes the subgroup size and count to c[0..2].
 
-// 0: F32, 1: F16, 2: Q8_0, 3: Q5_0, 4: Q4_0, 5: Q4_1, 6: Q5_1, 7: Q4_K, 8: Q6_K, 9: Q5_K.
+// Weight type, as gemm.wgsl's WTYPE.
 override WTYPE: u32;
 // Four subgroups per workgroup: 128 threads at Wave32, 256 at Wave64.
 override WG: u32 = 128u;
@@ -58,8 +58,6 @@ var<workgroup> tile: array<f16, AT + (KS / F) * 8u * F * TF>;
 // F rows of two horizontal quadrants at a time, flushed in pairs to keep LDS <= 32 KiB when F = 16.
 var<workgroup> ct: array<f32, 8u * F * F>;
 
-// GELU as gemm.wgsl's.
-
 fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
   let o = (kk / F * ROWS + r) * TF + kk % F;
   tile[o] = f16(v.x);
@@ -67,18 +65,6 @@ fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
   tile[o + 2u] = f16(v.z);
   tile[o + 3u] = f16(v.w);
 }
-
-// Same load as gemm.wgsl's q5_word and q5_4. This module is not concatenated with that one.
-
-// Same Q4 load as gemm.wgsl. This module is not concatenated with that one.
-
-// Same Q4_K load as gemm.wgsl. This module is not concatenated with that one.
-
-// Same Q6_K load as gemm.wgsl. This module is not concatenated with that one.
-
-// Packed 20-byte Q5_K scale record (matches gemm.wgsl's q5k_dm).
-
-// Same Q5_K load as gemm.wgsl. This module is not concatenated with that one.
 
 // Stages a[m0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4].
 fn stage_a(m0: u32, k0: u32, i: u32) {
@@ -163,14 +149,8 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
   if (!WIDE || n0 + r < p.n) {
     switch WTYPE {
       case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
-      case 3u: { v = q5_at(n0 + r, k0 + kk); }
-      case 4u: { v = q4_at(n0 + r, k0 + kk); }
-      case 5u: { v = q41_at(n0 + r, k0 + kk); }
-      case 6u: { v = q51_at(n0 + r, k0 + kk); }
-      case 7u: { v = q4k_4(x); }
-      case 8u: { v = q6k_4(x); }
-      case 9u: { v = q5k_4(x); }
-      default: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+      case 2u: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+      default: { v = packed_at(n0 + r, k0 + kk, p.src_k); }
     }
   }
   put_w4(r, kk, v);

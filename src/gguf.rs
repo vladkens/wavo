@@ -27,85 +27,126 @@ const FIRST: usize = 1 << 20;
 /// ggml's `GGML_MAX_DIMS`.
 const MAX_DIMS: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Type {
-  F32,
-  F16,
+/// One block of a tensor type in the file.
+pub(crate) struct FileLayout {
+  /// Elements in one block.
+  pub elems: usize,
+  /// Bytes of one block.
+  pub bytes: usize,
+  /// A row holds a whole multiple of this many elements.
+  pub row_multiple: usize,
+}
+
+/// The tensor types wavo reads, one row each: its ggml id, block layout and the decoder of one
+/// block. A cloned format reuses another's decoder instead of adding a `to_f32` match arm.
+macro_rules! types {
+  ($(
+    $(#[$attr:meta])*
+    $name:ident = $id:literal, $elems:literal, $bytes:literal, $row:literal, $decode:ident;
+  )*) => {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Type {
+      $(
+        $(#[$attr])*
+        $name,
+      )*
+    }
+
+    impl Type {
+      fn from_ggml(id: u32) -> Option<Self> {
+        match id {
+          $($id => Some(Self::$name),)*
+          _ => None,
+        }
+      }
+
+      /// The file layout of one block of this type.
+      pub(crate) const fn layout(self) -> FileLayout {
+        match self {
+          $(Self::$name => FileLayout { elems: $elems, bytes: $bytes, row_multiple: $row },)*
+        }
+      }
+
+      /// The function decoding one block into its `layout().elems` f32 values.
+      const fn decode(self) -> fn(&[u8], &mut [f32]) {
+        match self {
+          $(Self::$name => $decode,)*
+        }
+      }
+
+      /// The readable names in declaration order, for the error that names them.
+      fn readable() -> String {
+        const NAMES: &[&str] = &[$(stringify!($name)),*];
+        let (last, rest) = NAMES.split_last().unwrap();
+        format!("{} and {last}", rest.join(", "))
+      }
+    }
+
+    /// ggml type id of `ty`.
+    #[cfg(test)]
+    fn ggml_id(ty: Type) -> u32 {
+      match ty {
+        $(Type::$name => $id,)*
+      }
+    }
+  };
+}
+
+types! {
+  F32 = 0, 1, 4, 1, decode_f32;
+  F16 = 1, 1, 2, 1, decode_f16;
   /// bfloat16: the high 16 bits of an f32, so a value is `f32::from_bits(u16 << 16)`.
-  BF16,
+  BF16 = 30, 1, 2, 1, decode_bf16;
   /// Blocks of 32 weights: f16 scale + 32 × i8 (34 bytes).
-  Q8_0,
+  Q8_0 = 8, 32, 34, 32, decode_q8_0;
   /// Blocks of 32 weights: f16 scale, 4 high-bit bytes, 16 low nibbles (22 bytes). A weight is
   /// `(code - 16) · scale`, with `code` in 0..31.
-  Q5_0,
+  Q5_0 = 6, 32, 22, 32, decode_q5_0;
   /// Blocks of 32 weights: f16 scale and 16 bytes of nibbles (18 bytes). A weight is
   /// `(code - 8) · scale`, with `code` in 0..15.
-  Q4_0,
+  Q4_0 = 2, 32, 18, 32, decode_q4_0;
   /// Blocks of 32 weights: f16 scale, f16 minimum, 16 bytes of nibbles (20 bytes). A weight is
   /// `code · scale + minimum`, with `code` in 0..15.
-  Q4_1,
+  Q4_1 = 3, 32, 20, 32, decode_q4_1;
   /// Blocks of 32 weights: f16 scale, f16 minimum, 4 high-bit bytes, 16 low nibbles (24 bytes). A
   /// weight is `code · scale + minimum`, with `code` in 0..31.
-  Q5_1,
+  Q5_1 = 7, 32, 24, 32, decode_q5_1;
   /// Blocks of 256 weights: f16 superblock scale, f16 superblock minimum, 12 bytes of 6-bit
   /// scales and minimums, 128 bytes of nibbles (144 bytes). A weight is
   /// `code · d · scale - dmin · min`, with `code` in 0..15 and `scale` and `min` in 0..63. The
   /// element count is a multiple of 256. Blocks follow weight order, so a row whose length is not
   /// a multiple of 256 shares a block with the next row.
   #[allow(non_camel_case_types)]
-  Q4_K,
+  Q4_K = 12, 256, 144, 32, decode_q4_k;
   /// Blocks of 256 weights: f16 superblock scale, f16 superblock minimum, 12 bytes of 6-bit
   /// scales and minimums, 32 high-bit bytes, 128 low nibbles (176 bytes). A weight is
   /// `code · d · scale - dmin · min`, with `code` in 0..31 and `scale` and `min` in 0..63. The
   /// element count is a multiple of 256. Blocks follow weight order, so a row whose length is not
   /// a multiple of 256 shares a block with the next row.
   #[allow(non_camel_case_types)]
-  Q5_K,
+  Q5_K = 13, 256, 176, 256, decode_q5_k;
   /// Blocks of 256 weights: 128 low-nibble bytes, 64 high-bit bytes, 16 i8 scales, one f16
   /// superblock scale (210 bytes). A weight is `d · scale · (code - 32)`, with `code` in 0..63
   /// and `scale` a signed i8. Sixteen weights share a scale. The element count is a multiple of
   /// 256. Blocks follow weight order, so a row whose length is not a multiple of 256 shares a
   /// block with the next row.
   #[allow(non_camel_case_types)]
-  Q6_K,
+  Q6_K = 14, 256, 210, 256, decode_q6_k;
 }
 
 impl Type {
-  fn from_ggml(id: u32) -> Option<Self> {
-    match id {
-      0 => Some(Self::F32),
-      1 => Some(Self::F16),
-      30 => Some(Self::BF16),
-      2 => Some(Self::Q4_0),
-      3 => Some(Self::Q4_1),
-      6 => Some(Self::Q5_0),
-      7 => Some(Self::Q5_1),
-      8 => Some(Self::Q8_0),
-      12 => Some(Self::Q4_K),
-      13 => Some(Self::Q5_K),
-      14 => Some(Self::Q6_K),
-      _ => None,
-    }
-  }
-
-  /// The bytes of a tensor of ggml-order `dims`; `None` when they pass `usize`, or for Q8_0 when
-  /// rows aren't whole blocks, as ggml requires.
+  /// The bytes of a tensor of ggml-order `dims`; `None` when they pass `usize`, when a row isn't
+  /// a whole number of blocks, as ggml requires, or when the flat tensor isn't.
   fn bytes(self, dims: &[usize]) -> Option<usize> {
     let n = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
-    match self {
-      Self::F32 => n.checked_mul(4),
-      Self::F16 | Self::BF16 => n.checked_mul(2),
-      Self::Q8_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(34)),
-      Self::Q5_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(22)),
-      Self::Q4_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(18)),
-      Self::Q4_1 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(20)),
-      Self::Q5_1 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(24)),
-      Self::Q4_K => {
-        dims.first().filter(|&&row| row % 32 == 0 && n % 256 == 0).and((n / 256).checked_mul(144))
-      }
-      Self::Q5_K => dims.first().filter(|&&row| row % 256 == 0).and((n / 256).checked_mul(176)),
-      Self::Q6_K => dims.first().filter(|&&row| row % 256 == 0).and((n / 256).checked_mul(210)),
+    let FileLayout { elems, bytes, row_multiple } = self.layout();
+    if row_multiple > 1 && !dims.first().is_some_and(|row| row.is_multiple_of(row_multiple)) {
+      return None;
     }
+    if !n.is_multiple_of(elems) {
+      return None;
+    }
+    (n / elems).checked_mul(bytes)
   }
 }
 
@@ -1054,10 +1095,7 @@ impl Gguf {
     let ty = match t.ty {
       Ok(ty) => ty,
       Err(id) => {
-        bail!(
-          "tensor {name} is {}: wavo reads F32, F16, BF16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q5_K and Q6_K",
-          type_name(id)
-        )
+        bail!("tensor {name} is {}: wavo reads {}", type_name(id), Type::readable())
       }
     };
     Ok(Tensor { dims: &t.dims, ty, gguf: self, start: self.data + t.offset, size: t.size })
@@ -1127,82 +1165,106 @@ impl Tensor<'_> {
     }
     let mut b = Vec::with_capacity(self.size);
     self.read(self.size.max(1), |_, piece| b.extend_from_slice(piece))?;
-    Ok(match self.ty {
-      Type::F32 => b.as_chunks().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
-      Type::F16 => b.as_chunks().0.iter().map(|&c| f16::from_le_bytes(c).to_f32()).collect(),
-      Type::BF16 => (b.as_chunks::<2>().0.iter())
-        .map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16))
-        .collect(),
-      Type::Q8_0 => (b.as_chunks::<34>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          block[2..].iter().map(move |&q| q as i8 as f32 * d)
-        })
-        .collect(),
-      Type::Q5_0 => (b.as_chunks::<22>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          q5_codes(block).into_iter().map(move |c| (c as i32 - 16) as f32 * d)
-        })
-        .collect(),
-      Type::Q4_0 => (b.as_chunks::<18>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          let qs: &[u8; 16] = block[2..].try_into().unwrap();
-          q4_codes(qs).into_iter().map(move |c| (c as i32 - 8) as f32 * d)
-        })
-        .collect(),
-      Type::Q4_1 => (b.as_chunks::<20>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          let m = f16::from_le_bytes([block[2], block[3]]).to_f32();
-          let qs: &[u8; 16] = block[4..].try_into().unwrap();
-          q4_codes(qs).into_iter().map(move |c| c as f32 * d + m)
-        })
-        .collect(),
-      Type::Q5_1 => (b.as_chunks::<24>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          let m = f16::from_le_bytes([block[2], block[3]]).to_f32();
-          q5_1_codes(block).into_iter().map(move |c| c as f32 * d + m)
-        })
-        .collect(),
-      Type::Q4_K => (b.as_chunks::<144>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          let min = f16::from_le_bytes([block[2], block[3]]).to_f32();
-          let scales: &[u8; 12] = block[4..16].try_into().unwrap();
-          let qs: &[u8; 128] = block[16..].try_into().unwrap();
-          let codes = q4k_codes(qs);
-          (0..8).flat_map(move |j| {
-            let (scale, m) = scale_min_k4(scales, j);
-            let (d1, m1) = (d * scale as f32, min * m as f32);
-            (0..32).map(move |l| d1 * codes[j * 32 + l] as f32 - m1)
-          })
-        })
-        .collect(),
-      Type::Q5_K => (b.as_chunks::<176>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-          let min = f16::from_le_bytes([block[2], block[3]]).to_f32();
-          let scales: &[u8; 12] = block[4..16].try_into().unwrap();
-          let codes = q5k_codes(block);
-          (0..8).flat_map(move |j| {
-            let (scale, m) = scale_min_k4(scales, j);
-            let (d1, m1) = (d * scale as f32, min * m as f32);
-            (0..32).map(move |l| d1 * codes[j * 32 + l] as f32 - m1)
-          })
-        })
-        .collect(),
-      Type::Q6_K => (b.as_chunks::<210>().0.iter())
-        .flat_map(|block| {
-          let d = f16::from_le_bytes([block[208], block[209]]).to_f32();
-          let scales: &[u8; 16] = block[192..208].try_into().unwrap();
-          let codes = q6k_codes(block);
-          (0..256).map(move |i| d * scales[i / 16] as i8 as f32 * codes[i] as f32)
-        })
-        .collect(),
-    })
+    let layout = self.ty.layout();
+    let decode = self.ty.decode();
+    let blocks = b.len() / layout.bytes;
+    let mut out = vec![0.0; blocks * layout.elems];
+    for (block, values) in b.chunks_exact(layout.bytes).zip(out.chunks_exact_mut(layout.elems)) {
+      decode(block, values);
+    }
+    Ok(out)
+  }
+}
+
+/// One F32 block: a little-endian f32.
+fn decode_f32(block: &[u8], out: &mut [f32]) {
+  out[0] = f32::from_le_bytes(block.try_into().unwrap());
+}
+
+/// One F16 block: a little-endian f16.
+fn decode_f16(block: &[u8], out: &mut [f32]) {
+  out[0] = f16::from_le_bytes(block.try_into().unwrap()).to_f32();
+}
+
+/// One BF16 block: the high 16 bits of an f32.
+fn decode_bf16(block: &[u8], out: &mut [f32]) {
+  out[0] = f32::from_bits((u16::from_le_bytes(block.try_into().unwrap()) as u32) << 16);
+}
+
+fn decode_q8_0(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  for (o, &q) in out.iter_mut().zip(&block[2..]) {
+    *o = q as i8 as f32 * d;
+  }
+}
+
+fn decode_q5_0(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  for (o, c) in out.iter_mut().zip(q5_codes(block.try_into().unwrap())) {
+    *o = (c as i32 - 16) as f32 * d;
+  }
+}
+
+fn decode_q4_0(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  let qs: &[u8; 16] = block[2..].try_into().unwrap();
+  for (o, c) in out.iter_mut().zip(q4_codes(qs)) {
+    *o = (c as i32 - 8) as f32 * d;
+  }
+}
+
+fn decode_q4_1(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  let m = f16::from_le_bytes([block[2], block[3]]).to_f32();
+  let qs: &[u8; 16] = block[4..].try_into().unwrap();
+  for (o, c) in out.iter_mut().zip(q4_codes(qs)) {
+    *o = c as f32 * d + m;
+  }
+}
+
+fn decode_q5_1(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  let m = f16::from_le_bytes([block[2], block[3]]).to_f32();
+  for (o, c) in out.iter_mut().zip(q5_1_codes(block.try_into().unwrap())) {
+    *o = c as f32 * d + m;
+  }
+}
+
+fn decode_q4_k(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  let min = f16::from_le_bytes([block[2], block[3]]).to_f32();
+  let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+  let qs: &[u8; 128] = block[16..].try_into().unwrap();
+  let codes = q4k_codes(qs);
+  for j in 0..8 {
+    let (scale, m) = scale_min_k4(scales, j);
+    let (d1, m1) = (d * scale as f32, min * m as f32);
+    for l in 0..32 {
+      out[j * 32 + l] = d1 * codes[j * 32 + l] as f32 - m1;
+    }
+  }
+}
+
+fn decode_q5_k(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+  let min = f16::from_le_bytes([block[2], block[3]]).to_f32();
+  let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+  let codes = q5k_codes(block.try_into().unwrap());
+  for j in 0..8 {
+    let (scale, m) = scale_min_k4(scales, j);
+    let (d1, m1) = (d * scale as f32, min * m as f32);
+    for l in 0..32 {
+      out[j * 32 + l] = d1 * codes[j * 32 + l] as f32 - m1;
+    }
+  }
+}
+
+fn decode_q6_k(block: &[u8], out: &mut [f32]) {
+  let d = f16::from_le_bytes([block[208], block[209]]).to_f32();
+  let scales: &[u8; 16] = block[192..208].try_into().unwrap();
+  let codes = q6k_codes(block.try_into().unwrap());
+  for i in 0..256 {
+    out[i] = d * scales[i / 16] as i8 as f32 * codes[i] as f32;
   }
 }
 
@@ -1497,24 +1559,6 @@ fn rewrite(
     src_bytes,
     dst_bytes: (header.len() + cursor) as u64,
   })
-}
-
-/// ggml type id of `ty`.
-#[cfg(test)]
-fn ggml_id(ty: Type) -> u32 {
-  match ty {
-    Type::F32 => 0,
-    Type::F16 => 1,
-    Type::Q4_0 => 2,
-    Type::Q4_1 => 3,
-    Type::Q5_0 => 6,
-    Type::Q5_1 => 7,
-    Type::Q8_0 => 8,
-    Type::Q4_K => 12,
-    Type::Q5_K => 13,
-    Type::Q6_K => 14,
-    Type::BF16 => 30,
-  }
 }
 
 /// A metadata value for [`Gguf::with_meta`] in tests.

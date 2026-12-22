@@ -47,14 +47,8 @@ fn gemm64(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       switch WTYPE {
         case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
         case 1u: { v = vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
-        case 3u: { v = q5_at(row, col); }
-        case 4u: { v = q4_at(row, col); }
-        case 5u: { v = q41_at(row, col); }
-        case 6u: { v = q51_at(row, col); }
-        case 7u: { v = q4k_4(x); }
-        case 8u: { v = q6k_4(x); }
-        case 9u: { v = q5k_4(x); }
-        default: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+        case 2u: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+        default: { v = packed_at(row, col, p.src_k); }
       }
       let o = e / 32u * S + e % 32u;
       wt64[o] = to_half(v.x);

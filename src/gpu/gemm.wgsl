@@ -71,37 +71,11 @@ fn to_half(x: f32) -> f32 {
   return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
 }
 
-// The u32 that holds four Q5 codes starting at weight x (a multiple of 4). Codes are packed
-// little-endian, five bits each, 24 bytes per 32. gemm_fast.wgsl has the same load.
-
-// Four Q4 codes at weight x (a multiple of 4). Nibbles are in weight order, 16 bytes per 32.
-
-// f16 scale and f16 minimum of one Q4_1 or Q5_1 block.
-
-// Stride of a stored Q4 or Q5 row. Padded conv columns are not stored.
-
-// Four Q4 weights at `col` of a stored row. A row that already fills `k` is one aligned load.
-
-// Four Q4_K codes at weight x (a multiple of 4). Nibbles are in weight order, eight per word.
-
-// `d · scale` and `dmin · min` for the group of 32 that contains x. Upload stored the product.
-
-// Four Q6_K weights at x (a multiple of 4). Codes are i8 in weight order, already −32. Sixteen
-// weights share one i8 scale, so the four codes share it. The scale record is f16 d, then the
-// scales, then two pad bytes.
-
-// Packed 20-byte Q5_K scale record: f16 d, f16 dmin, eight u8 scales, eight u8 minimums.
-
-// Four Q5_K codes at x (a multiple of 4). Bytes 0..31 in weight order, 256 per block.
-
 // The [ROWS][32] tile of a as [row][k quad], rows padded to 9 quads against bank conflicts; the
 // [32][COLS] tile of W as [k][column quad]. W is stored as the to_half values, two f16 pairs per
 // column quad, and the inner loop unpacks them back to those f32 values (the exponent-preserving
 // fallback replaces them with `array<vec4<f32>, WT>`).
 var<workgroup> at: array<vec4<f32>, 576>;
-
-// GELU with erf as ggml-metal computes it: `erf_approx` (Abramowitz–Stegun 7.1.26) in
-// ggml/src/ggml-metal/kernels/common.h, `0.5·x·(1 + erf(x/√2))` in unary.metal.
 
 fn store_one(i: u32, v: f32) {
   switch p.mode {
@@ -148,28 +122,19 @@ fn w_words(n: u32, k: u32) -> vec4<u32> {
   switch WTYPE {
     case 0u: { return vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]); }
     case 1u: { return vec4(w[x / 2u], w[x / 2u + 1u], 0u, 0u); }
-    case 3u: { return bitcast<vec4<u32>>(q5_at(n, k)); }
-    case 4u: { return bitcast<vec4<u32>>(q4_at(n, k)); }
-    case 5u: { return bitcast<vec4<u32>>(q41_at(n, k)); }
-    case 6u: { return bitcast<vec4<u32>>(q51_at(n, k)); }
-    case 7u: { return bitcast<vec4<u32>>(q4k_4(x)); }
-    case 8u: { return bitcast<vec4<u32>>(q6k_4(x)); }
-    case 9u: { return bitcast<vec4<u32>>(q5k_4(x)); }
-    default: { return vec4(w[x / 4u], scales[x / 64u], (x / 32u) & 1u, 0u); }
+    case 2u: { return vec4(w[x / 4u], scales[x / 64u], (x / 32u) & 1u, 0u); }
+    default: { return bitcast<vec4<u32>>(packed_at(n, k, p.src_k)); }
   }
 }
 
-// The 4 weights of `w_words`, rounded.
+// The 4 weights of `w_words`, rounded. A packed type arrives already dequantized as f32 bits.
 fn w_floats(v: vec4<u32>) -> vec4<f32> {
-  var x: vec4<f32>;
-  switch WTYPE {
-    case 0u: { x = bitcast<vec4<f32>>(v); }
-    case 1u: { x = vec4(unpack2x16float(v.x), unpack2x16float(v.y)); }
-    case 3u, 4u, 5u, 6u, 7u, 8u, 9u: { x = bitcast<vec4<f32>>(v); }
-    default: {
-      let s = unpack2x16float(v.y);
-      x = vec4<f32>(unpack4xI8(v.x)) * select(s.x, s.y, v.z == 1u);
-    }
+  var x = bitcast<vec4<f32>>(v);
+  if WTYPE == 1u {
+    x = vec4(unpack2x16float(v.x), unpack2x16float(v.y));
+  } else if WTYPE == 2u {
+    let s = unpack2x16float(v.y);
+    x = vec4<f32>(unpack4xI8(v.x)) * select(s.x, s.y, v.z == 1u);
   }
   return vec4(to_half(x.x), to_half(x.y), to_half(x.z), to_half(x.w));
 }
@@ -316,12 +281,11 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
       let w0 = vec4(unpack2x16float(w[h]), unpack2x16float(w[h + 1u]));
       return dot(w0, a0) + dot(vec4(unpack2x16float(w[h + 2u]), unpack2x16float(w[h + 3u])), a1);
     }
-    case 3u: { return dot(q5_at(row, 8u * j), a0) + dot(q5_at(row, 8u * j + 4u), a1); }
-    case 4u: { return dot(q4_at(row, 8u * j), a0) + dot(q4_at(row, 8u * j + 4u), a1); }
-    case 5u: { return dot(q41_at(row, 8u * j), a0) + dot(q41_at(row, 8u * j + 4u), a1); }
-    case 6u: { return dot(q51_at(row, 8u * j), a0) + dot(q51_at(row, 8u * j + 4u), a1); }
-    case 7u: { return dot(q4k_4(x), a0) + dot(q4k_4(x + 4u), a1); }
-    case 8u: { return dot(q6k_4(x), a0) + dot(q6k_4(x + 4u), a1); }
+    case 2u: {
+      let q = x / 4u;
+      let d = dot(vec4<f32>(unpack4xI8(w[q])), a0) + dot(vec4<f32>(unpack4xI8(w[q + 1u])), a1);
+      return d * scale(x / 32u);
+    }
     case 9u: {
       // x is a multiple of 8, so two words hold the eight codes and one group of 32 holds the scale.
       let block = x / 256u;
@@ -333,19 +297,16 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
         + dot(c1, a1) * s.x - (a1.x + a1.y + a1.z + a1.w) * s.y;
     }
     default: {
-      let q = x / 4u;
-      let d = dot(vec4<f32>(unpack4xI8(w[q])), a0) + dot(vec4<f32>(unpack4xI8(w[q + 1u])), a1);
-      return d * scale(x / 32u);
+      return dot(packed_at(row, 8u * j, p.src_k), a0) + dot(packed_at(row, 8u * j + 4u, p.src_k), a1);
     }
   }
 }
 
 var<workgroup> red: array<f32, 256>;
 
-// The sum of s over each group of 32 threads (lid / 32), for its lane 0. subgroup.wgsl has the
-// fast version.
+// The sum of s over each group of 32 threads (lid / 32), for its lane 0.
 
-// The sum of s over a 64-thread workgroup, for lane 0. subgroup.wgsl has the fast version.
+// The sum of s over a 64-thread workgroup, for lane 0.
 
 // c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 1 row of W
 // per group, each thread over 8 weights at a time (8 contiguous words per 4 threads and row).
@@ -509,14 +470,8 @@ fn embed(@builtin(global_invocation_id) id: vec3<u32>) {
     switch WTYPE {
       case 0u: { v = bitcast<f32>(w[x]); }
       case 1u: { v = unpack2x16float(w[x / 2u])[x % 2u]; }
-      case 3u: { v = q5_one(x); }
-      case 4u: { v = q4_one(x); }
-      case 5u: { v = q41_one(x); }
-      case 6u: { v = q51_one(x); }
-      case 7u: { v = lane(q4k_4(x & ~3u), x); }
-      case 8u: { v = lane(q6k_4(x & ~3u), x); }
-      case 9u: { v = lane(q5k_4(x & ~3u), x); }
-      default: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
+      case 2u: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
+      default: { v = lane(packed_at(0u, x & ~3u, 0u), x); }
     }
   }
   c[p.n + id.y * p.k + i] = v + a[p.offset + i] + bias[i];

@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 
 use half::f16;
 
+use super::lanes;
 use crate::cpu::gemm::{Linear as CpuLinear, Out, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{rms_norm as cpu_rms_norm, softmax_row, swiglu as cpu_swiglu};
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
@@ -544,6 +545,7 @@ pub(crate) fn cpu_head_norm_partial_rope(
 
 enum CpuLayerKind {
   Recurrent {
+    state_idx: usize,
     qkvz: CpuLinear,
     ba: CpuLinear,
     conv_w: Vec<f32>,
@@ -553,6 +555,7 @@ enum CpuLayerKind {
     ssm_out: CpuLinear,
   },
   FullAttn {
+    state_idx: usize,
     qkv: CpuLinear,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
@@ -579,10 +582,10 @@ pub(crate) struct CpuModel {
 type KvPair = (Vec<Vec<f16>>, Vec<Vec<f16>>);
 
 pub(crate) struct CpuState {
-  /// Per-layer (Some for recurrent): `[conv_dim][conv_k - 1]` and `[H_v][S_v][S_k]`.
-  recr: Vec<Option<(Vec<f32>, Vec<f32>)>>,
-  /// Per-layer (Some for full attn): `k[kv_heads][cols * hd]`, `v[kv_heads][cols * hd]`.
-  kv: Vec<Option<KvPair>>,
+  /// Dense recurrent-layer state: `[conv_dim][conv_k - 1]` and `[H_v][S_v][S_k]`.
+  recr: Vec<(Vec<f32>, Vec<f32>)>,
+  /// Dense full-attention KV cache: `k[kv_heads][cols * hd]`, `v[kv_heads][cols * hd]`.
+  kv: Vec<KvPair>,
   cols: usize,
   hd: usize,
 }
@@ -594,7 +597,7 @@ impl CpuState {
     }
     let new_cols = need.max(self.cols.saturating_mul(2)).next_multiple_of(256);
     let len = new_cols * self.hd;
-    for slot in self.kv.iter_mut().flatten() {
+    for slot in &mut self.kv {
       for b in slot.0.iter_mut().chain(&mut slot.1) {
         b.resize(len, f16::ZERO);
       }
@@ -609,7 +612,9 @@ impl CpuModel {
     let layer = |i: usize| {
       let w = |n: &str, dims: &[usize]| g.tensor(&format!("blk.{i}.{n}"), dims);
       let norm_attn = w("attn_norm.weight", &[d])?.to_f32()?;
-      let kind = if cfg.recurrent[i] {
+      let is_r = cfg.recurrent[i];
+      let state_idx = cfg.recurrent[..i].iter().filter(|&&r| r == is_r).count();
+      let kind = if is_r {
         let qkvz = CpuLinear::new(
           &[
             w("attn_qkv.weight", &[d, cfg.conv_dim()])?,
@@ -625,6 +630,7 @@ impl CpuModel {
           Vec::new(),
         )?;
         CpuLayerKind::Recurrent {
+          state_idx,
           qkvz,
           ba,
           conv_w: w("ssm_conv1d.weight", &[cfg.conv_k, cfg.conv_dim()])?.to_f32()?,
@@ -643,6 +649,7 @@ impl CpuModel {
           Vec::new(),
         )?;
         CpuLayerKind::FullAttn {
+          state_idx,
           qkv,
           q_norm: w("attn_q_norm.weight", &[cfg.hd])?.to_f32()?,
           k_norm: w("attn_k_norm.weight", &[cfg.hd])?.to_f32()?,
@@ -674,27 +681,21 @@ impl CpuModel {
 
   fn new_state(&self, cols: usize) -> CpuState {
     let c = &self.cfg;
-    let recr = c
-      .recurrent
-      .iter()
-      .map(|&r| {
-        r.then(|| {
-          (
-            vec![0.0f32; c.conv_dim() * (c.conv_k - 1)],
-            vec![0.0f32; c.num_v_heads * c.head_k_dim * c.head_k_dim],
-          )
-        })
+    let n_recr = c.recurrent.iter().filter(|&&r| r).count();
+    let n_kv = c.layers - n_recr;
+    let recr = (0..n_recr)
+      .map(|_| {
+        (
+          vec![0.0f32; c.conv_dim() * (c.conv_k - 1)],
+          vec![0.0f32; c.num_v_heads * c.head_k_dim * c.head_k_dim],
+        )
       })
       .collect();
-    let kv = c
-      .recurrent
-      .iter()
-      .map(|&r| {
-        (!r).then(|| {
-          let k = (0..c.kv_heads).map(|_| vec![f16::ZERO; cols * c.hd]).collect();
-          let v = (0..c.kv_heads).map(|_| vec![f16::ZERO; cols * c.hd]).collect();
-          (k, v)
-        })
+    let kv = (0..n_kv)
+      .map(|_| {
+        let k = (0..c.kv_heads).map(|_| vec![f16::ZERO; cols * c.hd]).collect();
+        let v = (0..c.kv_heads).map(|_| vec![f16::ZERO; cols * c.hd]).collect();
+        (k, v)
       })
       .collect();
     CpuState { recr, kv, cols, hd: c.hd }
@@ -732,15 +733,24 @@ impl CpuModel {
       _ => cpu_gemm(a, l, out, rows, e),
     };
 
-    for (li, layer) in self.layers.iter().enumerate() {
+    for layer in &self.layers {
       cpu_rms_norm(&x, &layer.norm_attn, &mut y, c.rms_eps);
       match &layer.kind {
-        CpuLayerKind::Recurrent { qkvz, ba: ba_lin, conv_w, dt_bias, ssm_a, ssm_norm, ssm_out } => {
+        CpuLayerKind::Recurrent {
+          state_idx,
+          qkvz,
+          ba: ba_lin,
+          conv_w,
+          dt_bias,
+          ssm_a,
+          ssm_norm,
+          ssm_out,
+        } => {
           let qkvz_len = rows * c.qkvz_dim();
           mm(&y, qkvz, &mut qkv[..qkvz_len], Epilogue::Bias);
           let ba_len = rows * 2 * c.num_v_heads;
           mm(&y, ba_lin, &mut ba[..ba_len], Epilogue::Bias);
-          let (conv_st, ssm_st) = state.recr[li].as_mut().unwrap();
+          let (conv_st, ssm_st) = &mut state.recr[*state_idx];
           cpu_conv_silu(
             &qkv[..qkvz_len],
             conv_w,
@@ -777,13 +787,13 @@ impl CpuModel {
           );
           mm(&att[..out_len], ssm_out, &mut x, Epilogue::Residual(1.0));
         }
-        CpuLayerKind::FullAttn { qkv: qkv_lin, q_norm, k_norm, out } => {
+        CpuLayerKind::FullAttn { state_idx, qkv: qkv_lin, q_norm, k_norm, out } => {
           let stride = c.attn_qkv_stride();
           let q_total = c.attn_q_total();
           let kv_dim = c.attn_kv_dim();
           let qkv_len = rows * stride;
           mm(&y, qkv_lin, &mut qkv[..qkv_len], Epilogue::Bias);
-          let (k_cache, v_cache) = state.kv[li].as_mut().unwrap();
+          let (k_cache, v_cache) = &mut state.kv[*state_idx];
           for r in 0..rows {
             let row = &mut qkv[r * stride..][..stride];
             let rope_row = &rope[(pos + r) * c.rope_dim..][..c.rope_dim];
@@ -891,6 +901,7 @@ impl CpuModel {
 // ============================================================================
 
 struct GpuRecurrent {
+  state_idx: usize,
   /// Stacked `[attn_qkv | attn_gate | ssm_alpha | ssm_beta]` (`conv_dim + val_dim + 2 *
   /// num_v_heads`).
   qkvz: StackedLinear,
@@ -901,6 +912,7 @@ struct GpuRecurrent {
 }
 
 struct GpuFullAttn {
+  state_idx: usize,
   qkv: StackedLinear,
   heads: Buffer,
   out: GpuLinear,
@@ -950,10 +962,10 @@ pub(crate) struct GpuBuffers {
   pub logits: Buffer,
   zeros: Buffer,
   rope: Buffer,
-  /// Per-layer recurrent `(conv_state, ssm_state)`.
-  recr: Vec<Option<(Buffer, Buffer)>>,
-  /// Per-layer full-attention F16 KV cache.
-  kv: Vec<Option<Buffer>>,
+  /// Dense recurrent-layer `(conv_state, ssm_state)`.
+  recr: Vec<(Buffer, Buffer)>,
+  /// Dense full-attention F16 KV cache.
+  kv: Vec<Buffer>,
 }
 
 /// Buffers for batched single-step decode across `batch` independent cues (`1..=32`).
@@ -979,29 +991,8 @@ pub(crate) struct GpuBatchBuffers {
   argmax_scratch: Buffer,
   zeros: Buffer,
   rope: Buffer,
-  recr: Vec<Option<(Buffer, Buffer)>>,
-  kv: Vec<Option<Buffer>>,
-}
-
-/// Detects a repeated n-gram loop at the tail of `tokens`.
-///
-/// If any n-gram of length `n` in `4..=12` repeats `4` consecutive times at the tail
-/// (`tokens[len - 4*n .. len]`), returns `Some(len - 3 * n)` to keep the first occurrence and
-/// trim the 3 trailing duplicates. Returns `None` for normal (non-looping) tails.
-fn detect_repeat_loop(tokens: &[u32]) -> Option<usize> {
-  let len = tokens.len();
-  for n in 4..=12usize {
-    let need = 4 * n;
-    if len < need {
-      continue;
-    }
-    let tail = &tokens[len - need..];
-    let pat = &tail[..n];
-    if tail[n..2 * n] == *pat && tail[2 * n..3 * n] == *pat && tail[3 * n..4 * n] == *pat {
-      return Some(len - 3 * n);
-    }
-  }
-  None
+  recr: Vec<(Buffer, Buffer)>,
+  kv: Vec<Buffer>,
 }
 
 impl GpuModel {
@@ -1011,7 +1002,9 @@ impl GpuModel {
     let layer = |i: usize| {
       let w = |n: &str, dims: &[usize]| g.tensor(&format!("blk.{i}.{n}"), dims);
       let norm_attn = channels(&format!("blk.{i}.attn_norm.weight"))?;
-      let kind = if cfg.recurrent[i] {
+      let is_r = cfg.recurrent[i];
+      let state_idx = cfg.recurrent[..i].iter().filter(|&&r| r == is_r).count();
+      let kind = if is_r {
         let qkvz = gpu.linear_grouped(&[
           w("attn_qkv.weight", &[d, cfg.conv_dim()])?,
           w("attn_gate.weight", &[d, cfg.val_dim()])?,
@@ -1028,7 +1021,14 @@ impl GpuModel {
         let dt_a = gpu.upload(&dt_a_data)?;
         let ssm_norm = gpu.upload(&w("ssm_norm.weight", &[cfg.head_k_dim])?.to_f32()?)?;
         let ssm_out = gpu.linear(&[w("ssm_out.weight", &[cfg.val_dim(), d])?], &[])?;
-        GpuLayerKind::Recurrent(Box::new(GpuRecurrent { qkvz, conv_w, dt_a, ssm_norm, ssm_out }))
+        GpuLayerKind::Recurrent(Box::new(GpuRecurrent {
+          state_idx,
+          qkvz,
+          conv_w,
+          dt_a,
+          ssm_norm,
+          ssm_out,
+        }))
       } else {
         let qkv = gpu.linear_grouped(&[
           w("attn_q.weight", &[d, cfg.attn_q_total()])?,
@@ -1042,7 +1042,7 @@ impl GpuModel {
         .concat();
         let heads = gpu.upload(&heads_data)?;
         let out = gpu.linear(&[w("attn_output.weight", &[cfg.attn_q_dim(), d])?], &[])?;
-        GpuLayerKind::FullAttn(Box::new(GpuFullAttn { qkv, heads, out }))
+        GpuLayerKind::FullAttn(Box::new(GpuFullAttn { state_idx, qkv, heads, out }))
       };
       let norm_ffn = channels(&format!("blk.{i}.post_attention_norm.weight"))?;
       let up =
@@ -1101,20 +1101,17 @@ impl GpuModel {
     let head = self.lm_head.as_ref().unwrap_or(&self.embed);
     let qkv_stride = self.qkvz_stride.max(self.attn_qkv_stride);
     let att_dim = c.val_dim().max(c.attn_q_dim());
-    let recr = c
-      .recurrent
-      .iter()
-      .map(|&is_r| {
-        is_r.then(|| {
-          (
-            gpu.buffer(c.conv_dim() * (c.conv_k - 1)),
-            gpu.buffer(c.num_v_heads * c.head_k_dim * c.head_k_dim),
-          )
-        })
+    let n_recr = c.recurrent.iter().filter(|&&is_r| is_r).count();
+    let n_kv = c.layers - n_recr;
+    let recr = (0..n_recr)
+      .map(|_| {
+        (
+          gpu.buffer(c.conv_dim() * (c.conv_k - 1)),
+          gpu.buffer(c.num_v_heads * c.head_k_dim * c.head_k_dim),
+        )
       })
       .collect();
-    let kv =
-      c.recurrent.iter().map(|&is_r| (!is_r).then(|| gpu.buffer(cols * c.attn_kv_dim()))).collect();
+    let kv = (0..n_kv).map(|_| gpu.buffer(cols * c.attn_kv_dim())).collect();
     GpuBuffers {
       cols,
       rows,
@@ -1149,13 +1146,12 @@ impl GpuModel {
 
   pub fn record_rows(&self, p: &mut Pass, b: &GpuBuffers, rows: usize, pos: usize) {
     let c = &self.cfg;
-    let items: Vec<usize> = (0..self.layers.len()).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, c.d, c.rms_eps);
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
-          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let (conv_state, ssm_state) = &b.recr[r.state_idx];
           let ba_off = c.qkvz_dim();
           p.gemm_stacked(
             &b.y,
@@ -1206,7 +1202,7 @@ impl GpuModel {
           p.gemm(&b.att, &r.ssm_out, &b.x, rows, Epilogue::Residual(1.0));
         }
         GpuLayerKind::FullAttn(a) => {
-          let cache = b.kv[li].as_ref().unwrap();
+          let cache = &b.kv[a.state_idx];
           p.gemm_stacked(
             &b.y,
             &a.qkv,
@@ -1249,10 +1245,10 @@ impl GpuModel {
   pub fn record_step(&self, p: &mut Pass, b: &GpuBuffers, token: (&Buffer, usize), pos: usize) {
     let c = &self.cfg;
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
-    for (li, l) in self.layers.iter().enumerate() {
+    for l in &self.layers {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
-          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let (conv_state, ssm_state) = &b.recr[r.state_idx];
           let ba_off = c.qkvz_dim();
           p.gemv_rms_stacked(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, c.rms_eps);
           p.q35_conv_silu(
@@ -1295,7 +1291,7 @@ impl GpuModel {
           p.gemv(&b.att, &r.ssm_out, &b.x, Epilogue::Residual(1.0), 0);
         }
         GpuLayerKind::FullAttn(a) => {
-          let cache = b.kv[li].as_ref().unwrap();
+          let cache = &b.kv[a.state_idx];
           p.gemv_rms_stacked(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, c.rms_eps);
           p.q35_attn_prep(
             &b.qkvz,
@@ -1360,23 +1356,17 @@ impl GpuModel {
     let head = self.lm_head.as_ref().unwrap_or(&self.embed);
     let qkv_stride = self.qkvz_stride.max(self.attn_qkv_stride);
     let att_dim = c.val_dim().max(c.attn_q_dim());
-    let recr = c
-      .recurrent
-      .iter()
-      .map(|&is_r| {
-        is_r.then(|| {
-          (
-            gpu.buffer(batch * c.conv_dim() * (c.conv_k - 1)),
-            gpu.buffer(batch * c.num_v_heads * c.head_k_dim * c.head_k_dim),
-          )
-        })
+    let n_recr = c.recurrent.iter().filter(|&&is_r| is_r).count();
+    let n_kv = c.layers - n_recr;
+    let recr = (0..n_recr)
+      .map(|_| {
+        (
+          gpu.buffer(batch * c.conv_dim() * (c.conv_k - 1)),
+          gpu.buffer(batch * c.num_v_heads * c.head_k_dim * c.head_k_dim),
+        )
       })
       .collect();
-    let kv = c
-      .recurrent
-      .iter()
-      .map(|&is_r| (!is_r).then(|| gpu.buffer(batch * cols * c.kv_heads * c.hd)))
-      .collect();
+    let kv = (0..n_kv).map(|_| gpu.buffer(batch * cols * c.kv_heads * c.hd)).collect();
     GpuBatchBuffers {
       batch,
       rows: min_rows,
@@ -1416,16 +1406,14 @@ impl GpuModel {
     let ssm_len = c.num_v_heads * c.head_k_dim * c.head_k_dim;
     let kv_len = c.kv_heads * c.hd * src.cols;
     let mut last: &Buffer = &dst.x;
-    for li in 0..self.layers.len() {
-      if let (Some((sc, ss)), Some((dc, ds))) = (&src.recr[li], &dst.recr[li]) {
-        p.q35_copy_u32(sc, 0, dc, lane * conv_len, conv_len);
-        p.q35_copy_u32(ss, 0, ds, lane * ssm_len, ssm_len);
-        last = ds;
-      }
-      if let (Some(sk), Some(dk)) = (&src.kv[li], &dst.kv[li]) {
-        p.q35_copy_u32(sk, 0, dk, lane * kv_len, kv_len);
-        last = dk;
-      }
+    for ((sc, ss), (dc, ds)) in src.recr.iter().zip(&dst.recr) {
+      p.q35_copy_u32(sc, 0, dc, lane * conv_len, conv_len);
+      p.q35_copy_u32(ss, 0, ds, lane * ssm_len, ssm_len);
+      last = ds;
+    }
+    for (sk, dk) in src.kv.iter().zip(&dst.kv) {
+      p.q35_copy_u32(sk, 0, dk, lane * kv_len, kv_len);
+      last = dk;
     }
     last
   }
@@ -1452,10 +1440,10 @@ impl GpuModel {
     let c = &self.cfg;
     let ba_off = c.qkvz_dim();
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (token_ids, token_off), rows, 0);
-    for (li, l) in self.layers.iter().enumerate() {
+    for l in &self.layers {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
-          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let (conv_state, ssm_state) = &b.recr[r.state_idx];
           p.gemv_batch_rms_stacked(
             &b.x,
             &l.norm_attn,
@@ -1466,7 +1454,7 @@ impl GpuModel {
             rows,
             c.rms_eps,
           );
-          p.q35_conv_silu_b_mapped(
+          p.q35_conv_silu_b(
             &b.qkvz,
             &r.conv_w,
             conv_state,
@@ -1486,7 +1474,7 @@ impl GpuModel {
             [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
             c.rms_eps,
           );
-          p.q35_gdn_recur_b_mapped(
+          p.q35_gdn_recur_b(
             &b.qkv_conv,
             &b.qkvz,
             ssm_state,
@@ -1507,7 +1495,7 @@ impl GpuModel {
           p.gemv_batch(&b.att, &r.ssm_out, &b.x, rows, Epilogue::Residual(1.0));
         }
         GpuLayerKind::FullAttn(a) => {
-          let cache = b.kv[li].as_ref().unwrap();
+          let cache = &b.kv[a.state_idx];
           p.gemv_batch_rms_stacked(
             &b.x,
             &l.norm_attn,
@@ -1518,7 +1506,7 @@ impl GpuModel {
             rows,
             c.rms_eps,
           );
-          p.q35_attn_prep_b_mapped(
+          p.q35_attn_prep_b(
             &b.qkvz,
             &a.heads,
             &b.rope,
@@ -1531,7 +1519,7 @@ impl GpuModel {
             lane_map,
           );
           let group = c.heads / c.kv_heads;
-          p.q35_attend_gated_b_mapped(
+          p.q35_attend_gated_b(
             &b.qkvz,
             cache,
             &b.part,
@@ -1613,11 +1601,11 @@ impl GpuModel {
     if total_rows > 0 {
       p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (id_buf, 0), total_rows, 0);
     }
-    let items: Vec<usize> = (0..self.layers.len()).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
       if total_rows == 0 {
-        if let Some((dc, ds)) = &b.recr[li] {
+        if let GpuLayerKind::Recurrent(r) = &l.kind {
+          let (dc, ds) = &b.recr[r.state_idx];
           for &lane in zero_lanes {
             p.zero(dc, lane * conv_len, conv_len);
             p.zero(ds, lane * ssm_len, ssm_len);
@@ -1628,7 +1616,7 @@ impl GpuModel {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, total_rows, c.d, c.rms_eps);
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
-          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let (conv_state, ssm_state) = &b.recr[r.state_idx];
           let ba_off = c.qkvz_dim();
           p.gemm_stacked(
             &b.y,
@@ -1690,7 +1678,7 @@ impl GpuModel {
           p.gemm(&b.att, &r.ssm_out, &b.x, total_rows, Epilogue::Residual(1.0));
         }
         GpuLayerKind::FullAttn(a) => {
-          let cache = b.kv[li].as_ref().unwrap();
+          let cache = &b.kv[a.state_idx];
           let group = c.heads / c.kv_heads;
           p.gemm_stacked(
             &b.y,
@@ -1754,6 +1742,71 @@ impl GpuModel {
     self.generate_batch_stream(gpu, prompts, &caps, max_lanes, is_stop, table)
   }
 
+  #[allow(clippy::too_many_arguments)]
+  fn refill_lanes(
+    &self,
+    gpu: &Gpu,
+    batched: &GpuBatchBuffers,
+    id_buf: &Buffer,
+    read_pre: &Buffer,
+    pre_groups: &mut Groups,
+    prompts: &[&[u32]],
+    max_new_per_prompt: &[usize],
+    order: &[usize],
+    next_sched: &mut usize,
+    cols: usize,
+    slots: &mut [Option<lanes::ActiveLane>],
+    fill_ranges: &mut Vec<(usize, usize, usize)>,
+    fill_zero: &mut Vec<usize>,
+    fill_ids: &mut Vec<f32>,
+  ) -> Result<bool> {
+    fill_ranges.clear();
+    fill_zero.clear();
+    fill_ids.clear();
+    let mut refilled = false;
+    for (lane, slot) in slots.iter_mut().enumerate() {
+      if slot.is_some() {
+        continue;
+      }
+      while *next_sched < order.len() {
+        let oi = order[*next_sched];
+        *next_sched += 1;
+        let prompt = prompts[oi];
+        let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
+        if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
+          continue;
+        }
+        let last_slot = prompt.len() - 1;
+        if last_slot > 0 {
+          let start = fill_ids.len();
+          fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
+          fill_ranges.push((lane, start, last_slot));
+        } else {
+          fill_zero.push(lane);
+        }
+        *slot =
+          Some(lanes::ActiveLane { item: oi, cur_tok: prompt[last_slot], pos: last_slot, limit });
+        refilled = true;
+        break;
+      }
+    }
+    if refilled {
+      let total_rows = fill_ids.len();
+      if !fill_ids.is_empty() {
+        gpu.write(id_buf, fill_ids);
+      }
+      let mark = if total_rows > 0 {
+        &batched.x
+      } else {
+        batched.recr.last().map(|(_, s)| s).unwrap_or(&batched.x)
+      };
+      let _ = gpu.run(pre_groups, mark, read_pre, 1, |pass| {
+        self.record_packed_prefill(pass, batched, id_buf, total_rows, fill_ranges, fill_zero);
+      })?;
+    }
+    Ok(refilled)
+  }
+
   /// Generates tokens for independent prompts with per-prompt caps and continuous slot refill.
   ///
   /// Prompts are scheduled longest-first (tie-break by original index). Up to `max_lanes`
@@ -1799,11 +1852,11 @@ impl GpuModel {
     };
     let lanes = lanes.max(1);
 
-    let mut order: Vec<usize> = (0..n_prompts).collect();
-    order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
+    let keys: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let order: Vec<usize> = lanes::plan_lpt(&keys, lanes).into_iter().flatten().collect();
 
     // Sum of the `lanes` longest prompt lengths so any refill batch fits in id_buf / batched rows.
-    let mut lens: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let mut lens = keys;
     lens.sort_unstable_by(|a, b| b.cmp(a));
     let need_rows_sum: usize = lens.iter().take(lanes).sum();
     let need_rows = need_rows_sum.max(lanes);
@@ -1817,60 +1870,31 @@ impl GpuModel {
     let read_pre = gpu.readback(1);
 
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_prompts];
-    let mut cur_tok = vec![0u32; lanes];
-    let mut cur_pos = vec![0usize; lanes];
-    let mut limits = vec![0usize; lanes];
-    let mut lane_owner: Vec<Option<usize>> = vec![None; lanes];
-    let mut active_mask: u32 = 0;
+    let mut slots: Vec<Option<lanes::ActiveLane>> = vec![None; lanes];
     let mut next_sched: usize = 0;
 
     let mut fill_ranges: Vec<(usize, usize, usize)> = Vec::new();
     let mut fill_zero: Vec<usize> = Vec::new();
     let mut fill_ids: Vec<f32> = Vec::new();
+    let mut pre_groups = Groups::new();
 
     // Initial fill.
-    for lane in 0..lanes {
-      while next_sched < order.len() {
-        let oi = order[next_sched];
-        next_sched += 1;
-        let prompt = prompts[oi];
-        let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
-        if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
-          // No generation possible/needed; out[oi] stays empty.
-          continue;
-        }
-        let last_slot = prompt.len() - 1;
-        if last_slot > 0 {
-          let start = fill_ids.len();
-          fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
-          fill_ranges.push((lane, start, last_slot));
-        } else {
-          fill_zero.push(lane);
-        }
-        lane_owner[lane] = Some(oi);
-        cur_tok[lane] = prompt[last_slot];
-        cur_pos[lane] = last_slot;
-        limits[lane] = limit;
-        active_mask |= 1u32 << lane;
-        break;
-      }
-    }
-
-    let mut pre_groups = Groups::new();
-    if !fill_ranges.is_empty() || !fill_zero.is_empty() {
-      let total_rows = fill_ids.len();
-      if !fill_ids.is_empty() {
-        gpu.write(&id_buf, &fill_ids);
-      }
-      let mark = if total_rows > 0 {
-        &batched.x
-      } else {
-        batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
-      };
-      let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
-        self.record_packed_prefill(pass, &batched, &id_buf, total_rows, &fill_ranges, &fill_zero);
-      })?;
-    }
+    self.refill_lanes(
+      gpu,
+      &batched,
+      &id_buf,
+      &read_pre,
+      &mut pre_groups,
+      prompts,
+      max_new_per_prompt,
+      &order,
+      &mut next_sched,
+      cols,
+      &mut slots,
+      &mut fill_ranges,
+      &mut fill_zero,
+      &mut fill_ids,
+    )?;
 
     let use_compact = lanes <= 8;
     const AHEAD: usize = 4;
@@ -1887,141 +1911,79 @@ impl GpuModel {
       rec: crate::gpu::Recorded,
       n: usize,
       max_pos: usize,
-      active_mask: u32,
-      active_lanes: Vec<usize>,
+      dispatch: lanes::LaneDispatch,
       ping: usize,
     }
     let mut pending: Option<Pending> = None;
 
-    // Helper closure-like block via local macro not needed; use inline logic.
-    let mut done_all = false;
-    while !done_all {
-      if active_mask == 0 {
-        // No active lanes: try to refill or finish.
-        let mut refilled = false;
-        fill_ranges.clear();
-        fill_zero.clear();
-        fill_ids.clear();
-        for lane in 0..lanes {
-          if lane_owner[lane].is_some() {
-            continue;
-          }
-          while next_sched < order.len() {
-            let oi = order[next_sched];
-            next_sched += 1;
-            let prompt = prompts[oi];
-            let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
-            if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
-              continue;
-            }
-            let last_slot = prompt.len() - 1;
-            if last_slot > 0 {
-              let start = fill_ids.len();
-              fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
-              fill_ranges.push((lane, start, last_slot));
-            } else {
-              fill_zero.push(lane);
-            }
-            lane_owner[lane] = Some(oi);
-            cur_tok[lane] = prompt[last_slot];
-            cur_pos[lane] = last_slot;
-            limits[lane] = limit;
-            active_mask |= 1u32 << lane;
-            refilled = true;
-            break;
-          }
-        }
+    let batch_budget = |slots: &[Option<lanes::ActiveLane>], out: &[Vec<u32>], after: usize| {
+      slots
+        .iter()
+        .filter_map(|&s| s)
+        .map(|st| {
+          let rem = st.limit.saturating_sub(out[st.item].len() + after);
+          let room = cols.saturating_sub(st.pos + after);
+          rem.min(room)
+        })
+        .min()
+        .map_or(0, |m| AHEAD.min(m))
+    };
+
+    loop {
+      let cur_mask = lanes::active_mask(&slots);
+      if cur_mask == 0 {
+        let refilled = self.refill_lanes(
+          gpu,
+          &batched,
+          &id_buf,
+          &read_pre,
+          &mut pre_groups,
+          prompts,
+          max_new_per_prompt,
+          &order,
+          &mut next_sched,
+          cols,
+          &mut slots,
+          &mut fill_ranges,
+          &mut fill_zero,
+          &mut fill_ids,
+        )?;
+        pending = None;
         if refilled {
-          let total_rows = fill_ids.len();
-          if !fill_ids.is_empty() {
-            gpu.write(&id_buf, &fill_ids);
-          }
-          let mark = if total_rows > 0 {
-            &batched.x
-          } else {
-            batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
-          };
-          let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
-            self.record_packed_prefill(
-              pass,
-              &batched,
-              &id_buf,
-              total_rows,
-              &fill_ranges,
-              &fill_zero,
-            );
-          })?;
-          pending = None;
           continue;
-        }
-        // No refills possible.
-        if next_sched >= order.len() && lane_owner.iter().all(|o| o.is_none()) {
-          break;
-        }
-        // Some owners may still be present but inactive? shouldn't happen.
-        if lane_owner.iter().all(|o| o.is_none()) {
-          // drain remaining unschedulable prompts (already handled) and exit
-          // consume rest of schedule marking empty outputs
-          while next_sched < order.len() {
-            let _oi = order[next_sched];
-            next_sched += 1;
-          }
-          break;
         }
         break;
       }
 
-      let (rec, cur_n, _cur_max_pos, rec_mask, rec_lanes, cur_ping) = if let Some(p) =
-        pending.take()
-      {
-        (p.rec, p.n, p.max_pos, p.active_mask, p.active_lanes, p.ping)
+      let (rec, cur_n, dispatch, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.dispatch, p.ping)
       } else {
-        let mut active_lanes: Vec<usize> = Vec::with_capacity(lanes);
-        let mut max_pos = 0usize;
-        let mut n = AHEAD;
-        for lane in 0..lanes {
-          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-          if ((active_mask >> lane) & 1) != 0 {
-            if use_compact {
-              tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
-              active_lanes.push(lane);
-            } else {
-              tok_bits[lane] = f32::from_bits(cur_tok[lane]);
-            }
-            max_pos = max_pos.max(cur_pos[lane]);
-            let oi = lane_owner[lane].unwrap();
-            let rem = limits[lane].saturating_sub(out[oi].len());
-            let room = cols.saturating_sub(cur_pos[lane]);
-            n = n.min(rem).min(room);
-          } else if !use_compact {
-            tok_bits[lane] = f32::from_bits(cur_tok[lane]);
-          }
-        }
+        let n = batch_budget(&slots, &out, 0);
         if n == 0 {
-          // Mark active lanes with no room as done.
-          for lane in 0..lanes {
-            if ((active_mask >> lane) & 1) != 0 {
-              let oi = lane_owner[lane].unwrap();
-              let rem = limits[lane].saturating_sub(out[oi].len());
-              let room = cols.saturating_sub(cur_pos[lane]);
-              if rem == 0 || room == 0 {
-                active_mask &= !(1u32 << lane);
-                lane_owner[lane] = None;
-              }
+          for slot in &mut slots {
+            if let Some(st) = *slot
+              && (out[st.item].len() >= st.limit || st.pos >= cols)
+            {
+              *slot = None;
             }
           }
-          // try refill on next loop
-          pending = None;
           continue;
         }
-        let (rows, step_mask, lane_map) = if use_compact {
-          let na = active_lanes.len();
-          let lm =
-            active_lanes.iter().enumerate().fold(0u32, |m, (ci, &l)| m | ((l as u32) << (4 * ci)));
-          (na, (1u32 << na) - 1, Some(lm))
-        } else {
-          (lanes, active_mask, None)
-        };
+        let dispatch = lanes::LaneDispatch::from_slots(&slots, use_compact);
+        let mut max_pos = 0usize;
+        for (lane, &slot) in slots.iter().enumerate() {
+          pos_bits[lane] = slot.map_or(0.0, |st| f32::from_bits(st.pos as u32));
+        }
+        dispatch.for_each_lane(|col, lane| {
+          if let Some(st) = slots[lane] {
+            tok_bits[col] = f32::from_bits(st.cur_tok);
+            max_pos = max_pos.max(st.pos);
+          }
+        });
+        let rows = dispatch.rows();
+        let step_mask = dispatch.step_mask();
+        let lane_map = dispatch.lane_map();
+        let rec_mask = dispatch.physical_mask();
         gpu.write(&out_bufs[ping], &tok_bits[..rows]);
         gpu.write(&pos_bufs[ping], &pos_bits);
         let rec =
@@ -2041,44 +2003,34 @@ impl GpuModel {
                 &out_bufs[ping],
                 (k + 1) * rows,
               );
-              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
+              pass.q35_inc_pos(&pos_bufs[ping], lanes, rec_mask);
             }
           });
-        (rec, n, max_pos, active_mask, active_lanes, ping)
+        (rec, n, dispatch, ping)
       };
 
-      let (rows, step_mask, lane_map) = if use_compact {
-        let na = rec_lanes.len();
-        let lm =
-          rec_lanes.iter().enumerate().fold(0u32, |m, (ci, &l)| m | ((l as u32) << (4 * ci)));
-        (na, (1u32 << na) - 1, Some(lm))
-      } else {
-        (lanes, rec_mask, None)
-      };
+      let rows = dispatch.rows();
+      let step_mask = dispatch.step_mask();
+      let lane_map = dispatch.lane_map();
+      let rec_mask = dispatch.physical_mask();
 
       let mut next: Option<Pending> = None;
       let got = gpu.finish(rec, &read_buf, || {
         // Speculatively record next batch assuming no lane stops and full budget.
-        let mut next_max_pos = 0usize;
-        let mut next_n = AHEAD;
-        let mut any = false;
-        for lane in 0..lanes {
-          if ((rec_mask >> lane) & 1) != 0 {
-            let oi = lane_owner[lane].unwrap();
-            let pos_after = cur_pos[lane] + cur_n;
-            let len_after = out[oi].len() + cur_n;
-            next_max_pos = next_max_pos.max(pos_after);
-            let rem = limits[lane].saturating_sub(len_after);
-            let room = cols.saturating_sub(pos_after);
-            next_n = next_n.min(rem).min(room);
-            pos_bits[lane] = f32::from_bits(pos_after as u32);
-            any = true;
-          } else {
-            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-          }
-        }
-        if !any || next_n == 0 {
+        let next_n = batch_budget(&slots, &out, cur_n);
+        if next_n == 0 {
           return;
+        }
+        let mut next_max_pos = 0usize;
+        for (lane, &slot) in slots.iter().enumerate() {
+          match slot {
+            Some(st) => {
+              let pos_after = st.pos + cur_n;
+              next_max_pos = next_max_pos.max(pos_after);
+              pos_bits[lane] = f32::from_bits(pos_after as u32);
+            }
+            None => pos_bits[lane] = 0.0,
+          }
         }
         let next_ping = 1 - cur_ping;
         gpu.write(&pos_bufs[next_ping], &pos_bits);
@@ -2108,185 +2060,80 @@ impl GpuModel {
             }
           },
         );
-        next = Some(Pending {
-          rec: rec2,
-          n: next_n,
-          max_pos: next_max_pos,
-          active_mask: rec_mask,
-          active_lanes: rec_lanes.clone(),
-          ping: next_ping,
-        });
+        next =
+          Some(Pending { rec: rec2, n: next_n, max_pos: next_max_pos, dispatch, ping: next_ping });
       })?;
 
       let mut stopped_any = false;
       for k in 0..cur_n {
-        if use_compact {
-          for (ci, &lane) in rec_lanes.iter().enumerate() {
-            if ((active_mask >> lane) & 1) == 0 {
-              continue;
-            }
-            let oi = lane_owner[lane].unwrap();
-            let id = got[(k + 1) * rows + ci].to_bits();
-            if is_stop(id) {
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-              continue;
-            }
-            if out[oi].len() >= limits[lane] {
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-              continue;
-            }
-            out[oi].push(id);
-            cur_tok[lane] = id;
-            cur_pos[lane] += 1;
-            if let Some(trim_to) = detect_repeat_loop(&out[oi]) {
-              out[oi].truncate(trim_to);
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-              continue;
-            }
-            if out[oi].len() >= limits[lane] {
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-            }
+        dispatch.for_each_lane(|col, lane| {
+          let Some(mut st) = slots[lane].take() else { return };
+          let id = got[(k + 1) * rows + col].to_bits();
+          let prev_len = out[st.item].len();
+          let keep = lanes::accept_token(&mut out[st.item], id, st.limit, &is_stop);
+          if out[st.item].len() > prev_len
+            && let Some(trim_to) = lanes::repeat_loop_trim(&out[st.item], 4, 12, 4)
+          {
+            out[st.item].truncate(trim_to);
+            stopped_any = true;
+            return;
           }
-        } else {
-          for lane in 0..lanes {
-            if ((active_mask >> lane) & 1) == 0 {
-              continue;
-            }
-            let oi = lane_owner[lane].unwrap();
-            let id = got[(k + 1) * lanes + lane].to_bits();
-            if is_stop(id) {
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-              continue;
-            }
-            if out[oi].len() >= limits[lane] {
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-              continue;
-            }
-            out[oi].push(id);
-            cur_tok[lane] = id;
-            cur_pos[lane] += 1;
-            if let Some(trim_to) = detect_repeat_loop(&out[oi]) {
-              out[oi].truncate(trim_to);
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-              continue;
-            }
-            if out[oi].len() >= limits[lane] {
-              active_mask &= !(1u32 << lane);
-              lane_owner[lane] = None;
-              stopped_any = true;
-            }
+          if !keep {
+            stopped_any = true;
+            return;
           }
-        }
+          st.cur_tok = id;
+          st.pos += 1;
+          slots[lane] = Some(st);
+        });
       }
 
       // Refill freed lanes.
-      let mut refilled_any = false;
-      if next_sched < order.len() {
-        fill_ranges.clear();
-        fill_zero.clear();
-        fill_ids.clear();
-        for lane in 0..lanes {
-          if lane_owner[lane].is_some() || ((active_mask >> lane) & 1) != 0 {
-            continue;
-          }
-          while next_sched < order.len() {
-            let oi = order[next_sched];
-            next_sched += 1;
-            let prompt = prompts[oi];
-            let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
-            if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
-              continue;
-            }
-            let last_slot = prompt.len() - 1;
-            if last_slot > 0 {
-              let start = fill_ids.len();
-              fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
-              fill_ranges.push((lane, start, last_slot));
-            } else {
-              fill_zero.push(lane);
-            }
-            lane_owner[lane] = Some(oi);
-            cur_tok[lane] = prompt[last_slot];
-            cur_pos[lane] = last_slot;
-            limits[lane] = limit;
-            active_mask |= 1u32 << lane;
-            refilled_any = true;
-            break;
-          }
-        }
-        if refilled_any {
-          let total_rows = fill_ids.len();
-          if !fill_ids.is_empty() {
-            gpu.write(&id_buf, &fill_ids);
-          }
-          let mark = if total_rows > 0 {
-            &batched.x
-          } else {
-            batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
-          };
-          let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
-            self.record_packed_prefill(
-              pass,
-              &batched,
-              &id_buf,
-              total_rows,
-              &fill_ranges,
-              &fill_zero,
-            );
-          })?;
-        }
-      }
+      let refilled_any = if next_sched < order.len() {
+        self.refill_lanes(
+          gpu,
+          &batched,
+          &id_buf,
+          &read_pre,
+          &mut pre_groups,
+          prompts,
+          max_new_per_prompt,
+          &order,
+          &mut next_sched,
+          cols,
+          &mut slots,
+          &mut fill_ranges,
+          &mut fill_zero,
+          &mut fill_ids,
+        )?
+      } else {
+        false
+      };
 
+      let after_mask = lanes::active_mask(&slots);
       if let Some(nr) = next {
-        let mut valid =
-          !stopped_any && !refilled_any && active_mask == nr.active_mask && active_mask != 0;
-        if valid {
-          let mut max_pos2 = 0usize;
-          let mut n2 = AHEAD;
-          for lane in 0..lanes {
-            if ((active_mask >> lane) & 1) != 0 {
-              let oi = lane_owner[lane].unwrap();
-              max_pos2 = max_pos2.max(cur_pos[lane]);
-              let rem = limits[lane].saturating_sub(out[oi].len());
-              let room = cols.saturating_sub(cur_pos[lane]);
-              n2 = n2.min(rem).min(room);
-            }
-          }
-          valid = n2 == nr.n && max_pos2 == nr.max_pos && n2 > 0;
-        }
-        if valid {
+        let max_pos2 = slots.iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
+        let n2 = batch_budget(&slots, &out, 0);
+        if !stopped_any
+          && !refilled_any
+          && after_mask == nr.dispatch.physical_mask()
+          && after_mask != 0
+          && n2 == nr.n
+          && max_pos2 == nr.max_pos
+          && n2 > 0
+        {
           ping = nr.ping;
           pending = Some(nr);
         } else {
           drop(nr);
-          for lane in 0..lanes {
-            tok_bits[lane] = f32::from_bits(cur_tok[lane]);
-          }
           ping = 1 - cur_ping;
         }
       } else {
-        for lane in 0..lanes {
-          tok_bits[lane] = f32::from_bits(cur_tok[lane]);
-        }
         ping = 1 - cur_ping;
       }
 
-      if active_mask == 0 && next_sched >= order.len() && lane_owner.iter().all(|o| o.is_none()) {
-        done_all = true;
+      if after_mask == 0 && next_sched >= order.len() {
+        break;
       }
     }
 
@@ -2296,763 +2143,5 @@ impl GpuModel {
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-  use crate::gpu::Groups;
-  use crate::transformer::rope_table;
-
-  fn det(n: usize, seed: u32) -> Vec<f32> {
-    let mut x = seed.wrapping_add(0x9e37_79b9);
-    (0..n)
-      .map(|_| {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        ((x & 0x00ff_ffff) as f32 / 8_388_608.0) - 1.0
-      })
-      .collect()
-  }
-
-  fn max_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-  }
-
-  #[test]
-  fn qwen35_pretokenizer_keeps_combining_marks() {
-    // Combining acute accent (U+0301) stays attached to its base letter in qwen35.
-    assert_eq!(qwen35_pieces("e\u{0301}cole"), vec!["e\u{0301}cole"]);
-    // Devanagari vowel signs (Mn/Mc) stay with letters rather than splitting like qwen2.
-    assert_eq!(qwen35_pieces("हिन्दी"), vec!["हिन्दी"]);
-    // English contractions, numbers, spaces, punctuation, newlines.
-    assert_eq!(qwen35_pieces("IT'S 42"), vec!["IT", "'S", " ", "4", "2"]);
-    assert_eq!(qwen35_pieces("Hi!\n\n  Yo"), vec!["Hi", "!\n\n", " ", " Yo"]);
-    assert_eq!(qwen35_pieces("Привет, мир!"), vec!["Привет", ",", " мир", "!"]);
-  }
-
-  #[test]
-  fn qwen35_config_validation() {
-    let base = Config {
-      layers: 24,
-      recurrent: (0..24usize).map(|i| !(i + 1).is_multiple_of(4)).collect(),
-      d: 2048,
-      d_ff: 6144,
-      heads: 8,
-      kv_heads: 2,
-      hd: 256,
-      rope_dim: 64,
-      rope_theta: 10_000_000.0,
-      rms_eps: 1e-6,
-      max_pos: 262_144,
-      vocab_size: 248_320,
-      conv_k: 4,
-      head_k_dim: 128,
-      num_k_heads: 16,
-      num_v_heads: 16,
-      eos: 248_044,
-      im_start: 248_045,
-      im_end: 248_046,
-      think_start: 248_068,
-      think_end: 248_069,
-      special_from: 248_044,
-    };
-    assert!(base.validate(256, 2048).is_ok());
-    assert!(base.validate(128, 2048).is_err());
-    assert!(base.validate(256, 1024).is_err());
-
-    let mut bad = base.clone();
-    bad.hd = 384;
-    assert!(bad.validate(384, 2048).is_err());
-
-    let mut bad_rope = base.clone();
-    bad_rope.rope_dim = 65;
-    assert!(bad_rope.validate(256, 2048).is_err());
-
-    let mut bad_conv = base;
-    bad_conv.conv_k = 0;
-    assert!(bad_conv.validate(256, 2048).is_err());
-  }
-
-  #[test]
-  fn gdn_prefill_matches_step_by_step_cpu() {
-    let (rows, hk, hd, hv) = (7, 4, 16, 4);
-    let conv_dim = 2 * hk * hd + hv * hd;
-    let ba_stride = 2 * hv;
-    let qkv_raw = det(rows * conv_dim, 1);
-    let ba_raw = det(rows * ba_stride, 2);
-    let dt_bias = det(hv, 3);
-    let ssm_a: Vec<f32> = det(hv, 4).into_iter().map(|v| -(v.abs() + 0.05)).collect();
-    let eps = 1e-6;
-
-    // Multi-row prefill.
-    let mut qkv_p = qkv_raw.clone();
-    let mut ba_p = ba_raw.clone();
-    cpu_gdn_prep(
-      &mut qkv_p,
-      &mut ba_p,
-      &dt_bias,
-      &ssm_a,
-      rows,
-      [conv_dim, hk, hd, hv, ba_stride],
-      eps,
-    );
-    let mut state_p = vec![0.0f32; hv * hd * hd];
-    let mut out_p = vec![0.0f32; rows * hv * hd];
-    cpu_gdn_recur(&qkv_p, &ba_p, &mut state_p, &mut out_p, rows, [conv_dim, hk, hd, hv, ba_stride]);
-
-    // Step-by-step single token.
-    let mut state_s = vec![0.0f32; hv * hd * hd];
-    let mut out_s = vec![0.0f32; rows * hv * hd];
-    for r in 0..rows {
-      let mut q_row = qkv_raw[r * conv_dim..(r + 1) * conv_dim].to_vec();
-      let mut b_row = ba_raw[r * ba_stride..(r + 1) * ba_stride].to_vec();
-      cpu_gdn_prep(
-        &mut q_row,
-        &mut b_row,
-        &dt_bias,
-        &ssm_a,
-        1,
-        [conv_dim, hk, hd, hv, ba_stride],
-        eps,
-      );
-      cpu_gdn_recur(
-        &q_row,
-        &b_row,
-        &mut state_s,
-        &mut out_s[r * hv * hd..(r + 1) * hv * hd],
-        1,
-        [conv_dim, hk, hd, hv, ba_stride],
-      );
-    }
-
-    assert!(max_diff(&out_p, &out_s) < 1e-6);
-    assert!(max_diff(&state_p, &state_s) < 1e-6);
-  }
-
-  #[test]
-  fn conv1d_k4_state_update_cpu_matches_gpu() {
-    let Ok(gpu) = Gpu::new(true, None) else { return };
-    let (rows, conv_dim, conv_k, stride) = (5, 320, 4, 448);
-    let input = det(rows * stride, 11);
-    let weight = det(conv_dim * conv_k, 12);
-    let init_state = det(conv_dim * (conv_k - 1), 13);
-
-    let mut cpu_st = init_state.clone();
-    let mut cpu_out = vec![0.0f32; rows * conv_dim];
-    cpu_conv_silu(&input, &weight, &mut cpu_st, &mut cpu_out, rows, [conv_dim, conv_k, stride]);
-
-    let b_in = gpu.upload(&input).unwrap();
-    let b_w = gpu.upload(&weight).unwrap();
-    let b_st = gpu.buffer(init_state.len());
-    gpu.write(&b_st, &init_state);
-    let b_out = gpu.buffer(rows * conv_dim);
-    let r_out = gpu.readback(rows * conv_dim);
-    let r_st = gpu.readback(init_state.len());
-    let mut g = Groups::new();
-    let gpu_out = gpu
-      .run(&mut g, &b_out, &r_out, rows * conv_dim, |p| {
-        p.q35_conv_silu(&b_in, &b_w, &b_st, &b_out, rows, conv_dim, conv_k, stride);
-      })
-      .unwrap();
-    let gpu_st = gpu.run(&mut g, &b_st, &r_st, init_state.len(), |_| {}).unwrap();
-
-    assert!(max_diff(&cpu_out, &gpu_out) < 1e-5, "conv out diff {}", max_diff(&cpu_out, &gpu_out));
-    assert!(max_diff(&cpu_st, &gpu_st) < 1e-6, "conv state diff {}", max_diff(&cpu_st, &gpu_st));
-  }
-
-  #[test]
-  fn gdn_recur_and_norm_gated_cpu_matches_gpu() {
-    let Ok(gpu) = Gpu::new(true, None) else { return };
-    let (rows, hk, hd, hv) = (4, 4, 128, 4);
-    let conv_dim = 2 * hk * hd + hv * hd;
-    let val_dim = hv * hd;
-    let qkvz_stride = conv_dim + val_dim;
-    let ba_stride = 32;
-    let eps = 1e-6;
-
-    let qkvz = det(rows * qkvz_stride, 21);
-    let qkv_init = det(rows * conv_dim, 22);
-    let mut ba_init = vec![0.0f32; rows * ba_stride];
-    for r in 0..rows {
-      let raw = det(2 * hv, 23 + r as u32);
-      ba_init[r * ba_stride..r * ba_stride + 2 * hv].copy_from_slice(&raw);
-    }
-    let dt_bias = det(hv, 24);
-    let ssm_a: Vec<f32> = det(hv, 25).into_iter().map(|v| -(v.abs() + 0.05)).collect();
-    let ssm_norm: Vec<f32> = det(hd, 26).into_iter().map(|v| 1.0 + 0.2 * v).collect();
-
-    let mut cpu_qkv = qkv_init.clone();
-    let mut cpu_ba = ba_init.clone();
-    cpu_gdn_prep(
-      &mut cpu_qkv,
-      &mut cpu_ba,
-      &dt_bias,
-      &ssm_a,
-      rows,
-      [conv_dim, hk, hd, hv, ba_stride],
-      eps,
-    );
-    let mut cpu_st = vec![0.0f32; hv * hd * hd];
-    let mut cpu_out = vec![0.0f32; rows * val_dim];
-    cpu_gdn_recur(
-      &cpu_qkv,
-      &cpu_ba,
-      &mut cpu_st,
-      &mut cpu_out,
-      rows,
-      [conv_dim, hk, hd, hv, ba_stride],
-    );
-    cpu_norm_gated(&mut cpu_out, &qkvz, &ssm_norm, rows, [hv, hd, qkvz_stride, conv_dim], eps);
-
-    let b_qkvz = gpu.upload(&qkvz).unwrap();
-    let b_qkv = gpu.upload(&qkv_init).unwrap();
-    let b_ba = gpu.upload(&ba_init).unwrap();
-    let dt_a = [dt_bias, ssm_a].concat();
-    let b_dt_a = gpu.upload(&dt_a).unwrap();
-    let b_st = gpu.buffer(hv * hd * hd);
-    let b_out = gpu.buffer(rows * val_dim);
-    let b_norm = gpu.upload(&ssm_norm).unwrap();
-    let r_out = gpu.readback(rows * val_dim);
-    let r_st = gpu.readback(hv * hd * hd);
-    let mut g = Groups::new();
-    let gpu_out = gpu
-      .run(&mut g, &b_out, &r_out, rows * val_dim, |p| {
-        p.q35_gdn_prep(&b_qkv, &b_ba, &b_dt_a, rows, [conv_dim, hk, hd, hv, ba_stride], eps);
-        p.q35_gdn_recur(&b_qkv, &b_ba, &b_st, &b_out, rows, [conv_dim, hk, hd, hv, ba_stride]);
-        p.q35_norm_gated(&b_out, &b_qkvz, &b_norm, rows, [hv, hd, qkvz_stride, conv_dim], eps);
-      })
-      .unwrap();
-    let gpu_st = gpu.run(&mut g, &b_st, &r_st, hv * hd * hd, |_| {}).unwrap();
-
-    assert!(max_diff(&cpu_out, &gpu_out) < 1e-4, "gdn out diff {}", max_diff(&cpu_out, &gpu_out));
-    assert!(max_diff(&cpu_st, &gpu_st) < 1e-4, "gdn state diff {}", max_diff(&cpu_st, &gpu_st));
-  }
-
-  #[test]
-  fn partial_rope_hd256_and_gated_attend_cpu_matches_gpu() {
-    let Ok(gpu) = Gpu::new(true, None) else { return };
-    let (rows, heads, kv_heads, hd, rope_dim, cols, pos) = (6, 4, 2, 256, 64, 32, 3);
-    let q_total = heads * 2 * hd;
-    let kv_dim = kv_heads * hd;
-    let stride = q_total + 2 * kv_dim;
-    let eps = 1e-6;
-
-    let qkv_init = det(rows * stride, 31);
-    let q_norm: Vec<f32> = det(hd, 32).into_iter().map(|v| 1.0 + 0.3 * v).collect();
-    let k_norm: Vec<f32> = det(hd, 33).into_iter().map(|v| 1.0 + 0.3 * v).collect();
-    let rope = rope_table(10_000_000.0, rope_dim, cols);
-
-    // Pre-seed positions 0..pos with deterministic KV data by running a prefix first.
-    let prefix = det(pos * stride, 34);
-    let mut cpu_k = (0..kv_heads).map(|_| vec![f16::ZERO; cols * hd]).collect::<Vec<_>>();
-    let mut cpu_v = (0..kv_heads).map(|_| vec![f16::ZERO; cols * hd]).collect::<Vec<_>>();
-    let mut run_cpu_prep = |data: &mut [f32], n_rows: usize, p0: usize| {
-      for r in 0..n_rows {
-        let row = &mut data[r * stride..(r + 1) * stride];
-        let rr = &rope[(p0 + r) * rope_dim..(p0 + r + 1) * rope_dim];
-        for h in 0..heads {
-          cpu_head_norm_partial_rope(&mut row[h * 2 * hd..][..hd], &q_norm, rr, rope_dim, eps);
-        }
-        for kh in 0..kv_heads {
-          let k_h = &mut row[q_total + kh * hd..][..hd];
-          cpu_head_norm_partial_rope(k_h, &k_norm, rr, rope_dim, eps);
-          let off = (p0 + r) * hd;
-          f32_to_f16(k_h, &mut cpu_k[kh][off..off + hd]);
-          f32_to_f16(&row[q_total + kv_dim + kh * hd..][..hd], &mut cpu_v[kh][off..off + hd]);
-        }
-      }
-    };
-    let mut cpu_pre = prefix.clone();
-    run_cpu_prep(&mut cpu_pre, pos, 0);
-    let mut cpu_qkv = qkv_init.clone();
-    run_cpu_prep(&mut cpu_qkv, rows, pos);
-
-    // CPU causal gated attention over 0..pos + r + 1.
-    let group = heads / kv_heads;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut cpu_att = vec![0.0f32; rows * heads * hd];
-    let mut tmp = vec![0.0f32; hd];
-    for r in 0..rows {
-      let keys = pos + r + 1;
-      for h in 0..heads {
-        let kh = h / group;
-        let q_h = &cpu_qkv[r * stride + h * 2 * hd..][..hd];
-        let g_h = &cpu_qkv[r * stride + h * 2 * hd + hd..][..hd];
-        let mut scores = vec![0.0f32; keys];
-        for t in 0..keys {
-          f16_to_f32(&cpu_k[kh][t * hd..(t + 1) * hd], &mut tmp);
-          scores[t] = q_h.iter().zip(&tmp).map(|(a, b)| a * b).sum();
-        }
-        softmax_row(&mut scores, scale);
-        let out = &mut cpu_att[(r * heads + h) * hd..][..hd];
-        for (t, &s) in scores.iter().enumerate() {
-          f16_to_f32(&cpu_v[kh][t * hd..(t + 1) * hd], &mut tmp);
-          for i in 0..hd {
-            out[i] += s * tmp[i];
-          }
-        }
-        for i in 0..hd {
-          out[i] *= sigmoid(g_h[i]);
-        }
-      }
-    }
-
-    // GPU path.
-    let b_pre = gpu.upload(&prefix).unwrap();
-    let b_qkv = gpu.upload(&qkv_init).unwrap();
-    let b_w = gpu.upload(&[q_norm, k_norm].concat()).unwrap();
-    let b_rope = gpu.upload(&rope).unwrap();
-    let b_kv = gpu.buffer(cols * kv_dim);
-    let part_len = rows * attend_len(cols, heads, hd);
-    let b_part = gpu.buffer(part_len);
-    let b_att = gpu.buffer(rows * heads * hd);
-    let r_att = gpu.readback(rows * heads * hd);
-    let mut g = Groups::new();
-    let gpu_att = gpu
-      .run(&mut g, &b_att, &r_att, rows * heads * hd, |p| {
-        p.q35_attn_prep(
-          &b_pre,
-          &b_w,
-          &b_rope,
-          &b_kv,
-          pos,
-          [heads, kv_heads, hd, rope_dim, cols, 0, stride],
-          eps,
-        );
-        p.q35_attn_prep(
-          &b_qkv,
-          &b_w,
-          &b_rope,
-          &b_kv,
-          rows,
-          [heads, kv_heads, hd, rope_dim, cols, pos, stride],
-          eps,
-        );
-        p.q35_attend_gated(
-          &b_qkv,
-          &b_kv,
-          (&b_part, part_len),
-          &b_att,
-          [pos + rows, cols],
-          [rows, stride],
-          [heads, hd, group],
-        );
-      })
-      .unwrap();
-
-    assert!(max_diff(&cpu_att, &gpu_att) < 1e-3, "attn diff {}", max_diff(&cpu_att, &gpu_att));
-  }
-
-  #[test]
-  fn gated_attend_multi_part_combine_cpu_matches_gpu() {
-    let Ok(gpu) = Gpu::new(true, None) else { return };
-    // pos = 260 forces n = 264 > KEYS (256), exercising `combine_gated`.
-    let (rows, heads, kv_heads, hd, rope_dim, cols, pos) = (4, 4, 2, 256, 64, 280, 260);
-    let q_total = heads * 2 * hd;
-    let kv_dim = kv_heads * hd;
-    let stride = q_total + 2 * kv_dim;
-    let eps = 1e-6;
-
-    let prefix = det(pos * stride, 41);
-    let qkv_init = det(rows * stride, 42);
-    let q_norm: Vec<f32> = det(hd, 43).into_iter().map(|v| 1.0 + 0.2 * v).collect();
-    let k_norm: Vec<f32> = det(hd, 44).into_iter().map(|v| 1.0 + 0.2 * v).collect();
-    let rope = rope_table(10_000_000.0, rope_dim, cols);
-
-    let mut cpu_k = (0..kv_heads).map(|_| vec![f16::ZERO; cols * hd]).collect::<Vec<_>>();
-    let mut cpu_v = (0..kv_heads).map(|_| vec![f16::ZERO; cols * hd]).collect::<Vec<_>>();
-    let mut run_cpu_prep = |data: &mut [f32], n_rows: usize, p0: usize| {
-      for r in 0..n_rows {
-        let row = &mut data[r * stride..(r + 1) * stride];
-        let rr = &rope[(p0 + r) * rope_dim..(p0 + r + 1) * rope_dim];
-        for h in 0..heads {
-          cpu_head_norm_partial_rope(&mut row[h * 2 * hd..][..hd], &q_norm, rr, rope_dim, eps);
-        }
-        for kh in 0..kv_heads {
-          let k_h = &mut row[q_total + kh * hd..][..hd];
-          cpu_head_norm_partial_rope(k_h, &k_norm, rr, rope_dim, eps);
-          let off = (p0 + r) * hd;
-          f32_to_f16(k_h, &mut cpu_k[kh][off..off + hd]);
-          f32_to_f16(&row[q_total + kv_dim + kh * hd..][..hd], &mut cpu_v[kh][off..off + hd]);
-        }
-      }
-    };
-    let mut cpu_pre = prefix.clone();
-    run_cpu_prep(&mut cpu_pre, pos, 0);
-    let mut cpu_qkv = qkv_init.clone();
-    run_cpu_prep(&mut cpu_qkv, rows, pos);
-
-    let group = heads / kv_heads;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut cpu_att = vec![0.0f32; rows * heads * hd];
-    let mut tmp = vec![0.0f32; hd];
-    for r in 0..rows {
-      let keys = pos + r + 1;
-      for h in 0..heads {
-        let kh = h / group;
-        let q_h = &cpu_qkv[r * stride + h * 2 * hd..][..hd];
-        let g_h = &cpu_qkv[r * stride + h * 2 * hd + hd..][..hd];
-        let mut scores = vec![0.0f32; keys];
-        for t in 0..keys {
-          f16_to_f32(&cpu_k[kh][t * hd..(t + 1) * hd], &mut tmp);
-          scores[t] = q_h.iter().zip(&tmp).map(|(a, b)| a * b).sum();
-        }
-        softmax_row(&mut scores, scale);
-        let out = &mut cpu_att[(r * heads + h) * hd..][..hd];
-        for (t, &s) in scores.iter().enumerate() {
-          f16_to_f32(&cpu_v[kh][t * hd..(t + 1) * hd], &mut tmp);
-          for i in 0..hd {
-            out[i] += s * tmp[i];
-          }
-        }
-        for i in 0..hd {
-          out[i] *= sigmoid(g_h[i]);
-        }
-      }
-    }
-
-    let b_pre = gpu.upload(&prefix).unwrap();
-    let b_qkv = gpu.upload(&qkv_init).unwrap();
-    let b_w = gpu.upload(&[q_norm, k_norm].concat()).unwrap();
-    let b_rope = gpu.upload(&rope).unwrap();
-    let b_kv = gpu.buffer(cols * kv_dim);
-    let part_len = rows * attend_len(cols, heads, hd);
-    let b_part = gpu.buffer(part_len);
-    let b_att = gpu.buffer(rows * heads * hd);
-    let r_att = gpu.readback(rows * heads * hd);
-    let mut g = Groups::new();
-    let gpu_att = gpu
-      .run(&mut g, &b_att, &r_att, rows * heads * hd, |p| {
-        p.q35_attn_prep(
-          &b_pre,
-          &b_w,
-          &b_rope,
-          &b_kv,
-          pos,
-          [heads, kv_heads, hd, rope_dim, cols, 0, stride],
-          eps,
-        );
-        p.q35_attn_prep(
-          &b_qkv,
-          &b_w,
-          &b_rope,
-          &b_kv,
-          rows,
-          [heads, kv_heads, hd, rope_dim, cols, pos, stride],
-          eps,
-        );
-        p.q35_attend_gated(
-          &b_qkv,
-          &b_kv,
-          (&b_part, part_len),
-          &b_att,
-          [pos + rows, cols],
-          [rows, stride],
-          [heads, hd, group],
-        );
-      })
-      .unwrap();
-
-    assert!(max_diff(&cpu_att, &gpu_att) < 1e-3, "combine diff {}", max_diff(&cpu_att, &gpu_att));
-  }
-
-  #[test]
-  fn batched_kernels_match_single_lane_gpu() {
-    let Ok(gpu) = Gpu::new(true, None) else { return };
-    let rw = |data: &[f32]| -> Buffer {
-      let b = gpu.buffer(data.len());
-      gpu.write(&b, data);
-      b
-    };
-    let batch = 3usize;
-    let active_mask: u32 = 0b101; // lane 1 inactive: state and outputs must stay untouched
-
-    // 1. conv_silu_b (k = 4)
-    let (conv_dim, conv_k, in_stride) = (32usize, 4usize, 48usize);
-    let st_len = conv_dim * (conv_k - 1);
-    let conv_in = det(batch * in_stride, 101);
-    let conv_w = det(conv_dim * conv_k, 102);
-    let conv_st0 = det(batch * st_len, 103);
-    let mut ref_out = vec![0.0f32; batch * conv_dim];
-    let mut ref_st = conv_st0.clone();
-    let b_in = gpu.upload(&conv_in).unwrap();
-    let b_w = gpu.upload(&conv_w).unwrap();
-    let b_st_bat = rw(&conv_st0);
-    let b_out_bat = rw(&vec![-7.0f32; batch * conv_dim]);
-    let r_out_bat = gpu.readback(batch * conv_dim);
-    let r_st_bat = gpu.readback(batch * st_len);
-    let mut g = Groups::new();
-    let got_out = gpu
-      .run(&mut g, &b_out_bat, &r_out_bat, batch * conv_dim, |p| {
-        p.q35_conv_silu_b(
-          &b_in,
-          &b_w,
-          &b_st_bat,
-          &b_out_bat,
-          batch,
-          conv_dim,
-          conv_k,
-          in_stride,
-          active_mask,
-        );
-      })
-      .unwrap();
-    let got_st = gpu.run(&mut g, &b_st_bat, &r_st_bat, batch * st_len, |_| {}).unwrap();
-    for lane in [0usize, 2] {
-      let li = gpu.upload(&conv_in[lane * in_stride..(lane + 1) * in_stride]).unwrap();
-      let ls = rw(&conv_st0[lane * st_len..(lane + 1) * st_len]);
-      let lo = gpu.buffer(conv_dim);
-      let ro = gpu.readback(conv_dim);
-      let rs = gpu.readback(st_len);
-      let o = gpu
-        .run(&mut g, &lo, &ro, conv_dim, |p| {
-          p.q35_conv_silu(&li, &b_w, &ls, &lo, 1, conv_dim, conv_k, in_stride);
-        })
-        .unwrap();
-      let s = gpu.run(&mut g, &ls, &rs, st_len, |_| {}).unwrap();
-      ref_out[lane * conv_dim..(lane + 1) * conv_dim].copy_from_slice(&o);
-      ref_st[lane * st_len..(lane + 1) * st_len].copy_from_slice(&s);
-      assert!(max_diff(&got_out[lane * conv_dim..(lane + 1) * conv_dim], &o) < 1e-6);
-      assert!(max_diff(&got_st[lane * st_len..(lane + 1) * st_len], &s) < 1e-6);
-    }
-    assert_eq!(&got_out[conv_dim..2 * conv_dim], vec![-7.0f32; conv_dim].as_slice());
-    assert_eq!(&got_st[st_len..2 * st_len], &conv_st0[st_len..2 * st_len]);
-    let _ = (ref_out, ref_st);
-
-    // 2. gdn_recur_b (hd = 128)
-    let (kh, hd, vh, ba_stride) = (2usize, 128usize, 4usize, 8usize);
-    let cdim = (2 * kh + vh) * hd;
-    let ssm_len = vh * hd * hd;
-    let qkv = det(batch * cdim, 201);
-    let mut ba = det(batch * ba_stride, 202);
-    for lane in 0..batch {
-      for h in 0..vh {
-        ba[lane * ba_stride + h] = -0.1 * (h as f32 + 1.0);
-        ba[lane * ba_stride + vh + h] = 0.25;
-      }
-    }
-    let ssm0 = det(batch * ssm_len, 203);
-    let b_qkv = gpu.upload(&qkv).unwrap();
-    let b_ba = gpu.upload(&ba).unwrap();
-    let b_ssm = rw(&ssm0);
-    let b_o = rw(&vec![-9.0f32; batch * vh * hd]);
-    let r_o = gpu.readback(batch * vh * hd);
-    let r_s = gpu.readback(batch * ssm_len);
-    let got_o = gpu
-      .run(&mut g, &b_o, &r_o, batch * vh * hd, |p| {
-        p.q35_gdn_recur_b(
-          &b_qkv,
-          &b_ba,
-          &b_ssm,
-          &b_o,
-          batch,
-          [cdim, kh, hd, vh, ba_stride],
-          active_mask,
-        );
-      })
-      .unwrap();
-    let got_s = gpu.run(&mut g, &b_ssm, &r_s, batch * ssm_len, |_| {}).unwrap();
-    for lane in [0usize, 2] {
-      let lq = gpu.upload(&qkv[lane * cdim..(lane + 1) * cdim]).unwrap();
-      let lb = gpu.upload(&ba[lane * ba_stride..(lane + 1) * ba_stride]).unwrap();
-      let ls = rw(&ssm0[lane * ssm_len..(lane + 1) * ssm_len]);
-      let lo = gpu.buffer(vh * hd);
-      let ro = gpu.readback(vh * hd);
-      let rs = gpu.readback(ssm_len);
-      let o = gpu
-        .run(&mut g, &lo, &ro, vh * hd, |p| {
-          p.q35_gdn_recur(&lq, &lb, &ls, &lo, 1, [cdim, kh, hd, vh, ba_stride]);
-        })
-        .unwrap();
-      let s = gpu.run(&mut g, &ls, &rs, ssm_len, |_| {}).unwrap();
-      assert!(max_diff(&got_o[lane * vh * hd..(lane + 1) * vh * hd], &o) < 1e-6);
-      assert!(max_diff(&got_s[lane * ssm_len..(lane + 1) * ssm_len], &s) < 1e-6);
-    }
-    assert_eq!(&got_o[vh * hd..2 * vh * hd], vec![-9.0f32; vh * hd].as_slice());
-    assert_eq!(&got_s[ssm_len..2 * ssm_len], &ssm0[ssm_len..2 * ssm_len]);
-
-    // 3. attn_prep_b + attend_gated_b + combine_gated_b (lane 0 <= 256 keys, lane 2 > 256 keys)
-    let (heads, kv_heads, ahd, rope_dim, cols, eps) =
-      (4usize, 2usize, 64usize, 16usize, 320usize, 1e-6f32);
-    let group = heads / kv_heads;
-    let astride = heads * 2 * ahd + 2 * kv_heads * ahd;
-    let kv_len = kv_heads * ahd * cols;
-    let positions = [30usize, 12, 310];
-    let max_n = positions[2] + 1;
-    let rope = rope_table(10_000.0, rope_dim, cols);
-    let w_heads = det(2 * ahd, 301);
-    let qkv_step = det(batch * astride, 302);
-    let mut pre_rows: Vec<Vec<f32>> = Vec::new();
-    for (lane, &pos) in positions.iter().enumerate() {
-      pre_rows.push(det(pos * astride, 310 + lane as u32));
-    }
-    let b_rope = gpu.upload(&rope).unwrap();
-    let b_wh = gpu.upload(&w_heads).unwrap();
-    let b_kv_bat = gpu.buffer(batch * kv_len);
-    let b_qkv_bat = gpu.upload(&qkv_step).unwrap();
-    let b_pos = gpu.upload(&positions.map(|x| f32::from_bits(x as u32))).unwrap();
-    let b_part_bat = gpu.buffer(batch * attend_len(cols, heads, ahd));
-    let b_ao_bat = rw(&vec![-5.0f32; batch * heads * ahd]);
-    let r_ao_bat = gpu.readback(batch * heads * ahd);
-
-    // Prefill each lane's single KV cache and copy into the flat batch KV buffer.
-    let mut single_out: Vec<Vec<f32>> = vec![Vec::new(); batch];
-    for (lane, &pos) in positions.iter().enumerate() {
-      let b_pre = gpu.upload(&pre_rows[lane]).unwrap();
-      let b_kv_s = gpu.buffer(kv_len);
-      let b_q_s = gpu.upload(&qkv_step[lane * astride..(lane + 1) * astride]).unwrap();
-      let b_p_s = gpu.buffer(attend_len(cols, heads, ahd));
-      let b_o_s = gpu.buffer(heads * ahd);
-      let r_o_s = gpu.readback(heads * ahd);
-      let _ = gpu
-        .run(&mut g, &b_kv_s, &r_o_s, 1, |p| {
-          p.q35_attn_prep(
-            &b_pre,
-            &b_wh,
-            &b_rope,
-            &b_kv_s,
-            pos,
-            [heads, kv_heads, ahd, rope_dim, cols, 0, astride],
-            eps,
-          );
-          p.q35_copy_u32(&b_kv_s, 0, &b_kv_bat, lane * kv_len, kv_len);
-        })
-        .unwrap();
-      single_out[lane] = gpu
-        .run(&mut g, &b_o_s, &r_o_s, heads * ahd, |p| {
-          p.q35_attn_prep(
-            &b_q_s,
-            &b_wh,
-            &b_rope,
-            &b_kv_s,
-            1,
-            [heads, kv_heads, ahd, rope_dim, cols, pos, astride],
-            eps,
-          );
-          p.q35_attend_gated(
-            &b_q_s,
-            &b_kv_s,
-            (&b_p_s, attend_len(cols, heads, ahd)),
-            &b_o_s,
-            [pos + 1, cols],
-            [1, astride],
-            [heads, ahd, group],
-          );
-        })
-        .unwrap();
-    }
-    let got_ao = gpu
-      .run(&mut g, &b_ao_bat, &r_ao_bat, batch * heads * ahd, |p| {
-        p.q35_attn_prep_b(
-          &b_qkv_bat,
-          &b_wh,
-          &b_rope,
-          &b_kv_bat,
-          &b_pos,
-          batch,
-          [heads, kv_heads, ahd, rope_dim, cols, astride],
-          eps,
-          active_mask,
-        );
-        p.q35_attend_gated_b(
-          &b_qkv_bat,
-          &b_kv_bat,
-          &b_part_bat,
-          &b_ao_bat,
-          &b_pos,
-          batch,
-          [max_n, cols, astride],
-          [heads, ahd, group],
-          active_mask,
-        );
-      })
-      .unwrap();
-    for lane in [0usize, 2] {
-      let diff = max_diff(&got_ao[lane * heads * ahd..(lane + 1) * heads * ahd], &single_out[lane]);
-      assert!(diff < 1e-5, "attn lane {lane} diff {diff}");
-    }
-    assert_eq!(&got_ao[heads * ahd..2 * heads * ahd], vec![-5.0f32; heads * ahd].as_slice());
-
-    // 4. argmax_b (2-stage, padding stride > n, lowest-ID tie break, n > 4096 and
-    //    non-multiple-of-4)
-    let (n, stride) = (5003usize, 5056usize);
-    let mut logits = vec![-1.0f32; batch * stride];
-    logits[42] = 5.0;
-    logits[43] = 5.0; // tie -> must pick 42
-    logits[5002] = -0.5;
-    logits[stride + 10] = 9.0; // inactive lane
-    logits[2 * stride + 4999] = 3.25;
-    let b_logits = gpu.upload(&logits).unwrap();
-    let b_ids = rw(&[99u32, 88u32, 77u32].map(f32::from_bits));
-    let b_scratch = gpu.buffer(batch * crate::gpu::Q35_ARGMAX_PARTS * 2);
-    let r_ids = gpu.readback(batch);
-    let got_ids = gpu
-      .run(&mut g, &b_ids, &r_ids, batch, |p| {
-        p.q35_argmax_b(&b_logits, &b_scratch, &b_ids, batch, n, stride, 0, active_mask);
-      })
-      .unwrap();
-    assert_eq!(got_ids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![42, 88, 4999]);
-
-    // 5. inc_pos respects active_mask.
-    let b_pos2 = rw(&[10u32, 20u32, 30u32].map(f32::from_bits));
-    let r_pos2 = gpu.readback(batch);
-    let got_pos2 = gpu
-      .run(&mut g, &b_pos2, &r_pos2, batch, |p| {
-        p.q35_inc_pos(&b_pos2, batch, active_mask);
-      })
-      .unwrap();
-    assert_eq!(got_pos2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![11, 20, 31]);
-  }
-
-  #[test]
-  fn repeat_loop_detector_trims_and_ignores_normal_text() {
-    // 4-token span repeated 4 times -> trim 3 trailing duplicates.
-    let mut t: Vec<u32> = vec![1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
-    assert_eq!(detect_repeat_loop(&t), Some(4));
-    // 8-token span repeated 4 times.
-    let span: Vec<u32> = (10..18).collect();
-    t = span.iter().copied().cycle().take(32).collect();
-    assert_eq!(detect_repeat_loop(&t), Some(8));
-    // 3 repeats is not enough.
-    let three: Vec<u32> = vec![5, 6, 7, 8].into_iter().cycle().take(12).collect();
-    assert_eq!(detect_repeat_loop(&three), None);
-    // Short / normal text should not be trimmed.
-    assert_eq!(detect_repeat_loop(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
-    let normal: Vec<u32> = (0u32..40).collect();
-    assert_eq!(detect_repeat_loop(&normal), None);
-  }
-
-  #[test]
-  fn generate_batch_stream_refills_and_matches_single_lane() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
-    let Some(path) = std::env::var_os("WAVO_QWEN35_TEST_GGUF") else { return };
-    let g = crate::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
-    let cfg = Config::load(&g).unwrap();
-    let model = GpuModel::load(&gpu, &g, cfg.clone()).unwrap();
-    let max_seq = 64usize;
-    let table = rope_table(cfg.rope_theta, cfg.rope_dim, max_seq);
-
-    // 10 prompts with varying lengths/caps to force continuous refill across 4 lanes.
-    let prompts: Vec<Vec<u32>> = vec![
-      vec![1, 2, 3, 4, 5],
-      vec![1, 2],
-      vec![1, 2, 3, 4, 5, 6, 7, 8],
-      vec![1, 2, 3],
-      vec![1, 2, 3, 4, 5, 6],
-      vec![1, 2, 3, 4],
-      vec![1, 2, 3, 4, 5, 6, 7],
-      vec![1, 2],
-      vec![1, 2, 3, 4, 5],
-      vec![1, 2, 3],
-    ];
-    let caps: Vec<usize> = vec![5, 2, 7, 1, 4, 3, 6, 2, 5, 3];
-    let refs: Vec<&[u32]> = prompts.iter().map(|p| p.as_slice()).collect();
-    let stream = model.generate_batch_stream(&gpu, &refs, &caps, 4, |_| false, &table).unwrap();
-    assert_eq!(stream.len(), prompts.len());
-    for (i, prompt) in prompts.iter().enumerate() {
-      let single =
-        model.generate_batch(&gpu, &[prompt.as_slice()], caps[i], |_| false, &table).unwrap();
-      assert_eq!(stream[i], single[0], "mismatch at prompt {i}");
-    }
-  }
-}
+#[path = "qwen35_tests.rs"]
+mod tests;

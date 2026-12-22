@@ -8,7 +8,9 @@
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, StackedLinear, attend_len};
+use crate::gpu::{
+  Buffer, Channels, Epilogue, Gpu, KvCacheRef, Linear, Pass, StackedLinear, attend_len,
+};
 use crate::transformer::parallel;
 
 /// Floats of the prompt's attention scratch at most, unless a step needs more.
@@ -341,14 +343,13 @@ impl Lm {
     let (d, q, kv, stride) = (c.d, c.q(), c.kv(), c.qkv());
     let rope = Some((&b.rope, pos));
     let kv_off = lane * b.cols * kv;
-    let q8_layers: Vec<(&Layer, &Buffer, Option<&Buffer>)> = match &b.q8_scales {
-      Some(scales) => {
-        assert_eq!(pos, 0, "record_rows_at with Q8_0 KV requires pos == 0");
-        self.layers.iter().zip(&b.cache).zip(scales).map(|((l, c), s)| (l, c, Some(s))).collect()
-      }
-      None => self.layers.iter().zip(&b.cache).map(|(l, c)| (l, c, None)).collect(),
-    };
-    p.layers(&q8_layers, |p, &(l, cache, scales)| {
+    if b.q8_scales.is_some() {
+      assert_eq!(pos, 0, "record_rows_at with Q8_0 KV requires pos == 0");
+    }
+    p.layers_range(self.layers.len(), |p, i| {
+      let l = &self.layers[i];
+      let cache = &b.cache[i];
+      let scales = b.q8_scales.as_ref().map(|s| &s[i]);
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
       match (&l.heads, rope) {
@@ -571,61 +572,35 @@ impl Lm {
       // reuse the rotary table (as the single-sequence `qkv_rope_pack_order` does).
       let no_norm = !c.qk_norm;
       let heads = l.heads.as_ref().unwrap_or(&b.rope);
-      if let Some(scales) = b.q8_scales.as_ref().map(|s| &s[i]) {
-        p.q3b_qkv_norm_pack_q8(
-          &b.qkv,
-          heads,
-          &b.rope,
-          cache,
-          scales,
-          pos_buf,
-          n_active,
-          [c.heads, c.kv_heads, c.hd, c.hd],
-          c.eps,
-          [b.cols, stride],
-          c.rope_first,
-          no_norm,
-          lane_map,
-        );
-        p.q3b_attend_q8(
-          &b.qkv,
-          cache,
-          scales,
-          &b.part,
-          &b.att,
-          pos_buf,
-          n_active,
-          max_pos + 1,
-          [b.cols, c.heads, c.kv_heads, c.hd, stride],
-          lane_map,
-        );
-      } else {
-        p.q3b_qkv_norm_pack(
-          &b.qkv,
-          heads,
-          &b.rope,
-          cache,
-          pos_buf,
-          n_active,
-          [c.heads, c.kv_heads, c.hd, c.hd],
-          c.eps,
-          [b.cols, stride],
-          c.rope_first,
-          no_norm,
-          lane_map,
-        );
-        p.q3b_attend(
-          &b.qkv,
-          cache,
-          &b.part,
-          &b.att,
-          pos_buf,
-          n_active,
-          max_pos + 1,
-          [b.cols, c.heads, c.kv_heads, c.hd, stride],
-          lane_map,
-        );
-      }
+      let kv = match b.q8_scales.as_ref().map(|s| &s[i]) {
+        Some(scales) => KvCacheRef::Q8 { data: cache, scales },
+        None => KvCacheRef::F16(cache),
+      };
+      p.q3b_qkv_norm_pack(
+        &b.qkv,
+        heads,
+        &b.rope,
+        kv,
+        pos_buf,
+        n_active,
+        [c.heads, c.kv_heads, c.hd, c.hd],
+        c.eps,
+        [b.cols, stride],
+        c.rope_first,
+        no_norm,
+        lane_map,
+      );
+      p.q3b_attend(
+        &b.qkv,
+        kv,
+        &b.part,
+        &b.att,
+        pos_buf,
+        n_active,
+        max_pos + 1,
+        [b.cols, c.heads, c.kv_heads, c.hd, stride],
+        lane_map,
+      );
       p.gemv_batch(&b.att, &l.out, &b.x, n_active, Epilogue::Residual(1.0));
       p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));

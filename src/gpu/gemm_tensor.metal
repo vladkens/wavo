@@ -146,9 +146,20 @@ static float4 q6k_4(device const uchar *bytes, device const half *scales, int x)
   return c * (float(scales[block * 10]) * float(sc));
 }
 
-// WTYPE 0: F32, 1: F16, 2: Q8_0 (int8 and an f16 scale per 32), 3: Q5_0, 4: Q4_0 (4-bit codes,
-// 16 bytes per 32, and the same scale), 5: Q4_1, 6: Q5_1 (scale and minimum per block), 7: Q4_K,
-// 8: Q6_K, 9: Q5_K.
+// Four values at index x of the packed types: WTYPE 3: Q5_0, 4: Q4_0, 5: Q4_1, 6: Q5_1,
+// 7: Q4_K, 8: Q6_K, 9: Q5_K.
+template <int WTYPE>
+static inline float4 packed4(device const uchar *w, device const half *scales, int x) {
+  if (WTYPE == 3) return q5_4(w, scales, x);
+  if (WTYPE == 4) return q4_4(w, scales, x);
+  if (WTYPE == 5) return q41_4(w, scales, x);
+  if (WTYPE == 6) return q51_4(w, scales, x);
+  if (WTYPE == 7) return q4k_4(w, scales, x);
+  if (WTYPE == 8) return q6k_4(w, scales, x);
+  return q5k_4(w, scales, x);
+}
+
+// WTYPE 0: F32, 1: F16, 2: Q8_0 (int8 and an f16 scale per 32); 3..9 are packed4's types.
 template <int WTYPE>
 kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
                  device const float *bias [[buffer(2)]], device float *c [[buffer(3)]],
@@ -184,13 +195,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
         for (int i = 0; i < 4; i++) {
           if (col + i < (int)p.src_k) {
             const int e = base + i;
-            const int a = e & ~3;
-            float4 q;
-            if (WTYPE == 3) q = q5_4((device const uchar *)w, scales, a);
-            else if (WTYPE == 4) q = q4_4((device const uchar *)w, scales, a);
-            else if (WTYPE == 5) q = q41_4((device const uchar *)w, scales, a);
-            else q = q51_4((device const uchar *)w, scales, a);
-            v[i] = q[e & 3];
+            v[i] = packed4<WTYPE>((device const uchar *)w, scales, e & ~3)[e & 3];
           }
         }
         dst[j] = half4(v);
@@ -200,20 +205,8 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
         dst[j] = ((device const half4 *)w)[x / 4 + j];
       } else if (WTYPE == 2) {
         dst[j] = half4(float4(((device const char4 *)(w + x))[j]) * float(scales[x / 32]));
-      } else if (WTYPE == 3) {
-        dst[j] = half4(q5_4((device const uchar *)w, scales, x + 4 * j));
-      } else if (WTYPE == 4) {
-        dst[j] = half4(q4_4((device const uchar *)w, scales, x + 4 * j));
-      } else if (WTYPE == 5) {
-        dst[j] = half4(q41_4((device const uchar *)w, scales, x + 4 * j));
-      } else if (WTYPE == 6) {
-        dst[j] = half4(q51_4((device const uchar *)w, scales, x + 4 * j));
-      } else if (WTYPE == 7) {
-        dst[j] = half4(q4k_4((device const uchar *)w, scales, x + 4 * j));
-      } else if (WTYPE == 8) {
-        dst[j] = half4(q6k_4((device const uchar *)w, scales, x + 4 * j));
       } else {
-        dst[j] = half4(q5k_4((device const uchar *)w, scales, x + 4 * j));
+        dst[j] = half4(packed4<WTYPE>((device const uchar *)w, scales, x + 4 * j));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -247,23 +240,4 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
   }
 }
 
-template [[host_name("gemm_f32")]] kernel void gemm<0>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_f16")]] kernel void gemm<1>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q8")]] kernel void gemm<2>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q5")]] kernel void gemm<3>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q4")]] kernel void gemm<4>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q4_1")]] kernel void gemm<5>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q5_1")]] kernel void gemm<6>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q4_k")]] kernel void gemm<7>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q6_k")]] kernel void gemm<8>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
-template [[host_name("gemm_q5_k")]] kernel void gemm<9>(constant Params &, device half *,
-  device const float *, device float *, device const char *, device const half *, uint3, ushort);
+// compile_tensor appends the gemm<WTYPE> instantiations from GemmWeight::ALL before compiling.

@@ -1,8 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Batched single-step Qwen3/MOSS decoder kernels over a contiguous `[lanes][cols][kv]` F16 KV
 // cache, with per-lane `pos_buf[lane]` and `active_mask` skipping stopped lanes.
-// Portable WGSL (no subgroup ops here): `Gpu::qwen3_batch` swaps `reduce256`/`reduce128`/`sum64`
-// on adapters with `wgpu::Features::SUBGROUP`.
+// Portable WGSL (no subgroup ops here): on adapters with `wgpu::Features::SUBGROUP`,
+// `reduce256`/`reduce128`/`sum64` are shader.rs's subgroup versions.
 
 struct Params {
   a: u32,

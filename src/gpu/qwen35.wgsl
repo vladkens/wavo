@@ -18,8 +18,8 @@ var<immediate> p: Params;
 
 var<workgroup> red: array<f32, 64>;
 
-// Sum across a 32-thread workgroup (the portable version; `Gpu::qwen35` swaps in the
-// subgroup version on hardware with subgroups).
+// Sum across a 32-thread workgroup (the portable version; the subgroup version is emitted on
+// hardware with subgroups).
 
 fn silu(x: f32) -> f32 {
   return x / (1.0 + exp(-x));

@@ -199,11 +199,17 @@ struct Best {
   unknown: bool,
 }
 
+/// Precomputed decoding action for one vocabulary id.
+enum DecodePiece {
+  Text(Box<str>),
+  Byte(u8),
+  Ignore,
+}
+
 /// A `tokenizer.ggml.model == "llama"` vocabulary: unigram Viterbi over normalized text, with
 /// byte tokens for characters no piece covers.
 pub(crate) struct Tokenizer {
-  tokens: Vec<String>,
-  types: Vec<i32>,
+  decode_pieces: Vec<DecodePiece>,
   scores: Vec<f32>,
   /// Spellable pieces (normal and user-defined) and their ids.
   ids: HashMap<Box<str>, u32>,
@@ -232,33 +238,37 @@ impl Tokenizer {
         types.len()
       );
     }
-    let tokens: Vec<String> = tokens.iter().map(|s| (*s).to_owned()).collect();
+    let mut decode_pieces = Vec::with_capacity(tokens.len());
     let mut ids: HashMap<Box<str>, u32> = HashMap::new();
     let mut bytes = [u32::MAX; 256];
     let mut longest = 0;
-    for (id, (piece, &ty)) in tokens.iter().zip(&types).enumerate() {
-      match ty {
+    for (id, (&piece, &ty)) in tokens.iter().zip(&types).enumerate() {
+      let decode_piece = match ty {
         1 | 4 => {
           longest = longest.max(piece.chars().count());
-          ids.entry(piece.as_str().into()).or_insert(id as u32);
+          ids.entry(piece.into()).or_insert(id as u32);
+          DecodePiece::Text(piece.replace('\u{2581}', " ").into_boxed_str())
         }
-        6 => {
-          if let Some(byte) = piece
-            .strip_prefix("<0x")
-            .and_then(|h| h.strip_suffix('>'))
-            .and_then(|h| u8::from_str_radix(h, 16).ok())
-          {
+        6 => match piece
+          .strip_prefix("<0x")
+          .and_then(|h| h.strip_suffix('>'))
+          .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+          Some(byte) => {
             bytes[byte as usize] = id as u32;
+            DecodePiece::Byte(byte)
           }
-        }
-        _ => {}
-      }
+          None => DecodePiece::Ignore,
+        },
+        _ => DecodePiece::Ignore,
+      };
+      decode_pieces.push(decode_piece);
     }
     if bytes.contains(&u32::MAX) {
       bail!("gemma3 tokenizer lacks a complete byte fallback set");
     }
     let min = scores.iter().copied().fold(f32::INFINITY, f32::min);
-    Ok(Self { tokens, types, scores, ids, bytes, longest, unk_score: min - 10.0 })
+    Ok(Self { decode_pieces, scores, ids, bytes, longest, unk_score: min - 10.0 })
   }
 
   /// The id of the piece spelled `s`, if the vocabulary has it.
@@ -316,29 +326,11 @@ impl Tokenizer {
   pub fn decode(&self, ids: &[u32]) -> String {
     let mut bytes = Vec::new();
     for &id in ids {
-      let i = id as usize;
-      let ty = self.types.get(i).copied().unwrap_or(-1);
-      match (ty, self.tokens.get(i)) {
-        (1 | 4, Some(piece)) => {
-          for c in piece.chars() {
-            if c == '\u{2581}' {
-              bytes.push(b' ');
-            } else {
-              let mut buf = [0u8; 4];
-              bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-          }
-        }
-        (6, Some(piece)) => {
-          if let Some(b) = piece
-            .strip_prefix("<0x")
-            .and_then(|h| h.strip_suffix('>'))
-            .and_then(|h| u8::from_str_radix(h, 16).ok())
-          {
-            bytes.push(b);
-          }
-        }
-        _ => {}
+      let Some(piece) = self.decode_pieces.get(id as usize) else { continue };
+      match piece {
+        DecodePiece::Text(text) => bytes.extend_from_slice(text.as_bytes()),
+        DecodePiece::Byte(b) => bytes.push(*b),
+        DecodePiece::Ignore => {}
       }
     }
     String::from_utf8_lossy(&bytes).into_owned()
@@ -355,13 +347,6 @@ impl Tokenizer {
     ids.extend(self.encode("model\n"));
     ids
   }
-}
-
-/// `llama.cpp`'s SPM path escapes spaces as `▁` and leaves the rest of the text alone: Gemma's
-/// GGUF carries no normalizer and sets `add_space_prefix` false, so there is no dummy prefix and
-/// no `nmt_nfkc` folding (its `\n` runs are user-defined tokens matched literally).
-fn normalize(text: &str) -> String {
-  text.replace(' ', "\u{2581}")
 }
 
 // ============================================================================
@@ -796,8 +781,7 @@ impl GpuModel {
     let (d, f, hd) = (c.d, c.d_ff, c.hd);
     let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
     let group = c.group();
-    let items: Vec<usize> = (0..self.layers.len()).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
       let rope = if c.is_global(li) { &b.rope_global } else { &b.rope_local };
       let window = c.window(li);
@@ -1003,15 +987,18 @@ impl GpuModel {
     let limits: Vec<usize> = (0..n_prompts)
       .map(|i| max_new_per_prompt[i].min(max_ctx.saturating_sub(prompts[i].len())))
       .collect();
-    let runnable = |i: usize| !prompts[i].is_empty() && limits[i] > 0;
-
-    let order: Vec<usize> = schedule_order(prompts).into_iter().filter(|&i| runnable(i)).collect();
-    if order.is_empty() {
+    let runnable: Vec<usize> =
+      (0..n_prompts).filter(|&i| !prompts[i].is_empty() && limits[i] > 0).collect();
+    if runnable.is_empty() {
       return Ok(out);
     }
+    const MAX_LANES: usize = 8;
+    let lanes = max_lanes.clamp(1, MAX_LANES).min(runnable.len());
+    let keys: Vec<usize> = runnable.iter().map(|&i| prompts[i].len()).collect();
+    let order: Vec<usize> =
+      plan_lpt(&keys, lanes).into_iter().flatten().map(|at| runnable[at]).collect();
     let max_cols = order.iter().map(|&i| prompts[i].len() + limits[i]).max().unwrap().min(max_ctx);
     let max_prefill = order.iter().map(|&i| prompts[i].len() - 1).max().unwrap_or(0);
-    let lanes = max_lanes.clamp(1, 8).min(order.len());
     let rows = max_prefill.max(lanes).max(1);
     let b = self.batch_buffers(gpu, lanes, rows, max_cols, table);
 
@@ -1019,24 +1006,25 @@ impl GpuModel {
     let chain = gpu.buffer((AHEAD + 1) * lanes);
     let read = gpu.readback((AHEAD + 1) * lanes);
     let mut groups = Groups::new();
-    let mut tok = vec![0u32; lanes];
-    let mut pos = vec![0usize; lanes];
-    let mut limit = vec![0usize; lanes];
-    let mut owner = vec![None; lanes];
+    let mut tok = [0.0f32; MAX_LANES];
+    let mut pos = [0usize; MAX_LANES];
+    let mut limit = [0usize; MAX_LANES];
+    let mut owner = [None; MAX_LANES];
+    let mut ranges = [(0usize, 0usize); MAX_LANES];
+    let mut step_pos = [[0usize; MAX_LANES]; AHEAD];
 
     for group in order.chunks(lanes) {
       let b_len = group.len();
       // Prefill every lane's own cache (all but its last token) in one call.
       let mut pre_ids: Vec<f32> = Vec::new();
-      let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
       for (r, &i) in group.iter().enumerate() {
         let ids = prompts[i];
         let last = ids.len() - 1;
         let start = pre_ids.len();
         pre_ids.extend(ids[..last].iter().map(|&id| f32::from_bits(id)));
-        ranges.push((r, start, last));
+        ranges[r] = (start, last);
         owner[r] = Some(i);
-        tok[r] = ids[last];
+        tok[r] = f32::from_bits(ids[last]);
         pos[r] = last;
         limit[r] = limits[i];
       }
@@ -1045,7 +1033,7 @@ impl GpuModel {
         gpu.write(&id_buf, &pre_ids);
       }
       let _ = gpu.run(&mut groups, &b.x, &read, 1, |pass| {
-        for &(r, start, n) in &ranges {
+        for (r, &(start, n)) in ranges[..b_len].iter().enumerate() {
           if n > 0 {
             self.record_embed(pass, &b, (&id_buf, start), n, 0);
             self.record_rows_kv(pass, &b, &b.kv[r], n, 0);
@@ -1053,26 +1041,28 @@ impl GpuModel {
         }
       })?;
 
-      let mut done = vec![false; b_len];
+      let mut done = [false; MAX_LANES];
       let mut left = b_len;
-      gpu.write(&chain, &(0..b_len).map(|r| f32::from_bits(tok[r])).collect::<Vec<_>>());
       while left > 0 {
         let max_pos = (0..b_len).filter(|&r| !done[r]).map(|r| pos[r]).max().unwrap();
         let steps = AHEAD.min(max_cols - max_pos);
         if steps == 0 {
           break;
         }
-        let step_pos: Vec<Vec<usize>> = (0..steps)
-          .map(|i| (0..b_len).map(|r| if done[r] { pos[r] } else { pos[r] + i }).collect())
-          .collect();
+        for (i, pos_i) in step_pos[..steps].iter_mut().enumerate() {
+          for (r, slot) in pos_i[..b_len].iter_mut().enumerate() {
+            *slot = if done[r] { pos[r] } else { pos[r] + i };
+          }
+        }
+        gpu.write(&chain, &tok[..b_len]);
         let data = gpu.run(&mut groups, &chain, &read, (steps + 1) * b_len, |pass| {
-          for (i, pos_i) in step_pos.iter().enumerate().take(steps) {
+          for (i, pos_i) in step_pos[..steps].iter().enumerate() {
             self.record_step_batch(
               pass,
               &b,
               b_len,
               (&chain, i * b_len),
-              pos_i,
+              &pos_i[..b_len],
               (&chain, (i + 1) * b_len),
             );
           }
@@ -1090,37 +1080,16 @@ impl GpuModel {
               break;
             }
             pos[r] += 1;
-            tok[r] = t;
+            tok[r] = f32::from_bits(t);
           }
         }
-        gpu.write(&chain, &(0..b_len).map(|r| f32::from_bits(tok[r])).collect::<Vec<_>>());
       }
     }
     Ok(out)
   }
 }
 
-/// Appends `token` to `out` unless it stops the lane (`is_stop`, or `out` already at `cap`);
-/// returns whether the lane continues.
-fn accept_token(
-  out: &mut Vec<u32>,
-  token: u32,
-  cap: usize,
-  is_stop: &impl Fn(u32) -> bool,
-) -> bool {
-  if is_stop(token) || out.len() >= cap {
-    return false;
-  }
-  out.push(token);
-  true
-}
-
-/// Indices of `prompts` longest first, ties by index: lanes of one group then run similar lengths.
-fn schedule_order(prompts: &[&[u32]]) -> Vec<usize> {
-  let mut order: Vec<usize> = (0..prompts.len()).collect();
-  order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
-  order
-}
+use super::lanes::{accept_token, plan_lpt};
 
 #[cfg(test)]
 mod tests {
@@ -1251,30 +1220,6 @@ mod tests {
       assert!((gelu_tanh(x) - want).abs() < 1e-5, "x={x}");
     }
     assert!((geglu(2.0, 1.0) - 2.0 * gelu_tanh(1.0)).abs() < 1e-6);
-  }
-
-  #[test]
-  fn schedules_longest_prompts_first() {
-    let p = [vec![1u32], vec![1, 2, 3], vec![1, 2], vec![1, 2, 3]];
-    let refs: Vec<&[u32]> = p.iter().map(Vec::as_slice).collect();
-    assert_eq!(schedule_order(&refs), vec![1, 3, 2, 0]);
-    assert!(schedule_order(&[]).is_empty());
-  }
-
-  #[test]
-  fn chain_accepts_until_stop_or_cap() {
-    let stop = |t: u32| t == 5;
-    let mut out = Vec::new();
-    assert!(accept_token(&mut out, 3, 8, &stop));
-    assert!(accept_token(&mut out, 4, 8, &stop));
-    assert!(!accept_token(&mut out, 5, 8, &stop), "a stop token ends the lane");
-    assert_eq!(out, vec![3, 4]);
-
-    let mut out = Vec::new();
-    for t in [7, 8, 9] {
-      accept_token(&mut out, t, 2, &stop);
-    }
-    assert_eq!(out, vec![7, 8], "the cap ends the lane without an extra token");
   }
 
   /// Lanes of one call each reproduce what the same prompt gets alone in one lane (set

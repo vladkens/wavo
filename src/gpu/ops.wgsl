@@ -21,8 +21,7 @@ var<workgroup> red: array<f32, 256>;
 // One row of up to 1024 channels.
 var<workgroup> row: array<f32, 1024>;
 
-// Sum (or max) over a 256-thread workgroup. subgroup.wgsl has the fast version, which the decoder's
-// LayerNorm uses.
+// Sum (or max) over a 256-thread workgroup.
 
 // LayerNorm (eps in p.scale) of row t, one workgroup per row. With head_dim > 0 it also writes the
 // normalized row with rotary embedding: NEOX split-half rotation inside each head, using a

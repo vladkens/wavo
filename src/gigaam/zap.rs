@@ -873,9 +873,13 @@ impl Gpu {
     p.gemm(&a.fb, &fr.out, &a.x, t, Epilogue::Bias);
     let tp = t.next_multiple_of(c.ds_max());
 
-    let items: Vec<(usize, usize)> =
-      c.stages.iter().enumerate().flat_map(|(s, st)| (0..st.layers).map(move |l| (s, l))).collect();
-    p.layers(&items, |p, &(s, l)| {
+    p.layers_range(c.stages.iter().map(|st| st.layers).sum(), |p, i| {
+      // Stages hold consecutive runs of the flat layer index.
+      let (mut s, mut l) = (0, i);
+      while l >= c.stages[s].layers {
+        l -= c.stages[s].layers;
+        s += 1;
+      }
       let (st, stack) = (&c.stages[s], &self.stacks[s]);
       let e = st.dim;
       let ts = t.div_ceil(st.ds);

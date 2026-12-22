@@ -59,76 +59,42 @@ fn src_stride() -> u32 {
   return select(p.k, p.src_k, p.src_k != 0u);
 }
 
-fn q4_one(e: u32) -> f32 {
-  return lane(q4_4(e & ~3u), e);
-}
-
-fn q5_one(e: u32) -> f32 {
-  return lane(q5_4(e & ~3u), e);
-}
-
-fn q41_one(e: u32) -> f32 {
-  return lane(q41_4(e & ~3u), e);
-}
-
-fn q51_one(e: u32) -> f32 {
-  return lane(q51_4(e & ~3u), e);
-}
-
-fn q4_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) {
-    return q4_4(row * p.k + col);
+// Four weights of a 32-wide block of Q5_0, Q4_0, Q4_1 or Q5_1.
+fn block32_4(x: u32) -> vec4<f32> {
+  switch WTYPE {
+    case 3u: { return q5_4(x); }
+    case 4u: { return q4_4(x); }
+    case 5u: { return q41_4(x); }
+    default: { return q51_4(x); }
   }
-  let src = src_stride();
-  let e = row * src + col;
+}
+
+// Four weights at `row`, `col` of a Q4 or Q5 matrix. A stored row shorter than `k` passes its
+// width as `src_k`: the row's blocks use it as their stride, and columns from there on are zero.
+// `src_k` is explicit because a caller that already applied the stride (embed) passes 0.
+fn block32_at(row: u32, col: u32, src_k: u32) -> vec4<f32> {
+  if (src_k == 0u) {
+    return block32_4(row * p.k + col);
+  }
+  let e = row * src_k + col;
   return vec4<f32>(
-    select(0.0, q4_one(e), col < src),
-    select(0.0, q4_one(e + 1u), col + 1u < src),
-    select(0.0, q4_one(e + 2u), col + 2u < src),
-    select(0.0, q4_one(e + 3u), col + 3u < src),
+    select(0.0, lane(block32_4(e & ~3u), e), col < src_k),
+    select(0.0, lane(block32_4((e + 1u) & ~3u), e + 1u), col + 1u < src_k),
+    select(0.0, lane(block32_4((e + 2u) & ~3u), e + 2u), col + 2u < src_k),
+    select(0.0, lane(block32_4((e + 3u) & ~3u), e + 3u), col + 3u < src_k),
   );
 }
 
-fn q5_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) {
-    return q5_4(row * p.k + col);
+// Four weights at `row`, `col` of a packed matrix: Q4 and Q5 through block32_at, the k-quants
+// whole, since a k-quant block spans 256 weights and a row is never padded.
+fn packed_at(row: u32, col: u32, src_k: u32) -> vec4<f32> {
+  let x = row * p.k + col;
+  switch WTYPE {
+    case 7u: { return q4k_4(x); }
+    case 8u: { return q6k_4(x); }
+    case 9u: { return q5k_4(x); }
+    default: { return block32_at(row, col, src_k); }
   }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q5_one(e), col < src),
-    select(0.0, q5_one(e + 1u), col + 1u < src),
-    select(0.0, q5_one(e + 2u), col + 2u < src),
-    select(0.0, q5_one(e + 3u), col + 3u < src),
-  );
-}
-
-fn q41_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) {
-    return q41_4(row * p.k + col);
-  }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q41_one(e), col < src),
-    select(0.0, q41_one(e + 1u), col + 1u < src),
-    select(0.0, q41_one(e + 2u), col + 2u < src),
-    select(0.0, q41_one(e + 3u), col + 3u < src),
-  );
-}
-
-fn q51_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) {
-    return q51_4(row * p.k + col);
-  }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q51_one(e), col < src),
-    select(0.0, q51_one(e + 1u), col + 1u < src),
-    select(0.0, q51_one(e + 2u), col + 2u < src),
-    select(0.0, q51_one(e + 3u), col + 3u < src),
-  );
 }
 
 fn q4k_codes4(x: u32) -> vec4<f32> {

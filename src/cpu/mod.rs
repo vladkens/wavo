@@ -632,15 +632,9 @@ impl Matrix {
     if matches!(t.ty, Type::Q8_0 | Type::Q5_0 | Type::Q4_0) && !k.is_multiple_of(32) {
       bail!("quantized rows of {k} weights are not a multiple of 32");
     }
-    // Q4_1 and Q5_1 decode whole blocks into a flat buffer. A short buffer panics on the last row.
     let n = t.len();
-    if matches!(t.ty, Type::Q4_1 | Type::Q5_1) && !n.is_multiple_of(32) {
-      bail!("quantized weights of {n} are not a whole number of blocks");
-    }
     Ok(match t.ty {
-      Type::F32 | Type::F16 | Type::BF16 | Type::Q4_1 | Type::Q5_1 | Type::Q5_K | Type::Q6_K => {
-        Self::F32 { k, w: t.to_f32()? }
-      }
+      Type::F32 | Type::F16 => Self::F32 { k, w: t.to_f32()? },
       Type::Q4_K => Self::Q4K(Q4K::new(t)?),
       Type::Q8_0 => Self::Q8(Q8::new(&[t])?),
       Type::Q5_0 => {
@@ -664,6 +658,14 @@ impl Matrix {
           })
           .collect();
         Self::Q8(Q8 { k, q, d })
+      }
+      ty => {
+        // The flat expansion decodes whole blocks: a short buffer panics on the last row.
+        let elems = ty.layout().elems;
+        if elems > 1 && !n.is_multiple_of(elems) {
+          bail!("quantized weights of {n} are not a whole number of blocks");
+        }
+        Self::F32 { k, w: t.to_f32()? }
       }
     })
   }

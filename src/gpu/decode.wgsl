@@ -40,9 +40,9 @@ var<workgroup> s: array<f32, 256>;
 var<workgroup> red: array<f32, 256>;
 var<workgroup> rv: array<vec2<f32>, 256>;
 
-// Sum (or max) over the 256-thread workgroup. subgroup.wgsl has the fast version.
+// Sum (or max) over the 256-thread workgroup.
 
-// Sum (or max) over a 128-thread workgroup. subgroup.wgsl has the fast version.
+// Sum (or max) over a 128-thread workgroup.
 
 // Workgroup (c, h, r): head h's query of row src + r (`stride` floats apart; R rows) against its
 // keys c·KEYS.. up to n − R + 1 + r (causal: the last row reads n), those of K/V head h / group: the

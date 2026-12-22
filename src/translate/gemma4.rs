@@ -7,6 +7,7 @@
 
 use half::f16;
 
+use super::FormattedPrompt;
 use crate::cpu::gemm::{Linear as CpuLinear, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm as cpu_head_norm, rms_norm as cpu_rms_norm};
 use crate::error::{Result, bail};
@@ -16,10 +17,6 @@ use crate::transformer::parallel;
 
 /// The GGUF architecture name this module reads.
 pub(crate) const ARCH: &str = "gemma4";
-
-/// Separates the system and user messages in a prompt handed to [`encode_chat`].
-pub(crate) const PROMPT_SPLIT: char = '\u{0}';
-
 /// The widest head, set by the GPU attention kernel (`Pass::g4_attend`); Gemma 4 uses 256 and 512.
 const MAX_HEAD: usize = crate::gpu::G4_MAX_HEAD;
 
@@ -225,6 +222,11 @@ impl Config {
     if self.sliding[i] { self.hd_swa } else { self.hd_full }
   }
 
+  /// Number of layers that own their own K/V cache (`0..own_kv_layers()`).
+  pub fn own_kv_layers(&self) -> usize {
+    self.layers - self.shared_kv_layers
+  }
+
   /// Whether layer `i` reads its K/V from an earlier layer's cache.
   pub fn is_shared(&self, i: usize) -> bool {
     self.shared_kv_layers > 0 && i >= self.layers - self.shared_kv_layers
@@ -280,33 +282,6 @@ impl Config {
 // Prompt
 // ============================================================================
 
-fn language_name(code: &str) -> &str {
-  match code {
-    "en" => "English",
-    "ru" => "Russian",
-    "zh" => "Chinese",
-    "ja" => "Japanese",
-    "ko" => "Korean",
-    "de" => "German",
-    "fr" => "French",
-    "es" => "Spanish",
-    "pt" => "Portuguese",
-    "it" => "Italian",
-    "nl" => "Dutch",
-    "he" => "Hebrew",
-    "ar" => "Arabic",
-    "uk" => "Ukrainian",
-    "pl" => "Polish",
-    "tr" => "Turkish",
-    "vi" => "Vietnamese",
-    "th" => "Thai",
-    "id" => "Indonesian",
-    "hi" => "Hindi",
-    "fa" => "Persian",
-    other => other,
-  }
-}
-
 /// The system message: the task, optional rules (glossary) and the fixed subtitle constraints.
 pub(crate) fn system_prompt(
   source: Option<&str>,
@@ -316,9 +291,13 @@ pub(crate) fn system_prompt(
   let src = source.map(str::trim).filter(|s| !s.is_empty());
   let task = match src {
     Some(src) => {
-      format!("TASK: Translate {} subtitles into {}.", language_name(src), language_name(target))
+      format!(
+        "TASK: Translate {} subtitles into {}.",
+        super::lang_name_en(src),
+        super::lang_name_en(target)
+      )
     }
-    None => format!("TASK: Translate subtitles into {}.", language_name(target)),
+    None => format!("TASK: Translate subtitles into {}.", super::lang_name_en(target)),
   };
   let mut out = task;
   let terms = glossary
@@ -346,30 +325,56 @@ pub(crate) fn user_prompt(text: &str, context: Option<&str>) -> String {
   }
 }
 
-/// `system` and `user` joined by [`PROMPT_SPLIT`], as the engine's prompt string carries them.
+/// The system and user messages of a Gemma 4 chat turn.
 pub(crate) fn format_prompt(
   text: &str,
   source: Option<&str>,
   target: &str,
   context: Option<&str>,
   glossary: &[(String, String)],
-) -> String {
-  format!("{}{PROMPT_SPLIT}{}", system_prompt(source, target, glossary), user_prompt(text, context))
+) -> FormattedPrompt {
+  FormattedPrompt::SystemUser {
+    system: system_prompt(source, target, glossary),
+    user: user_prompt(text, context),
+  }
 }
 
 // ============================================================================
 // Tokenizer
 // ============================================================================
 
+/// Precomputed decode action for one vocabulary entry so decoding avoids per-token string
+/// allocation and repeated `<0xXX>` hex parsing.
+#[derive(Debug, PartialEq, Eq)]
+enum DecodePiece {
+  Text(Box<str>),
+  Byte(u8),
+  Ignore,
+}
+
+fn parse_byte_token(piece: &str) -> Option<u8> {
+  let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
+  (hex.len() == 2).then(|| u8::from_str_radix(hex, 16).ok()).flatten()
+}
+
+fn decode_piece(piece: &str, ty: i32) -> DecodePiece {
+  if matches!(ty, 3 | 4) {
+    DecodePiece::Ignore
+  } else if let Some(b) = parse_byte_token(piece) {
+    DecodePiece::Byte(b)
+  } else {
+    DecodePiece::Text(piece.replace('▁', " ").into_boxed_str())
+  }
+}
+
 pub(crate) struct Tokenizer {
-  vocab: Vec<String>,
   ids: std::collections::HashMap<String, u32>,
   /// `(left, right) -> (rank, merged_id)` from `tokenizer.ggml.merges`.
   merges: std::collections::HashMap<(u32, u32), (u32, u32)>,
   /// `<0xXX>` byte-fallback token IDs.
   byte_ids: [Option<u32>; 256],
-  /// Control and user-defined pieces (`<bos>`, `<|turn>`, ...), skipped when decoding.
-  special: Vec<bool>,
+  /// Precomputed decode action per token ID.
+  decode: Vec<DecodePiece>,
 }
 
 impl Tokenizer {
@@ -380,19 +385,16 @@ impl Tokenizer {
     if types.len() != tokens.len() {
       bail!("gemma4 tokenizer: {} tokens, {} types", tokens.len(), types.len());
     }
-    let mut vocab = Vec::with_capacity(tokens.len());
     let mut ids = std::collections::HashMap::with_capacity(tokens.len());
     let mut byte_ids = [None; 256];
-    for (i, &t) in tokens.iter().enumerate() {
+    let mut decode = Vec::with_capacity(tokens.len());
+    for (i, (&t, &ty)) in tokens.iter().zip(&types).enumerate() {
       let id = i as u32;
-      vocab.push(t.to_owned());
       ids.entry(t.to_owned()).or_insert(id);
-      if let Some(hex) = t.strip_prefix("<0x").and_then(|s| s.strip_suffix('>'))
-        && hex.len() == 2
-        && let Ok(b) = u8::from_str_radix(hex, 16)
-      {
+      if let Some(b) = parse_byte_token(t) {
         byte_ids[b as usize] = Some(id);
       }
+      decode.push(decode_piece(t, ty));
     }
     let mut merges = std::collections::HashMap::with_capacity(merges_raw.len());
     for (rank, m) in merges_raw.iter().enumerate() {
@@ -405,13 +407,7 @@ impl Tokenizer {
         merges.entry((la, lb)).or_insert((rank as u32, mid));
       }
     }
-    Ok(Self {
-      vocab,
-      ids,
-      merges,
-      byte_ids,
-      special: types.iter().map(|&t| matches!(t, 3 | 4)).collect(),
-    })
+    Ok(Self { ids, merges, byte_ids, decode })
   }
 
   pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -452,28 +448,23 @@ impl Tokenizer {
   pub fn decode(&self, ids: &[u32]) -> String {
     let mut bytes = Vec::new();
     for &id in ids {
-      let i = id as usize;
-      if i >= self.vocab.len() || self.special[i] {
-        continue;
+      match self.decode.get(id as usize) {
+        Some(DecodePiece::Text(s)) => bytes.extend_from_slice(s.as_bytes()),
+        Some(DecodePiece::Byte(b)) => bytes.push(*b),
+        Some(DecodePiece::Ignore) | None => {}
       }
-      let p = &self.vocab[i];
-      if let Some(hex) = p.strip_prefix("<0x").and_then(|s| s.strip_suffix('>'))
-        && hex.len() == 2
-        && let Ok(b) = u8::from_str_radix(hex, 16)
-      {
-        bytes.push(b);
-        continue;
-      }
-      bytes.extend_from_slice(p.replace('▁', " ").as_bytes());
     }
     String::from_utf8_lossy(&bytes).into_owned()
   }
 
   /// The chat template: `<bos><|turn>system\n…<turn|>\n<|turn>user\n…<turn|>\n<|turn>model\n`,
-  /// with `prompt` split into system and user by [`PROMPT_SPLIT`].
-  pub fn encode_chat(&self, cfg: &Config, prompt: &str) -> Vec<u32> {
-    let (system, user) = prompt.split_once(PROMPT_SPLIT).unwrap_or(("", prompt));
-    let mut ids = Vec::with_capacity(prompt.len() + 16);
+  /// with `prompt`'s system and user messages kept apart.
+  pub fn encode_chat(&self, cfg: &Config, prompt: &FormattedPrompt) -> Vec<u32> {
+    let (system, user) = match prompt {
+      FormattedPrompt::Single(text) => ("", text.as_str()),
+      FormattedPrompt::SystemUser { system, user } => (system.as_str(), user.as_str()),
+    };
+    let mut ids = Vec::with_capacity(system.len() + user.len() + 16);
     ids.push(cfg.bos);
     ids.push(cfg.turn_start);
     ids.extend(self.encode(&format!("system\n{}", system.trim())));
@@ -600,15 +591,34 @@ impl Rows {
   }
 }
 
+/// How a layer obtains its K/V cache: either it projects and writes its own entry at `slot` in
+/// the dense `Vec<KvCache<_>>`, or it reads the shared `slot` written by an earlier layer.
+enum LayerKv<L, N> {
+  Own { slot: usize, k: L, v: L, k_norm: N },
+  Shared { slot: usize },
+}
+
+impl<L, N> LayerKv<L, N> {
+  fn slot(&self) -> usize {
+    match self {
+      Self::Own { slot, .. } | Self::Shared { slot } => *slot,
+    }
+  }
+}
+
+/// One owned layer's K/V cache buffers, stored densely in `0..cfg.own_kv_layers()`.
+struct KvCache<B> {
+  k: B,
+  v: B,
+}
+
 struct CpuLayer {
   hd: usize,
   sliding: bool,
   attn_norm: Vec<f32>,
   q: CpuLinear,
-  k: Option<CpuLinear>,
-  v: Option<CpuLinear>,
   q_norm: Vec<f32>,
-  k_norm: Option<Vec<f32>>,
+  kv: LayerKv<CpuLinear, Vec<f32>>,
   o: CpuLinear,
   post_attn_norm: Vec<f32>,
   ffn_norm: Vec<f32>,
@@ -623,10 +633,8 @@ struct CpuLayer {
 }
 
 struct CpuState {
-  /// Per layer with its own K/V: `[cols][kv_heads * hd]` f32.
-  k: Vec<Option<Vec<f32>>>,
-  v: Vec<Option<Vec<f32>>>,
-  cols: usize,
+  /// Per own K/V layer (`0..cfg.own_kv_layers()`): `[cols][kv_heads * hd]` f32.
+  kv: Vec<KvCache<Vec<f32>>>,
 }
 
 pub(crate) struct CpuModel {
@@ -648,26 +656,24 @@ impl CpuModel {
       let hd = cfg.hd(i);
       let ffn = cfg.ffn[i];
       let q_dim = heads * hd;
-      let kv = kv_heads * hd;
-      let own = !cfg.is_shared(i);
-      let (k, v, k_norm) = if own {
-        (
-          Some(CpuLinear::new(&[w("attn_k.weight", &[d, kv])?], Vec::new())?),
-          Some(CpuLinear::new(&[w("attn_v.weight", &[d, kv])?], Vec::new())?),
-          Some(w("attn_k_norm.weight", &[hd])?.to_f32()?),
-        )
+      let kv_dim = kv_heads * hd;
+      let kv = if cfg.is_shared(i) {
+        LayerKv::Shared { slot: cfg.kv_source(i) }
       } else {
-        (None, None, None)
+        LayerKv::Own {
+          slot: i,
+          k: CpuLinear::new(&[w("attn_k.weight", &[d, kv_dim])?], Vec::new())?,
+          v: CpuLinear::new(&[w("attn_v.weight", &[d, kv_dim])?], Vec::new())?,
+          k_norm: w("attn_k_norm.weight", &[hd])?.to_f32()?,
+        }
       };
       Ok(CpuLayer {
         hd,
         sliding: cfg.sliding[i],
         attn_norm: w("attn_norm.weight", &[d])?.to_f32()?,
         q: CpuLinear::new(&[w("attn_q.weight", &[d, q_dim])?], Vec::new())?,
-        k,
-        v,
         q_norm: w("attn_q_norm.weight", &[hd])?.to_f32()?,
-        k_norm,
+        kv,
         o: CpuLinear::new(&[w("attn_output.weight", &[q_dim, d])?], Vec::new())?,
         post_attn_norm: w("post_attention_norm.weight", &[d])?.to_f32()?,
         ffn_norm: w("ffn_norm.weight", &[d])?.to_f32()?,
@@ -700,18 +706,13 @@ impl CpuModel {
 
   fn new_state(&self, cols: usize) -> CpuState {
     let c = &self.cfg;
-    let (mut k, mut v) = (Vec::new(), Vec::new());
-    for i in 0..c.layers {
-      if c.is_shared(i) {
-        k.push(None);
-        v.push(None);
-      } else {
+    let kv = (0..c.own_kv_layers())
+      .map(|i| {
         let n = cols * c.kv_heads * c.hd(i);
-        k.push(Some(vec![0.0; n]));
-        v.push(Some(vec![0.0; n]));
-      }
-    }
-    CpuState { k, v, cols }
+        KvCache { k: vec![0.0; n], v: vec![0.0; n] }
+      })
+      .collect();
+    CpuState { kv }
   }
 
   fn tables(&self, cols: usize) -> (Vec<f32>, Vec<f32>) {
@@ -821,8 +822,9 @@ impl CpuModel {
     }
     let ple = self.ple_rows(&x, ids, rows);
 
-    let q_max = c.heads * c.hd_full;
-    let kv_max = c.kv_heads * c.hd_full;
+    let max_hd = c.hd_full.max(c.hd_swa);
+    let q_max = c.heads * max_hd;
+    let kv_max = c.kv_heads * max_hd;
     let mut y = vec![0.0; rows * d];
     let mut q = vec![0.0; rows * q_max];
     let mut k = vec![0.0; rows * kv_max];
@@ -832,6 +834,7 @@ impl CpuModel {
     let mut f = vec![0.0; rows * c.d_ff];
     let mut p = vec![0.0; rows * c.ple_dim];
     let mut o = vec![0.0; rows * d];
+    let ones = vec![1.0; max_hd];
     let mut scores = Vec::new();
 
     let mm = |a: &[f32], l: &CpuLinear, out: &mut [f32]| {
@@ -845,16 +848,11 @@ impl CpuModel {
     for (li, layer) in self.layers.iter().enumerate() {
       let hd = layer.hd;
       let q_dim = c.heads * hd;
-      let kv = c.kv_heads * hd;
-      let own = !c.is_shared(li);
+      let kv_dim = c.kv_heads * hd;
       let rope = if layer.sliding { rope_swa } else { rope_full };
 
       cpu_rms_norm(&x, &layer.attn_norm, &mut y, c.rms_eps);
       mm(&y, &layer.q, &mut q[..rows * q_dim]);
-      if own {
-        mm(&y, layer.k.as_ref().unwrap(), &mut k[..rows * kv]);
-        mm(&y, layer.v.as_ref().unwrap(), &mut v[..rows * kv]);
-      }
       cpu_head_norm(
         &mut q[..rows * q_dim],
         [q_dim, 0, c.heads],
@@ -862,31 +860,40 @@ impl CpuModel {
         c.rms_eps,
         Some(&rope[pos * hd..]),
       );
-      if own {
-        cpu_head_norm(
-          &mut k[..rows * kv],
-          [kv, 0, c.kv_heads],
-          layer.k_norm.as_ref().unwrap(),
-          c.rms_eps,
-          Some(&rope[pos * hd..]),
-        );
-        let ones = vec![1.0; hd];
-        cpu_head_norm(&mut v[..rows * kv], [kv, 0, c.kv_heads], &ones, c.rms_eps, None);
-        let kc = state.k[li].as_mut().unwrap();
-        let vc = state.v[li].as_mut().unwrap();
-        for r in 0..rows {
-          let at = (pos + r) * kv;
-          kc[at..][..kv].copy_from_slice(&k[r * kv..][..kv]);
-          vc[at..][..kv].copy_from_slice(&v[r * kv..][..kv]);
+      let slot = match &layer.kv {
+        LayerKv::Own { slot, k: kl, v: vl, k_norm } => {
+          mm(&y, kl, &mut k[..rows * kv_dim]);
+          mm(&y, vl, &mut v[..rows * kv_dim]);
+          cpu_head_norm(
+            &mut k[..rows * kv_dim],
+            [kv_dim, 0, c.kv_heads],
+            k_norm,
+            c.rms_eps,
+            Some(&rope[pos * hd..]),
+          );
+          cpu_head_norm(
+            &mut v[..rows * kv_dim],
+            [kv_dim, 0, c.kv_heads],
+            &ones[..hd],
+            c.rms_eps,
+            None,
+          );
+          let cache = &mut state.kv[*slot];
+          for r in 0..rows {
+            let at = (pos + r) * kv_dim;
+            cache.k[at..][..kv_dim].copy_from_slice(&k[r * kv_dim..][..kv_dim]);
+            cache.v[at..][..kv_dim].copy_from_slice(&v[r * kv_dim..][..kv_dim]);
+          }
+          *slot
         }
-      }
-      let src = c.kv_source(li);
-      let (kc, vc) = (state.k[src].as_ref().unwrap(), state.v[src].as_ref().unwrap());
+        LayerKv::Shared { slot } => *slot,
+      };
+      let cache = &state.kv[slot];
       let window = if layer.sliding { c.sliding_window } else { 0 };
       for r in 0..rows {
         let base = r * q_dim;
         let (q_row, o_row) = (&q[base..][..q_dim], &mut att[base..][..q_dim]);
-        self.attend_row(q_row, kc, vc, o_row, pos + r, window, &mut scores);
+        self.attend_row(q_row, &cache.k, &cache.v, o_row, pos + r, window, &mut scores);
       }
       mm(&att[..rows * q_dim], &layer.o, &mut o);
       cpu_rms_norm(&o, &layer.post_attn_norm, &mut y, c.rms_eps);
@@ -959,10 +966,8 @@ struct GpuLayer {
   sliding: bool,
   attn_norm: Channels,
   q: GpuLinear,
-  k: Option<GpuLinear>,
-  v: Option<GpuLinear>,
   q_norm: Buffer,
-  k_norm: Option<Buffer>,
+  kv: LayerKv<GpuLinear, Buffer>,
   o: GpuLinear,
   post_attn_norm: Channels,
   ffn_norm: Channels,
@@ -1002,8 +1007,8 @@ pub(crate) struct GpuCache {
   pub ple: Vec<f32>,
 }
 
-#[derive(Clone)]
-pub(crate) struct GpuBuffers {
+/// Reusable activation scratch, RoPE tables and constants shared by single-cue and batched runs.
+struct GpuScratch {
   rows: usize,
   cols: usize,
   x: Buffer,
@@ -1022,13 +1027,17 @@ pub(crate) struct GpuBuffers {
   ple: Buffer,
   ple_gate: Buffer,
   ple_act: Buffer,
-  pub logits: Buffer,
   zeros: Buffer,
   ones: Buffer,
-  k_cache: Vec<Option<Buffer>>,
-  v_cache: Vec<Option<Buffer>>,
   rope_swa: Buffer,
   rope_full: Buffer,
+}
+
+/// Single-cue GPU state: activation scratch, one dense K/V cache, and the logits buffer.
+pub(crate) struct GpuBuffers {
+  scratch: GpuScratch,
+  kv: Vec<KvCache<Buffer>>,
+  pub logits: Buffer,
 }
 
 /// Per-lane KV caches and small buffers for a batched decode, grown on demand and kept across
@@ -1037,11 +1046,10 @@ struct BatchCache {
   lanes: usize,
   rows: usize,
   cols: usize,
-  /// Activation buffers shared by the lanes; their single-cue KV caches are dropped.
-  bufs: GpuBuffers,
-  /// `[lane][layer]` F16-packed K/V, `None` for a layer that reads another's.
-  k: Vec<Vec<Option<Buffer>>>,
-  v: Vec<Vec<Option<Buffer>>>,
+  /// Activation buffers shared by the lanes.
+  scratch: GpuScratch,
+  /// `[lane][slot]` dense F16-packed K/V caches for owned layers.
+  lanes_kv: Vec<Vec<KvCache<Buffer>>>,
   /// One lane's rows for the per-lane attention: q, k, v and its attention output.
   q1: Buffer,
   k1: Buffer,
@@ -1074,26 +1082,24 @@ impl GpuModel {
       let hd = cfg.hd(i);
       let ffn = cfg.ffn[i];
       let q_dim = heads * hd;
-      let kv = kv_heads * hd;
-      let own = !cfg.is_shared(i);
-      let (k, v, k_norm) = if own {
-        (
-          Some(gpu.linear(&[w("attn_k.weight", &[d, kv])?], &[])?),
-          Some(gpu.linear(&[w("attn_v.weight", &[d, kv])?], &[])?),
-          Some(gpu.upload(&w("attn_k_norm.weight", &[hd])?.to_f32()?)?),
-        )
+      let kv_dim = kv_heads * hd;
+      let kv = if cfg.is_shared(i) {
+        LayerKv::Shared { slot: cfg.kv_source(i) }
       } else {
-        (None, None, None)
+        LayerKv::Own {
+          slot: i,
+          k: gpu.linear(&[w("attn_k.weight", &[d, kv_dim])?], &[])?,
+          v: gpu.linear(&[w("attn_v.weight", &[d, kv_dim])?], &[])?,
+          k_norm: gpu.upload(&w("attn_k_norm.weight", &[hd])?.to_f32()?)?,
+        }
       };
       Ok(GpuLayer {
         hd,
         sliding: cfg.sliding[i],
         attn_norm: channels(&format!("blk.{i}.attn_norm.weight"))?,
         q: gpu.linear(&[w("attn_q.weight", &[d, q_dim])?], &[])?,
-        k,
-        v,
         q_norm: gpu.upload(&w("attn_q_norm.weight", &[hd])?.to_f32()?)?,
-        k_norm,
+        kv,
         o: gpu.linear(&[w("attn_output.weight", &[q_dim, d])?], &[])?,
         post_attn_norm: channels(&format!("blk.{i}.post_attention_norm.weight"))?,
         ffn_norm: channels(&format!("blk.{i}.ffn_norm.weight"))?,
@@ -1140,7 +1146,9 @@ impl GpuModel {
     cols: usize,
   ) -> std::sync::MutexGuard<'_, Option<GpuCache>> {
     let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-    let fits = guard.as_ref().is_some_and(|c| c.buffers.rows >= rows && c.buffers.cols >= cols);
+    let fits = guard
+      .as_ref()
+      .is_some_and(|c| c.buffers.scratch.rows >= rows && c.buffers.scratch.cols >= cols);
     if !fits {
       *guard = Some(GpuCache {
         buffers: self.alloc_buffers(gpu, rows, cols),
@@ -1152,25 +1160,13 @@ impl GpuModel {
     guard
   }
 
-  fn alloc_buffers(&self, gpu: &Gpu, rows: usize, cols: usize) -> GpuBuffers {
+  fn alloc_scratch(&self, gpu: &Gpu, rows: usize, cols: usize) -> GpuScratch {
     let c = &self.cfg;
     let (d, heads, kv_heads) = (c.d, c.heads, c.kv_heads);
     let total_ple = c.layers * c.ple_dim;
-    let q_max = heads * c.hd_full;
-    let kv_max = kv_heads * c.hd_full;
-    let mut k_cache = Vec::new();
-    let mut v_cache = Vec::new();
-    for i in 0..c.layers {
-      if c.is_shared(i) {
-        k_cache.push(None);
-        v_cache.push(None);
-      } else {
-        // K/V are cached as F16 pairs in one word each: half the words, half the bytes.
-        let n = cols * kv_heads * c.hd(i) / 2;
-        k_cache.push(Some(gpu.buffer(n)));
-        v_cache.push(Some(gpu.buffer(n)));
-      }
-    }
+    let max_hd = c.hd_full.max(c.hd_swa);
+    let q_max = heads * max_hd;
+    let kv_max = kv_heads * max_hd;
     let rope_swa = gpu.buffer(cols * c.hd_swa);
     let rope_full = gpu.buffer(cols * c.hd_full);
     gpu.write(&rope_swa, &c.rope_table(c.rope_theta_swa, c.hd_swa, cols, None));
@@ -1179,9 +1175,9 @@ impl GpuModel {
       &c.rope_table(c.rope_theta_full, c.hd_full, cols, Some(self.rope_freqs.as_slice())),
     );
     let zeros = gpu.buffer(d.max(total_ple));
-    let ones = gpu.buffer(c.hd_full);
-    gpu.write(&ones, &vec![1.0; c.hd_full]);
-    GpuBuffers {
+    let ones = gpu.buffer(max_hd);
+    gpu.write(&ones, &vec![1.0; max_hd]);
+    GpuScratch {
       rows,
       cols,
       x: gpu.buffer(rows * d),
@@ -1200,13 +1196,29 @@ impl GpuModel {
       ple: gpu.buffer(rows * total_ple),
       ple_gate: gpu.buffer(rows * c.ple_dim),
       ple_act: gpu.buffer(rows * c.ple_dim),
-      logits: gpu.buffer(c.vocab),
       zeros,
       ones,
-      k_cache,
-      v_cache,
       rope_swa,
       rope_full,
+    }
+  }
+
+  fn alloc_kv(&self, gpu: &Gpu, cols: usize) -> Vec<KvCache<Buffer>> {
+    let c = &self.cfg;
+    (0..c.own_kv_layers())
+      .map(|i| {
+        // K/V are cached as F16 pairs in one word each: half the words, half the bytes.
+        let n = cols * c.kv_heads * c.hd(i) / 2;
+        KvCache { k: gpu.buffer(n), v: gpu.buffer(n) }
+      })
+      .collect()
+  }
+
+  fn alloc_buffers(&self, gpu: &Gpu, rows: usize, cols: usize) -> GpuBuffers {
+    GpuBuffers {
+      scratch: self.alloc_scratch(gpu, rows, cols),
+      kv: self.alloc_kv(gpu, cols),
+      logits: gpu.buffer(self.cfg.vocab),
     }
   }
 
@@ -1218,89 +1230,122 @@ impl GpuModel {
     }
   }
 
-  /// Writes the per-layer token embedding rows for `ids` into `b.ple_tok`.
+  /// Writes the per-layer token embedding rows for `ids` into `b.scratch.ple_tok`.
   /// Keeping this 2.35B-weight table on the CPU avoids a >2 GiB GPU weight buffer.
   pub fn fill_ple_tok(&self, gpu: &Gpu, b: &GpuBuffers, ids: &[u32], scratch: &mut Vec<f32>) {
+    self.fill_ple_tok_into(gpu, &b.scratch.ple_tok, ids, scratch);
+  }
+
+  fn fill_ple_tok_into(&self, gpu: &Gpu, dst: &Buffer, ids: &[u32], scratch: &mut Vec<f32>) {
     let total = self.cfg.layers * self.cfg.ple_dim;
     let need = ids.len() * total;
     scratch.resize(need, 0.0);
     for (r, &id) in ids.iter().enumerate() {
       self.ple_tok.row_into(id as usize, &mut scratch[r * total..(r + 1) * total]);
     }
-    gpu.write(&b.ple_tok, scratch);
+    gpu.write(dst, scratch);
   }
 
-  fn record_ple(&self, p: &mut Pass, b: &GpuBuffers, rows: usize) {
+  fn record_ple(&self, p: &mut Pass, s: &GpuScratch, rows: usize) {
     let c = &self.cfg;
     let total = c.layers * c.ple_dim;
-    Self::mm(p, &b.x, &self.ple_model_proj, &b.ple_ctx, rows, Epilogue::Bias);
+    Self::mm(p, &s.x, &self.ple_model_proj, &s.ple_ctx, rows, Epilogue::Bias);
     let eps = c.rms_eps * c.d as f32;
-    p.rms_norm(&b.ple_ctx, &self.ple_norm, &b.ple, None, rows * c.layers, c.ple_dim, eps);
+    p.rms_norm(&s.ple_ctx, &self.ple_norm, &s.ple, None, rows * c.layers, c.ple_dim, eps);
     p.g4_ple(
-      &b.ple,
-      &b.ple_tok,
-      &b.ple_ctx,
+      &s.ple,
+      &s.ple_tok,
+      &s.ple_ctx,
       rows * total,
       ((c.ple_dim as f32).sqrt(), std::f32::consts::FRAC_1_SQRT_2),
     );
   }
 
   #[allow(clippy::too_many_arguments)]
-  fn record_layer(&self, p: &mut Pass, b: &GpuBuffers, li: usize, rows: usize, pos: usize) {
+  fn record_layer(
+    &self,
+    p: &mut Pass,
+    s: &GpuScratch,
+    kv: &[KvCache<Buffer>],
+    li: usize,
+    rows: usize,
+    pos: usize,
+  ) {
     let c = &self.cfg;
     let l = &self.layers[li];
     let (d, hd) = (c.d, l.hd);
     let q_dim = c.heads * hd;
-    let kv = c.kv_heads * hd;
-    let own = !c.is_shared(li);
-    let rope = if l.sliding { (&b.rope_swa, pos) } else { (&b.rope_full, pos) };
+    let kv_dim = c.kv_heads * hd;
+    let rope = if l.sliding { (&s.rope_swa, pos) } else { (&s.rope_full, pos) };
 
-    p.rms_norm(&b.x, &l.attn_norm, &b.y, None, rows, d, c.rms_eps);
-    Self::mm(p, &b.y, &l.q, &b.q, rows, Epilogue::Bias);
-    if own {
-      Self::mm(p, &b.y, l.k.as_ref().unwrap(), &b.k, rows, Epilogue::Bias);
-      Self::mm(p, &b.y, l.v.as_ref().unwrap(), &b.v, rows, Epilogue::Bias);
+    p.rms_norm(&s.x, &l.attn_norm, &s.y, None, rows, d, c.rms_eps);
+    Self::mm(p, &s.y, &l.q, &s.q, rows, Epilogue::Bias);
+    if let LayerKv::Own { k, v, .. } = &l.kv {
+      Self::mm(p, &s.y, k, &s.k, rows, Epilogue::Bias);
+      Self::mm(p, &s.y, v, &s.v, rows, Epilogue::Bias);
     }
-    p.head_norm(&b.q, (&l.q_norm, 0), rows, [q_dim, 0, c.heads, hd], c.rms_eps, Some(rope));
-    if own {
-      p.head_norm(
-        &b.k,
-        (l.k_norm.as_ref().unwrap(), 0),
-        rows,
-        [kv, 0, c.kv_heads, hd],
-        c.rms_eps,
-        Some(rope),
-      );
-      p.head_norm(&b.v, (&b.ones, 0), rows, [kv, 0, c.kv_heads, hd], c.rms_eps, None);
-      let kc = b.k_cache[li].as_ref().unwrap();
-      let vc = b.v_cache[li].as_ref().unwrap();
-      p.g4_pack(&b.k, kc, kv, rows, pos);
-      p.g4_pack(&b.v, vc, kv, rows, pos);
+    p.head_norm(&s.q, (&l.q_norm, 0), rows, [q_dim, 0, c.heads, hd], c.rms_eps, Some(rope));
+    if let LayerKv::Own { slot, k_norm, .. } = &l.kv {
+      p.head_norm(&s.k, (k_norm, 0), rows, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, Some(rope));
+      p.head_norm(&s.v, (&s.ones, 0), rows, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, None);
+      let cache = &kv[*slot];
+      p.g4_pack(&s.k, &cache.k, kv_dim, rows, pos);
+      p.g4_pack(&s.v, &cache.v, kv_dim, rows, pos);
     }
-    let src = c.kv_source(li);
-    let (kc, vc) = (b.k_cache[src].as_ref().unwrap(), b.v_cache[src].as_ref().unwrap());
+    let cache = &kv[l.kv.slot()];
     let window = if l.sliding { c.sliding_window } else { 0 };
-    p.g4_attend(&b.q, kc, vc, &b.att, [c.heads, c.kv_heads, hd], b.cols, pos, window, rows);
-    Self::mm(p, &b.att, &l.o, &b.out, rows, Epilogue::Bias);
-    p.g4_rms_add_scale(&b.out, &l.post_attn_norm, &b.x, &b.scratch, rows, d, c.rms_eps, 1.0);
+    p.g4_attend(
+      &s.q,
+      &cache.k,
+      &cache.v,
+      &s.att,
+      [c.heads, c.kv_heads, hd],
+      s.cols,
+      pos,
+      window,
+      rows,
+    );
+    Self::mm(p, &s.att, &l.o, &s.out, rows, Epilogue::Bias);
+    p.g4_rms_add_scale(&s.out, &l.post_attn_norm, &s.x, &s.scratch, rows, d, c.rms_eps, 1.0);
 
     let ffn = c.ffn[li];
-    p.rms_norm(&b.scratch, &l.ffn_norm, &b.y, None, rows, d, c.rms_eps);
-    Self::mm(p, &b.y, &l.gate, &b.h, rows, Epilogue::Bias);
-    Self::mm(p, &b.y, &l.up, &b.f, rows, Epilogue::Bias);
-    p.g4_gelu_mul(&b.h, &b.f, &b.act, (rows, ffn), (ffn, 0));
-    Self::mm(p, &b.act, &l.down, &b.out, rows, Epilogue::Bias);
-    p.g4_rms_add_scale(&b.out, &l.post_ffw_norm, &b.scratch, &b.y, rows, d, c.rms_eps, 1.0);
+    p.rms_norm(&s.scratch, &l.ffn_norm, &s.y, None, rows, d, c.rms_eps);
+    Self::mm(p, &s.y, &l.gate, &s.h, rows, Epilogue::Bias);
+    Self::mm(p, &s.y, &l.up, &s.f, rows, Epilogue::Bias);
+    p.g4_gelu_mul(&s.h, &s.f, &s.act, (rows, ffn), (ffn, 0));
+    Self::mm(p, &s.act, &l.down, &s.out, rows, Epilogue::Bias);
+    p.g4_rms_add_scale(&s.out, &l.post_ffw_norm, &s.scratch, &s.y, rows, d, c.rms_eps, 1.0);
 
-    Self::mm(p, &b.y, &l.inp_gate, &b.ple_gate, rows, Epilogue::Bias);
+    Self::mm(p, &s.y, &l.inp_gate, &s.ple_gate, rows, Epilogue::Bias);
     let total = c.layers * c.ple_dim;
-    p.g4_gelu_mul(&b.ple_gate, &b.ple_ctx, &b.ple_act, (rows, c.ple_dim), (total, li * c.ple_dim));
-    Self::mm(p, &b.ple_act, &l.proj, &b.out, rows, Epilogue::Bias);
-    p.g4_rms_add_scale(&b.out, &l.post_norm, &b.y, &b.x, rows, d, c.rms_eps, l.out_scale);
+    p.g4_gelu_mul(&s.ple_gate, &s.ple_ctx, &s.ple_act, (rows, c.ple_dim), (total, li * c.ple_dim));
+    Self::mm(p, &s.ple_act, &l.proj, &s.out, rows, Epilogue::Bias);
+    p.g4_rms_add_scale(&s.out, &l.post_norm, &s.y, &s.x, rows, d, c.rms_eps, l.out_scale);
+  }
+
+  /// Records the prompt rows `ids[i..i + rows]` at positions `pos..` into `kv`, leaving the
+  /// residual stream in `s.x` (no logits).
+  fn record_rows_kv(
+    &self,
+    p: &mut Pass,
+    s: &GpuScratch,
+    kv: &[KvCache<Buffer>],
+    (ids, i): (&Buffer, usize),
+    rows: usize,
+    pos: usize,
+  ) {
+    let c = &self.cfg;
+    p.embed_rows(&self.embed, &s.zeros, (&s.x, 0), (ids, i), rows, 0);
+    p.scale2(&s.x, &s.scratch, rows * c.d, (c.d as f32).sqrt(), 0.0);
+    self.record_ple(p, s, rows);
+    p.layers_range(self.layers.len(), |p, li| {
+      self.record_layer(p, s, kv, li, rows, pos);
+      &s.x
+    });
   }
 
   /// Records the prompt rows `ids[i..i + rows]` at positions `pos..`, leaving the residual stream
-  /// in `b.x` (no logits).
+  /// in `b.scratch.x` (no logits).
   pub fn record_rows(
     &self,
     p: &mut Pass,
@@ -1309,29 +1354,22 @@ impl GpuModel {
     rows: usize,
     pos: usize,
   ) {
-    let c = &self.cfg;
-    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (ids, i), rows, 0);
-    p.scale2(&b.x, &b.scratch, rows * c.d, (c.d as f32).sqrt(), 0.0);
-    self.record_ple(p, b, rows);
-    let items: Vec<usize> = (0..c.layers).collect();
-    p.layers(&items, |p, &li| {
-      self.record_layer(p, b, li, rows, pos);
-      &b.x
-    });
+    self.record_rows_kv(p, &b.scratch, &b.kv, (ids, i), rows, pos);
   }
 
   /// Records one token `ids[i]` at position `pos`, its logits into `b.logits`.
   pub fn record_step(&self, p: &mut Pass, b: &GpuBuffers, token: (&Buffer, usize), pos: usize) {
     let c = &self.cfg;
-    p.embed(&self.embed, &b.zeros, &b.x, token, 0);
-    p.scale2(&b.x, &b.scratch, c.d, (c.d as f32).sqrt(), 0.0);
-    self.record_ple(p, b, 1);
+    let s = &b.scratch;
+    p.embed(&self.embed, &s.zeros, &s.x, token, 0);
+    p.scale2(&s.x, &s.scratch, c.d, (c.d as f32).sqrt(), 0.0);
+    self.record_ple(p, s, 1);
     for li in 0..c.layers {
-      self.record_layer(p, b, li, 1, pos);
+      self.record_layer(p, s, &b.kv, li, 1, pos);
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, 1, c.d, c.rms_eps);
+    p.rms_norm(&s.x, &self.norm, &s.y, None, 1, c.d, c.rms_eps);
     // Greedy decode argmaxes the logits, and the softcap is strictly monotonic: skip it.
-    p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
+    p.gemv(&s.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }
 
   /// [`Self::mm`] for a batch of up to 8 rows: the batched GEMV reads each weight once for the
@@ -1346,16 +1384,16 @@ impl GpuModel {
   }
 
   /// [`Self::record_ple`] for a batch, whose projection runs as the batched GEMV.
-  fn record_ple_batch(&self, p: &mut Pass, b: &GpuBuffers, rows: usize) {
+  fn record_ple_batch(&self, p: &mut Pass, s: &GpuScratch, rows: usize) {
     let c = &self.cfg;
     let total = c.layers * c.ple_dim;
-    Self::mm_batch(p, &b.x, &self.ple_model_proj, &b.ple_ctx, rows, Epilogue::Bias);
+    Self::mm_batch(p, &s.x, &self.ple_model_proj, &s.ple_ctx, rows, Epilogue::Bias);
     let eps = c.rms_eps * c.d as f32;
-    p.rms_norm(&b.ple_ctx, &self.ple_norm, &b.ple, None, rows * c.layers, c.ple_dim, eps);
+    p.rms_norm(&s.ple_ctx, &self.ple_norm, &s.ple, None, rows * c.layers, c.ple_dim, eps);
     p.g4_ple(
-      &b.ple,
-      &b.ple_tok,
-      &b.ple_ctx,
+      &s.ple,
+      &s.ple_tok,
+      &s.ple_ctx,
       rows * total,
       ((c.ple_dim as f32).sqrt(), std::f32::consts::FRAC_1_SQRT_2),
     );
@@ -1364,41 +1402,32 @@ impl GpuModel {
   /// Records one batched decode step: one token per lane, `lanes` rows, each lane attending its
   /// own KV cache at its own position `pos[r]`. The winning token of each lane lands in
   /// `bc.out_ids[r]` (no softcap: greedy argmax is monotonic under it).
-  fn record_step_batch(
-    &self,
-    p: &mut Pass,
-    b: &GpuBuffers,
-    bc: &BatchCache,
-    lanes: usize,
-    pos: &[usize],
-  ) {
+  fn record_step_batch(&self, p: &mut Pass, bc: &BatchCache, lanes: usize, pos: &[usize]) {
     let c = &self.cfg;
+    let s = &bc.scratch;
     let d = c.d;
     let total = c.layers * c.ple_dim;
 
-    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (&bc.ids, 0), lanes, 0);
-    p.scale2(&b.x, &b.scratch, lanes * d, (d as f32).sqrt(), 0.0);
-    self.record_ple_batch(p, b, lanes);
+    p.embed_rows(&self.embed, &s.zeros, (&s.x, 0), (&bc.ids, 0), lanes, 0);
+    p.scale2(&s.x, &s.scratch, lanes * d, (d as f32).sqrt(), 0.0);
+    self.record_ple_batch(p, s, lanes);
 
-    for li in 0..c.layers {
-      let l = &self.layers[li];
+    for (li, l) in self.layers.iter().enumerate() {
       let hd = l.hd;
       let q_dim = c.heads * hd;
-      let kv = c.kv_heads * hd;
-      let own = !c.is_shared(li);
-      let rope = if l.sliding { &b.rope_swa } else { &b.rope_full };
+      let kv_dim = c.kv_heads * hd;
+      let rope = if l.sliding { &s.rope_swa } else { &s.rope_full };
 
-      p.rms_norm(&b.x, &l.attn_norm, &b.y, None, lanes, d, c.rms_eps);
-      Self::mm_batch(p, &b.y, &l.q, &b.q, lanes, Epilogue::Bias);
-      if own {
-        Self::mm_batch(p, &b.y, l.k.as_ref().unwrap(), &b.k, lanes, Epilogue::Bias);
-        Self::mm_batch(p, &b.y, l.v.as_ref().unwrap(), &b.v, lanes, Epilogue::Bias);
+      p.rms_norm(&s.x, &l.attn_norm, &s.y, None, lanes, d, c.rms_eps);
+      Self::mm_batch(p, &s.y, &l.q, &s.q, lanes, Epilogue::Bias);
+      if let LayerKv::Own { k, v, .. } = &l.kv {
+        Self::mm_batch(p, &s.y, k, &s.k, lanes, Epilogue::Bias);
+        Self::mm_batch(p, &s.y, v, &s.v, lanes, Epilogue::Bias);
       }
       // Each lane has its own position, so its norm, RoPE, KV row and attention run alone;
       // only `hd`-wide rows move, against `b_len` times fewer weight reads.
-      for r in 0..lanes {
-        let at = pos[r];
-        p.copy_rows(&b.q, &bc.q1, &[(r, 0, 1)], q_dim);
+      for (r, &at) in pos.iter().enumerate().take(lanes) {
+        p.copy_rows(&s.q, &bc.q1, &[(r, 0, 1)], q_dim);
         p.head_norm(
           &bc.q1,
           (&l.q_norm, 0),
@@ -1407,27 +1436,28 @@ impl GpuModel {
           c.rms_eps,
           Some((rope, at)),
         );
-        if own {
-          p.copy_rows(&b.k, &bc.k1, &[(r, 0, 1)], kv);
-          p.copy_rows(&b.v, &bc.v1, &[(r, 0, 1)], kv);
+        if let LayerKv::Own { slot, k_norm, .. } = &l.kv {
+          p.copy_rows(&s.k, &bc.k1, &[(r, 0, 1)], kv_dim);
+          p.copy_rows(&s.v, &bc.v1, &[(r, 0, 1)], kv_dim);
           p.head_norm(
             &bc.k1,
-            (l.k_norm.as_ref().unwrap(), 0),
+            (k_norm, 0),
             1,
-            [kv, 0, c.kv_heads, hd],
+            [kv_dim, 0, c.kv_heads, hd],
             c.rms_eps,
             Some((rope, at)),
           );
-          p.head_norm(&bc.v1, (&b.ones, 0), 1, [kv, 0, c.kv_heads, hd], c.rms_eps, None);
-          p.g4_pack(&bc.k1, bc.k[r][li].as_ref().unwrap(), kv, 1, at);
-          p.g4_pack(&bc.v1, bc.v[r][li].as_ref().unwrap(), kv, 1, at);
+          p.head_norm(&bc.v1, (&s.ones, 0), 1, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, None);
+          let cache = &bc.lanes_kv[r][*slot];
+          p.g4_pack(&bc.k1, &cache.k, kv_dim, 1, at);
+          p.g4_pack(&bc.v1, &cache.v, kv_dim, 1, at);
         }
-        let src = c.kv_source(li);
+        let cache = &bc.lanes_kv[r][l.kv.slot()];
         let window = if l.sliding { c.sliding_window } else { 0 };
         p.g4_attend(
           &bc.q1,
-          bc.k[r][src].as_ref().unwrap(),
-          bc.v[r][src].as_ref().unwrap(),
+          &cache.k,
+          &cache.v,
           &bc.att1,
           [c.heads, c.kv_heads, hd],
           bc.cols,
@@ -1435,33 +1465,33 @@ impl GpuModel {
           window,
           1,
         );
-        p.copy_rows(&bc.att1, &b.att, &[(0, r, 1)], q_dim);
+        p.copy_rows(&bc.att1, &s.att, &[(0, r, 1)], q_dim);
       }
-      Self::mm_batch(p, &b.att, &l.o, &b.out, lanes, Epilogue::Bias);
-      p.g4_rms_add_scale(&b.out, &l.post_attn_norm, &b.x, &b.scratch, lanes, d, c.rms_eps, 1.0);
+      Self::mm_batch(p, &s.att, &l.o, &s.out, lanes, Epilogue::Bias);
+      p.g4_rms_add_scale(&s.out, &l.post_attn_norm, &s.x, &s.scratch, lanes, d, c.rms_eps, 1.0);
 
       let ffn = c.ffn[li];
-      p.rms_norm(&b.scratch, &l.ffn_norm, &b.y, None, lanes, d, c.rms_eps);
-      Self::mm_batch(p, &b.y, &l.gate, &b.h, lanes, Epilogue::Bias);
-      Self::mm_batch(p, &b.y, &l.up, &b.f, lanes, Epilogue::Bias);
-      p.g4_gelu_mul(&b.h, &b.f, &b.act, (lanes, ffn), (ffn, 0));
-      Self::mm_batch(p, &b.act, &l.down, &b.out, lanes, Epilogue::Bias);
-      p.g4_rms_add_scale(&b.out, &l.post_ffw_norm, &b.scratch, &b.y, lanes, d, c.rms_eps, 1.0);
+      p.rms_norm(&s.scratch, &l.ffn_norm, &s.y, None, lanes, d, c.rms_eps);
+      Self::mm_batch(p, &s.y, &l.gate, &s.h, lanes, Epilogue::Bias);
+      Self::mm_batch(p, &s.y, &l.up, &s.f, lanes, Epilogue::Bias);
+      p.g4_gelu_mul(&s.h, &s.f, &s.act, (lanes, ffn), (ffn, 0));
+      Self::mm_batch(p, &s.act, &l.down, &s.out, lanes, Epilogue::Bias);
+      p.g4_rms_add_scale(&s.out, &l.post_ffw_norm, &s.scratch, &s.y, lanes, d, c.rms_eps, 1.0);
 
-      Self::mm_batch(p, &b.y, &l.inp_gate, &b.ple_gate, lanes, Epilogue::Bias);
+      Self::mm_batch(p, &s.y, &l.inp_gate, &s.ple_gate, lanes, Epilogue::Bias);
       p.g4_gelu_mul(
-        &b.ple_gate,
-        &b.ple_ctx,
-        &b.ple_act,
+        &s.ple_gate,
+        &s.ple_ctx,
+        &s.ple_act,
         (lanes, c.ple_dim),
         (total, li * c.ple_dim),
       );
-      Self::mm_batch(p, &b.ple_act, &l.proj, &b.out, lanes, Epilogue::Bias);
-      p.g4_rms_add_scale(&b.out, &l.post_norm, &b.y, &b.x, lanes, d, c.rms_eps, l.out_scale);
+      Self::mm_batch(p, &s.ple_act, &l.proj, &s.out, lanes, Epilogue::Bias);
+      p.g4_rms_add_scale(&s.out, &l.post_norm, &s.y, &s.x, lanes, d, c.rms_eps, l.out_scale);
     }
 
-    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.rms_eps);
-    Self::mm_batch(p, &b.y, &self.embed, &bc.logits, lanes, Epilogue::Bias);
+    p.rms_norm(&s.x, &self.norm, &s.y, None, lanes, d, c.rms_eps);
+    Self::mm_batch(p, &s.y, &self.embed, &bc.logits, lanes, Epilogue::Bias);
     let width = self.embed.width();
     for r in 0..lanes {
       p.argmax_at(&bc.logits, r * width, (&bc.out_ids, r), c.vocab);
@@ -1485,37 +1515,15 @@ impl GpuModel {
 
   fn alloc_batch(&self, gpu: &Gpu, lanes: usize, rows: usize, cols: usize) -> BatchCache {
     let c = &self.cfg;
-    let mut bufs = self.alloc_buffers(gpu, rows, cols);
-    // Each lane keeps its own KV cache; the shared one is not used by the batch.
-    bufs.k_cache = vec![None; c.layers];
-    bufs.v_cache = vec![None; c.layers];
-    let mut k = Vec::with_capacity(lanes);
-    let mut v = Vec::with_capacity(lanes);
-    for _ in 0..lanes {
-      let mut kl = Vec::with_capacity(c.layers);
-      let mut vl = Vec::with_capacity(c.layers);
-      for i in 0..c.layers {
-        if c.is_shared(i) {
-          kl.push(None);
-          vl.push(None);
-        } else {
-          let n = cols * c.kv_heads * c.hd(i) / 2;
-          kl.push(Some(gpu.buffer(n)));
-          vl.push(Some(gpu.buffer(n)));
-        }
-      }
-      k.push(kl);
-      v.push(vl);
-    }
-    let q_max = c.heads * c.hd_full;
-    let kv_max = c.kv_heads * c.hd_full;
+    let max_hd = c.hd_full.max(c.hd_swa);
+    let q_max = c.heads * max_hd;
+    let kv_max = c.kv_heads * max_hd;
     BatchCache {
       lanes,
       rows,
       cols,
-      bufs,
-      k,
-      v,
+      scratch: self.alloc_scratch(gpu, rows, cols),
+      lanes_kv: (0..lanes).map(|_| self.alloc_kv(gpu, cols)).collect(),
       q1: gpu.buffer(q_max),
       k1: gpu.buffer(kv_max),
       v1: gpu.buffer(kv_max),
@@ -1568,13 +1576,23 @@ impl GpuModel {
         bail!("gemma4 prompt ({} tokens) exceeds context limit ({cols})", p.len());
       }
     }
-    let lanes = prompts.len().min(max_lanes.clamp(1, 8)).max(1);
-    let max_prompt = prompts.iter().map(|p| p.len()).max().unwrap_or(1);
+    // Empty prompts and zero caps have nothing to decode: leave them out before planning, so a
+    // group is not underfilled by lanes that would stop at once.
+    let runnable: Vec<usize> = (0..prompts.len())
+      .filter(|&i| {
+        !prompts[i].is_empty()
+          && max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len())) > 0
+      })
+      .collect();
+    if runnable.is_empty() {
+      return Ok(out);
+    }
+    let lanes = runnable.len().min(max_lanes.clamp(1, 8)).max(1);
+    let max_prompt = runnable.iter().map(|&i| prompts[i].len()).max().unwrap_or(1);
     let rows = max_prompt.saturating_sub(1).max(lanes).max(1);
-    let keys: Vec<usize> = prompts
+    let keys: Vec<usize> = runnable
       .iter()
-      .zip(max_new_per_prompt)
-      .map(|(p, &m)| p.len() + m.min(cols.saturating_sub(p.len())))
+      .map(|&i| prompts[i].len() + max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len())))
       .collect();
     let groups = plan_batches(&keys, lanes);
 
@@ -1584,14 +1602,11 @@ impl GpuModel {
     for group in groups {
       let mut runs: Vec<LaneRun> = group
         .iter()
-        .filter_map(|&item| {
-          let run = LaneRun::new(item, prompts[item], max_new_per_prompt[item], cols);
-          (!run.done).then_some(run)
+        .map(|&at| {
+          let item = runnable[at];
+          LaneRun::new(item, prompts[item], max_new_per_prompt[item], cols)
         })
         .collect();
-      if runs.is_empty() {
-        continue;
-      }
       let b_len = runs.len();
 
       // Prefill every lane's prompt before its last token into its own KV cache. Every cue's
@@ -1607,13 +1622,9 @@ impl GpuModel {
       if prefix > 0 && !reuse {
         let bits: Vec<f32> = shared.iter().map(|&t| f32::from_bits(t)).collect();
         gpu.write(&bc.ids, &bits);
-        let mut lb = bc.bufs.clone();
-        lb.cols = bc.cols;
-        lb.k_cache = bc.k[0].clone();
-        lb.v_cache = bc.v[0].clone();
-        self.fill_ple_tok(gpu, &lb, shared, &mut scratch);
-        gpu.run(&mut pre_groups, &lb.x, &bc.read, 1, |pass| {
-          self.record_rows(pass, &lb, (&bc.ids, 0), prefix, 0);
+        self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, shared, &mut scratch);
+        gpu.run(&mut pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
+          self.record_rows_kv(pass, &bc.scratch, &bc.lanes_kv[0], (&bc.ids, 0), prefix, 0);
         })?;
       }
       // Each lane's suffix starts at `prefix`, so nothing below it is written again: the cached
@@ -1623,17 +1634,15 @@ impl GpuModel {
       if prefix > 0 && b_len > 1 {
         // One row range per layer and lane: lane 0's cache into each other lane's, distinct
         // buffers, so a plain buffer copy.
-        gpu.run(&mut pre_groups, &bc.bufs.x, &bc.read, 1, |pass| {
+        gpu.run(&mut pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
           for r in 1..b_len {
-            for li in 0..c.layers {
-              if c.is_shared(li) {
-                continue;
-              }
-              let width = c.kv_heads * c.hd(li) / 2;
+            for layer in &self.layers {
+              let LayerKv::Own { slot, .. } = &layer.kv else { continue };
+              let width = c.kv_heads * layer.hd / 2;
               let rows = &[(0, 0, prefix)];
-              let (ks, vs) = (bc.k[0][li].as_ref().unwrap(), bc.v[0][li].as_ref().unwrap());
-              pass.copy_rows(ks, bc.k[r][li].as_ref().unwrap(), rows, width);
-              pass.copy_rows(vs, bc.v[r][li].as_ref().unwrap(), rows, width);
+              let (src, dst) = (&bc.lanes_kv[0][*slot], &bc.lanes_kv[r][*slot]);
+              pass.copy_rows(&src.k, &dst.k, rows, width);
+              pass.copy_rows(&src.v, &dst.v, rows, width);
             }
           }
         })?;
@@ -1647,13 +1656,9 @@ impl GpuModel {
         }
         let bits: Vec<f32> = prompt[..last].iter().map(|&t| f32::from_bits(t)).collect();
         gpu.write(&bc.ids, &bits);
-        let mut lb = bc.bufs.clone();
-        lb.cols = bc.cols;
-        lb.k_cache = bc.k[r].clone();
-        lb.v_cache = bc.v[r].clone();
-        self.fill_ple_tok(gpu, &lb, &prompt[prefix..last], &mut scratch);
-        gpu.run(&mut pre_groups, &lb.x, &bc.read, 1, |pass| {
-          self.record_rows(pass, &lb, (&bc.ids, prefix), rows, prefix);
+        self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, &prompt[prefix..last], &mut scratch);
+        gpu.run(&mut pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
+          self.record_rows_kv(pass, &bc.scratch, &bc.lanes_kv[r], (&bc.ids, prefix), rows, prefix);
         })?;
       }
       bc.pre_groups = pre_groups;
@@ -1676,9 +1681,9 @@ impl GpuModel {
             self.ple_tok.row_into(run.cur as usize, &mut ple[r * total..(r + 1) * total]);
           }
           gpu.write(&bc.ids, &bits);
-          gpu.write(&bc.bufs.ple_tok, &ple[..b_len * total]);
+          gpu.write(&bc.scratch.ple_tok, &ple[..b_len * total]);
           let got = gpu.run(&mut step_groups, &bc.out_ids, &bc.read, b_len, |pass| {
-            self.record_step_batch(pass, &bc.bufs, bc, b_len, &pos);
+            self.record_step_batch(pass, bc, b_len, &pos);
           })?;
           for (r, run) in runs.iter_mut().enumerate() {
             if !run.done {
@@ -1701,26 +1706,7 @@ impl GpuModel {
 // Batched decode bookkeeping
 // ============================================================================
 
-/// Schedules items longest-first (ties by index) into groups of at most `lanes`: a group's lanes
-/// then finish close together, so few steps run with most lanes stopped. Returns item indices.
-fn plan_batches(keys: &[usize], lanes: usize) -> Vec<Vec<usize>> {
-  let mut order: Vec<usize> = (0..keys.len()).collect();
-  order.sort_by(|&a, &b| keys[b].cmp(&keys[a]).then(a.cmp(&b)));
-  order.chunks(lanes.max(1)).map(|g| g.to_vec()).collect()
-}
-
-/// The longest prefix every prompt shares, leaving each prompt at least its last token (the
-/// decode step's input).
-fn common_prefix_len(prompts: &[&[u32]]) -> usize {
-  let Some(&first) = prompts.first() else { return 0 };
-  let mut n = first.len();
-  let mut last = first.len().saturating_sub(1);
-  for p in &prompts[1..] {
-    n = n.min(p.iter().zip(first.iter().take(n)).take_while(|(a, b)| a == b).count());
-    last = last.min(p.len().saturating_sub(1));
-  }
-  n.min(last)
-}
+use super::lanes::{accept_token, common_prefix_len, plan_lpt as plan_batches};
 
 /// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
 /// what it has emitted. A stopped lane keeps `pos` and `cur`, so re-running it writes the same
@@ -1759,12 +1745,8 @@ impl LaneRun {
     if self.done {
       return false;
     }
-    if is_stop(next) || self.pos + 1 >= cols {
-      self.done = true;
-      return false;
-    }
-    self.out.push(next);
-    if self.out.len() >= self.limit {
+    // Keep the lane's KV row inside the columns, then apply the stop token and cap rules.
+    if self.pos + 1 >= cols || !accept_token(&mut self.out, next, self.limit, is_stop) {
       self.done = true;
       return false;
     }
@@ -1810,27 +1792,7 @@ mod tests {
   }
 
   #[test]
-  fn common_prefix_len_stops_at_the_shortest_last_token() {
-    let (a, b, c, d): (&[u32], &[u32], &[u32], &[u32]) =
-      (&[1, 2, 3], &[1, 2, 9], &[1, 2, 3, 4], &[5]);
-    assert_eq!(common_prefix_len(&[]), 0);
-    assert_eq!(common_prefix_len(&[a]), 2); // one prompt keeps its last token
-    assert_eq!(common_prefix_len(&[d]), 0); // a one-token prompt shares nothing
-    assert_eq!(common_prefix_len(&[a, a]), 2); // identical prompts
-    assert_eq!(common_prefix_len(&[a, b]), 2); // they differ at token 2
-    assert_eq!(common_prefix_len(&[a, c]), 2); // differing lengths clamp to the shortest
-    assert_eq!(common_prefix_len(&[a, c, b]), 2); // all of them
-    assert_eq!(common_prefix_len(&[&[1, 2][..], &[1, 2, 3][..]]), 1);
-    assert_eq!(common_prefix_len(&[&[][..], a]), 0); // an empty prompt
-  }
-
-  #[test]
-  fn batch_plan_and_lane_stops_restore_caller_order() {
-    // Longest first, ties by index, at most `lanes` per group.
-    assert_eq!(plan_batches(&[9, 8, 5, 3, 2, 1], 3), vec![vec![0, 1, 2], vec![3, 4, 5]]);
-    assert_eq!(plan_batches(&[2, 2, 1], 8), vec![vec![0, 1, 2]]);
-    assert_eq!(plan_batches(&[], 4), Vec::<Vec<usize>>::new());
-
+  fn lane_stops_restore_caller_order() {
     // Three lanes in an order unlike the caller's: one stops on a token, one at its cap, one at
     // its cap later.
     let mut runs =
@@ -1937,8 +1899,69 @@ mod tests {
       "[PREVIOUS_SOURCE]\nPrevious line\n\n[CURRENT_SOURCE]\nHi"
     );
     let p = format_prompt("Hi", Some("en"), "ru", None, &[("cat".into(), "кот".into())]);
-    let (sys, user) = p.split_once(PROMPT_SPLIT).unwrap();
+    let super::FormattedPrompt::SystemUser { system: sys, user } = p else {
+      panic!("a chat turn has a system and a user message");
+    };
     assert!(sys.contains("Terminology: cat=кот."));
     assert_eq!(user, "[CURRENT_SOURCE]\nHi");
+  }
+
+  #[test]
+  fn layer_kv_slots_index_dense_cache() {
+    let c = config(35, 20);
+    let own = c.own_kv_layers();
+    assert_eq!(own, 15);
+    let layers: Vec<LayerKv<(), ()>> = (0..c.layers)
+      .map(|i| {
+        if c.is_shared(i) {
+          LayerKv::Shared { slot: c.kv_source(i) }
+        } else {
+          LayerKv::Own { slot: i, k: (), v: (), k_norm: () }
+        }
+      })
+      .collect();
+    let cache: Vec<KvCache<bool>> =
+      (0..own).map(|i| KvCache { k: c.sliding[i], v: false }).collect();
+    for (i, layer) in layers.iter().enumerate() {
+      let slot = layer.slot();
+      assert!(slot < own, "layer {i} slot {slot}");
+      assert_eq!(cache[slot].k, c.sliding[i], "layer {i} head kind");
+      if i < own {
+        assert!(matches!(layer, LayerKv::Own { slot: s, .. } if *s == i));
+      } else {
+        let want = if c.sliding[i] { 13 } else { 14 };
+        assert!(matches!(layer, LayerKv::Shared { slot: s } if *s == want));
+      }
+    }
+  }
+
+  #[test]
+  fn decode_piece_table_handles_text_bytes_and_specials() {
+    assert_eq!(decode_piece("▁hello", 1), DecodePiece::Text(" hello".into()));
+    assert_eq!(decode_piece("a▁b", 1), DecodePiece::Text("a b".into()));
+    assert_eq!(decode_piece("plain", 1), DecodePiece::Text("plain".into()));
+    assert_eq!(decode_piece("<0x0A>", 6), DecodePiece::Byte(0x0A));
+    assert_eq!(decode_piece("<0xbf>", 6), DecodePiece::Byte(0xBF));
+    assert_eq!(decode_piece("<0xGG>", 6), DecodePiece::Text("<0xGG>".into()));
+    assert_eq!(decode_piece("<0x1>", 6), DecodePiece::Text("<0x1>".into()));
+    assert_eq!(decode_piece("<0x123>", 6), DecodePiece::Text("<0x123>".into()));
+    assert_eq!(decode_piece("<bos>", 3), DecodePiece::Ignore);
+    assert_eq!(decode_piece("<|turn>", 4), DecodePiece::Ignore);
+    assert_eq!(decode_piece("<0x0A>", 3), DecodePiece::Ignore);
+
+    let tok = Tokenizer {
+      ids: std::collections::HashMap::new(),
+      merges: std::collections::HashMap::new(),
+      byte_ids: [None; 256],
+      decode: vec![
+        decode_piece("<bos>", 3),
+        decode_piece("▁hi", 1),
+        decode_piece("▁", 1),
+        decode_piece("<0xD0>", 6),
+        decode_piece("<0xBF>", 6),
+        decode_piece("<0x0A>", 4),
+      ],
+    };
+    assert_eq!(tok.decode(&[0, 1, 2, 3, 4, 5, 99]), " hi п");
   }
 }
