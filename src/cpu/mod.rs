@@ -638,7 +638,7 @@ impl Matrix {
       bail!("quantized weights of {n} are not a whole number of blocks");
     }
     Ok(match t.ty {
-      Type::F32 | Type::F16 | Type::Q4_1 | Type::Q5_1 | Type::Q5_K | Type::Q6_K => {
+      Type::F32 | Type::F16 | Type::BF16 | Type::Q4_1 | Type::Q5_1 | Type::Q5_K | Type::Q6_K => {
         Self::F32 { k, w: t.to_f32()? }
       }
       Type::Q4_K => Self::Q4K(Q4K::new(t)?),

@@ -416,6 +416,8 @@ struct Portable {
   gemma3: OnceLock<Gemma3>,
   /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
   qwen3_batch: OnceLock<Qwen3Batch>,
+  /// Compiled on first use: only Gemma 4 translation models need them.
+  gemma4: OnceLock<Gemma4>,
 }
 
 /// `zap.wgsl`.
@@ -438,6 +440,16 @@ struct Cohere {
   head_norm: Pipeline,
   qkv_norm_pack: Pipeline,
   swiglu_rows: Pipeline,
+}
+
+/// `gemma4.wgsl`.
+struct Gemma4 {
+  gelu_mul: Pipeline,
+  ple: Pipeline,
+  softcap: Pipeline,
+  rms_add_scale: Pipeline,
+  pack: Pipeline,
+  attend: Pipeline,
 }
 
 /// `qwen35.wgsl`.
@@ -610,6 +622,7 @@ impl Portable {
       qwen35: OnceLock::new(),
       gemma3: OnceLock::new(),
       qwen3_batch: OnceLock::new(),
+      gemma4: OnceLock::new(),
     }
   }
 }
@@ -1776,6 +1789,7 @@ impl Gpu {
     let cols = if rows.is_multiple_of(32) { rows } else { n };
     let mut fits_f16 = true;
     let weight = match a.ty {
+      Type::BF16 => bail!("interleaved weights: BF16 is not supported"),
       Type::F32 | Type::F16 => {
         let width = if a.ty == Type::F32 { 4 } else { 2 };
         let row_bytes = k * width;
@@ -2194,6 +2208,18 @@ impl Gpu {
           scales: self.filled(sv),
         }
       }
+      Type::BF16 => {
+        // Stored as the high 16 bits of f32: widen to F32 once at load.
+        let mut f = self.fill(n * k * 4, rows * k * 4)?;
+        let mut at = 0;
+        for w in weights {
+          let v = w.to_f32()?;
+          let bytes: &[u8] = bytemuck::cast_slice(&v);
+          f.slice(at * 4..(at + v.len()) * 4).copy_from_slice(bytes);
+          at += v.len();
+        }
+        LinearWeight::F32(self.filled(f))
+      }
     };
     let dual = bias.len().saturating_sub(rows);
     if !bias.is_empty() && bias.len() < rows || dual > rows {
@@ -2370,6 +2396,28 @@ impl Gpu {
         argmax_b_part: k("argmax_b_part"),
         argmax_b_merge: k("argmax_b_merge"),
         inc_pos: k("inc_pos"),
+      }
+    })
+  }
+
+  fn gemma4(&self) -> &Gemma4 {
+    self.kernels.gemma4.get_or_init(|| {
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
+      let src = if sg {
+        let rep = "\nfn g4_max(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupMax(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = g4_red[0];\n  for (var i = 1u; i < count; i++) { t = max(t, g4_red[i]); }\n  workgroupBarrier();\n  return t;\n}\n\nfn g4_sum(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += g4_red[i]; }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("gemma4.wgsl"), rep)
+      } else {
+        include_str!("gemma4.wgsl").into()
+      };
+      let m = module(&self.device, &src);
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Gemma4 {
+        gelu_mul: k("g4_gelu_mul"),
+        ple: k("g4_ple"),
+        softcap: k("g4_softcap"),
+        rms_add_scale: k("g4_rms_add_scale"),
+        pack: k("g4_pack"),
+        attend: k("g4_attend_rows"),
       }
     })
   }
@@ -4463,6 +4511,89 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.zap().zero, &[x], &params, [n.div_ceil(256).max(1), 1, 1]);
   }
 
+  /// `o[r][i] = gelu(a[r][i]) · b[r · stride + off + i]` for `rows` rows of `n` columns.
+  pub(crate) fn g4_gelu_mul(
+    &mut self,
+    a: &Buffer,
+    b: &Buffer,
+    o: &Buffer,
+    (rows, n): (usize, usize),
+    (stride, off): (usize, usize),
+  ) {
+    let p = [n as u32, stride as u32, off as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().gelu_mul, &[a, b, o], &p, [n.div_ceil(256), rows, 1]);
+  }
+
+  /// `o = (ctx + tok · tok_scale) · scale` over `n` floats.
+  pub(crate) fn g4_ple(
+    &mut self,
+    ctx: &Buffer,
+    tok: &Buffer,
+    o: &Buffer,
+    n: usize,
+    (tok_scale, scale): (f32, f32),
+  ) {
+    let p = [n as u32, tok_scale.to_bits(), scale.to_bits(), 0, 0, 0, 0, 0];
+    let groups = n.div_ceil(256);
+    let size = [groups.min(65535), groups.div_ceil(65535), 1];
+    self.run(&self.gpu.gemma4().ple, &[ctx, tok, o], &p, size);
+  }
+
+  /// `o = cap · tanh((a + zero) / cap)` over `n` floats: the final logit softcap.
+  #[allow(dead_code)]
+  pub(crate) fn g4_softcap(&mut self, a: &Buffer, zero: &Buffer, o: &Buffer, n: usize, cap: f32) {
+    let p = [n as u32, cap.to_bits(), 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().softcap, &[a, zero, o], &p, [n.div_ceil(256), 1, 1]);
+  }
+
+  /// `dst = (x + scale · rms_norm(out, n))` over `rows` rows of `cols` floats, the residual add
+  /// after a post-norm with an optional output scale.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_rms_add_scale(
+    &mut self,
+    out: &Buffer,
+    n: &Channels,
+    x: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    scale: f32,
+  ) {
+    let p = [cols as u32, rows as u32, scale.to_bits(), eps.to_bits(), 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().rms_add_scale, &[out, &n.w, x, dst], &p, [rows, 1, 1]);
+  }
+
+  /// Packs `rows` f32 rows of `src` (`len` floats each) as F16 pairs into `dst` from row `at`:
+  /// the packed K/V cache, two halves per word.
+  pub(crate) fn g4_pack(&mut self, src: &Buffer, dst: &Buffer, len: usize, rows: usize, at: usize) {
+    let pairs = len / 2;
+    let p = [pairs as u32, len as u32, at as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().pack, &[src, dst], &p, [pairs.div_ceil(256), rows, 1]);
+  }
+
+  /// Causal attention of `rows` query rows over the F16-packed caches `k` and `v` of `cols`
+  /// positions, `window` keys at most (0: all), one workgroup per (head, row); row `r` sits at
+  /// position `pos + r`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_attend(
+    &mut self,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    o: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    cols: usize,
+    pos: usize,
+    window: usize,
+    rows: usize,
+  ) {
+    assert!(hd <= 512, "g4_attend_rows supports head_dim <= 512, got {hd}");
+    let p =
+      [hd as u32, heads as u32, kv_heads as u32, cols as u32, pos as u32, window as u32, 0, 0];
+    self.run(&self.gpu.gemma4().attend, &[q, k, v, o], &p, [heads, rows, 1]);
+  }
+
   /// Interleaved rotary embedding in place over the first `heads` heads of `hd` of `rows` rows of
   /// `x`, `stride` floats apart: pairs (2i, 2i + 1) rotate by the table's per-position `hd` / 2
   /// cosines, then as many sines.
@@ -6285,7 +6416,7 @@ mod tests {
           assert_eq!(l.src_k, if packed { k } else { 0 });
           // F16 and Q8_0 take the same F32 pad as F32. Q4 and Q5 keep their pipeline index.
           let expect_ty = match ty {
-            Type::F32 | Type::F16 | Type::Q8_0 => 0,
+            Type::F32 | Type::F16 | Type::BF16 | Type::Q8_0 => 0,
             Type::Q5_0 => 3,
             Type::Q4_0 => 4,
             Type::Q4_1 => 5,
@@ -6786,6 +6917,58 @@ mod tests {
           });
           assert_close(&got, &want);
         }
+      }
+    }
+  }
+
+  #[test]
+  fn gemma4_attend_rows_matches_f32() {
+    let half = |x: f32| f16::from_f32(x).to_f32();
+    // (heads, kv_heads, hd, cols, pos, window, rows): multi-row prefill, a sliding window, decode,
+    // and counts past one 256-key tile of the online softmax.
+    let cases = [
+      (2, 1, 256, 64, 20, 0, 3),
+      (2, 1, 256, 64, 20, 8, 3),
+      (2, 1, 512, 64, 20, 0, 1),
+      (2, 1, 512, 320, 300, 0, 3),
+      (4, 2, 256, 320, 300, 280, 2),
+    ];
+    for (case, &(heads, kvh, hd, cols, pos, window, rows)) in cases.iter().enumerate() {
+      let pairs = hd / 2;
+      let group = heads / kvh;
+      let q = random(rows * heads * hd, 60 + case as u32);
+      let (kk, vv) =
+        (random(cols * kvh * hd, 70 + case as u32), random(cols * kvh * hd, 80 + case as u32));
+      let mut want = vec![0.0; rows * heads * hd];
+      for r in 0..rows {
+        let at = pos + r;
+        let start = if window > 0 && at + 1 > window { at + 1 - window } else { 0 };
+        let count = at + 1 - start;
+        for h in 0..heads {
+          let kh = h / group;
+          let k = |j: usize, c: usize| half(kk[((start + j) * kvh + kh) * hd + c]);
+          let v = |j: usize, c: usize| half(vv[((start + j) * kvh + kh) * hd + c]);
+          let row = (r * heads + h) * hd;
+          let s: Vec<f32> =
+            (0..count).map(|j| (0..hd).map(|c| q[row + c] * k(j, c)).sum::<f32>()).collect();
+          let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+          let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+          let sum: f32 = e.iter().sum();
+          for c in 0..hd {
+            want[row + c] = (0..count).map(|j| e[j] * v(j, c)).sum::<f32>() / sum;
+          }
+        }
+      }
+      for gpu in gpus() {
+        let (qb, kkv, vvb) = (up(gpu, &q), up(gpu, &kk), up(gpu, &vv));
+        let (k, v) = (gpu.buffer(cols * kvh * pairs), gpu.buffer(cols * kvh * pairs));
+        let got = run(gpu, &vec![0.0; rows * heads * hd], |p, o| {
+          p.g4_pack(&kkv, &k, hd, cols * kvh, 0);
+          p.g4_pack(&vvb, &v, hd, cols * kvh, 0);
+          p.g4_attend(&qb, &k, &v, o, [heads, kvh, hd], cols, pos, window, rows);
+        });
+        let err = got.iter().zip(&want).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
+        assert!(err < 1e-2, "case {case}: max error {err}");
       }
     }
   }

@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! GGUF v3 reader: metadata from the header, F32/F16/Q8_0/Q5_0/Q4_0/Q4_1/Q5_1/Q4_K/Q5_K/Q6_K
-//! tensors streamed from the file.
+//! GGUF v3 reader: metadata from the header,
+//! F32/F16/BF16/Q8_0/Q5_0/Q4_0/Q4_1/Q5_1/Q4_K/Q5_K/Q6_K tensors streamed from the file.
 //!
 //! A file may come from any link, so the header is checked against the file's size as it is read:
 //! every count, length and offset, each tensor's data range, and its byte size from its shape and
@@ -31,6 +31,8 @@ const MAX_DIMS: usize = 4;
 pub enum Type {
   F32,
   F16,
+  /// bfloat16: the high 16 bits of an f32, so a value is `f32::from_bits(u16 << 16)`.
+  BF16,
   /// Blocks of 32 weights: f16 scale + 32 × i8 (34 bytes).
   Q8_0,
   /// Blocks of 32 weights: f16 scale, 4 high-bit bytes, 16 low nibbles (22 bytes). A weight is
@@ -73,6 +75,7 @@ impl Type {
     match id {
       0 => Some(Self::F32),
       1 => Some(Self::F16),
+      30 => Some(Self::BF16),
       2 => Some(Self::Q4_0),
       3 => Some(Self::Q4_1),
       6 => Some(Self::Q5_0),
@@ -91,7 +94,7 @@ impl Type {
     let n = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
     match self {
       Self::F32 => n.checked_mul(4),
-      Self::F16 => n.checked_mul(2),
+      Self::F16 | Self::BF16 => n.checked_mul(2),
       Self::Q8_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(34)),
       Self::Q5_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(22)),
       Self::Q4_0 => dims.first().filter(|&&row| row % 32 == 0).and((n / 32).checked_mul(18)),
@@ -1052,7 +1055,7 @@ impl Gguf {
       Ok(ty) => ty,
       Err(id) => {
         bail!(
-          "tensor {name} is {}: wavo reads F32, F16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q5_K and Q6_K",
+          "tensor {name} is {}: wavo reads F32, F16, BF16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q5_K and Q6_K",
           type_name(id)
         )
       }
@@ -1127,6 +1130,9 @@ impl Tensor<'_> {
     Ok(match self.ty {
       Type::F32 => b.as_chunks().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
       Type::F16 => b.as_chunks().0.iter().map(|&c| f16::from_le_bytes(c).to_f32()).collect(),
+      Type::BF16 => (b.as_chunks::<2>().0.iter())
+        .map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16))
+        .collect(),
       Type::Q8_0 => (b.as_chunks::<34>().0.iter())
         .flat_map(|block| {
           let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
@@ -1507,6 +1513,7 @@ fn ggml_id(ty: Type) -> u32 {
     Type::Q4_K => 12,
     Type::Q5_K => 13,
     Type::Q6_K => 14,
+    Type::BF16 => 30,
   }
 }
 
@@ -1908,6 +1915,20 @@ pub(crate) mod tests {
       ((word >> 10) & 31) as u8,
       ((word >> 15) & 31) as u8,
     ]
+  }
+
+  #[test]
+  fn bf16_reads_as_the_high_half_of_f32() {
+    let bits: [u16; 4] = [0x3f80, 0xc000, 0x0000, 0x4049];
+    let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let g = Gguf::with_tensors(&[("b", &[4], Type::BF16, &bytes)]);
+    let t = g.tensor("b", &[4]).unwrap();
+    assert_eq!(t.ty, Type::BF16);
+    let got = t.to_f32().unwrap();
+    let want: Vec<f32> = bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+    assert_eq!(got, want);
+    assert_eq!(got[0], 1.0);
+    assert_eq!(got[1], -2.0);
   }
 
   #[test]
@@ -2548,7 +2569,7 @@ pub(crate) mod tests {
     let e = g.tensor("k", &[256]).err().unwrap().to_string();
     assert_eq!(
       e,
-      "invalid model: tensor k is Q2_K: wavo reads F32, F16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q5_K and Q6_K"
+      "invalid model: tensor k is Q2_K: wavo reads F32, F16, BF16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q5_K and Q6_K"
     );
     assert!(g.tensor("w", &[2]).is_ok());
   }
