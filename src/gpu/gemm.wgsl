@@ -776,39 +776,31 @@ fn w2_word(i: u32) -> u32 {
   return select(v.x, v.y, (i & 1u) != 0u);
 }
 
-fn q5_codes4_w2(x: u32) -> vec4<f32> {
-  let block = x / 32u;
-  let group = (x % 32u) / 4u;
-  let bit = group * 20u;
-  let byte = block * 24u + (bit >> 3u);
-  let i = byte >> 2u;
-  let s = (byte & 3u) * 8u;
-  var word = w2_word(i);
-  if (s != 0u) {
-    word = (word >> s) | (w2_word(i + 1u) << (32u - s));
-  }
-  let packed = word >> (bit & 7u);
-  return vec4(f32(packed & 31u), f32((packed >> 5u) & 31u), f32((packed >> 10u) & 31u), f32((packed >> 15u) & 31u));
+// The eight nibbles of one word in weight order: the low four weights, then the high four.
+fn nibbles8(raw: u32) -> W8 {
+  let v = vec4<u32>(raw);
+  return W8(
+    vec4<f32>((v >> vec4(0u, 4u, 8u, 12u)) & vec4(15u)),
+    vec4<f32>((v >> vec4(16u, 20u, 24u, 28u)) & vec4(15u)),
+  );
 }
 
-fn q4_codes4_w2(x: u32) -> vec4<f32> {
-  let block = x / 32u;
-  let local = x % 32u;
-  let word = w2_word(block * 4u + local / 8u);
-  let bits = (word >> ((local % 8u) * 4u)) & 0xFFFFu;
-  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
+// The two 20-bit groups that hold the eight 5-bit codes at x (a multiple of 8). They start at bit
+// (x % 32) / 4 · 20, at most 8 bits into a word, so one pair of words spans all 40 bits.
+fn q5_groups8(x: u32) -> vec2<u32> {
+  let q = (x >> 3u) & 3u;
+  let i = (x >> 5u) * 6u + q;
+  let s = q * 8u;
+  let w0 = w2_word(i);
+  let w1 = w2_word(i + 1u);
+  let lo = (w0 >> s) | (select(0u, w1, s != 0u) << ((32u - s) & 31u));
+  let hi = w1 >> s;
+  return vec2(lo & 0xFFFFFu, ((lo >> 20u) | (hi << 12u)) & 0xFFFFFu);
 }
 
-fn q6k_scale8(x: u32) -> f32 {
-  let block = x / 256u;
-  let local = x % 256u;
-  let base = block * 5u;
-  let byte = 2u + local / 16u;
-  let shift = (byte % 4u) * 8u;
-  let raw = (scales[base + byte / 4u] >> shift) & 255u;
-  let sc = select(f32(raw), f32(raw) - 256.0, raw >= 128u);
-  let d = unpack2x16float(scales[base]).x;
-  return d * sc;
+// The four 5-bit codes of one 20-bit group.
+fn codes4(g: u32) -> vec4<f32> {
+  return vec4(f32(g & 31u), f32((g >> 5u) & 31u), f32((g >> 10u) & 31u), f32((g >> 15u) & 31u));
 }
 
 // Loads 8 contiguous weights of `row` at 8-weight index `j` through `w2` (no `w` alias).
@@ -820,37 +812,52 @@ fn load_w8(row: u32, j: u32) -> W8 {
       return W8(load_w4(row, aj), load_w4(row, aj + 1u));
     }
     case 3u: {
-      let s = scale(x / 32u);
-      return W8((q5_codes4_w2(x) - 16.0) * s, (q5_codes4_w2(x + 4u) - 16.0) * s);
+      let g = q5_groups8(x);
+      let s = scale(x >> 5u);
+      return W8((codes4(g.x) - 16.0) * s, (codes4(g.y) - 16.0) * s);
     }
     case 4u: {
-      let s = scale(x / 32u);
-      return W8((q4_codes4_w2(x) - 8.0) * s, (q4_codes4_w2(x + 4u) - 8.0) * s);
+      let c = nibbles8(w2_word(x >> 3u));
+      let s = scale(x >> 5u);
+      return W8((c.a - 8.0) * s, (c.b - 8.0) * s);
     }
     case 5u: {
-      let s = dm(x / 32u);
-      return W8(q4_codes4_w2(x) * s.x + s.y, q4_codes4_w2(x + 4u) * s.x + s.y);
+      let c = nibbles8(w2_word(x >> 3u));
+      let s = dm(x >> 5u);
+      return W8(c.a * s.x + s.y, c.b * s.x + s.y);
     }
     case 6u: {
-      let s = dm(x / 32u);
-      return W8(q5_codes4_w2(x) * s.x + s.y, q5_codes4_w2(x + 4u) * s.x + s.y);
+      let g = q5_groups8(x);
+      let s = dm(x >> 5u);
+      return W8(codes4(g.x) * s.x + s.y, codes4(g.y) * s.x + s.y);
     }
     case 7u: {
-      let s = q4k_dm(x);
-      let raw = w2_word(x >> 3u);
-      let c0 = vec4<f32>(f32(raw & 15u), f32((raw >> 4u) & 15u), f32((raw >> 8u) & 15u), f32((raw >> 12u) & 15u));
-      let c1 = vec4<f32>(f32((raw >> 16u) & 15u), f32((raw >> 20u) & 15u), f32((raw >> 24u) & 15u), f32((raw >> 28u) & 15u));
-      return W8(c0 * s.x - s.y, c1 * s.x - s.y);
+      let c = nibbles8(w2_word(x >> 3u));
+      let i = (x >> 5u) << 1u;
+      let ds = bitcast<f32>(scales[i]);
+      let mn = bitcast<f32>(scales[i + 1u]);
+      return W8(c.a * ds - mn, c.b * ds - mn);
     }
     case 8u: {
+      // The 16-weight scale group: an i8 in the record's bytes 2.., sign-extended by unpack4xI8.
       let wp = w2[x >> 3u];
-      let s = q6k_scale8(x);
+      let base = (x >> 8u) * 5u;
+      let g = ((x >> 4u) & 15u) + 2u;
+      let d = unpack2x16float(scales[base]).x;
+      let sc = f32(unpack4xI8(scales[base + (g >> 2u)] >> ((g & 3u) * 8u)).x);
+      let s = d * sc;
       return W8(vec4<f32>(unpack4xI8(wp.x)) * s, vec4<f32>(unpack4xI8(wp.y)) * s);
     }
     case 9u: {
       let wp = w2[x >> 3u];
-      let s = q5k_dm(x);
-      return W8(vec4<f32>(unpack4xI8(wp.x)) * s.x - s.y, vec4<f32>(unpack4xI8(wp.y)) * s.x - s.y);
+      let base = (x >> 8u) * 5u;
+      let sub = (x >> 5u) & 7u;
+      let hd = unpack2x16float(scales[base]);
+      let sh = (sub & 3u) * 8u;
+      let i = base + (sub >> 2u);
+      let s = hd.x * f32((scales[i + 1u] >> sh) & 255u);
+      let t = hd.y * f32((scales[i + 3u] >> sh) & 255u);
+      return W8(vec4<f32>(unpack4xI8(wp.x)) * s - t, vec4<f32>(unpack4xI8(wp.y)) * s - t);
     }
     default: {
       let wp = w2[x >> 3u];
