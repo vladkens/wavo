@@ -4,11 +4,14 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod adapter_cache;
+pub(crate) mod batch;
 pub(crate) mod dialogue;
 #[cfg(test)]
 mod goldens;
 pub(crate) mod prefix;
 pub(crate) mod qwen35;
+pub(crate) mod sampler;
 
 use std::path::Path;
 
@@ -16,7 +19,7 @@ use crate::Device;
 use crate::ane::{Backend as DeviceBackend, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, Groups};
+use crate::gpu::{Buffer, Gpu, Groups, Pass};
 use crate::qwen3::cpu::Lm as CpuLm;
 use crate::qwen3::lm::{Buffers as GpuBuffers, Config as LmConfig, Lm as GpuLm};
 use crate::transformer::rope_table;
@@ -24,6 +27,8 @@ use crate::whisper::tokenizer::{Merges, Tokenizer};
 
 const MAX_CTX: usize = 2048;
 const DEFAULT_MAX_TOKENS: usize = 256;
+/// Decoder steps in one GPU pass, each reading the token chosen by the one before it.
+const AHEAD: usize = 8;
 
 /// Options for [`Translator::translate_with`].
 ///
@@ -1003,77 +1008,116 @@ impl Engine {
   fn run_gpu(&self, gpu: &Gpu, on: &OnGpu, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
     let prefill = prompt.len();
     let cols = (prefill + max_new).min(self.cfg.max_pos.min(MAX_CTX));
-    let cap = prefill + max_new + 1;
+    let limit = max_new.min(cols.saturating_sub(prefill));
+    if prefill == 0 || limit == 0 {
+      return Ok(Vec::new());
+    }
+    let cap = prefill + limit + 1;
     let id_buf: Buffer = gpu.buffer(cap);
     let read_buf: Buffer = gpu.readback(cap);
     let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
     bits.resize(cap, 0.0);
     gpu.write(&id_buf, &bits);
 
+    let last_slot = prefill - 1;
     let vocab = self.cfg.vocab_size;
     let mut pre_groups = Groups::new();
-    let last_slot = prefill - 1;
     let mut step_groups = Groups::new();
+    let mut out = Vec::with_capacity(limit);
+    let push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
+      for &val in vals {
+        let id = val.to_bits();
+        if self.cfg.is_stop(id) {
+          return true;
+        }
+        out.push(id);
+      }
+      false
+    };
+
+    let decode = |record_pre: &dyn Fn(&mut Pass),
+                  record_step: &dyn Fn(&mut Pass, usize)|
+     -> Result<Vec<u32>> {
+      let n0 = AHEAD.min(limit);
+      let got = gpu.run(&mut pre_groups, &id_buf, &read_buf, last_slot + n0 + 1, |pass| {
+        if last_slot > 0 {
+          record_pre(pass);
+        }
+        for i in 0..n0 {
+          record_step(pass, last_slot + i);
+        }
+      })?;
+      if push_batch(&mut out, &got[last_slot + 1..]) || out.len() >= limit {
+        return Ok(out);
+      }
+
+      let step_batch = |off: usize| AHEAD.min(limit - off);
+      let mut cur_off = out.len();
+      let mut cur_n = step_batch(cur_off);
+      let mut rec =
+        gpu.record(&mut step_groups, &id_buf, &read_buf, last_slot + cur_off + cur_n + 1, |pass| {
+          for i in 0..cur_n {
+            record_step(pass, last_slot + cur_off + i);
+          }
+        });
+      loop {
+        let next_off = cur_off + cur_n;
+        let next_n = step_batch(next_off);
+        let mut next_rec = None;
+        let got = gpu.finish(rec, &read_buf, || {
+          if next_n > 0 {
+            next_rec = Some(gpu.record(
+              &mut step_groups,
+              &id_buf,
+              &read_buf,
+              last_slot + next_off + next_n + 1,
+              |pass| {
+                for i in 0..next_n {
+                  record_step(pass, last_slot + next_off + i);
+                }
+              },
+            ));
+          }
+        })?;
+        if push_batch(&mut out, &got[last_slot + cur_off + 1..]) {
+          return Ok(out);
+        }
+        let Some(nr) = next_rec else {
+          break;
+        };
+        cur_off = next_off;
+        cur_n = next_n;
+        rec = nr;
+      }
+      Ok(out)
+    };
 
     match on {
       OnGpu::Dense(lm) => {
         let bufs: GpuBuffers = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
-        let first = gpu.run(&mut pre_groups, &id_buf, &read_buf, prefill + 1, |pass| {
-          if last_slot > 0 {
+        decode(
+          &|pass| {
             lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
             lm.record_rows(pass, &bufs, last_slot, 0);
-          }
-          lm.record_step(pass, &bufs, (&id_buf, last_slot), last_slot);
-          pass.argmax(&bufs.logits, (&id_buf, prefill), vocab);
-        })?;
-        let mut next = first[prefill].to_bits();
-        let mut out = Vec::new();
-        for step in 0..max_new {
-          if self.cfg.is_stop(next) {
-            break;
-          }
-          out.push(next);
-          if step + 1 == max_new {
-            break;
-          }
-          let slot = prefill + step;
-          step_groups.clear();
-          let res = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+          },
+          &|pass, slot| {
             lm.record_step(pass, &bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-          })?;
-          next = res[slot + 1].to_bits();
-        }
-        Ok(out)
+          },
+        )
       }
       OnGpu::Qwen35(lm) => {
         let bufs = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
-        let first = gpu.run(&mut pre_groups, &id_buf, &read_buf, prefill + 1, |pass| {
-          if last_slot > 0 {
+        decode(
+          &|pass| {
             lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
             lm.record_rows(pass, &bufs, last_slot, 0);
-          }
-          lm.record_step(pass, &bufs, (&id_buf, last_slot), last_slot);
-          pass.argmax(&bufs.logits, (&id_buf, prefill), vocab);
-        })?;
-        let mut next = first[prefill].to_bits();
-        let mut out = Vec::new();
-        for step in 0..max_new {
-          if self.cfg.is_stop(next) {
-            break;
-          }
-          out.push(next);
-          if step + 1 == max_new {
-            break;
-          }
-          let slot = prefill + step;
-          let res = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+          },
+          &|pass, slot| {
             lm.record_step(pass, &bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-          })?;
-          next = res[slot + 1].to_bits();
-        }
-        Ok(out)
+          },
+        )
       }
     }
   }

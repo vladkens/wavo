@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Round-trip contracts of the subtitle renderers: cue provenance, overlap order, reflow and
-//! escaping (`WAVO-228`).
+//! escaping.
 
 use wavo::Utterance;
 

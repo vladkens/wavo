@@ -1053,7 +1053,8 @@ impl Model {
         None => m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece),
         Some(vad) => {
           let speech = vad.speech(pcm, window)?;
-          let pieces = vad::pack(speech, (window as usize).saturating_mul(16));
+          let max = (window as usize).saturating_mul(16).min(25 * 16_000);
+          let pieces = vad::pack_bounded(speech, max, 1_500 * 16);
           m.transcribe_pieces(pcm, &pieces, lang, &options.hotwords, on_piece)
         }
       };
@@ -1066,7 +1067,10 @@ impl Model {
         match &self.family {
           // On meetings GigaAM loses words in longer pieces.
           Family::Gigaam(_) => speech.into_iter().map(|r| vec![r]).collect(),
-          _ => vad::pack(speech, (window as usize).saturating_mul(16)),
+          _ => {
+            let max = (window as usize).saturating_mul(16).min(25 * 16_000);
+            vad::pack_bounded(speech, max, 1_500 * 16)
+          }
         }
       }
     };

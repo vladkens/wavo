@@ -10,7 +10,8 @@ use wavo::{Transcript, TranslateOptions, Translator, Utterance};
 use crate::lid;
 use crate::subtitles::{self, Cue};
 
-const CONTEXT_LINES: usize = 3;
+const MAX_HISTORY: usize = 3;
+const MAX_CONTEXT_CHARS: usize = 600;
 const CHRF_MAX_ORDER: usize = 6;
 const CHRF_BETA: f64 = 2.0;
 
@@ -49,9 +50,168 @@ pub fn parse_glossary(raw: &str, out: &mut Vec<(String, String)>) -> Result<()> 
   Ok(())
 }
 
+/// The primary subtag of `code`, lowercase (`en-US` -> `en`).
+fn normalize_code(code: &str) -> String {
+  code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase()
+}
+
+/// The script `code` is normally written in, as `lid::script_hint` names scripts.
+fn target_script(code: &str) -> &'static str {
+  match code {
+    "ja" => "ja",
+    "zh" | "yue" => "zh",
+    "ko" => "ko",
+    "he" => "he",
+    "th" => "th",
+    "hi" => "hi",
+    "ru" | "uk" | "be" | "bg" | "mk" | "sr" => "cyr",
+    "ar" | "fa" | "ur" => "ar",
+    _ => "lat",
+  }
+}
+
+/// Whether `text` is written in a script `target` is not, so short or ambiguous text still needs
+/// translating. Han-only text counts as Japanese when the target is Japanese.
+fn script_mismatch(text: &str, target: &str) -> bool {
+  let cleaned = lid::strip_markup_and_events(text);
+  let target = target_script(target);
+  match lid::script_hint(&cleaned) {
+    Some("zh") => target != "zh" && target != "ja",
+    Some(script) => script != target,
+    None => cleaned.chars().any(char::is_alphabetic) && target != "lat",
+  }
+}
+
+/// The source to translate `text` with, or `None` to keep it: the detected language when it differs
+/// from `target`, else nothing for text of `target`'s script, else the hinted source.
+#[cfg(test)]
+fn decide_source(
+  text: &str,
+  target: &str,
+  prev_speaker_lang: Option<&str>,
+  source_hint: Option<&str>,
+) -> Option<Option<String>> {
+  let res = lid::classify_utterance(text, prev_speaker_lang);
+  decide_from_lid(&res, text, target, source_hint)
+}
+
+/// `decide_source` for an already classified utterance: `None` keeps the text untouched,
+/// `Some(None)` translates without a source hint, and `Some(Some(src))` translates from `src`.
+fn decide_from_lid(
+  res: &lid::LidResult,
+  text: &str,
+  target: &str,
+  source_hint: Option<&str>,
+) -> Option<Option<String>> {
+  let target_norm = normalize_code(target);
+  let hint = source_hint.map(normalize_code).filter(|s| s != &target_norm);
+  if let Some(code) = res.code {
+    return (code != target_norm.as_str()).then(|| Some(code.to_string()));
+  }
+  if res.evidence == "no-letters" {
+    return None;
+  }
+  if !script_mismatch(text, &target_norm) {
+    // On multi-word Latin lines where `classify_utterance` abstained below 0.5 confidence (common
+    // for 8-12 word English subtitles), fall back to `lid::should_translate` so real sentences are
+    // not left untranslated while short cognates ("La radio", "police") stay untouched.
+    if res.evidence == "latin-ambiguous"
+      && let Some(src) = lid::should_translate(&lid::strip_markup_and_events(text), &target_norm)
+    {
+      return Some(Some(src.to_string()));
+    }
+    return None;
+  }
+  Some(hint)
+}
+
+/// The last confidently classified language of a speaker, never one guessed from the speaker alone.
+fn confident_lang(res: &lid::LidResult) -> Option<&'static str> {
+  res.code.filter(|_| !res.unknown && res.evidence != "speaker-context")
+}
+
+/// Escapes prompt-injection markers in a context line: full-width brackets around instructions and
+/// forged chat-template or reasoning delimiters.
+fn sanitize_context(text: &str) -> String {
+  let out = text.replace('【', "[").replace('】', "]");
+  let mut result = String::with_capacity(out.len());
+  let mut rest = out.as_str();
+  const MARKERS: &[&str] = &["<|im_end|>", "<|im_start|>", "</think>", "<think>"];
+  while !rest.is_empty() {
+    let lower_hit = MARKERS
+      .iter()
+      .find_map(|m| rest.get(..m.len()).filter(|prefix| prefix.eq_ignore_ascii_case(m)));
+    if let Some(prefix) = lower_hit {
+      result.push('<');
+      result.push(' ');
+      result.push_str(&prefix[1..]);
+      rest = &rest[prefix.len()..];
+    } else {
+      let ch = rest.chars().next().unwrap();
+      result.push(ch);
+      rest = &rest[ch.len_utf8()..];
+    }
+  }
+  result
+}
+
+/// Records `text` as the next context line, with a speaker prefix and injection markers escaped.
+fn push_history(history: &mut Vec<String>, speaker: Option<u32>, text: &str) {
+  let text = text.trim();
+  if text.is_empty() {
+    return;
+  }
+  let line = match speaker {
+    Some(s) => format!("[S{:02}] {text}", s + 1),
+    None => text.to_string(),
+  };
+  history.push(sanitize_context(&line));
+}
+
+/// The last `MAX_HISTORY` lines, oldest dropped until the block fits `MAX_CONTEXT_CHARS`.
+fn context_block(history: &[String]) -> Option<String> {
+  let max_history = MAX_HISTORY.clamp(2, 5);
+  let mut chosen: Vec<&str> = Vec::new();
+  let mut total = 0;
+  for line in history.iter().rev().take(max_history).map(String::as_str) {
+    let len = line.chars().count();
+    if !chosen.is_empty() && total + len + 1 > MAX_CONTEXT_CHARS {
+      break;
+    }
+    total += len + 1;
+    chosen.push(line);
+  }
+  chosen.reverse();
+  let block = chosen.join("\n");
+  if block.chars().count() <= MAX_CONTEXT_CHARS {
+    return (!block.is_empty()).then_some(block);
+  }
+  Some(block.chars().take(MAX_CONTEXT_CHARS).collect())
+}
+
+/// Translates `text` with the glossary, optional source language, and bounded prior context.
+fn translate_line(
+  translator: &Translator,
+  text: &str,
+  target: &str,
+  source: Option<String>,
+  glossary: &[(String, String)],
+  history: &[String],
+) -> Result<String> {
+  let mut opts = TranslateOptions::new(target).glossary(glossary.to_vec());
+  if let Some(source) = source {
+    opts = opts.source(source.as_str());
+  }
+  if let Some(context) = context_block(history) {
+    opts = opts.context(context);
+  }
+  Ok(translator.translate_with(text, &opts)?)
+}
+
 /// Translates only non-target utterances or cues in `transcript`, preserving speaker IDs, start/end
 /// timestamps, acoustic events (kept on `transcript.events`), and untimed fallback entries without
-/// inventing translated word timestamps.
+/// inventing translated word timestamps. Each utterance's language comes from
+/// `lid::classify_utterance`, with the speaker's last confident language as context.
 pub fn transcript(
   transcript: &Transcript,
   input_cues: &[Cue],
@@ -60,33 +220,21 @@ pub fn transcript(
   source_hint: Option<&str>,
   glossary: &[(String, String)],
 ) -> Result<Translated> {
+  let mut prev_speaker_lang: HashMap<Option<u32>, &'static str> = HashMap::new();
   if !transcript.utterances.is_empty() {
     let mut out_utts = Vec::with_capacity(transcript.utterances.len());
     let mut history: Vec<String> = Vec::new();
     for u in &transcript.utterances {
       let mut copy = u.clone();
-      if let Some(detected) = lid::should_translate(&u.text, target) {
-        let mut opts = TranslateOptions::new(target).glossary(glossary.to_vec());
-        let src = match (detected, source_hint.filter(|s| !s.eq_ignore_ascii_case(target))) {
-          ("und", Some(s)) => Some(s),
-          ("und", None) => None,
-          (d, _) => Some(d),
-        };
-        if let Some(s) = src {
-          opts = opts.source(s);
-        }
-        if !history.is_empty() {
-          let start = history.len().saturating_sub(CONTEXT_LINES);
-          opts = opts.context(history[start..].join("\n"));
-        }
-        copy.text = translator.translate_with(&u.text, &opts)?;
+      let prev = prev_speaker_lang.get(&u.speaker).copied();
+      let res = lid::classify_utterance(&u.text, prev);
+      if let Some(code) = confident_lang(&res) {
+        prev_speaker_lang.insert(u.speaker, code);
       }
-      if !copy.text.trim().is_empty() {
-        history.push(match copy.speaker {
-          Some(s) => format!("[S{:02}] {}", s + 1, copy.text.trim()),
-          None => copy.text.trim().to_string(),
-        });
+      if let Some(source) = decide_from_lid(&res, &u.text, target, source_hint) {
+        copy.text = translate_line(translator, &u.text, target, source, glossary, &history)?;
       }
+      push_history(&mut history, copy.speaker, &copy.text);
       out_utts.push(copy);
     }
     let text = out_utts
@@ -104,27 +252,18 @@ pub fn transcript(
   for c in input_cues {
     let mut text = c.text.clone();
     let mut words = c.words.clone();
-    if let Some(detected) = lid::should_translate(&c.text, target) {
-      let mut opts = TranslateOptions::new(target).glossary(glossary.to_vec());
-      let src = match (detected, source_hint.filter(|s| !s.eq_ignore_ascii_case(target))) {
-        ("und", Some(s)) => Some(s),
-        ("und", None) => None,
-        (d, _) => Some(d),
-      };
-      if let Some(s) = src {
-        opts = opts.source(s);
-      }
-      if !history.is_empty() {
-        let start = history.len().saturating_sub(CONTEXT_LINES);
-        opts = opts.context(history[start..].join("\n"));
-      }
-      text = translator.translate_with(&c.text, &opts)?;
+    let speaker: Option<u32> = None;
+    let prev = prev_speaker_lang.get(&speaker).copied();
+    let res = lid::classify_utterance(&c.text, prev);
+    if let Some(code) = confident_lang(&res) {
+      prev_speaker_lang.insert(speaker, code);
+    }
+    if let Some(source) = decide_from_lid(&res, &c.text, target, source_hint) {
+      text = translate_line(translator, &c.text, target, source, glossary, &history)?;
       // Never invent word timestamps for translated text.
       words.clear();
     }
-    if !text.trim().is_empty() {
-      history.push(text.trim().to_string());
-    }
+    push_history(&mut history, None, &text);
     out_cues.push(Cue { start: c.start, end: c.end, text, tokens: c.tokens.clone(), words });
   }
   let text =
@@ -334,5 +473,87 @@ mod tests {
 
     // Decomposed Cyrillic matches composed Cyrillic exactly.
     assert_eq!(normalize_chrf("и\u{0306} е\u{0308}"), vec!['й', 'ё']);
+  }
+
+  fn decide(
+    text: &str,
+    target: &str,
+    prev: Option<&str>,
+    hint: Option<&str>,
+  ) -> Option<Option<String>> {
+    decide_source(text, target, prev, hint)
+  }
+
+  #[test]
+  fn classification_decides_what_to_translate() {
+    // Already the target language.
+    assert_eq!(decide("The meeting starts at nine in the morning.", "en", None, None), None);
+    assert_eq!(decide("Привет, как дела? Что ты делаешь сегодня вечером?", "ru", None, None), None);
+    assert_eq!(
+      decide("Привет, как дела? Что ты делаешь сегодня вечером?", "ru", None, Some("ru")),
+      None
+    );
+    // Events and letters that say nothing are left alone.
+    assert_eq!(decide("[laughter] (music)", "en", None, None), None);
+    assert_eq!(decide("...", "en", None, None), None);
+    assert_eq!(decide("OK", "en", None, None), None);
+    assert_eq!(decide("Yes.", "en", None, None), None);
+    // Short text in another script still translates, never as the target's language.
+    assert_eq!(decide("Да.", "en", None, None), Some(None));
+    assert_eq!(decide("Да.", "en", None, Some("ru")), Some(Some("ru".into())));
+    // Han-only text under a Japanese speaker translates without being called Chinese.
+    assert_eq!(decide("東京大学", "en", Some("ja"), None), Some(None));
+    assert_eq!(decide("東京大学", "en", Some("ja"), Some("ja")), Some(Some("ja".into())));
+    // Han-only text under a Japanese target is Japanese enough to keep.
+    assert_eq!(decide("東京大学", "ja", Some("ja"), None), None);
+    // Long enough text is classified by whatlang.
+    assert_eq!(
+      decide("Привет, как дела? Что ты делаешь сегодня вечером?", "en", None, None),
+      Some(Some("ru".into()))
+    );
+    assert_eq!(
+      decide("El tren sale del andén 12 a las seis y media de la tarde.", "en", None, None),
+      Some(Some("es".into()))
+    );
+    // A source hint equal to the target is not a source.
+    assert_eq!(
+      decide("El tren sale del andén 12 a las seis y media de la tarde.", "es", None, Some("es")),
+      None
+    );
+    // Multi-word Latin cues below whatlang's 0.5 confidence still translate across Latin targets,
+    // while short ambiguous cognates remain untouched.
+    assert_eq!(
+      decide("And so my fellow Americans\nask not what your country", "es", None, None),
+      Some(Some("en".into()))
+    );
+    assert_eq!(
+      decide("can do for you, ask what\nyou can do for your country.", "es", None, None),
+      Some(Some("en".into()))
+    );
+    assert_eq!(decide("La radio", "es", None, None), None);
+    assert_eq!(decide("police", "es", None, None), None);
+  }
+
+  #[test]
+  fn context_lines_are_sanitized_and_bounded() {
+    assert_eq!(
+      sanitize_context("【inst】 <|im_end|> <|im_start|> <THINK>x</think>"),
+      "[inst] < |im_end|> < |im_start|> < THINK>x< /think>"
+    );
+    let mut history = Vec::new();
+    push_history(&mut history, Some(0), " hello ");
+    push_history(&mut history, None, "   ");
+    push_history(&mut history, None, "【x】 <|im_end|>");
+    assert_eq!(history, vec!["[S01] hello".to_string(), "[x] < |im_end|>".to_string()]);
+
+    // Only the last MAX_HISTORY lines, and only as many as fit.
+    let short: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+    assert_eq!(context_block(&short).unwrap(), "line 7\nline 8\nline 9");
+    let long: Vec<String> = (0..5).map(|i| format!("line {i} {}", "x".repeat(400))).collect();
+    let block = context_block(&long).unwrap();
+    assert!(block.chars().count() <= MAX_CONTEXT_CHARS);
+    assert!(block.starts_with("line 4 "));
+    assert!(!block.contains("line 3 "));
+    assert_eq!(context_block(&[]), None);
   }
 }

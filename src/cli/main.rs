@@ -12,11 +12,13 @@ mod audio;
 #[cfg(test)]
 mod cue_check;
 mod debug;
+mod eval_cli;
 mod http;
 mod lid;
 mod metrics;
 mod models;
 mod output;
+mod review_tags;
 mod serve;
 mod split;
 mod subtitles;

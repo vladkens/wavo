@@ -145,6 +145,7 @@ impl fmt::Debug for Vad {
 
 /// Consecutive `segments` joined without the audio between them into pieces of up to `max`
 /// samples, a longer segment alone.
+#[cfg(test)]
 pub(crate) fn pack(segments: Vec<Range<usize>>, max: usize) -> Vec<Vec<Range<usize>>> {
   let (mut out, mut len): (Vec<Vec<_>>, usize) = (Vec::new(), 0);
   for r in segments {
@@ -155,6 +156,38 @@ pub(crate) fn pack(segments: Vec<Range<usize>>, max: usize) -> Vec<Vec<Range<usi
       }
       _ => {
         len = r.len();
+        out.push(vec![r]);
+      }
+    }
+  }
+
+  out
+}
+
+/// Packs consecutive `segments` into chunks of up to `max` samples without joining across gaps
+/// longer than `max_gap` samples (or past `max`), keeping a single oversized segment on its own.
+///
+/// Used to prevent [`pack`] from hard-splicing archival speech directly onto louder speech
+/// across multi-second pauses into chunks past ~30 s, which causes Whisper-style and Parakeet
+/// decoders to skip early speech.
+pub(crate) fn pack_bounded(
+  segments: Vec<Range<usize>>,
+  max: usize,
+  max_gap: usize,
+) -> Vec<Vec<Range<usize>>> {
+  let (mut out, mut len, mut end): (Vec<Vec<_>>, usize, usize) = (Vec::new(), 0, 0);
+  for r in segments {
+    match out.last_mut() {
+      Some(piece)
+        if len.saturating_add(r.len()) <= max && r.start.saturating_sub(end) <= max_gap =>
+      {
+        len += r.len();
+        end = r.end;
+        piece.push(r);
+      }
+      _ => {
+        len = r.len();
+        end = r.end;
         out.push(vec![r]);
       }
     }
@@ -346,5 +379,53 @@ mod tests {
       pack(segs, 20).iter().map(|p| p.iter().map(|r| r.start).collect()).collect();
     assert_eq!(starts, [vec![0, 20], vec![30], vec![50], vec![90]]);
     assert!(pack(Vec::new(), 20).is_empty());
+  }
+
+  fn bounds(chunks: Vec<Vec<Range<usize>>>) -> Vec<Vec<(usize, usize)>> {
+    chunks.into_iter().map(|c| c.into_iter().map(|r| (r.start, r.end)).collect()).collect()
+  }
+
+  #[test]
+  fn pack_bounded_splits_on_long_gaps() {
+    // The two pieces fit `max` together, but the 30-sample pause is past `max_gap`.
+    let chunks = pack_bounded(vec![0..10, 40..50], 100, 20);
+    assert_eq!(bounds(chunks), [vec![(0, 10)], vec![(40, 50)]]);
+    assert!(pack_bounded(Vec::new(), 20, 5).is_empty());
+  }
+
+  #[test]
+  fn pack_bounded_joins_within_gap_and_max() {
+    let chunks = pack_bounded(vec![0..10, 15..25, 40..50], 25, 6);
+    assert_eq!(bounds(chunks), [vec![(0, 10), (15, 25)], vec![(40, 50)]]);
+  }
+
+  #[test]
+  fn pack_bounded_keeps_oversized_segment_alone() {
+    // A segment longer than `max` is neither split nor joined with its neighbours.
+    assert_eq!(
+      bounds(pack_bounded(std::vec::from_elem(100..200, 1), 50, 1000)),
+      [vec![(100, 200)]]
+    );
+    let chunks = pack_bounded(vec![0..10, 100..200, 210..220], 50, 1000);
+    assert_eq!(bounds(chunks), [vec![(0, 10)], vec![(100, 200)], vec![(210, 220)]]);
+  }
+
+  #[test]
+  fn pack_bounded_americans() {
+    // americans.wav in tenths of a second: 11 s, a 1.9 s pause, 6.5 s, 2.6 s, 8 s, 3.8 s, 3 s,
+    // with chunks capped at 25 s and gaps at 1.5 s.
+    let segs = vec![0..110, 129..194, 220..300, 338..368];
+    let starts = |chunks: Vec<Vec<Range<usize>>>| -> Vec<Vec<usize>> {
+      chunks.iter().map(|c| c.iter().map(|r| r.start).collect()).collect()
+    };
+    // Every pause is past 1.5 s, so no chunk splices across one.
+    assert_eq!(
+      starts(pack_bounded(segs.clone(), 250, 15)),
+      [vec![0], vec![129], vec![220], vec![338]]
+    );
+    // `pack` alone splices across the pauses: 11 s + 6.5 s, then 8 s + 3 s.
+    assert_eq!(starts(pack(segs.clone(), 250)), [vec![0, 129], vec![220, 338]]);
+    // A 4 s gap cap joins 11 s + 6.5 s, while the 25 s cap still keeps 8 s apart.
+    assert_eq!(starts(pack_bounded(segs, 250, 40)), [vec![0, 129], vec![220, 338]]);
   }
 }
