@@ -34,6 +34,14 @@ struct Arena {
   groups: Groups,
 }
 
+/// Position rows to copy from the arena's table into `Buffers::pos`.
+#[derive(Clone, Copy)]
+struct PosSlice<'a> {
+  table: &'a Buffer,
+  start_row: usize,
+  rows: usize,
+}
+
 impl Encoder {
   pub fn load(
     gpu: &Gpu,
@@ -67,27 +75,30 @@ impl Encoder {
       }
     };
     gpu.write(&a.mel, mel);
-    let pos = a.frames - t;
-    let Arena { bufs, mel, out, read, groups, pos_table, .. } = a;
+    let start_row = a.frames - t;
+    let rows = pos_rows(t);
+    debug_assert!(start_row + rows <= pos_rows(a.frames));
+    let Arena { bufs, pos_table, mel, out, read, groups, .. } = a;
+    let pos = PosSlice { table: pos_table, start_row, rows };
     let frames = [mel_frames, mel_frames];
-    let out = gpu.run(groups, out, read, t * width, |p| {
-      self.record(p, bufs, (pos_table, pos), mel, out, frames)
-    })?;
+    let out =
+      gpu.run(groups, out, read, t * width, |p| self.record(p, bufs, pos, mel, out, frames))?;
     Ok((out, width))
   }
 
-  /// `frames` are the mel frames and the valid ones of them; the positions start at row `pos.1`.
+  /// `frames` are the mel frames and the valid ones of them; `pos` selects this call's rows from
+  /// the arena's position table.
   fn record(
     &self,
     p: &mut Pass,
     b: &Buffers,
-    pos: (&Buffer, usize),
+    pos: PosSlice<'_>,
     mel: &Buffer,
     out: &Buffer,
     frames: [usize; 2],
   ) {
     let t = encoder_frames(frames[0]);
-    p.copy_rows(pos.0, &b.pos, &[(pos.1, 0, pos_rows(t))], self.conformer.cfg.d);
+    p.copy_rows(pos.table, &b.pos, &[(pos.start_row, 0, pos.rows)], self.conformer.cfg.d);
     self.subsampling.record(p, b, mel, frames, t);
     let x = self.conformer.record(p, b, t);
     p.gemm(x, &self.proj, out, t, Epilogue::Bias);
@@ -96,8 +107,10 @@ impl Encoder {
   fn arena(&self, gpu: &Gpu, frames: usize) -> Result<Arena> {
     let c = &self.conformer.cfg;
     let (d, n) = (c.d, pos_rows(frames));
-    let pos_table = gpu.buffer(n * d);
-    gpu.write(&pos_table, &conformer::rel_positions(d, frames as i64 + 15, n));
+    let positions = conformer::rel_positions(d, frames as i64 + 15, n);
+    debug_assert_eq!(positions.len(), n * d);
+    let pos_table = gpu.buffer(positions.len());
+    gpu.write(&pos_table, &positions);
     let [chunk, third] = self.subsampling.lens(frames);
     let bufs = Buffers {
       x: gpu.buffer(frames * d),

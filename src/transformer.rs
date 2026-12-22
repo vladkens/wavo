@@ -10,9 +10,6 @@
 //! does, an RMS norm on each head of q and k in both attentions, and fewer K/V heads than q heads
 //! in the self-attention (grouped-query attention).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-
 use crate::conformer;
 use crate::error::Result;
 use crate::gguf::Gguf;
@@ -102,39 +99,36 @@ pub fn rope_table_extend(table: &mut Vec<f32>, theta: f32, hd: usize, positions:
   }
 }
 
-/// Loads `load(i)` for each of `n` layers on a pool of at most 8 threads, as repacking and
-/// uploading dominate load time. Each wave of at most that many layers pulls its indices from a
-/// counter, so a layer count past a crafted file's layers still fails at the first missing one
-/// without spawning a thread per layer (54 threads at once made glibc's per-thread arenas grow).
+/// Loads `load(i)` for each of `n` layers in waves of at most 8 concurrent threads (the caller
+/// plus up to 7 workers), as repacking and uploading dominate load time. Running in waves keeps a
+/// layer count past a crafted file's layers failing on the first missing one without spawning a
+/// thread per layer (54 threads at once made glibc's per-thread arenas grow).
 pub(crate) fn parallel<T: Send>(
   n: usize,
   load: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
   let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
-  let mut out = Vec::with_capacity(n);
+  let mut out = Vec::new();
   for start in (0..n).step_by(workers) {
-    let len = n.min(start + workers) - start;
-    let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<Result<T>>>> = (0..len).map(|_| Mutex::new(None)).collect();
-    let (load, next, pool) = (&load, &next, &slots);
-    std::thread::scope(|s| {
-      for _ in 0..len {
-        s.spawn(move || {
-          loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= len {
-              break;
-            }
-            let r = load(start + i);
-            *pool[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
-          }
-        });
-      }
-    });
-    for slot in slots {
-      let done = slot.into_inner().unwrap_or_else(PoisonError::into_inner);
-      out.push(done.expect("every index of the wave ran")?);
+    let len = (n - start).min(workers);
+    if len == 1 {
+      out.push(load(start)?);
+      continue;
     }
+    std::thread::scope(|s| {
+      let load = &load;
+      let handles: Vec<_> = (start + 1..start + len).map(|i| s.spawn(move || load(i))).collect();
+      let first = load(start)?;
+      out.reserve(len);
+      out.push(first);
+      for h in handles {
+        match h.join() {
+          Ok(r) => out.push(r?),
+          Err(panic) => std::panic::resume_unwind(panic),
+        }
+      }
+      Ok::<_, crate::Error>(())
+    })?;
   }
   Ok(out)
 }
@@ -417,5 +411,57 @@ impl Decoder {
       norm(p, &b.x, &self.norm);
       p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use super::parallel;
+  use crate::error::Error;
+
+  #[test]
+  fn parallel_empty_and_single() {
+    assert_eq!(parallel(0, Ok).unwrap(), Vec::<usize>::new());
+    let caller = std::thread::current().id();
+    let seen = parallel(1, |i| {
+      assert_eq!(std::thread::current().id(), caller);
+      Ok(i + 7)
+    })
+    .unwrap();
+    assert_eq!(seen, vec![7]);
+  }
+
+  #[test]
+  fn parallel_preserves_order_across_waves() {
+    let got = parallel(19, |i| Ok(i * 3 + 1)).unwrap();
+    let expected: Vec<usize> = (0..19).map(|i| i * 3 + 1).collect();
+    assert_eq!(got, expected);
+  }
+
+  #[test]
+  fn parallel_reports_first_error_and_stops_on_crafted_count() {
+    let calls = AtomicUsize::new(0);
+    let err = parallel(usize::MAX, |i| {
+      calls.fetch_add(1, Ordering::Relaxed);
+      if i >= 2 { Err(Error::Model(format!("missing layer {i}"))) } else { Ok(i) }
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "invalid model: missing layer 2");
+    assert!(calls.load(Ordering::Relaxed) <= 8);
+  }
+
+  #[test]
+  fn parallel_propagates_worker_panic() {
+    let res = std::panic::catch_unwind(|| {
+      let _ = parallel(4, |i| {
+        if i == 2 {
+          panic!("boom");
+        }
+        Ok(i)
+      });
+    });
+    assert!(res.is_err());
   }
 }
