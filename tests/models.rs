@@ -378,9 +378,10 @@ fn long(name: &str, sample: &str, chars: bool) {
 
 /// `transcribe_long` with the voice activity detector, on a clip three times between silence and
 /// noise, in pieces of up to 20 s: the pieces are the detector's speech at that limit, a segment
-/// each for GigaAM (`joined` false), else consecutive segments joined up to it; each is the
-/// transcript `transcribe` gives its audio, with token times in its segments of the whole; the
-/// pieces make the transcript; and silence and noise give no pieces.
+/// each for GigaAM (`joined` false), else consecutive segments across short pauses (`<= 1.5 s`)
+/// joined up to it while longer gaps stay split; each is the transcript `transcribe` gives its
+/// audio, with token times in its segments of the whole; the pieces make the transcript; and
+/// silence and noise give no pieces.
 fn long_vad(name: &str, sample: &str, joined: bool) {
   type Ranges = Vec<std::ops::Range<usize>>;
 
@@ -388,16 +389,19 @@ fn long_vad(name: &str, sample: &str, joined: bool) {
   let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
   let vad = wavo::Vad::load_with(model_path("gigaam-vad"), wavo::Backend::Gpu).unwrap();
   let (clip, noise, silence) = (read_sample(sample), read_sample("noise"), vec![0.0; 16_000 * 3]);
-  let pcm = [&silence[..], &clip, &noise, &clip, &silence, &clip, &silence].concat();
+  // 1.1 s pause: past VAD's 0.7 s merge gap, within pack_bounded's 1.5 s join cap.
+  let pause = vec![0.0; 16_000 * 11 / 10];
+  let pcm = [&silence[..], &clip, &pause, &clip, &noise, &clip, &silence].concat();
   let speech = vad.speech(&pcm, 20_000).unwrap();
   let mut options = wavo::Options::default();
   (options.window_ms, options.vad) = (Some(20_000), Some(Arc::new(vad)));
 
   let mut want: Vec<Ranges> = Vec::new();
   let len = |p: &Ranges| p.iter().map(|r| r.len()).sum::<usize>();
+  let gap = |p: &Ranges, r: &std::ops::Range<usize>| r.start.saturating_sub(p.last().unwrap().end);
   for r in speech {
     match want.last_mut() {
-      Some(p) if joined && len(p) + r.len() <= 16 * 20_000 => p.push(r),
+      Some(p) if joined && len(p) + r.len() <= 16 * 20_000 && gap(p, &r) <= 16 * 1_500 => p.push(r),
       _ => want.push(vec![r]),
     }
   }
