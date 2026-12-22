@@ -1677,98 +1677,193 @@ impl Moss {
       })?;
     }
 
-    // Steps for all lanes together, each lane over its own positions until its guard stops it.
+    // Steps for all lanes together using contiguous `qwen3_batch.wgsl` kernels (GQA-paired
+    // attention, fused Q/K norm + RoPE + pack, 2-stage batched argmax, compact readback) with
+    // `active_mask` skipping stopped lanes and ping-pong double-buffered recording.
     let vocab = on.lm.vocab;
     let width = on.lm.logits_width();
-    let mut positions: Vec<usize> = items.iter().map(|w| w.plan.prompt_len - 1).collect();
-    let mut indices: Vec<usize> =
-      items.iter().enumerate().map(|(l, w)| l * cap + w.plan.text_ids.len() - 1).collect();
-    let mut active: Vec<bool> = items.iter().map(|w| w.budget > 0).collect();
-    // Steps a batch can run: AHEAD at most, and no active lane past its budget (`after` steps
-    // more are assumed to have run).
-    fn batch_len(items: &[Prepared<'_>], active: &[bool], after: usize) -> usize {
+    let mut cur_tok: Vec<u32> = items.iter().map(|w| *w.plan.text_ids.last().unwrap()).collect();
+    let mut cur_pos: Vec<usize> = items.iter().map(|w| w.plan.prompt_len - 1).collect();
+    let mut active_mask: u32 = 0;
+    for (lane, w) in items.iter().enumerate() {
+      if w.budget > 0 {
+        active_mask |= 1u32 << lane;
+      }
+    }
+    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
+    let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
+    let read_fast = gpu.readback((AHEAD + 1) * lanes);
+    let mut fresh_groups = Groups::new();
+    let mut spec_groups = Groups::new();
+    let mut tok_bits = vec![0.0f32; lanes];
+    let mut pos_bits = vec![0.0f32; lanes];
+    let mut ping = 0usize;
+
+    let batch_len = |items: &[Prepared<'_>], mask: u32, after: usize| -> usize {
+      if mask == 0 {
+        return 0;
+      }
       AHEAD.min(
         items
           .iter()
-          .zip(active)
-          .filter(|(_, a)| **a)
-          .map(|(w, _)| w.budget.saturating_sub(w.out.len() + after))
+          .enumerate()
+          .filter(|(l, _)| ((mask >> l) & 1) != 0)
+          .map(|(_, w)| w.budget.saturating_sub(w.out.len() + after))
           .min()
           .unwrap_or(0),
       )
-    }
-    let record = |groups: &mut Groups,
-                  active: &[bool],
-                  positions: &mut [usize],
-                  indices: &mut [usize],
-                  n: usize| {
-      gpu.record(groups, &a.ids, &a.read, ids_len, |pass| {
-        for _ in 0..n {
-          on.lm.record_batch_step(pass, &a.lm, lanes, (&a.ids, indices), positions);
-          for (lane, &index) in indices.iter().enumerate() {
-            if active[lane] {
-              pass.argmax_at(&a.lm.logits, lane * width, (&a.ids, index + 1), vocab);
-            }
-          }
-          for lane in 0..lanes {
-            if active[lane] {
-              positions[lane] += 1;
-              indices[lane] += 1;
-            }
-          }
-        }
-      })
     };
-    let mut n = batch_len(items, &active, 0);
-    if n == 0 {
-      return Ok(());
+
+    struct Pending {
+      rec: crate::gpu::Recorded,
+      n: usize,
+      max_pos: usize,
+      active_mask: u32,
+      ping: usize,
     }
-    let mut bases = indices.clone();
-    let mut rec = record(&mut a.steps_groups, &active, &mut positions, &mut indices, n);
-    loop {
-      // Record the next batch while this one runs, assuming every active lane goes on. A lane
-      // that stopped (or a shorter budget) drops that recording, and the next batch is recorded
-      // from the real state; otherwise it is submitted as it is.
-      let next_n = batch_len(items, &active, n);
-      let mut next = None;
-      let got = gpu.finish(rec, &a.read, || {
-        if next_n > 0 {
-          let mut pos = positions.clone();
-          let mut idx = indices.clone();
-          let next_bases = idx.clone();
-          let r = record(&mut a.steps_groups, &active, &mut pos, &mut idx, next_n);
-          next = Some((r, next_n, next_bases, pos, idx));
+    let mut pending: Option<Pending> = None;
+
+    while active_mask != 0 {
+      let (rec, cur_n, rec_mask, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.active_mask, p.ping)
+      } else {
+        let n = batch_len(items, active_mask, 0);
+        if n == 0 {
+          break;
         }
+        let mut max_pos = 0usize;
+        for lane in 0..lanes {
+          tok_bits[lane] = f32::from_bits(cur_tok[lane]);
+          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          if ((active_mask >> lane) & 1) != 0 {
+            max_pos = max_pos.max(cur_pos[lane]);
+          }
+        }
+        gpu.write(&out_bufs[ping], &tok_bits);
+        gpu.write(&pos_bufs[ping], &pos_bits);
+        let rec =
+          gpu.record(&mut fresh_groups, &out_bufs[ping], &read_fast, (n + 1) * lanes, |pass| {
+            for k in 0..n {
+              on.lm.record_batch_step_fast(
+                pass,
+                &a.lm,
+                lanes,
+                (&out_bufs[ping], k * lanes),
+                &pos_bufs[ping],
+                max_pos + k,
+                active_mask,
+              );
+              pass.q35_argmax_b(
+                &a.lm.logits,
+                &a.lm.arg_scratch,
+                &out_bufs[ping],
+                lanes,
+                vocab,
+                width,
+                (k + 1) * lanes,
+                active_mask,
+              );
+              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
+            }
+          });
+        (rec, n, active_mask, ping)
+      };
+
+      let mut next: Option<Pending> = None;
+      let got = gpu.finish(rec, &read_fast, || {
+        let next_n = batch_len(items, rec_mask, cur_n);
+        if next_n == 0 {
+          return;
+        }
+        let mut next_max_pos = 0usize;
+        for (lane, item) in items.iter().enumerate() {
+          let _ = item;
+          if ((rec_mask >> lane) & 1) != 0 {
+            let pos_after = cur_pos[lane] + cur_n;
+            next_max_pos = next_max_pos.max(pos_after);
+            pos_bits[lane] = f32::from_bits(pos_after as u32);
+          } else {
+            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          }
+        }
+        if next_max_pos + next_n >= a.lm.cols {
+          return;
+        }
+        let next_ping = 1 - cur_ping;
+        gpu.write(&pos_bufs[next_ping], &pos_bits);
+        let rec2 = gpu.record(
+          &mut spec_groups,
+          &out_bufs[next_ping],
+          &read_fast,
+          (next_n + 1) * lanes,
+          |pass| {
+            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * lanes, &out_bufs[next_ping], 0, lanes);
+            for k in 0..next_n {
+              on.lm.record_batch_step_fast(
+                pass,
+                &a.lm,
+                lanes,
+                (&out_bufs[next_ping], k * lanes),
+                &pos_bufs[next_ping],
+                next_max_pos + k,
+                rec_mask,
+              );
+              pass.q35_argmax_b(
+                &a.lm.logits,
+                &a.lm.arg_scratch,
+                &out_bufs[next_ping],
+                lanes,
+                vocab,
+                width,
+                (k + 1) * lanes,
+                rec_mask,
+              );
+              pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
+            }
+          },
+        );
+        next = Some(Pending {
+          rec: rec2,
+          n: next_n,
+          max_pos: next_max_pos,
+          active_mask: rec_mask,
+          ping: next_ping,
+        });
       })?;
+
       let mut stopped = false;
       for (lane, item) in items.iter_mut().enumerate() {
-        if !active[lane] {
+        if ((active_mask >> lane) & 1) == 0 {
           continue;
         }
-        for s in 0..n {
-          let token = got[bases[lane] + s + 1].to_bits();
+        for s in 0..cur_n {
+          let token = got[(s + 1) * lanes + lane].to_bits();
           if item.guard.push(&mut item.out, token) {
-            active[lane] = false;
+            active_mask &= !(1u32 << lane);
             stopped = true;
             break;
           }
+          cur_tok[lane] = token;
+          cur_pos[lane] += 1;
         }
       }
-      let now = batch_len(items, &active, 0);
-      match next {
-        Some((r, m, b, pos, idx)) if !stopped && m == now && now > 0 => {
-          positions = pos;
-          indices = idx;
-          bases = b;
-          n = m;
-          rec = r;
+      let now = batch_len(items, active_mask, 0);
+      if let Some(nr) = next {
+        let mut max_pos2 = 0usize;
+        for (lane, _) in items.iter().enumerate() {
+          if ((active_mask >> lane) & 1) != 0 {
+            max_pos2 = max_pos2.max(cur_pos[lane]);
+          }
         }
-        _ if now > 0 => {
-          n = now;
-          bases = indices.clone();
-          rec = record(&mut a.steps_groups, &active, &mut positions, &mut indices, n);
+        if !stopped && active_mask == nr.active_mask && now == nr.n && max_pos2 == nr.max_pos {
+          ping = nr.ping;
+          pending = Some(nr);
+        } else {
+          drop(nr);
+          ping = 1 - cur_ping;
         }
-        _ => break,
+      } else {
+        ping = 1 - cur_ping;
       }
     }
     Ok(())

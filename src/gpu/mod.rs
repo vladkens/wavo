@@ -347,6 +347,8 @@ struct Portable {
   cohere: OnceLock<Cohere>,
   /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
   qwen35: OnceLock<Qwen35>,
+  /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
+  qwen3_batch: OnceLock<Qwen3Batch>,
 }
 
 /// `zap.wgsl`.
@@ -389,6 +391,13 @@ struct Qwen35 {
   argmax_b_part: Pipeline,
   argmax_b_merge: Pipeline,
   inc_pos: Pipeline,
+}
+
+/// `qwen3_batch.wgsl`.
+struct Qwen3Batch {
+  qkv_norm_pack_b: Pipeline,
+  attend_b: Pipeline,
+  combine_b: Pipeline,
 }
 
 impl Portable {
@@ -507,6 +516,7 @@ impl Portable {
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
       qwen35: OnceLock::new(),
+      qwen3_batch: OnceLock::new(),
     }
   }
 }
@@ -1827,6 +1837,25 @@ impl Gpu {
     })
   }
 
+  fn qwen3_batch(&self) -> &Qwen3Batch {
+    self.kernels.qwen3_batch.get_or_init(|| {
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
+      let src = if sg {
+        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("qwen3_batch.wgsl"), rep)
+      } else {
+        include_str!("qwen3_batch.wgsl").into()
+      };
+      let m = module(&self.device, &src);
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Qwen3Batch {
+        qkv_norm_pack_b: k("qkv_norm_pack_b"),
+        attend_b: k("attend_b"),
+        combine_b: k("combine_b"),
+      }
+    })
+  }
+
   /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.
   fn fast_gemm(&self, l: &Linear, m: usize) -> Option<(&Pipeline, [usize; 3])> {
     let g = self.fast.gemm.as_ref()?;
@@ -2866,8 +2895,9 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let k = self.gpu.decoder().gemv_b8.get(l.weight.kind());
-    let gx = l.cols.min(65535);
-    let gy = l.cols.div_ceil(65535);
+    let wgs = l.cols.div_ceil(8);
+    let gx = wgs.min(65535);
+    let gy = wgs.div_ceil(65535);
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
       let params = [take as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
@@ -2883,8 +2913,9 @@ impl<'a> Pass<'a> {
     let n = l.cols / 2;
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let k = self.gpu.decoder().gemv_b8_swiglu.get(l.weight.kind());
-    let gx = n.min(65535);
-    let gy = n.div_ceil(65535);
+    let wgs = n.div_ceil(4);
+    let gx = wgs.min(65535);
+    let gy = wgs.div_ceil(65535);
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
       let params = [take as u32, n as u32, l.k as u32, 0, 0, 0, r0 as u32];
@@ -2995,6 +3026,25 @@ impl<'a> Pass<'a> {
     hd: usize,
     group: usize,
   ) {
+    self.attend_rows_at(q, kv, 0, (part, len), o, [n, cols], [rows, stride], heads, hd, group);
+  }
+
+  /// Like [`attend_rows`](Self::attend_rows), reading from `kv[kv_off..]` inside a contiguous
+  /// multi-lane KV cache.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn attend_rows_at(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    kv_off: usize,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    heads: usize,
+    hd: usize,
+    group: usize,
+  ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
     if rows >= 16
@@ -3012,6 +3062,7 @@ impl<'a> Pass<'a> {
         hd as u32,
         group as u32,
         scale,
+        kv_off as u32,
       ];
       self.run(fc, &[q, kv, o], &params, [rows.div_ceil(32), heads, 1]);
       return;
@@ -3021,8 +3072,8 @@ impl<'a> Pass<'a> {
       let r = per.min(rows - first);
       // The group's last row reads the keys up to its own position.
       let keys = n + first + r - rows;
-      let [n, c, g, f, s] = [keys, cols, group, first, stride].map(|v| v as u32);
-      let params = [n, hd as u32, scale, c, g, f, s];
+      let [n, c, g, f, s, ko] = [keys, cols, group, first, stride, kv_off].map(|v| v as u32);
+      let params = [n, hd as u32, scale, c, g, f, s, ko];
       self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
       // With one part per head `attend` writes o.
       if keys > ATTEND_KEYS {
@@ -3035,12 +3086,14 @@ impl<'a> Pass<'a> {
   /// F16 cache `kv` of `cols` positions, into row `row` of `o`, through `part`
   /// (`attend_len(n, heads, hd)` floats): [`attend_rows`](Self::attend_rows) for one lane of a
   /// batch, whose query and output row are explicit.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub fn attend_lane(
     &mut self,
     q: &Buffer,
     row: usize,
     kv: &Buffer,
+    kv_off: usize,
     part: &Buffer,
     o: &Buffer,
     n: usize,
@@ -3052,7 +3105,16 @@ impl<'a> Pass<'a> {
   ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
-    let params = [n as u32, hd as u32, scale, cols as u32, group as u32, row as u32, stride as u32];
+    let params = [
+      n as u32,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      row as u32,
+      stride as u32,
+      kv_off as u32,
+    ];
     self.run(&k.attend, &[q, kv, part, o], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
     if n > ATTEND_KEYS {
       self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
@@ -3073,10 +3135,101 @@ impl<'a> Pass<'a> {
     d: usize,
     [cols, col]: [usize; 2],
   ) {
-    let params = [rows, d, 0, cols, col, src, stride].map(|v| v as u32);
+    self.pack_at(x, [src, stride], y, 0, rows, d, [cols, col]);
+  }
+
+  /// Like [`pack`](Self::pack), writing to `y[kv_off..]` inside a contiguous multi-lane KV cache.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn pack_at(
+    &mut self,
+    x: &Buffer,
+    [src, stride]: [usize; 2],
+    y: &Buffer,
+    kv_off: usize,
+    rows: usize,
+    d: usize,
+    [cols, col]: [usize; 2],
+  ) {
+    let params = [rows, d, 0, cols, col, src, stride, kv_off].map(|v| v as u32);
     let size =
       if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(16), d.div_ceil(16), 1] };
     self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
+  }
+
+  /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and F16 KV pack into contiguous
+  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_qkv_norm_pack(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    rope: &Buffer,
+    kv: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim]: [usize; 4],
+    eps: f32,
+    [cols, stride]: [usize; 2],
+    rope_first: bool,
+    active_mask: u32,
+  ) {
+    let mask = (active_mask & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let params = [
+      heads as u32,
+      kv_heads as u32,
+      hd as u32,
+      eps.to_bits(),
+      cols as u32,
+      stride as u32,
+      mask,
+      rope_dim as u32,
+    ];
+    self.run(
+      &self.gpu.qwen3_batch().qkv_norm_pack_b,
+      &[qkv, w, rope, kv, pos_buf],
+      &params,
+      [heads + 2 * kv_heads, batch, 1],
+    );
+  }
+
+  /// GQA-paired batched attention over contiguous `[batch][cols][kv]` F16 cache `kv` using
+  /// per-lane `pos_buf[lane]` and `active_mask`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_attend(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    max_n: usize,
+    [cols, heads, kv_heads, hd, stride]: [usize; 5],
+    active_mask: u32,
+  ) {
+    let group = heads / kv_heads;
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let params = [
+      max_n as u32,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      stride as u32,
+      active_mask,
+      heads as u32,
+    ];
+    let k = self.gpu.qwen3_batch();
+    self.run(
+      &k.attend_b,
+      &[q, kv, part, o, pos_buf],
+      &params,
+      [max_n.div_ceil(ATTEND_KEYS), kv_heads, batch],
+    );
+    if max_n > ATTEND_KEYS {
+      assert!(max_n <= ATTEND_KEYS * 256, "qwen3 combine_b supports at most 256 parts");
+      self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
+    }
   }
 
   /// Columns for a conv1d with `[kernel, stride, pad]` over `x` `[t][ch]`, rows of `ch · kernel`
@@ -3478,6 +3631,7 @@ impl<'a> Pass<'a> {
 
   /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
   /// `stride` floats apart, at the position `rope.1`.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub fn qk_norm_lane(
     &mut self,
