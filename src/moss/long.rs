@@ -161,6 +161,36 @@ fn window_mel_profiles(
   (profiles, speech_mean)
 }
 
+/// One window's compact mel profiles (per-local-speaker and overall speech mean) for cross-window
+/// speaker stitching, computed before its mel frames are dropped.
+pub(super) struct WindowProfiles {
+  local: HashMap<SpeakerId, MelProfile>,
+  speech: MelProfile,
+}
+
+impl WindowProfiles {
+  /// Empty profiles for a silent or speech-free window with `mels` mel bins.
+  pub(super) fn empty(mels: usize) -> Self {
+    Self { local: HashMap::new(), speech: MelProfile::new(mels) }
+  }
+
+  /// Computes per-local-speaker profiles and the overall speech mean of `segments` from a
+  /// window's chunk-stacked log-mel frames (`mel_frames_per_chunk` frames of `mels` bins each).
+  pub(super) fn compute(
+    segments: &[Segment],
+    mel_all: &[f32],
+    mel_frames_per_chunk: usize,
+    mels: usize,
+  ) -> Self {
+    let (local, speech) = window_mel_profiles(segments, mel_all, mel_frames_per_chunk, mels);
+    Self { local, speech }
+  }
+
+  fn into_parts(self) -> (HashMap<SpeakerId, MelProfile>, MelProfile) {
+    (self.local, self.speech)
+  }
+}
+
 /// Cosine similarity between two zero-meaned mel centroids `(a - bg)` and `(b - bg)`.
 fn centered_cosine(a: &[f64], b: &[f64], bg: &[f64]) -> f64 {
   let (mut dot, mut na, mut nb) = (0.0, 0.0, 0.0);
@@ -635,7 +665,6 @@ pub(super) fn transcribe_long(
   }
 
   let mels = moss.cfg.audio.mel_bins;
-  let mel_frames = moss.cfg.frontend.nb_max_frames;
   let mut tracker = SpeakerTracker::new(mels);
   let mut prev_all_global: Vec<Segment> = Vec::new();
   let mut prev_emitted: Vec<Segment> = Vec::new();
@@ -647,17 +676,18 @@ pub(super) fn transcribe_long(
   let mut index = 0;
   while index < count {
     let batch = moss.batch_limit(windows[index].samples.len(), language, hotwords);
-    // Process up to `batch * 8` windows per continuous wave (~53 min at 60 s / 8 lanes, ~192 MB
-    // mel RAM peak) so full episodes run in one wave without mid-file 8->1 lane drain tails.
+    // Process up to `batch * 8` windows per continuous wave (~53 min at 60 s / 8 lanes; mel frames
+    // are computed lazily per active lane) so full episodes run in one wave without mid-file 8->1
+    // lane drain tails.
     let end = (index + batch * 8).min(count);
     let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
     let results = moss.infer_windows(&slices, language, hotwords)?;
-    for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
+    for (offset, (raw, raw_segs, profiles)) in results.into_iter().enumerate() {
       let index = index + offset;
       let win = &windows[index];
       let win_start_ms = (win.samples.start / 16) as u32;
       let win_end_ms = (win.samples.end / 16) as u32;
-      let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+      let (local_profiles, win_speech) = profiles.into_parts();
 
       // Shift segment timestamps into global audio time.
       let mut shifted = raw_segs;
@@ -748,7 +778,6 @@ pub(super) fn transcribe_pieces(
   let count = split_pieces.len();
   let lang_owned = language.map(str::to_string);
   let mels = moss.cfg.audio.mel_bins;
-  let mel_frames = moss.cfg.frontend.nb_max_frames;
   let mut tracker = SpeakerTracker::new(mels);
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
@@ -766,11 +795,11 @@ pub(super) fn transcribe_pieces(
       .collect();
     let slices: Vec<&[f32]> = audios.iter().map(|a| a.as_ref()).collect();
     let results = moss.infer_windows(&slices, language, hotwords)?;
-    for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
+    for (offset, (raw, raw_segs, profiles)) in results.into_iter().enumerate() {
       let index = index + offset;
       let ranges = &split_pieces[index];
       let start_ms = (ranges[0].start / 16) as u32;
-      let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+      let (local_profiles, win_speech) = profiles.into_parts();
       let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
       let global_segs: Vec<Segment> = raw_segs
         .into_iter()
