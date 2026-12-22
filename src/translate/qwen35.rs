@@ -19,7 +19,7 @@ use crate::gpu::{
   Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, StackedLinear, attend_len,
 };
 use crate::transformer::parallel;
-use crate::whisper::tokenizer::{Tokenizer, is_letter};
+use crate::whisper::tokenizer::is_letter;
 
 /// Floats of prompt attention scratch at most, unless a single step needs more.
 const PART: usize = 1 << 24;
@@ -97,10 +97,10 @@ impl Config {
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let vocab_size = tokens.len();
     let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
-    let tok = Tokenizer::from_tokens(&tokens)?;
     let find = |piece: &str| {
-      tok
-        .find(piece)
+      tokens
+        .iter()
+        .rposition(|&t| t == piece)
         .map(|id| id as u32)
         .ok_or_else(|| crate::Error::Model(format!("qwen35 vocabulary lacks {piece:?}")))
     };

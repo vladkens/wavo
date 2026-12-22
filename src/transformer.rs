@@ -10,6 +10,9 @@
 //! does, an RMS norm on each head of q and k in both attentions, and fewer K/V heads than q heads
 //! in the self-attention (grouped-query attention).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+
 use crate::conformer;
 use crate::error::Result;
 use crate::gguf::Gguf;
@@ -99,25 +102,39 @@ pub fn rope_table_extend(table: &mut Vec<f32>, theta: f32, hd: usize, positions:
   }
 }
 
-/// Loads `load(i)` for each of `n` layers on its own thread, as repacking and uploading dominate
-/// load time; 64 at a time (every model's layers at once), so that a layer count past a crafted
-/// file's layers fails at the first missing one before more threads start.
+/// Loads `load(i)` for each of `n` layers on a pool of at most 8 threads, as repacking and
+/// uploading dominate load time. Each wave of at most that many layers pulls its indices from a
+/// counter, so a layer count past a crafted file's layers still fails at the first missing one
+/// without spawning a thread per layer (54 threads at once made glibc's per-thread arenas grow).
 pub(crate) fn parallel<T: Send>(
   n: usize,
   load: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-  const AT_ONCE: usize = 64;
-  let mut out = Vec::new();
-  for start in (0..n).step_by(AT_ONCE) {
+  let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+  let mut out = Vec::with_capacity(n);
+  for start in (0..n).step_by(workers) {
+    let len = n.min(start + workers) - start;
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<T>>>> = (0..len).map(|_| Mutex::new(None)).collect();
+    let (load, next, pool) = (&load, &next, &slots);
     std::thread::scope(|s| {
-      let load = &load;
-      let threads: Vec<_> =
-        (start..n.min(start + AT_ONCE)).map(|i| s.spawn(move || load(i))).collect();
-      for t in threads {
-        out.push(t.join().unwrap()?);
+      for _ in 0..len {
+        s.spawn(move || {
+          loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= len {
+              break;
+            }
+            let r = load(start + i);
+            *pool[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+          }
+        });
       }
-      Ok::<_, crate::Error>(())
-    })?;
+    });
+    for slot in slots {
+      let done = slot.into_inner().unwrap_or_else(PoisonError::into_inner);
+      out.push(done.expect("every index of the wave ran")?);
+    }
   }
   Ok(out)
 }

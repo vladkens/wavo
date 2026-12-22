@@ -984,16 +984,24 @@ impl Gguf {
     let len = file.metadata()?.len();
     let (mut head, mut want) = (Vec::new(), len.min(FIRST as u64) as usize);
     loop {
-      (&mut file).take((want - head.len()) as u64).read_to_end(&mut head)?;
-      if head.len() < want {
-        bail!("the file shrank while read");
+      let old = head.len();
+      if want > old {
+        head.reserve_exact(want - old);
+        head.resize(want, 0);
+        if let Err(e) = file.read_exact(&mut head[old..want]) {
+          if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            bail!("the file shrank while read");
+          }
+          return Err(e.into());
+        }
       }
 
       match parse(&head, len) {
         Ok(p) => return Ok(Self::new(Some(path.into()), head, p)),
-        // `take` asks only for bytes inside the file and `MAX_HEADER`.
+        // `want` stays inside the file and `MAX_HEADER`.
         Err(Parse::Short(need)) => {
-          want = need.max(2 * head.len()).min(len as usize).min(MAX_HEADER)
+          want =
+            need.max(head.len() + (head.len() / 2).max(FIRST)).min(len as usize).min(MAX_HEADER)
         }
         Err(Parse::Bad(e)) => return Err(e),
       }
