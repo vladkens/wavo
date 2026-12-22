@@ -32,6 +32,22 @@ fn total(v: f32, lid: u32) -> f32 {
   return r;
 }
 
+// Sum across a 32-thread workgroup (the portable version; `Gpu::qwen35` swaps in the
+// subgroup version on hardware with subgroups).
+fn group_sum(s: f32, lid: u32) -> f32 {
+  red[lid] = s;
+  workgroupBarrier();
+  for (var h = 16u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      red[lid] += red[lid + h];
+    }
+    workgroupBarrier();
+  }
+  let r = red[0];
+  workgroupBarrier();
+  return r;
+}
+
 fn silu(x: f32) -> f32 {
   return x / (1.0 + exp(-x));
 }
@@ -621,7 +637,7 @@ fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 // Batched single-row Gated DeltaNet recurrence over `batch` lanes.
 // a: conv_dim, b: num_k_heads, c: head_dim, d: num_v_heads, e: ba_stride, f: scale bits,
 // g: active_mask. Grid: (head_dim, num_v_heads, batch).
-@compute @workgroup_size(64)
+@compute @workgroup_size(32)
 fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = wg.z;
   if (((p.g >> lane) & 1u) == 0u) {
@@ -647,18 +663,28 @@ fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 
   if (hd == 128u) {
     var m0 = gr_state[state_base + lid] * dec;
-    var m1 = gr_state[state_base + lid + 64u] * dec;
+    var m1 = gr_state[state_base + lid + 32u] * dec;
+    var m2 = gr_state[state_base + lid + 64u] * dec;
+    var m3 = gr_state[state_base + lid + 96u] * dec;
     let k0 = gr_qkv[k_base + lid];
-    let k1 = gr_qkv[k_base + lid + 64u];
-    let pred = total(m0 * k0 + m1 * k1, lid);
+    let k1 = gr_qkv[k_base + lid + 32u];
+    let k2 = gr_qkv[k_base + lid + 64u];
+    let k3 = gr_qkv[k_base + lid + 96u];
+    let pred = group_sum(m0 * k0 + m1 * k1 + m2 * k2 + m3 * k3, lid);
     let delta = (v_val - pred) * beta;
     m0 += delta * k0;
     m1 += delta * k1;
+    m2 += delta * k2;
+    m3 += delta * k3;
     let q0 = gr_qkv[q_base + lid];
-    let q1 = gr_qkv[q_base + lid + 64u];
-    let out_val = total(m0 * q0 + m1 * q1, lid) * scale;
+    let q1 = gr_qkv[q_base + lid + 32u];
+    let q2 = gr_qkv[q_base + lid + 64u];
+    let q3 = gr_qkv[q_base + lid + 96u];
+    let out_val = group_sum(m0 * q0 + m1 * q1 + m2 * q2 + m3 * q3, lid) * scale;
     gr_state[state_base + lid] = m0;
-    gr_state[state_base + lid + 64u] = m1;
+    gr_state[state_base + lid + 32u] = m1;
+    gr_state[state_base + lid + 64u] = m2;
+    gr_state[state_base + lid + 96u] = m3;
     if (lid == 0u) {
       gr_out[(lane * num_v_heads + hv) * 128u + j] = out_val;
     }
@@ -666,20 +692,20 @@ fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   }
 
   var pred_part = 0.0;
-  for (var i = lid; i < hd; i += 64u) {
+  for (var i = lid; i < hd; i += 32u) {
     let mv = gr_state[state_base + i] * dec;
     gr_state[state_base + i] = mv;
     pred_part += mv * gr_qkv[k_base + i];
   }
-  let pred = total(pred_part, lid);
+  let pred = group_sum(pred_part, lid);
   let delta = (v_val - pred) * beta;
   var out_part = 0.0;
-  for (var i = lid; i < hd; i += 64u) {
+  for (var i = lid; i < hd; i += 32u) {
     let mv = gr_state[state_base + i] + delta * gr_qkv[k_base + i];
     gr_state[state_base + i] = mv;
     out_part += mv * gr_qkv[q_base + i];
   }
-  let out_val = total(out_part, lid) * scale;
+  let out_val = group_sum(out_part, lid) * scale;
   if (lid == 0u) {
     gr_out[(lane * num_v_heads + hv) * hd + j] = out_val;
   }

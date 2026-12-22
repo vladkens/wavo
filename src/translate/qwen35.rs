@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+use std::sync::{Mutex, PoisonError};
+
 use half::f16;
 
 use crate::cpu::gemm::{Linear as CpuLinear, Out, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
@@ -923,10 +925,15 @@ pub(crate) struct GpuModel {
   qkvz_stride: usize,
   ba_stride: usize,
   attn_qkv_stride: usize,
+  /// Reusable single-lane prefill buffers (grown on demand, never shrunk).
+  prefill_cache: Mutex<Option<GpuBuffers>>,
+  /// Reusable batched decode buffers (grown on demand, never shrunk).
+  batch_cache: Mutex<Option<GpuBatchBuffers>>,
 }
 
 pub(crate) struct GpuBuffers {
   pub cols: usize,
+  pub rows: usize,
   pub x: Buffer,
   pub y: Buffer,
   qkvz: Buffer,
@@ -1062,7 +1069,18 @@ impl GpuModel {
         }
       }
     }
-    Ok(Self { cfg, layers, norm, embed, lm_head, qkvz_stride, ba_stride, attn_qkv_stride })
+    Ok(Self {
+      cfg,
+      layers,
+      norm,
+      embed,
+      lm_head,
+      qkvz_stride,
+      ba_stride,
+      attn_qkv_stride,
+      prefill_cache: Mutex::new(None),
+      batch_cache: Mutex::new(None),
+    })
   }
 
   pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize, table: &[f32]) -> GpuBuffers {
@@ -1091,6 +1109,7 @@ impl GpuModel {
       c.recurrent.iter().map(|&is_r| (!is_r).then(|| gpu.buffer(cols * c.attn_kv_dim()))).collect();
     GpuBuffers {
       cols,
+      rows,
       x: gpu.buffer(r * c.d),
       y: gpu.buffer(r * c.d),
       qkvz: gpu.buffer(r * qkv_stride),
@@ -1384,12 +1403,11 @@ impl GpuModel {
     let batch = b.batch;
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (token_ids, token_off), batch, 0);
     for (li, l) in self.layers.iter().enumerate() {
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, batch, c.d, c.rms_eps);
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
-          p.gemv_batch(&b.y, &r.qkvz, &b.qkvz, batch, Epilogue::Bias);
-          p.gemv_batch(&b.y, &r.ba, &b.ba, batch, Epilogue::Bias);
+          p.gemv_batch_rms(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, batch, c.rms_eps, false);
+          p.gemv_batch_rms(&b.x, &l.norm_attn, &r.ba, &b.ba, batch, c.rms_eps, false);
           p.q35_conv_silu_b(
             &b.qkvz,
             &r.conv_w,
@@ -1430,7 +1448,7 @@ impl GpuModel {
         }
         GpuLayerKind::FullAttn(a) => {
           let cache = b.kv[li].as_ref().unwrap();
-          p.gemv_batch(&b.y, &a.qkv, &b.qkvz, batch, Epilogue::Bias);
+          p.gemv_batch_rms(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, batch, c.rms_eps, false);
           p.q35_attn_prep_b(
             &b.qkvz,
             &a.heads,
@@ -1457,8 +1475,7 @@ impl GpuModel {
           p.gemv_batch(&b.att, &a.out, &b.x, batch, Epilogue::Residual(1.0));
         }
       }
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, batch, c.d, c.rms_eps);
-      p.gemv_batch_swiglu(&b.y, &l.up, &b.f, batch);
+      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, batch, c.rms_eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, batch, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, batch, c.d, c.rms_eps);
@@ -1497,8 +1514,17 @@ impl GpuModel {
       return Ok(vec![Vec::new(); batch]);
     }
     let cols = (max_prompt + max_new).min(table.len() / self.cfg.rope_dim);
-    let single = self.buffers(gpu, max_prompt.max(1), cols, table);
-    let batched = self.batch_buffers(gpu, batch, cols, table);
+    let cached_batch = self.batch_cache.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let batched = match cached_batch {
+      Some(b) if b.batch == batch && b.cols >= cols => b,
+      _ => self.batch_buffers(gpu, batch, cols, table),
+    };
+    let kv_cols = batched.cols;
+    let cached_single = self.prefill_cache.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let (single, single_reused) = match cached_single {
+      Some(b) if b.cols == kv_cols && b.rows >= max_prompt => (b, true),
+      _ => (self.buffers(gpu, max_prompt.max(1), kv_cols, table), false),
+    };
     let id_buf = gpu.buffer(max_prompt.max(batch));
     let read_pre = gpu.readback(batch);
 
@@ -1534,8 +1560,8 @@ impl GpuModel {
       bits.resize(max_prompt.max(batch), 0.0);
       gpu.write(&id_buf, &bits);
       let _ = gpu.run(&mut pre_groups, prefill_mark, &read_pre, batch, |pass| {
-        if lane > 0 {
-          // Clear recurrent state left over from the previous lane before prefilling this one.
+        if lane > 0 || single_reused {
+          // Clear recurrent state left over from the previous lane (or call) before prefilling.
           for (sc, ss) in single.recr.iter().flatten() {
             pass.zero(sc, 0, conv_len);
             pass.zero(ss, 0, ssm_len);
@@ -1554,14 +1580,14 @@ impl GpuModel {
         active_mask |= 1u32 << lane;
       }
     }
-    drop(single);
+    *self.prefill_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(single);
 
     const AHEAD: usize = 4;
     let out_bufs = [gpu.buffer((AHEAD + 1) * batch), gpu.buffer((AHEAD + 1) * batch)];
     let pos_bufs = [gpu.buffer(batch), gpu.buffer(batch)];
     let read_buf = gpu.readback((AHEAD + 1) * batch);
-    let mut fresh_groups = Groups::new();
-    let mut spec_groups = Groups::new();
+    let mut fresh_groups = [Groups::new(), Groups::new()];
+    let mut spec_groups = [Groups::new(), Groups::new()];
     let mut tok_bits = vec![0.0f32; batch];
     let mut pos_bits = vec![0.0f32; batch];
     let mut ping = 0usize;
@@ -1596,8 +1622,12 @@ impl GpuModel {
         }
         gpu.write(&out_bufs[ping], &tok_bits);
         gpu.write(&pos_bufs[ping], &pos_bits);
-        let rec =
-          gpu.record(&mut fresh_groups, &out_bufs[ping], &read_buf, (n + 1) * batch, |pass| {
+        let rec = gpu.record(
+          &mut fresh_groups[ping],
+          &out_bufs[ping],
+          &read_buf,
+          (n + 1) * batch,
+          |pass| {
             for k in 0..n {
               let max_n = max_pos + 1 + k;
               self.record_step_batched(
@@ -1613,7 +1643,8 @@ impl GpuModel {
               );
               pass.q35_inc_pos(&pos_bufs[ping], batch, active_mask);
             }
-          });
+          },
+        );
         (rec, n, max_pos, active_mask, ping)
       };
 
@@ -1643,7 +1674,7 @@ impl GpuModel {
         let next_ping = 1 - cur_ping;
         gpu.write(&pos_bufs[next_ping], &pos_bits);
         let rec2 = gpu.record(
-          &mut spec_groups,
+          &mut spec_groups[next_ping],
           &out_bufs[next_ping],
           &read_buf,
           (next_n + 1) * batch,
@@ -1730,6 +1761,7 @@ impl GpuModel {
         ping = 1 - cur_ping;
       }
     }
+    *self.batch_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(batched);
     Ok(out)
   }
 }

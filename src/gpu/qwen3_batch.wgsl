@@ -24,6 +24,7 @@ fn to_half(x: f32) -> f32 {
 }
 
 var<workgroup> red: array<f32, 256>;
+var<workgroup> red2: array<f32, 256>;
 
 // Sum over 64-thread workgroup. Replaced with subgroupAdd on SUBGROUP GPUs.
 fn sum64(v: f32, lid: u32) -> f32 {
@@ -59,6 +60,29 @@ fn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {
   return r;
 }
 
+// Paired sum (or max) over 256-thread workgroup with shared barriers, preserving each head's
+// arithmetic order. Replaced with subgroup reduction on SUBGROUP GPUs.
+fn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {
+  red[lid] = v0;
+  red2[lid] = v1;
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      if (is_max) {
+        red[lid] = max(red[lid], red[lid + h]);
+        red2[lid] = max(red2[lid], red2[lid + h]);
+      } else {
+        red[lid] += red[lid + h];
+        red2[lid] += red2[lid + h];
+      }
+    }
+    workgroupBarrier();
+  }
+  let r = vec2(red[0], red2[0]);
+  workgroupBarrier();
+  return r;
+}
+
 // Sum (or max) over 128-thread workgroup. Replaced with subgroup reduction on SUBGROUP GPUs.
 fn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {
   red[lid] = v;
@@ -78,11 +102,11 @@ fn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {
   return r;
 }
 
-// Per-lane Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and F16 KV pack into contiguous
-// `[lanes][cols][kv]` cache. Supports `rope_first` via bit 31 of `p.g` (`rope_first = (p.g >> 31u) != 0u`).
-// a: heads, b: kv_heads, c: hd (<= 256), d: eps bits, e: cols, f: stride, g: active_mask | (rope_first << 31),
-// h: rope_dim (<= hd, 0 disables RoPE).
-// Grid: (heads + 2 * kv_heads, batch, 1).
+// Per-lane Q/K RMSNorm + NeoX RoPE (in place on compact `qkv`) and F16 KV pack into contiguous
+// `[lanes][cols][kv]` cache. Compact row `wg.y` maps to physical KV lane `(p.g >> (4*wg.y)) & 0xf`.
+// a: heads, b: kv_heads, c: hd (<= 256), d: eps bits, e: cols, f: stride, g: lane_map (4 bits/lane),
+// h: rope_dim | (rope_first << 31).
+// Grid: (heads + 2 * kv_heads, n_active, 1).
 @group(0) @binding(0) var<storage, read_write> qnp_x: array<f32>;
 @group(0) @binding(1) var<storage, read> qnp_w: array<f32>;
 @group(0) @binding(2) var<storage, read> qnp_rope: array<f32>;
@@ -98,23 +122,20 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
   let hd = p.c;
   let cols = p.e;
   let stride = p.f;
-  let active_mask = p.g & 0x7fffffffu;
-  let rope_first = (p.g >> 31u) != 0u;
-  let rope_dim = p.h;
-  let lane = wg.y;
-  if (((active_mask >> lane) & 1u) == 0u) {
-    return;
-  }
+  let rope_first = (p.h >> 31u) != 0u;
+  let rope_dim = p.h & 0x7fffffffu;
+  let compact = wg.y;
+  let phys = (p.g >> (4u * compact)) & 0xfu;
   let head = wg.x;
-  let pos = qnp_pos[lane];
+  let pos = qnp_pos[phys];
   let pairs = hd / 2u;
   let kv_pairs = kv_heads * pairs;
-  let kv_lane = lane * 2u * kv_pairs * cols;
+  let kv_lane = phys * 2u * kv_pairs * cols;
 
   // V head: copy/pack directly into `[lanes][cols][kv]` V section.
   if (head >= heads + kv_heads) {
     let vh = head - (heads + kv_heads);
-    let src = lane * stride + (heads + kv_heads + vh) * hd;
+    let src = compact * stride + (heads + kv_heads + vh) * hd;
     let dst = kv_lane + kv_pairs * cols + pos * kv_pairs + vh * pairs;
     for (var i = lid; i < pairs; i += 64u) {
       let v0 = to_half(qnp_x[src + 2u * i]);
@@ -126,8 +147,48 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
 
   let is_k = head >= heads;
   let eps = bitcast<f32>(p.d);
-  let base = lane * stride + head * hd;
+  let base = compact * stride + head * hd;
   let w_off = select(0u, hd, is_k);
+
+  // Fast register-resident path for HD=128, full NeoX RoPE (MOSS / Qwen3): each thread owns one
+  // NeoX pair `(lid, lid + 64)`, avoiding staging round-trips (0 barriers for Q, 1 for K pack).
+  if (hd == 128u && rope_dim == 128u) {
+    let x0 = qnp_x[base + lid];
+    let x1 = qnp_x[base + lid + 64u];
+    let inv = inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps);
+    let tbl = pos * 128u;
+    let co = qnp_rope[tbl + lid];
+    let si = qnp_rope[tbl + 64u + lid];
+    let w0 = qnp_w[w_off + lid];
+    let w1 = qnp_w[w_off + 64u + lid];
+    var r0: f32;
+    var r1: f32;
+    if (rope_first) {
+      let a0 = x0 * inv;
+      let a1 = x1 * inv;
+      r0 = (a0 * co - a1 * si) * w0;
+      r1 = (a1 * co + a0 * si) * w1;
+    } else {
+      let a0 = x0 * inv * w0;
+      let a1 = x1 * inv * w1;
+      r0 = a0 * co - a1 * si;
+      r1 = a1 * co + a0 * si;
+    }
+    if (!is_k) {
+      qnp_x[base + lid] = r0;
+      qnp_x[base + lid + 64u] = r1;
+    } else {
+      qnp_tmp[lid] = r0;
+      qnp_tmp[lid + 64u] = r1;
+      workgroupBarrier();
+      let kh = head - heads;
+      let dst_base = kv_lane + kh * 64u * cols + pos;
+      let v0 = to_half(qnp_tmp[2u * lid]);
+      let v1 = to_half(qnp_tmp[2u * lid + 1u]);
+      qnp_kv[dst_base + lid * cols] = pack2x16float(vec2(v0, v1));
+    }
+    return;
+  }
 
   var ss = 0.0;
   for (var i = lid; i < hd; i += 64u) {
@@ -213,11 +274,12 @@ var<workgroup> rv0: array<vec2<f32>, 256>;
 var<workgroup> rv1: array<vec2<f32>, 256>;
 
 // GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache.
+// Compact row `wg.z` maps to physical KV lane `(p.g >> (4*wg.z)) & 0xf`.
 // For `group == 2` (MOSS / Qwen3), each workgroup loads a KV head once and computes both Q heads
 // `2*kv` and `2*kv + 1` in registers (cutting KV DRAM traffic in half).
-// a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride, g: active_mask,
+// a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride, g: lane_map,
 // h: heads.
-// Grid: (ceil(max_n / 256), kv_heads, batch).
+// Grid: (ceil(max_n / 256), kv_heads, n_active).
 @compute @workgroup_size(256)
 fn attend_b(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -225,9 +287,7 @@ fn attend_b(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let lane = wg.z;
-  if (((p.g >> lane) & 1u) == 0u) {
-    return;
-  }
+  let phys = (p.g >> (4u * lane)) & 0xfu;
   let hd = p.b;
   let pairs = hd / 2u;
   let scale = bitcast<f32>(p.c);
@@ -238,11 +298,11 @@ fn attend_b(
   let kv_heads = num_workgroups.y;
   let kv = wg.y;
   let kv_pairs = kv_heads * pairs;
-  let kv_lane = lane * 2u * kv_pairs * cols;
+  let kv_lane = phys * 2u * kv_pairs * cols;
   let k0 = kv_lane + kv * pairs * cols;
   let v0 = kv_lane + kv_pairs * cols + kv * pairs;
   let j0 = wg.x * KEYS;
-  let keys = at_pos[lane] + 1u;
+  let keys = at_pos[phys] + 1u;
   let parts = (p.a + KEYS - 1u) / KEYS;
   let n = select(0u, min(keys - j0, KEYS), keys > j0);
 
@@ -300,14 +360,16 @@ fn attend_b(
       x1 = acc1 * scale;
     }
 
-    let m0 = reduce256(x0, lid, true);
-    let m1 = reduce256(x1, lid, true);
+    let mv = reduce256_pair(x0, x1, lid, true);
+    let m0 = mv.x;
+    let m1 = mv.y;
     let e0 = select(0.0, exp(x0 - m0), lid < n);
     let e1 = select(0.0, exp(x1 - m1), lid < n);
     s0[lid] = e0;
     s1[lid] = e1;
-    let l0 = reduce256(e0, lid, false);
-    let l1 = reduce256(e1, lid, false);
+    let lv = reduce256_pair(e0, e1, lid, false);
+    let l0 = lv.x;
+    let l1 = lv.y;
 
     let groups = 256u / pairs;
     let c = lid % pairs;
@@ -430,8 +492,8 @@ fn attend_b(
 
 var<workgroup> cb_w: array<f32, 256>;
 
-// Merges `attend_b` parts for all active lanes when `max_n > KEYS`.
-// a: max_n, b: hd, g: active_mask. Grid: (heads, batch, 1).
+// Merges `attend_b` parts for all compact active lanes when `max_n > KEYS`.
+// a: max_n, b: hd. Grid: (heads, n_active, 1).
 // Requires `parts = ceil(max_n / KEYS) <= 256`.
 @compute @workgroup_size(128)
 fn combine_b(
@@ -440,9 +502,6 @@ fn combine_b(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let lane = wg.y;
-  if (((p.g >> lane) & 1u) == 0u) {
-    return;
-  }
   let hd = p.b;
   let heads = num_workgroups.x;
   let parts = (p.a + KEYS - 1u) / KEYS;

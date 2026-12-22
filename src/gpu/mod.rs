@@ -880,8 +880,9 @@ struct Decoder {
   layer_norm: Option<Pipeline>,
   gemv: ByWeight<Pipeline>,
   gemv_wide: ByWeight<Pipeline>,
-  gemv_b8: ByWeight<Pipeline>,
-  gemv_b8_swiglu: ByWeight<Pipeline>,
+  gemv_b8: [ByWeight<Pipeline>; 3],
+  gemv_b8_rms: [ByWeight<Pipeline>; 3],
+  gemv_b8_rms_swiglu: [ByWeight<Pipeline>; 3],
   gemv_wide_rms: ByWeight<Pipeline>,
   gemv_wide_rms_swiglu: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
@@ -1745,8 +1746,21 @@ impl Gpu {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
         gemv_wide: gemms(device, gemm, "gemv_wide"),
-        gemv_b8: gemms(device, gemm, "gemv_b8"),
-        gemv_b8_swiglu: gemms(device, gemm, "gemv_b8_swiglu"),
+        gemv_b8: [
+          gemms_m(device, gemm, "gemv_b8", 2.0),
+          gemms_m(device, gemm, "gemv_b8", 4.0),
+          gemms_m(device, gemm, "gemv_b8", 8.0),
+        ],
+        gemv_b8_rms: [
+          gemms_m(device, gemm, "gemv_b8_rms", 2.0),
+          gemms_m(device, gemm, "gemv_b8_rms", 4.0),
+          gemms_m(device, gemm, "gemv_b8_rms", 8.0),
+        ],
+        gemv_b8_rms_swiglu: [
+          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 2.0),
+          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 4.0),
+          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 8.0),
+        ],
         gemv_wide_rms: gemms(device, gemm, "gemv_wide_rms"),
         gemv_wide_rms_swiglu: gemms(device, gemm, "gemv_wide_rms_swiglu"),
         embed: gemms(device, gemm, "embed"),
@@ -1809,7 +1823,7 @@ impl Gpu {
     self.kernels.qwen35.get_or_init(|| {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
-        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
+        let rep = "\nfn group_sum(s: f32, lid: u32) -> f32 {\n  if (subgroupAdd(1u) == 32u) { return subgroupAdd(s); }\n  var t = s + subgroupShuffleXor(s, 16u);\n  t += subgroupShuffleXor(t, 8u);\n  t += subgroupShuffleXor(t, 4u);\n  t += subgroupShuffleXor(t, 2u);\n  return t + subgroupShuffleXor(t, 1u);\n}\n\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { att_red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = att_red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = att_red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, att_red[i]); } else { t += att_red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("qwen35.wgsl"), rep)
       } else {
         include_str!("qwen35.wgsl").into()
@@ -1841,7 +1855,7 @@ impl Gpu {
     self.kernels.qwen3_batch.get_or_init(|| {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
-        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {\n  let width = subgroupAdd(1u);\n  let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);\n  let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);\n  if (width >= 256u) { return vec2(r0, r1); }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }\n  workgroupBarrier();\n  var t0: f32;\n  var t1: f32;\n  if (count <= width) {\n    let p0 = red[select(0u, sl, sl < count)];\n    let p1 = red2[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let m0 = select(pad, p0, sl < count);\n    let m1 = select(pad, p1, sl < count);\n    t0 = select(subgroupAdd(m0), subgroupMax(m0), is_max);\n    t1 = select(subgroupAdd(m1), subgroupMax(m1), is_max);\n  } else {\n    t0 = red[0];\n    t1 = red2[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t0 = max(t0, red[i]); t1 = max(t1, red2[i]); } else { t0 += red[i]; t1 += red2[i]; }\n    }\n  }\n  workgroupBarrier();\n  return vec2(t0, t1);\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("qwen3_batch.wgsl"), rep)
       } else {
         include_str!("qwen3_batch.wgsl").into()
@@ -2649,6 +2663,16 @@ fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> ByW
   ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype())]))
 }
 
+/// The `entry` specialized for each weight type and a compile-time batch ceiling `M_MAX`.
+fn gemms_m(
+  device: &wgpu::Device,
+  module: &wgpu::ShaderModule,
+  entry: &str,
+  m_max: f64,
+) -> ByWeight<Pipeline> {
+  ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype()), ("M_MAX", m_max)]))
+}
+
 /// Records kernel dispatches into a compute pass.
 pub struct Pass<'a> {
   gpu: &'a Gpu,
@@ -2894,31 +2918,61 @@ impl<'a> Pass<'a> {
     assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
-    let k = self.gpu.decoder().gemv_b8.get(l.weight.kind());
+    let specs = &self.gpu.decoder().gemv_b8;
     let wgs = l.cols.div_ceil(8);
     let gx = wgs.min(65535);
     let gy = wgs.div_ceil(65535);
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
+      let k = specs[if take <= 2 {
+        0
+      } else if take <= 4 {
+        1
+      } else {
+        2
+      }]
+      .get(l.weight.kind());
       let params = [take as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
       self.run(k, &buffers, &params, [gx, gy, 1]);
     }
   }
 
-  /// Fused batched GEMV for row-interleaved `[up, gate]` weights (`l.cols == 2 * n_out`): writes
-  /// `c[r][j] = SiLU(gate_j) * up_j` for `m` rows starting at row 0, with no bias/epilogue.
-  pub(crate) fn gemv_batch_swiglu(&mut self, a: &Buffer, l: &Linear, c: &Buffer, m: usize) {
-    assert_eq!(l.dual, 0, "gemv_batch_swiglu does not support dual-bias outputs");
-    assert!(l.cols.is_multiple_of(2), "gemv_batch_swiglu expects interleaved up/gate rows");
-    let n = l.cols / 2;
-    let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
-    let k = self.gpu.decoder().gemv_b8_swiglu.get(l.weight.kind());
-    let wgs = n.div_ceil(4);
+  /// Single-pass fused `RMSNorm(x, n, eps) · Wᵀ` for `m` rows and a biasless `Linear`. With
+  /// `swiglu`, `l` is row-interleaved `[up_0, gate_0, ...]` and writes `SiLU(gate) · up`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemv_batch_rms(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &Linear,
+    c: &Buffer,
+    m: usize,
+    eps: f32,
+    swiglu: bool,
+  ) {
+    assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
+    let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let dec = self.gpu.decoder();
+    let (specs, out_n, wgs) = if swiglu {
+      assert!(l.cols.is_multiple_of(2), "gemv_batch_rms swiglu expects interleaved up/gate rows");
+      let pairs = l.cols / 2;
+      (&dec.gemv_b8_rms_swiglu, pairs, pairs.div_ceil(4))
+    } else {
+      (&dec.gemv_b8_rms, l.cols, l.cols.div_ceil(8))
+    };
     let gx = wgs.min(65535);
     let gy = wgs.div_ceil(65535);
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
-      let params = [take as u32, n as u32, l.k as u32, 0, 0, 0, r0 as u32];
+      let k = specs[if take <= 2 {
+        0
+      } else if take <= 4 {
+        1
+      } else {
+        2
+      }]
+      .get(l.weight.kind());
+      let params = [take as u32, out_n as u32, l.k as u32, 0, eps.to_bits(), 0, r0 as u32];
       self.run(k, &buffers, &params, [gx, gy, 1]);
     }
   }
@@ -3171,9 +3225,9 @@ impl<'a> Pass<'a> {
     eps: f32,
     [cols, stride]: [usize; 2],
     rope_first: bool,
-    active_mask: u32,
+    lane_map: u32,
   ) {
-    let mask = (active_mask & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
     let params = [
       heads as u32,
       kv_heads as u32,
@@ -3181,8 +3235,8 @@ impl<'a> Pass<'a> {
       eps.to_bits(),
       cols as u32,
       stride as u32,
-      mask,
-      rope_dim as u32,
+      lane_map,
+      rope_param,
     ];
     self.run(
       &self.gpu.qwen3_batch().qkv_norm_pack_b,
@@ -3192,8 +3246,8 @@ impl<'a> Pass<'a> {
     );
   }
 
-  /// GQA-paired batched attention over contiguous `[batch][cols][kv]` F16 cache `kv` using
-  /// per-lane `pos_buf[lane]` and `active_mask`.
+  /// GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache `kv` using
+  /// per-lane `pos_buf[phys]` and packed 4-bit `lane_map` (`phys = (lane_map >> 4*compact) & 0xf`).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_attend(
     &mut self,
@@ -3205,7 +3259,7 @@ impl<'a> Pass<'a> {
     batch: usize,
     max_n: usize,
     [cols, heads, kv_heads, hd, stride]: [usize; 5],
-    active_mask: u32,
+    lane_map: u32,
   ) {
     let group = heads / kv_heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
@@ -3216,7 +3270,7 @@ impl<'a> Pass<'a> {
       cols as u32,
       group as u32,
       stride as u32,
-      active_mask,
+      lane_map,
       heads as u32,
     ];
     let k = self.gpu.qwen3_batch();
@@ -4827,8 +4881,9 @@ mod tests {
   }
 
   #[test]
-  fn gemv_batch_swiglu_matches_reference() {
-    let (k, pairs) = (96usize, 100usize);
+  fn gemv_batch_rms_matches_reference() {
+    let (k, pairs, eps) = (96usize, 64usize, 1e-6f32);
+    let nw = random(k, 131);
     for (ty, bu) in weights(pairs, k) {
       let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
       let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
@@ -4836,29 +4891,55 @@ mod tests {
       let wu = f_u.tensor("u", &[k, pairs]).unwrap().to_f32().unwrap();
       let wg = f_g.tensor("g", &[k, pairs]).unwrap().to_f32().unwrap();
       for gpu in gpus() {
-        let l = gpu
+        let ch = gpu.channels(&nw, &vec![0.0; k]).unwrap();
+        let plain = gpu.linear(&[f_u.tensor("u", &[k, pairs]).unwrap()], &[]).unwrap();
+        let inter = gpu
           .linear_interleaved(
             &f_u.tensor("u", &[k, pairs]).unwrap(),
             &f_g.tensor("g", &[k, pairs]).unwrap(),
           )
           .unwrap();
-        let stride = l.cols / 2;
-        for m in [1usize, 3, 8, 11] {
-          let a = random(m * k, 90 + m as u32);
+        let stride = inter.cols / 2;
+        for m in [1usize, 2, 3, 4, 8, 11] {
+          let a = random(m * k, 140 + m as u32);
           let ab = up(gpu, &a);
-          let want: Vec<f32> = (0..m * stride)
+          let mut xn = vec![0.0f32; m * k];
+          for r in 0..m {
+            let row = &a[r * k..(r + 1) * k];
+            let rms = (row.iter().map(|v| v * v).sum::<f32>() / k as f32 + eps).sqrt();
+            for j in 0..k {
+              xn[r * k + j] = row[j] / rms * nw[j];
+            }
+          }
+          let want_plain: Vec<f32> = (0..m * plain.cols)
+            .map(|idx| {
+              let (r, j) = (idx / plain.cols, idx % plain.cols);
+              if j >= pairs {
+                return 0.0;
+              }
+              (0..k).map(|x| xn[r * k + x] * wu[j * k + x]).sum::<f32>()
+            })
+            .collect();
+          let got_plain = run(gpu, &vec![0.0; m * plain.cols], |p, out| {
+            p.gemv_batch_rms(&ab, &ch, &plain, out, m, eps, false)
+          });
+          assert_close(&got_plain, &want_plain);
+
+          let want_sw: Vec<f32> = (0..m * stride)
             .map(|idx| {
               let (r, j) = (idx / stride, idx % stride);
               if j >= pairs {
                 return 0.0;
               }
-              let upv = (0..k).map(|x| a[r * k + x] * wu[j * k + x]).sum::<f32>();
-              let gate = (0..k).map(|x| a[r * k + x] * wg[j * k + x]).sum::<f32>();
+              let upv = (0..k).map(|x| xn[r * k + x] * wu[j * k + x]).sum::<f32>();
+              let gate = (0..k).map(|x| xn[r * k + x] * wg[j * k + x]).sum::<f32>();
               silu(gate) * upv
             })
             .collect();
-          let got = run(gpu, &vec![0.0; m * stride], |p, out| p.gemv_batch_swiglu(&ab, &l, out, m));
-          assert_close(&got, &want);
+          let got_sw = run(gpu, &vec![0.0; m * stride], |p, out| {
+            p.gemv_batch_rms(&ab, &ch, &inter, out, m, eps, true)
+          });
+          assert_close(&got_sw, &want_sw);
         }
       }
     }

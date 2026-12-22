@@ -374,8 +374,7 @@ impl Lm {
         );
       }
       p.gemv_batch(&b.att, &l.out, &b.x, lanes, Epilogue::Residual(1.0));
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, lanes, d, c.eps);
-      p.gemv_batch_swiglu(&b.y, &l.up, &b.f, lanes);
+      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, lanes, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.eps);
@@ -383,47 +382,48 @@ impl Lm {
   }
 
   /// Fast batched single-step decode using `qwen3_batch.wgsl` (`qkv_norm_pack_b`, GQA-paired
-  /// `attend_b`, `combine_b`), `gemv_batch` / `gemv_batch_swiglu`, per-lane `pos_buf[lane]`, and
-  /// `active_mask` skipping stopped lanes.
+  /// `attend_b`, `combine_b`), `gemv_batch` / `gemv_batch_swiglu`, and compact active-lane
+  /// mapping (`active_lanes` lists the physical KV lanes `0..b.lanes`, up to 8, so finished lanes
+  /// consume zero projection or attention work).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn record_batch_step_fast(
     &self,
     p: &mut Pass,
     b: &Buffers,
-    lanes: usize,
+    active_lanes: &[usize],
     (tok_buf, tok_off): (&Buffer, usize),
     pos_buf: &Buffer,
     max_pos: usize,
-    active_mask: u32,
   ) {
+    let n_active = active_lanes.len();
     assert!(
-      lanes >= 1 && lanes <= b.lanes && lanes <= b.rows && max_pos < b.cols,
-      "record_batch_step_fast: lanes {lanes} (buf {}), max_pos {max_pos} (cols {})",
+      (1..=8).contains(&n_active) && n_active <= b.lanes && n_active <= b.rows && max_pos < b.cols,
+      "record_batch_step_fast: active {n_active} (buf {}), max_pos {max_pos} (cols {})",
       b.lanes,
       b.cols
     );
+    let mut lane_map = 0u32;
+    for (ci, &phys) in active_lanes.iter().enumerate() {
+      assert!(phys < b.lanes && phys < 16, "physical lane {phys} out of range");
+      lane_map |= (phys as u32) << (4 * ci);
+    }
     let c = &self.cfg;
     let (d, stride) = (c.d, c.qkv());
-    for lane in 0..lanes {
-      if ((active_mask >> lane) & 1) != 0 {
-        p.embed_rows(&self.embed, &b.zeros, (&b.x, lane), (tok_buf, tok_off + lane), 1, 0);
-      }
-    }
+    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, lanes, d, c.eps);
-      p.gemv_batch(&b.y, &l.qkv, &b.qkv, lanes, Epilogue::Bias);
+      p.gemv_batch_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, n_active, c.eps, false);
       p.q3b_qkv_norm_pack(
         &b.qkv,
         &l.heads,
         &b.rope,
         cache,
         pos_buf,
-        lanes,
+        n_active,
         [c.heads, c.kv_heads, c.hd, c.hd],
         c.eps,
         [b.cols, stride],
         c.rope_first,
-        active_mask,
+        lane_map,
       );
       p.q3b_attend(
         &b.qkv,
@@ -431,18 +431,17 @@ impl Lm {
         &b.part,
         &b.att,
         pos_buf,
-        lanes,
+        n_active,
         max_pos + 1,
         [b.cols, c.heads, c.kv_heads, c.hd, stride],
-        active_mask,
+        lane_map,
       );
-      p.gemv_batch(&b.att, &l.out, &b.x, lanes, Epilogue::Residual(1.0));
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, lanes, d, c.eps);
-      p.gemv_batch_swiglu(&b.y, &l.up, &b.f, lanes);
-      p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
+      p.gemv_batch(&b.att, &l.out, &b.x, n_active, Epilogue::Residual(1.0));
+      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
+      p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.eps);
-    p.gemv_batch(&b.y, &self.embed, &b.logits, lanes, Epilogue::Bias);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, n_active, d, c.eps);
+    p.gemv_batch(&b.y, &self.embed, &b.logits, n_active, Epilogue::Bias);
   }
 }
 
@@ -730,50 +729,51 @@ mod tests {
         })
         .unwrap();
 
-      let tok_buf = gpu.buffer((steps + 1) * lanes);
+      // Phase 1: steps 0..2 with all 3 lanes active; phase 2: steps 2..steps with lane 1 frozen
+      // (compact active_lanes = [0, 2]), verifying live-lane compaction and non-contiguous KV map.
+      let mut got_lanes = vec![Vec::new(); lanes];
+      let mut cur_tok: Vec<u32> = prompts.iter().map(|p| *p.last().unwrap()).collect();
+      let mut cur_pos: Vec<usize> = prompts.iter().map(|p| p.len() - 1).collect();
       let pos_buf = gpu.buffer(lanes);
-      let read = gpu.readback((steps + 1) * lanes);
-      let mut tbits = vec![0.0f32; lanes];
-      let mut pos_bits = vec![0.0f32; lanes];
-      let mut max_pos = 0usize;
-      for (l, p) in prompts.iter().enumerate() {
-        tbits[l] = f32::from_bits(*p.last().unwrap());
-        pos_bits[l] = f32::from_bits((p.len() - 1) as u32);
-        max_pos = max_pos.max(p.len() - 1);
-      }
-      gpu.write(&tok_buf, &tbits);
+      let pos_bits: Vec<f32> = cur_pos.iter().map(|&pos| f32::from_bits(pos as u32)).collect();
       gpu.write(&pos_buf, &pos_bits);
-      let got = gpu
-        .run(&mut Vec::new(), &tok_buf, &read, (steps + 1) * lanes, |p| {
-          for s in 0..steps {
-            let mask = if s < 2 { 0b111u32 } else { 0b101u32 }; // freeze lane 1 after step 2
-            lm.record_batch_step_fast(
-              p,
-              &bb,
-              lanes,
-              (&tok_buf, s * lanes),
-              &pos_buf,
-              max_pos + s,
-              mask,
-            );
-            p.q35_argmax_b(
-              &bb.logits,
-              &bb.arg_scratch,
-              &tok_buf,
-              lanes,
-              lm.vocab,
-              lm.logits_width(),
-              (s + 1) * lanes,
-              mask,
-            );
-            p.q35_inc_pos(&pos_buf, lanes, mask);
+      for (phase_steps, active) in [(2usize, &[0usize, 1, 2][..]), (steps - 2, &[0usize, 2][..])] {
+        let na = active.len();
+        let mask: u32 = active.iter().fold(0, |m, &l| m | (1u32 << l));
+        let tok_buf = gpu.buffer((phase_steps + 1) * na);
+        let read = gpu.readback((phase_steps + 1) * na);
+        let tbits: Vec<f32> = active.iter().map(|&l| f32::from_bits(cur_tok[l])).collect();
+        gpu.write(&tok_buf, &tbits);
+        let max_pos = active.iter().map(|&l| cur_pos[l]).max().unwrap();
+        let got = gpu
+          .run(&mut Vec::new(), &tok_buf, &read, (phase_steps + 1) * na, |p| {
+            for s in 0..phase_steps {
+              lm.record_batch_step_fast(p, &bb, active, (&tok_buf, s * na), &pos_buf, max_pos + s);
+              p.q35_argmax_b(
+                &bb.logits,
+                &bb.arg_scratch,
+                &tok_buf,
+                na,
+                lm.vocab,
+                lm.logits_width(),
+                (s + 1) * na,
+                (1u32 << na) - 1,
+              );
+              p.q35_inc_pos(&pos_buf, lanes, mask);
+            }
+          })
+          .unwrap();
+        for (ci, &l) in active.iter().enumerate() {
+          for s in 0..phase_steps {
+            let id = got[(s + 1) * na + ci].to_bits();
+            got_lanes[l].push(id);
+            cur_tok[l] = id;
+            cur_pos[l] += 1;
           }
-        })
-        .unwrap();
+        }
+      }
       for (l, active_steps) in [steps, 2, steps].into_iter().enumerate() {
-        let got_l: Vec<u32> =
-          (0..active_steps).map(|s| got[(s + 1) * lanes + l].to_bits()).collect();
-        assert_eq!(&got_l[..], &want[l][..active_steps], "rope_first={rope_first} lane {l}");
+        assert_eq!(&got_lanes[l][..], &want[l][..active_steps], "rope_first={rope_first} lane {l}");
       }
     }
   }
