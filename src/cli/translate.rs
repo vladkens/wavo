@@ -368,8 +368,9 @@ fn non_latin_script(c: char) -> Option<&'static str> {
 }
 
 /// Counts stray non-Latin characters in `hypothesis` that match a non-Latin script present in
-/// `source`, excluding characters explicitly requested by glossary target entries. Always `0` for
-/// non-Latin targets (where Latin brand names and acronyms legitimately stay untranslated).
+/// `source`, excluding exact glossary target terms (longest first, case-insensitive, on word
+/// boundaries). Always `0` for non-Latin targets (where Latin brand names and acronyms legitimately
+/// stay untranslated).
 fn leaked_script_chars(
   source: &str,
   hypothesis: &str,
@@ -390,15 +391,39 @@ fn leaked_script_chars(
   if src_scripts.is_empty() {
     return 0;
   }
-  let allowed: Vec<char> = glossary
+  let chars: Vec<char> = hypothesis.chars().collect();
+  let mut exempted = vec![false; chars.len()];
+  let mut terms: Vec<Vec<char>> = glossary
     .iter()
-    .flat_map(|(_, dst)| dst.chars())
-    .filter(|&c| non_latin_script(c).is_some())
+    .map(|(_, dst)| dst.trim())
+    .filter(|dst| dst.chars().any(|c| non_latin_script(c).is_some()))
+    .map(|dst| dst.chars().collect())
     .collect();
-  hypothesis
-    .chars()
-    .filter(|&c| {
-      non_latin_script(c).is_some_and(|s| src_scripts.contains(&s) && !allowed.contains(&c))
+  terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+  for term in &terms {
+    let width = term.len();
+    if width == 0 || width > chars.len() {
+      continue;
+    }
+    let mut i = 0;
+    while i + width <= chars.len() {
+      let end = i + width;
+      let left = i == 0 || !is_word(chars[i - 1]);
+      let right = end == chars.len() || !is_word(chars[end]);
+      let same = chars[i..end].iter().zip(term).all(|(&a, &b)| chars_equal(a, b));
+      if left && right && same && !exempted[i..end].iter().any(|&e| e) {
+        exempted[i..end].fill(true);
+        i = end;
+      } else {
+        i += 1;
+      }
+    }
+  }
+  chars
+    .iter()
+    .enumerate()
+    .filter(|&(i, &c)| {
+      !exempted[i] && non_latin_script(c).is_some_and(|s| src_scripts.contains(&s))
     })
     .count()
 }
@@ -1123,10 +1148,14 @@ mod tests {
     assert!(should_adopt_retry(src, leaked, less, Some("ru"), "en", &[]));
     assert!(!should_adopt_retry(src, leaked, leaked, Some("ru"), "en", &[]));
 
-    // Explicit glossary target preserving source script is never flagged.
+    // Explicit glossary target preserving source script is exempted only on its exact term span,
+    // never across stray occurrences of the same letters elsewhere in the cue.
     let glossary = vec![("Акул".to_string(), "Aкул".to_string())];
     assert_eq!(leaked_script_chars(src, leaked, "en", &glossary), 0);
     assert!(!needs_retry(src, leaked, Some("ru"), "en", &glossary));
+    let mixed_stray = "The Aкул-class has a stray лук.";
+    assert_eq!(leaked_script_chars(src, mixed_stray, "en", &glossary), 3);
+    assert!(needs_retry(src, mixed_stray, Some("ru"), "en", &glossary));
 
     // Latin names in non-Latin targets stay untouched.
     assert!(!needs_retry("P3 Quattro", "Изучите P3 Quattro.", Some("en"), "ru", &[]));
