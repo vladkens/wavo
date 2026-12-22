@@ -10,7 +10,13 @@ use wgpu::BindGroup;
 pub use wgpu::Buffer;
 
 use crate::error::{Error, Result, bail};
-use crate::gguf::{Tensor, Type};
+use crate::gguf::{
+  Tensor, Type, q4_0_packed, q4_1_packed, q4k_dm_bytes, q4k_packed, q5_1_packed, q5_packed,
+  q5k_codes, q5k_scales, q6k_packed, q6k_scales,
+};
+
+/// Pipeline order: F32, F16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q6_K, Q5_K.
+const WEIGHT_TYPES: usize = 10;
 
 type Pipeline = wgpu::ComputePipeline;
 
@@ -236,6 +242,55 @@ pub struct Gpu {
   subgroups: [u32; 2],
   /// Dedicated VRAM reported by the OS for this adapter, when available (Linux DRM sysfs).
   vram_bytes: Option<u64>,
+  /// Linear uploads, when a test asked for them before this device was created.
+  #[cfg(all(test, feature = "hub"))]
+  packed: Option<Arc<Mutex<Vec<WeightBytes>>>>,
+}
+
+/// One linear upload. `weight` and `scales` are the resident buffer sizes, including rows padded
+/// to a multiple of 64.
+#[cfg(all(test, feature = "hub"))]
+pub(crate) struct WeightBytes {
+  /// Rows stored, before that pad.
+  pub rows: usize,
+  /// Rows allocated.
+  pub n: usize,
+  /// Weights in a row.
+  pub k: usize,
+  /// GEMM index: 0 F32, 1 F16, 2 Q8_0, 3 Q5_0, 4 Q4_0, 5 Q4_1, 6 Q5_1, 7 Q4_K, 8 Q6_K, 9 Q5_K.
+  pub ty: usize,
+  /// Bytes of the weight buffer.
+  pub weight: u64,
+  /// Bytes of the scale buffer, 0 when the type has none.
+  pub scales: u64,
+}
+
+#[cfg(all(test, feature = "hub"))]
+thread_local! {
+  static PACK_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next device records each linear upload into [`Gpu::weight_bytes`].
+#[cfg(all(test, feature = "hub"))]
+pub(crate) fn record_weights() -> WeightGuard {
+  PACK_NEXT.with(|c| c.set(true));
+  WeightGuard
+}
+
+/// Clears [`record_weights`] if the device was never created.
+#[cfg(all(test, feature = "hub"))]
+pub(crate) struct WeightGuard;
+
+#[cfg(all(test, feature = "hub"))]
+impl Drop for WeightGuard {
+  fn drop(&mut self) {
+    PACK_NEXT.with(|c| c.set(false));
+  }
+}
+
+#[cfg(all(test, feature = "hub"))]
+fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
+  PACK_NEXT.with(|c| c.take().then(|| Arc::new(Mutex::new(Vec::new()))))
 }
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
@@ -274,8 +329,8 @@ enum PortableGemm {
   /// `gemm.wgsl` (`gemm` or `gemm64`), all 5 bindings.
   F32 { pipes: ByWeight<Pipeline>, tile: PortableTile },
   /// `gemm_f16.wgsl` (64-column tiles, 4 bindings for F32/F16 and 5 for `Q8_0`), specialized for
-  /// 64- and 32-row tiles.
-  F16 { rows64: ByWeight<Pipeline>, rows32: ByWeight<Pipeline> },
+  /// 64- and 32-row tiles. `None` for weight types it doesn't read (the other quantized types).
+  F16 { rows64: ByWeight<Option<Pipeline>>, rows32: ByWeight<Option<Pipeline>> },
 }
 
 impl PortableGemm {
@@ -285,7 +340,7 @@ impl PortableGemm {
     l: &Linear,
     m: usize,
     buffers: &'a [&'a Buffer; 5],
-  ) -> (&'a Pipeline, &'a [&'a Buffer], [usize; 3]) {
+  ) -> Option<(&'a Pipeline, &'a [&'a Buffer], [usize; 3])> {
     let ty = l.weight.kind();
     match self {
       Self::F16 { rows64, rows32 } => {
@@ -294,20 +349,27 @@ impl PortableGemm {
         // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
         let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
         let (pipe, rows) = if use_32 { (rows32.get(ty), 32) } else { (rows64.get(ty), 64) };
+        let pipe = pipe.as_ref()?;
         // `gemm_w_f32` and `gemm_w_f16` bind 4 slots; `gemm_q8` binds all 5 (including scales).
         let bind = match ty {
           GemmWeight::Q8_0 => &buffers[..],
           GemmWeight::F32 | GemmWeight::F16 => &buffers[..4],
+          _ => unreachable!("only F32, F16 and Q8_0 compile in gemm_f16.wgsl"),
         };
-        (pipe, bind, [cols, m.div_ceil(rows), 1])
+        Some((pipe, bind, [cols, m.div_ceil(rows), 1]))
       }
       Self::F32 { pipes, tile } => {
-        let (cols, rows) = tile.dims();
-        (
+        let (tile_cols, rows) = tile.dims();
+        // Q4_K's pipeline is compiled at 64 columns.
+        let cols = match (ty, tile) {
+          (GemmWeight::Q4_K, PortableTile::Rows64 | PortableTile::Rows32) => 64,
+          _ => tile_cols,
+        };
+        Some((
           pipes.get(ty),
           &buffers[..],
           [l.n.div_ceil(usize::from(cols)), m.div_ceil(usize::from(rows)), 1],
-        )
+        ))
       }
     }
   }
@@ -410,8 +472,12 @@ impl Portable {
     try_compile(device, || {
       let m = module(device, include_str!("gemm_f16.wgsl"));
       PortableGemm::F16 {
-        rows64: ByWeight::new(|w| pipeline(device, &m, w.f16_entry(), &[("ROWS", 64.0)])),
-        rows32: ByWeight::new(|w| pipeline(device, &m, w.f16_entry(), &[("ROWS", 32.0)])),
+        rows64: ByWeight::new(|w| {
+          w.f16_entry().map(|e| pipeline(device, &m, e, &[("ROWS", 64.0)]))
+        }),
+        rows32: ByWeight::new(|w| {
+          w.f16_entry().map(|e| pipeline(device, &m, e, &[("ROWS", 32.0)]))
+        }),
       }
     })
   }
@@ -431,9 +497,16 @@ impl Portable {
         ByWeight::new(|w| pipeline(device, &gemm_module, "gemm64", &[("WTYPE", w.wtype())]))
       }
       PortableTile::Rows64 | PortableTile::Rows32 => {
-        let (_, rows) = tile.dims();
+        let (tile_cols, rows) = tile.dims();
         ByWeight::new(|w| {
-          let constants = [("WTYPE", w.wtype()), ("ROWS", f64::from(rows))];
+          // Q4_K stages half as many columns. One f16 quad per k-step is `cols * 8` entries.
+          let cols = if w == GemmWeight::Q4_K { 64 } else { tile_cols };
+          let constants = [
+            ("WTYPE", w.wtype()),
+            ("ROWS", f64::from(rows)),
+            ("COLS", f64::from(cols)),
+            ("WT", f64::from(cols * 8)),
+          ];
           pipeline(device, &gemm_module, "gemm", &constants)
         })
       }
@@ -575,25 +648,45 @@ impl MatrixSize {
 /// Weight storage types compiled into `gemm_fast.wgsl`, matching `WTYPE` overrides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[allow(non_camel_case_types)]
 enum GemmWeight {
   F32 = 0,
   F16 = 1,
   Q8_0 = 2,
+  Q5_0 = 3,
+  Q4_0 = 4,
+  Q4_1 = 5,
+  Q5_1 = 6,
+  Q4_K = 7,
+  Q6_K = 8,
+  Q5_K = 9,
 }
 
 impl GemmWeight {
-  const ALL: [Self; 3] = [Self::F32, Self::F16, Self::Q8_0];
+  const ALL: [Self; WEIGHT_TYPES] = [
+    Self::F32,
+    Self::F16,
+    Self::Q8_0,
+    Self::Q5_0,
+    Self::Q4_0,
+    Self::Q4_1,
+    Self::Q5_1,
+    Self::Q4_K,
+    Self::Q6_K,
+    Self::Q5_K,
+  ];
 
   const fn wtype(self) -> f64 {
     self as u8 as f64
   }
 
-  /// Entry point name in `gemm_f16.wgsl`.
-  const fn f16_entry(self) -> &'static str {
+  /// Entry point name in `gemm_f16.wgsl`; `None` for types it doesn't read.
+  const fn f16_entry(self) -> Option<&'static str> {
     match self {
-      Self::F32 => "gemm_w_f32",
-      Self::F16 => "gemm_w_f16",
-      Self::Q8_0 => "gemm_q8",
+      Self::F32 => Some("gemm_w_f32"),
+      Self::F16 => Some("gemm_w_f16"),
+      Self::Q8_0 => Some("gemm_q8"),
+      _ => None,
     }
   }
 
@@ -603,13 +696,20 @@ impl GemmWeight {
       Self::F32 => "gemm_f32",
       Self::F16 => "gemm_f16",
       Self::Q8_0 => "gemm_q8",
+      Self::Q5_0 => "gemm_q5",
+      Self::Q4_0 => "gemm_q4",
+      Self::Q4_1 => "gemm_q4_1",
+      Self::Q5_1 => "gemm_q5_1",
+      Self::Q4_K => "gemm_q4_k",
+      Self::Q6_K => "gemm_q6_k",
+      Self::Q5_K => "gemm_q5_k",
     }
   }
 }
 
-/// One entry per [`GemmWeight`] (`F32`, `F16`, `Q8_0`), indexed by enum instead of raw ints.
+/// One entry per [`GemmWeight`], indexed by enum instead of raw ints.
 #[derive(Clone)]
-struct ByWeight<T>([T; 3]);
+struct ByWeight<T>([T; WEIGHT_TYPES]);
 
 impl<T> ByWeight<T> {
   fn new(f: impl FnMut(GemmWeight) -> T) -> Self {
@@ -625,7 +725,7 @@ impl<T> ByWeight<T> {
     &mut self.0[w as usize]
   }
 
-  fn each_ref(&self) -> [&T; 3] {
+  fn each_ref(&self) -> [&T; WEIGHT_TYPES] {
     self.0.each_ref()
   }
 }
@@ -834,7 +934,7 @@ fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> 
       ByWeight::new(|ty| {
         let shader = match ty {
           GemmWeight::F16 => &f16_module,
-          GemmWeight::F32 | GemmWeight::Q8_0 => &packed_module,
+          _ => &packed_module,
         };
         let mut constants = vec![("WTYPE", ty.wtype()), ("ROWS", f64::from(rows))];
         constants.extend_from_slice(tier.gemm_overrides());
@@ -1004,11 +1104,20 @@ struct TensorGemm {
   gemm: ByWeight<Pipeline>,
 }
 
-/// Uploaded weights of a [`Linear`] layer, pairing `Q8_0` data with its required block scales.
+/// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
 enum LinearWeight {
   F32(Buffer),
   F16(Buffer),
-  Q8_0 { data: Buffer, scales: Buffer },
+  Q8_0 {
+    data: Buffer,
+    scales: Buffer,
+  },
+  /// A packed quantized type: its GEMM pipeline, weight data and block scales.
+  Quant {
+    kind: GemmWeight,
+    data: Buffer,
+    scales: Buffer,
+  },
 }
 
 impl LinearWeight {
@@ -1017,31 +1126,44 @@ impl LinearWeight {
       Self::F32(_) => GemmWeight::F32,
       Self::F16(_) => GemmWeight::F16,
       Self::Q8_0 { .. } => GemmWeight::Q8_0,
+      Self::Quant { kind, .. } => *kind,
     }
   }
 
   const fn buffer(&self) -> &Buffer {
     match self {
-      Self::F32(b) | Self::F16(b) | Self::Q8_0 { data: b, .. } => b,
+      Self::F32(b) | Self::F16(b) | Self::Q8_0 { data: b, .. } | Self::Quant { data: b, .. } => b,
     }
   }
 
   const fn scales(&self) -> Option<&Buffer> {
     match self {
-      Self::Q8_0 { scales, .. } => Some(scales),
+      Self::Q8_0 { scales, .. } | Self::Quant { scales, .. } => Some(scales),
       Self::F32(_) | Self::F16(_) => None,
     }
   }
 }
 
 /// A linear layer `y = x·Wᵀ + b` with `W` row-major `[n][k]`, kept in its GGUF type. Q8_0 is
-/// stored as int8 data (4 per u32, row-major) plus one f16 scale per 32-weight block.
+/// int8 data (4 per u32) plus one f16 scale per 32 weights. Q5_0 and Q5_1 are 5-bit codes in
+/// weight order, 24 bytes per 32. Q4_0 and Q4_1 are nibbles in weight order, 16 bytes per 32.
+/// Q4_K is nibbles in weight order, 128 bytes per 256, plus eight f32 pairs per block
+/// (`d·scale`, `dmin·min`, 64 bytes). Q6_K is i8 codes in weight order, already minus
+/// 32, 256 bytes per 256, plus an f16 superblock scale and sixteen i8 scales (20 bytes). Q5_K is
+/// codes 0..31 in weight order, 256 bytes per 256, plus the 20-byte record of a superblock scale
+/// and minimum with eight decoded scales and minimums.
+/// The file's 5-bit codes are expanded at upload.
+/// Q8_0, Q5_0 and Q4_0 share one f16 scale per block. Q4_1 and Q5_1 store an f16 minimum beside it.
 pub struct Linear {
   /// Rows of `W`, padded to a multiple of 64 for the tile reads.
   n: usize,
   /// Output columns: the rows of `W` when a multiple of 32, else `n`.
   cols: usize,
+  /// GEMM inner size: the stored row rounded up to a multiple of 32.
   k: usize,
+  /// Stored Q4 or Q5 row width when it is shorter than `k`. 0 when the stored row is already
+  /// `k` wide.
+  src_k: usize,
   /// Outputs written a second time after the `cols` others, with their own bias.
   dual: usize,
   /// Whether every weight in `W` is guaranteed finite within binary16 range (`|w| <= 65504`).
@@ -1184,7 +1306,7 @@ impl Gpu {
         },
         KernelPlan::Matrix8 { tensor } => CompiledFast::Coop {
           tier: FastTier::Matrix8,
-          fast: compile_fast(&device, FastTier::Matrix8),
+          fast: compile_fast(&device, FastTier::Matrix8).map(Box::new),
           tensor: tensor.then(|| compile_tensor(&device)).flatten(),
           simd: simd
             .then(|| compile_msl(&device, include_str!("gemm_simd.metal"), false))
@@ -1193,7 +1315,7 @@ impl Gpu {
         },
         KernelPlan::Matrix16(m16) => CompiledFast::Coop {
           tier: FastTier::Matrix16(m16),
-          fast: compile_fast(&device, FastTier::Matrix16(m16)),
+          fast: compile_fast(&device, FastTier::Matrix16(m16)).map(Box::new),
           tensor: None,
           simd: None,
         },
@@ -1233,6 +1355,8 @@ impl Gpu {
       halves: Mutex::new(None),
       subgroups: facts.subgroups,
       vram_bytes,
+      #[cfg(all(test, feature = "hub"))]
+      packed: armed_weights(),
     };
     match compiled {
       CompiledFast::None | CompiledFast::Subgroup { .. } => {
@@ -1254,7 +1378,7 @@ impl Gpu {
       }
       CompiledFast::Coop { tier, fast, tensor, simd } => {
         if let Some(fast) = fast {
-          gpu.fast = gpu.probe(tier, fast);
+          gpu.fast = gpu.probe(tier, *fast);
         }
         gpu.fast.tensor = tensor;
         if gpu.fast.tensor.is_some() && !gpu.probe_msl() {
@@ -1289,10 +1413,6 @@ impl Gpu {
 
   /// Dispatches each present probe in one submission with zeroed params and reads back
   /// `[subgroup_size, num_subgroups]` per entry. Returns `None` on a device or readback error.
-  fn run_probes<const N: usize>(&self, probes: &[ProbeSpec<'_>; N]) -> Option<[[f32; 2]; N]> {
-    self.run_probes_raw(probes)?.try_into().ok()
-  }
-
   fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> Option<Vec<[f32; 2]>> {
     let read = self.readback(2 * probes.len());
     let mut groups = Vec::new();
@@ -1339,7 +1459,7 @@ impl Gpu {
     flash: Option<Pipeline>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
     let f16_pipe = match &self.kernels.gemm {
-      PortableGemm::F16 { rows32, .. } => Some(rows32.get(GemmWeight::F16)),
+      PortableGemm::F16 { rows32, .. } => rows32.get(GemmWeight::F16).as_ref(),
       PortableGemm::F32 { .. } => None,
     };
     let read = self.readback(6);
@@ -1415,8 +1535,16 @@ impl Gpu {
     else {
       return false;
     };
-    let l =
-      Linear { n, cols: n, k, dual: 0, fits_f16: true, weight: LinearWeight::F16(weight), bias };
+    let l = Linear {
+      n,
+      cols: n,
+      k,
+      src_k: 0,
+      dual: 0,
+      fits_f16: true,
+      weight: LinearWeight::F16(weight),
+      bias,
+    };
     let (c, read) = (self.buffer(m * n), self.readback(m * n));
     let got =
       self.run(&mut Vec::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias));
@@ -1439,24 +1567,25 @@ impl Gpu {
   fn probe(&self, tier: FastTier, compiled: FastPipelines) -> Fast {
     let wave = f32::from(tier.wave());
     let FastPipelines { gemm, layer_norm, conv_glu, attention, relative } = compiled;
-    let [ps0, ps1, ps2] = gemm.short.each_ref().map(ProbeSpec::gemm);
-    let [pt0, pt1, pt2] = gemm.tall.each_ref().map(ProbeSpec::gemm);
-    let Some([s0, s1, s2, t0, t1, t2, ln, cg, attn, rel]) = self.run_probes(&[
-      ps0,
-      ps1,
-      ps2,
-      pt0,
-      pt1,
-      pt2,
+    let mut specs: Vec<ProbeSpec<'_>> =
+      gemm.short.each_ref().iter().map(|p| ProbeSpec::gemm(p)).collect();
+    specs.extend(gemm.tall.each_ref().iter().map(|p| ProbeSpec::gemm(p)));
+    specs.extend([
       ProbeSpec::layer_norm(layer_norm.as_ref()),
       ProbeSpec::conv_glu(conv_glu.as_ref()),
       ProbeSpec::flash(attention.as_ref()),
       ProbeSpec::relative(relative.as_ref()),
-    ]) else {
+    ]);
+    let Some(got) = self.run_probes_raw(&specs) else {
       return Fast::default();
     };
+    drop(specs);
+    let types = GemmWeight::ALL.len();
+    let (short, rest) = got.split_at(types);
+    let (tall, rest) = rest.split_at(types);
+    let [ln, cg, attn, rel] = [rest[0], rest[1], rest[2], rest[3]];
     let ok = |got, subgroups| got == [wave, subgroups];
-    let gemm = [s0, s1, s2, t0, t1, t2].into_iter().all(|g| ok(g, 4.0)).then_some(gemm);
+    let gemm = short.iter().chain(tall).all(|&g| ok(g, 4.0)).then_some(gemm);
     let rel_ok = match tier {
       FastTier::Matrix8 => ok(rel, 1.0),
       FastTier::Matrix16(_) => Self::subgroup_aligned(rel),
@@ -1629,14 +1758,26 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
+      ty => bail!("interleaved weights: {ty:?} is not supported"),
     };
-    Ok(Linear { n, cols, k, dual: 0, fits_f16, weight, bias: self.upload(&vec![0.0; n])? })
+    Ok(Linear {
+      n,
+      cols,
+      k,
+      src_k: 0,
+      dual: 0,
+      fits_f16,
+      weight,
+      bias: self.upload(&vec![0.0; n])?,
+    })
   }
 
   /// A conv1d weight `[kernel, ch, out]` as a linear layer over the columns of `Pass::im2col`,
-  /// whose rows are padded with zeros to a multiple of 32, the GEMM's k step. W's rows get the
-  /// same zero columns (an 80-mel conv: 240 → 256) in F32, which is exact as the GEMM rounds W to
-  /// f16 either way.
+  /// whose rows are padded with zeros to a multiple of 32, the GEMM's k step. F32, F16, and Q8_0
+  /// rows gain those zero columns in F32 (an 80-mel conv: 240 → 256), which is exact as the GEMM
+  /// rounds W to f16 either way. Q4 and Q5 stay packed: the GEMM reads the file's blocks and
+  /// treats the extra columns as zero. A Q4 or Q5 row whose flat length is not a whole number of
+  /// blocks is rejected.
   pub fn conv(&self, weight: Tensor, bias: &[f32]) -> Result<Linear> {
     self.upload_linear(&[weight], bias, true)
   }
@@ -1655,11 +1796,20 @@ impl Gpu {
     let n = rows.next_multiple_of(64);
     let cols = if rows.is_multiple_of(32) { rows } else { n };
     let kp = k.next_multiple_of(32);
+    // Q4 and Q5 conv rows stay in file order. `src_k` is that width; the GEMM's `k` stays `kp`.
+    let packed =
+      w0.ty == Type::Q4_0 || w0.ty == Type::Q4_1 || w0.ty == Type::Q5_0 || w0.ty == Type::Q5_1;
+    let src_k = if kp != k && packed { k } else { 0 };
+    if src_k != 0 && !(rows * k).is_multiple_of(32) {
+      bail!("quantized conv {k}×{rows} is not a whole number of blocks");
+    }
+    // One spare block so a scalar lane can read the 4-wide word that holds the last codes.
+    let tail = usize::from(src_k != 0);
     // The file is streamed in pieces of 8192 Q8_0 blocks straight into the mapped buffers.
     const PIECE: usize = 34 << 13;
     let mut fits_f16 = true;
     let weight = match w0.ty {
-      _ if kp != k => {
+      _ if kp != k && src_k == 0 => {
         let mut padded = vec![0f32; rows * kp];
         let w = weights.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?;
         for (row, w) in padded.chunks_mut(kp).zip(w.iter().flat_map(|w| w.chunks(k))) {
@@ -1714,6 +1864,187 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
+      Type::Q5_0 => {
+        // 24 bytes of codes per block, and the f16 scale. Pieces of 8192 blocks.
+        let (mut dv, mut sv) = (
+          self.fill(n * k / 32 * 24 + tail * 24, rows * k / 32 * 24)?,
+          self.fill(n * k / 16 + tail * 2, rows * k / 16)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(22 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<22>().0;
+            let (a, b) = (block + i / 22, block + i / 22 + blocks.len());
+            let d = dv.slice(a * 24..b * 24).into_chunks::<24>().0;
+            d.write_iter(blocks.iter().map(q5_packed));
+            let s = sv.slice(a * 2..b * 2).into_chunks::<2>().0;
+            s.write_iter(blocks.iter().map(|q| [q[0], q[1]]));
+          })?;
+          block += w.len() / 32;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q5_0,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
+      Type::Q4_0 => {
+        // 16 bytes of nibbles per block, and the f16 scale. Pieces of 8192 blocks.
+        let (mut dv, mut sv) = (
+          self.fill(n * k / 32 * 16 + tail * 16, rows * k / 32 * 16)?,
+          self.fill(n * k / 16 + tail * 2, rows * k / 16)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(18 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<18>().0;
+            let (a, b) = (block + i / 18, block + i / 18 + blocks.len());
+            let d = dv.slice(a * 16..b * 16).into_chunks::<16>().0;
+            d.write_iter(blocks.iter().map(q4_0_packed));
+            let s = sv.slice(a * 2..b * 2).into_chunks::<2>().0;
+            s.write_iter(blocks.iter().map(|q| [q[0], q[1]]));
+          })?;
+          block += w.len() / 32;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q4_0,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
+      Type::Q4_1 => {
+        // 16 bytes of nibbles per block, and the f16 scale beside the f16 minimum.
+        let (mut dv, mut sv) = (
+          self.fill(n * k / 32 * 16 + tail * 16, rows * k / 32 * 16)?,
+          self.fill(n * k / 8 + tail * 4, rows * k / 8)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(20 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<20>().0;
+            let (a, b) = (block + i / 20, block + i / 20 + blocks.len());
+            let d = dv.slice(a * 16..b * 16).into_chunks::<16>().0;
+            d.write_iter(blocks.iter().map(q4_1_packed));
+            let s = sv.slice(a * 4..b * 4).into_chunks::<4>().0;
+            s.write_iter(blocks.iter().map(|q| [q[0], q[1], q[2], q[3]]));
+          })?;
+          block += w.len() / 32;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q4_1,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
+      Type::Q5_1 => {
+        // 24 bytes of codes per block, and the f16 scale beside the f16 minimum.
+        let (mut dv, mut sv) = (
+          self.fill(n * k / 32 * 24 + tail * 24, rows * k / 32 * 24)?,
+          self.fill(n * k / 8 + tail * 4, rows * k / 8)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(24 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<24>().0;
+            let (a, b) = (block + i / 24, block + i / 24 + blocks.len());
+            let d = dv.slice(a * 24..b * 24).into_chunks::<24>().0;
+            d.write_iter(blocks.iter().map(q5_1_packed));
+            let s = sv.slice(a * 4..b * 4).into_chunks::<4>().0;
+            s.write_iter(blocks.iter().map(|q| [q[0], q[1], q[2], q[3]]));
+          })?;
+          block += w.len() / 32;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q5_1,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
+      Type::Q4_K => {
+        if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
+          bail!("linear layer {k}→{rows}: Q4_K needs a multiple of 256 weights");
+        }
+        // 128 bytes of nibbles and 64 bytes of f32 group products per block of 256. Pieces of
+        // 8192 blocks.
+        let blocks = |rows: usize| rows * k / 256;
+        let (mut dv, mut sv) = (
+          self.fill(blocks(n) * 128, blocks(rows) * 128)?,
+          self.fill(blocks(n) * 64, blocks(rows) * 64)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(144 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<144>().0;
+            let (a, b) = (block + i / 144, block + i / 144 + blocks.len());
+            let d = dv.slice(a * 128..b * 128).into_chunks::<128>().0;
+            d.write_iter(blocks.iter().map(q4k_packed));
+            let s = sv.slice(a * 64..b * 64).into_chunks::<64>().0;
+            s.write_iter(blocks.iter().map(q4k_dm_bytes));
+          })?;
+          block += w.len() / 256;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q4_K,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
+      Type::Q6_K => {
+        if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
+          bail!("linear layer {k}→{rows}: Q6_K needs a multiple of 256 weights");
+        }
+        // 256 bytes of i8 codes and 20 bytes of scales per block of 256. Pieces of 8192 blocks.
+        let blocks = |rows: usize| rows * k / 256;
+        let (mut dv, mut sv) = (
+          self.fill(blocks(n) * 256, blocks(rows) * 256)?,
+          self.fill(blocks(n) * 20, blocks(rows) * 20)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(210 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<210>().0;
+            let (a, b) = (block + i / 210, block + i / 210 + blocks.len());
+            let d = dv.slice(a * 256..b * 256).into_chunks::<256>().0;
+            d.write_iter(blocks.iter().map(q6k_packed));
+            let s = sv.slice(a * 20..b * 20).into_chunks::<20>().0;
+            s.write_iter(blocks.iter().map(q6k_scales));
+          })?;
+          block += w.len() / 256;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q6_K,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
+      Type::Q5_K => {
+        if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
+          bail!("linear layer {k}→{rows}: Q5_K needs a multiple of 256 weights");
+        }
+        // 256 bytes of codes and 20 bytes of scales per block of 256. Pieces of 8192 blocks.
+        let blocks = |rows: usize| rows * k / 256;
+        let (mut dv, mut sv) = (
+          self.fill(blocks(n) * 256, blocks(rows) * 256)?,
+          self.fill(blocks(n) * 20, blocks(rows) * 20)?,
+        );
+        let mut block = 0;
+        for w in weights {
+          w.read(176 << 13, |i, piece| {
+            let blocks = piece.as_chunks::<176>().0;
+            let (a, b) = (block + i / 176, block + i / 176 + blocks.len());
+            let d = dv.slice(a * 256..b * 256).into_chunks::<256>().0;
+            d.write_iter(blocks.iter().map(q5k_codes));
+            let s = sv.slice(a * 20..b * 20).into_chunks::<20>().0;
+            s.write_iter(blocks.iter().map(q5k_scales));
+          })?;
+          block += w.len() / 256;
+        }
+        LinearWeight::Quant {
+          kind: GemmWeight::Q5_K,
+          data: self.filled(dv),
+          scales: self.filled(sv),
+        }
+      }
     };
     let dual = bias.len().saturating_sub(rows);
     if !bias.is_empty() && bias.len() < rows || dual > rows {
@@ -1723,7 +2054,38 @@ impl Gpu {
     let mut padded = vec![0.0; n.max(cols + dual)];
     padded[..own.len()].copy_from_slice(own);
     padded[cols..cols + dual].copy_from_slice(second);
-    Ok(Linear { n, cols, k: kp, dual, fits_f16, weight, bias: self.upload(&padded)? })
+    let bias = self.upload(&padded)?;
+    #[cfg(all(test, feature = "hub"))]
+    self.note_weights(rows, n, k, weight.kind() as usize, weight.buffer(), weight.scales());
+    Ok(Linear { n, cols, k: kp, src_k, dual, fits_f16, weight, bias })
+  }
+
+  #[cfg(all(test, feature = "hub"))]
+  fn note_weights(
+    &self,
+    rows: usize,
+    n: usize,
+    k: usize,
+    ty: usize,
+    weight: &Buffer,
+    scales: Option<&Buffer>,
+  ) {
+    let Some(slot) = &self.packed else { return };
+    slot.lock().unwrap_or_else(PoisonError::into_inner).push(WeightBytes {
+      rows,
+      n,
+      k,
+      ty,
+      weight: weight.size(),
+      scales: scales.map(Buffer::size).unwrap_or(0),
+    });
+  }
+
+  /// The linear uploads recorded for this device, then forgotten.
+  #[cfg(all(test, feature = "hub"))]
+  pub(crate) fn weight_bytes(&self) -> Vec<WeightBytes> {
+    let Some(slot) = &self.packed else { return Vec::new() };
+    std::mem::take(&mut slot.lock().unwrap_or_else(PoisonError::into_inner))
   }
 
   pub fn channels(&self, w: &[f32], b: &[f32]) -> Result<Channels> {
@@ -2095,8 +2457,8 @@ const fn q8_scale_abs(scale_le: [u8; 2]) -> u16 {
 /// `gemm.wgsl` with `wt` stored as full `vec4<f32>` instead of `wt16` f16 pairs so weights
 /// outside binary16's finite range keep their exponent.
 fn gemm_f32_wt_source() -> String {
-  const OLD_DECL: &str = "var<workgroup> wt16: array<vec2<u32>, 1024>;";
-  const NEW_DECL: &str = "var<workgroup> wt: array<vec4<f32>, 1024>;";
+  const OLD_DECL: &str = "var<workgroup> wt16: array<vec2<u32>, WT>;";
+  const NEW_DECL: &str = "var<workgroup> wt: array<vec4<f32>, WT>;";
   const OLD_STORE: &str =
     "wt16[i] = vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));";
   const NEW_STORE: &str = "wt[i] = v;";
@@ -2337,7 +2699,7 @@ enum CompiledFast {
   },
   Coop {
     tier: FastTier,
-    fast: Option<FastPipelines>,
+    fast: Option<Box<FastPipelines>>,
     tensor: Option<TensorGemm>,
     simd: Option<ByWeight<Pipeline>>,
   },
@@ -2591,11 +2953,19 @@ fn compile_msl(
   cast: bool,
 ) -> Option<(Option<Pipeline>, ByWeight<Pipeline>)> {
   try_compile(device, || {
-    let names = if cast {
-      &["cast", "gemm_f32", "gemm_f16", "gemm_q8"][..]
-    } else {
-      &["gemm_f32", "gemm_f16", "gemm_q8"][..]
-    };
+    let gemm_names = [
+      "gemm_f32",
+      "gemm_f16",
+      "gemm_q8",
+      "gemm_q5",
+      "gemm_q4",
+      "gemm_q4_1",
+      "gemm_q5_1",
+      "gemm_q4_k",
+      "gemm_q6_k",
+      "gemm_q5_k",
+    ];
+    let names = if cast { [&["cast"][..], &gemm_names[..]].concat() } else { gemm_names.to_vec() };
     let entry_points: Vec<_> = names
       .iter()
       .map(|&n| wgpu::PassthroughShaderEntryPoint {
@@ -2642,7 +3012,8 @@ fn compile_msl(
       })
     };
     let first = cast.then(|| pipeline("cast", 2, 1, 4));
-    let gemm = ByWeight::new(|w| pipeline(w.tensor_entry(), 5, 2, 24));
+    // The GEMM takes m, n, k, mode, alpha, dual, offset, and src_k.
+    let gemm = ByWeight::new(|w| pipeline(w.tensor_entry(), 5, 2, 32));
     (first, gemm)
   })
 }
@@ -2868,8 +3239,9 @@ impl<'a> Pass<'a> {
   pub fn gemm(&mut self, a: &Buffer, l: &Linear, c: &Buffer, m: usize, epilogue: Epilogue) {
     let gpu = self.gpu;
     let [mode, alpha] = epilogue.params();
-    let params = [m as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32];
-    // Only Q8_0 reads scales; other types bind the bias in their place.
+    let params =
+      [m as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, 0, l.src_k as u32];
+    // Quantized types read scales; F32 and F16 bind the bias in their place.
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
     if let Some(t) = &gpu.fast.tensor {
@@ -2889,8 +3261,16 @@ impl<'a> Pass<'a> {
     } else if !l.fits_f16 {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
+    } else if let Some((pipe, bind, grid)) = gpu.kernels.gemm.dispatch(l, m, &buffers) {
+      // `gemm_f16.wgsl` has a 24-byte `Params` struct (no `offset` or `src_k`).
+      let p = if matches!(gpu.kernels.gemm, PortableGemm::F16 { .. }) {
+        &params[..6]
+      } else {
+        &params[..]
+      };
+      self.run(pipe, bind, p, grid);
     } else {
-      let (pipe, bind, grid) = gpu.kernels.gemm.dispatch(l, m, &buffers);
+      let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
     }
   }
@@ -2947,7 +3327,7 @@ impl<'a> Pass<'a> {
   /// `c[offset..]` = `epilogue(a·Wᵀ + b)` for one row `a`, W not rounded to f16.
   pub fn gemv(&mut self, a: &Buffer, l: &Linear, c: &Buffer, epilogue: Epilogue, offset: usize) {
     let [mode, alpha] = epilogue.params();
-    let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
+    let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32, l.src_k as u32];
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     if l.cols <= 8192 && l.k >= 512 {
@@ -2970,6 +3350,11 @@ impl<'a> Pass<'a> {
     epilogue: Epilogue,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
+    assert!(
+      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
+      "gemv_batch only supports F32, F16 and Q8_0 (got {:?})",
+      l.weight.kind()
+    );
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let specs = &self.gpu.decoder().gemv_b8;
@@ -3005,6 +3390,11 @@ impl<'a> Pass<'a> {
     swiglu: bool,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
+    assert!(
+      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
+      "gemv_batch_rms only supports F32, F16 and Q8_0 (got {:?})",
+      l.weight.kind()
+    );
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     let (specs, out_n, wgs) = if swiglu {
@@ -3045,7 +3435,16 @@ impl<'a> Pass<'a> {
     swiglu: bool,
     offset: usize,
   ) {
-    let params = [1, l.cols as u32, l.k as u32, swiglu as u32, eps.to_bits(), 0, offset as u32];
+    let params = [
+      1,
+      l.cols as u32,
+      l.k as u32,
+      swiglu as u32,
+      eps.to_bits(),
+      0,
+      offset as u32,
+      l.src_k as u32,
+    ];
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     if swiglu {
@@ -3081,7 +3480,7 @@ impl<'a> Pass<'a> {
     rows: usize,
     offset: usize,
   ) {
-    let params = [i, row * l.k, l.k, 0, 0, 0, offset].map(|v| v as u32);
+    let params = [i, row * l.k, l.k, 0, 0, 0, offset, l.src_k].map(|v| v as u32);
     let buffers = [pos, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias), ids];
     let k = self.gpu.decoder().embed.get(l.weight.kind());
     self.run(k, &buffers, &params, [l.k.div_ceil(256), rows, 1]);
@@ -4619,7 +5018,9 @@ mod tests {
   use half::f16;
 
   use super::*;
-  use crate::gguf::Gguf;
+  use crate::gguf::{
+    Gguf, q5k_block, quantize_q4_0, quantize_q4_1, quantize_q4_k, quantize_q5_0, quantize_q5_1,
+  };
 
   /// The portable path, then the fast one (also portable where the adapter doesn't offer it).
   fn gpus() -> &'static [Gpu; 2] {
@@ -4760,8 +5161,9 @@ mod tests {
     Epilogue::SwishL,
   ];
 
-  /// A random [n][k] weight as F32, F16 and Q8_0 GGUF tensor data.
-  fn weights(n: usize, k: usize) -> [(Type, Vec<u8>); 3] {
+  /// A random [n][k] weight as each GGUF type the GEMM loads. The block-32 types are empty unless
+  /// `n * k` is a multiple of 32.
+  fn weights(n: usize, k: usize) -> [(Type, Vec<u8>); 7] {
     let w = random(n * k, 1);
     let f32s: Vec<u8> = bytemuck::cast_slice(&w).to_vec();
     let f16s: Vec<u8> = w.iter().flat_map(|x| f16::from_f32(*x).to_le_bytes()).collect();
@@ -4772,7 +5174,18 @@ mod tests {
         f16::from_f32(d).to_le_bytes().into_iter().chain(q)
       })
       .collect();
-    [(Type::F32, f32s), (Type::F16, f16s), (Type::Q8_0, q8)]
+    let quant = |quantize: fn(&[f32]) -> Vec<u8>| {
+      if (n * k).is_multiple_of(32) { quantize(&w) } else { Vec::new() }
+    };
+    [
+      (Type::F32, f32s),
+      (Type::F16, f16s),
+      (Type::Q8_0, q8),
+      (Type::Q5_0, quant(quantize_q5_0)),
+      (Type::Q4_0, quant(quantize_q4_0)),
+      (Type::Q4_1, quant(quantize_q4_1)),
+      (Type::Q5_1, quant(quantize_q5_1)),
+    ]
   }
 
   #[test]
@@ -4881,7 +5294,7 @@ mod tests {
 
     let src = gemm_f32_wt_source();
     let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    assert!(code.contains("var<workgroup> wt: array<vec4<f32>, 1024>;"));
+    assert!(code.contains("var<workgroup> wt: array<vec4<f32>, WT>;"));
     assert!(code.contains("wt[i] = v;"));
     assert!(code.contains("return wt[i];"));
     assert!(!code.contains("wt16"));
@@ -5087,9 +5500,21 @@ mod tests {
           f16::from_f32(d).to_le_bytes().into_iter().chain(q)
         })
         .collect();
+      let q5 = quantize_q5_0(&w);
+      let q4 = quantize_q4_0(&w);
+      let q41 = quantize_q4_1(&w);
+      let q51 = quantize_q5_1(&w);
       // Each weight is stored as two halves stacked along n, like q over k.
       let wd = [k, n / 2];
-      for (ty, bytes) in [(Type::F32, f32s), (Type::F16, &f16s), (Type::Q8_0, &q8)] {
+      for (ty, bytes) in [
+        (Type::F32, f32s),
+        (Type::F16, &f16s),
+        (Type::Q8_0, &q8),
+        (Type::Q5_0, &q5),
+        (Type::Q4_0, &q4),
+        (Type::Q4_1, &q41),
+        (Type::Q5_1, &q51),
+      ] {
         let (w1, w2) = bytes.split_at(bytes.len() / 2);
         let file = Gguf::with_tensors(&[("w1", &wd, ty, w1), ("w2", &wd, ty, w2)]);
         let t = |name| file.tensor(name, &wd).unwrap();
@@ -5198,28 +5623,315 @@ mod tests {
   }
 
   #[test]
+  fn q4_k_gemm() {
+    // 64×256 keeps every block inside a row. 8×288 shares a block across rows (2304 weights, nine
+    // blocks) and pads the outputs to 64. The embedding case needs a bias buffer at least k long,
+    // which 256 rows gives.
+    let half = |x: &f32| f16::from_f32(*x).to_f32();
+    for (n, k, cols) in [(64, 256, 64), (8, 288, 64)] {
+      let bytes = quantize_q4_k(&random(n * k, 1));
+      let bias = random(n, 2);
+      let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q4_K, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let wf = t.to_f32().unwrap();
+      let rounded: Vec<f32> = wf.iter().map(half).collect();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        assert_eq!(l.weight.kind() as usize, 7);
+        for m in [1, 37] {
+          let a = random(m * k, 3);
+          // Portable and fast GEMM both round a to f16. gemv below does not.
+          let ar: Vec<f32> = a.iter().map(half).collect();
+          let c = random(m * cols + 1, 4);
+          let ab = up(gpu, &a);
+          for e in [Epilogue::Bias, Epilogue::Silu] {
+            let want: Vec<f32> = (0..c.len())
+              .map(|i| {
+                let (r, j) = (i / cols, i % cols);
+                if r == m {
+                  c[i]
+                } else {
+                  let v = if j < n {
+                    bias[j] + (0..k).map(|x| ar[r * k + x] * rounded[j * k + x]).sum::<f32>()
+                  } else {
+                    0.0
+                  };
+                  epilogue(e, v, c[i])
+                }
+              })
+              .collect();
+            let got = run(gpu, &c, |p, out| p.gemm(&ab, &l, out, m, e));
+            assert_close(&got, &want);
+          }
+        }
+        let a = random(k, 3);
+        let ab = up(gpu, &a);
+        let c = random(3 + cols + 1, 4);
+        let want: Vec<f32> = (0..c.len())
+          .map(|i| match i.checked_sub(3) {
+            Some(j) if j < n => bias[j] + (0..k).map(|x| a[x] * wf[j * k + x]).sum::<f32>(),
+            Some(j) if j < cols => 0.0,
+            _ => c[i],
+          })
+          .collect();
+        assert_close(&run(gpu, &c, |p, out| p.gemv(&ab, &l, out, Epilogue::Bias, 3)), &want);
+      }
+    }
+
+    let (n, k) = (256, 256);
+    let bytes = quantize_q4_k(&random(n * k, 8));
+    let bias = random(n, 2);
+    let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q4_K, &bytes)]);
+    let wf = file.tensor("w", &[k, n]).unwrap().to_f32().unwrap();
+    let pos = random(2 * k, 6);
+    for gpu in gpus() {
+      let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+      let pb = up(gpu, &pos);
+      let ids = up(gpu, &[f32::from_bits(1), f32::from_bits(7)]);
+      let want: Vec<f32> = (0..k).map(|i| wf[7 * k + i] + pos[k + i] + bias[i]).collect();
+      assert_close(&run(gpu, &vec![0.0; k], |p, out| p.embed(&l, &pb, out, (&ids, 1), k)), &want);
+    }
+  }
+
+  #[test]
+  fn q6_k_gemm() {
+    // Same shapes as q4_k_gemm. The bytes are a valid Q6_K stream: any bit pattern dequantizes.
+    // 64×256 keeps every block inside a row. 8×288 shares a block across rows.
+    let half = |x: &f32| f16::from_f32(*x).to_f32();
+    // Finite scales and codes. Random bytes put NaN in the f16 superblock scale.
+    let blocks = |n: usize, k: usize| -> Vec<u8> {
+      let count = n * k / 256;
+      let mut out = vec![0u8; count * 210];
+      for b in 0..count {
+        let block = &mut out[b * 210..(b + 1) * 210];
+        block[208..210].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
+        for s in 0..16 {
+          block[192 + s] = ((s as i8) - 8) as u8;
+        }
+        for ip in 0..2 {
+          for il in 0..32 {
+            let at = 128 * ip + il;
+            let code = |i: usize| ((b * 3 + i) % 64) as u8;
+            let (c0, c32, c64, c96) = (code(at), code(at + 32), code(at + 64), code(at + 96));
+            block[64 * ip + il] = (c0 & 0x0f) | ((c64 & 0x0f) << 4);
+            block[64 * ip + 32 + il] = (c32 & 0x0f) | ((c96 & 0x0f) << 4);
+            block[128 + 32 * ip + il] =
+              (c0 >> 4) | ((c32 >> 4) << 2) | ((c64 >> 4) << 4) | ((c96 >> 4) << 6);
+          }
+        }
+      }
+      out
+    };
+    for (n, k, cols) in [(64, 256, 64), (8, 288, 64)] {
+      let bytes = blocks(n, k);
+      let bias = random(n, 2);
+      let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q6_K, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let wf = t.to_f32().unwrap();
+      let rounded: Vec<f32> = wf.iter().map(half).collect();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        assert_eq!(l.weight.kind() as usize, 8);
+        for m in [1, 37] {
+          let a = random(m * k, 3);
+          let ar: Vec<f32> = a.iter().map(half).collect();
+          let c = random(m * cols + 1, 4);
+          let ab = up(gpu, &a);
+          for e in [Epilogue::Bias, Epilogue::Silu] {
+            let want: Vec<f32> = (0..c.len())
+              .map(|i| {
+                let (r, j) = (i / cols, i % cols);
+                if r == m {
+                  c[i]
+                } else {
+                  let v = if j < n {
+                    bias[j] + (0..k).map(|x| ar[r * k + x] * rounded[j * k + x]).sum::<f32>()
+                  } else {
+                    0.0
+                  };
+                  epilogue(e, v, c[i])
+                }
+              })
+              .collect();
+            let got = run(gpu, &c, |p, out| p.gemm(&ab, &l, out, m, e));
+            assert_close(&got, &want);
+          }
+        }
+        let a = random(k, 3);
+        let ab = up(gpu, &a);
+        let c = random(3 + cols + 1, 4);
+        let want: Vec<f32> = (0..c.len())
+          .map(|i| match i.checked_sub(3) {
+            Some(j) if j < n => bias[j] + (0..k).map(|x| a[x] * wf[j * k + x]).sum::<f32>(),
+            Some(j) if j < cols => 0.0,
+            _ => c[i],
+          })
+          .collect();
+        assert_close(&run(gpu, &c, |p, out| p.gemv(&ab, &l, out, Epilogue::Bias, 3)), &want);
+      }
+    }
+
+    let (n, k) = (256, 256);
+    let bytes = blocks(n, k);
+    let bias = random(n, 2);
+    let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q6_K, &bytes)]);
+    let wf = file.tensor("w", &[k, n]).unwrap().to_f32().unwrap();
+    let pos = random(2 * k, 6);
+    for gpu in gpus() {
+      let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+      let pb = up(gpu, &pos);
+      let ids = up(gpu, &[f32::from_bits(1), f32::from_bits(7)]);
+      let want: Vec<f32> = (0..k).map(|i| wf[7 * k + i] + pos[k + i] + bias[i]).collect();
+      assert_close(&run(gpu, &vec![0.0; k], |p, out| p.embed(&l, &pb, out, (&ids, 1), k)), &want);
+    }
+  }
+
+  #[test]
+  fn q5_k_gemm() {
+    // Same shapes as q4_k_gemm. 64×256 keeps every block inside a row. 8×288 shares a block
+    // across rows. Scales stay finite: a NaN f16 superblock scale dequantizes to NaN.
+    let half = |x: &f32| f16::from_f32(*x).to_f32();
+    let blocks = |n: usize, k: usize| -> Vec<u8> {
+      let count = n * k / 256;
+      let mut out = vec![0u8; count * 176];
+      for b in 0..count {
+        let codes: [u8; 256] = std::array::from_fn(|i| ((b * 5 + i * 3) % 32) as u8);
+        let scale: [u8; 8] = std::array::from_fn(|j| ((b + j * 3) % 63) as u8 + 1);
+        let min: [u8; 8] = std::array::from_fn(|j| ((b * 2 + j * 5) % 63) as u8);
+        let d = 0.0625 * (1 + (b % 4)) as f32;
+        let block = q5k_block(d, 0.03125, &scale, &min, &codes);
+        out[b * 176..(b + 1) * 176].copy_from_slice(&block);
+      }
+      out
+    };
+    for (n, k, cols) in [(64, 256, 64), (8, 288, 64)] {
+      let bytes = blocks(n, k);
+      let bias = random(n, 2);
+      let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q5_K, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let wf = t.to_f32().unwrap();
+      let rounded: Vec<f32> = wf.iter().map(half).collect();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        assert_eq!(l.weight.kind() as usize, 9);
+        for m in [1, 37] {
+          let a = random(m * k, 3);
+          let ar: Vec<f32> = a.iter().map(half).collect();
+          let c = random(m * cols + 1, 4);
+          let ab = up(gpu, &a);
+          for e in [Epilogue::Bias, Epilogue::Silu] {
+            let want: Vec<f32> = (0..c.len())
+              .map(|i| {
+                let (r, j) = (i / cols, i % cols);
+                if r == m {
+                  c[i]
+                } else {
+                  let v = if j < n {
+                    bias[j] + (0..k).map(|x| ar[r * k + x] * rounded[j * k + x]).sum::<f32>()
+                  } else {
+                    0.0
+                  };
+                  epilogue(e, v, c[i])
+                }
+              })
+              .collect();
+            let got = run(gpu, &c, |p, out| p.gemm(&ab, &l, out, m, e));
+            assert_close(&got, &want);
+          }
+        }
+        let a = random(k, 3);
+        let ab = up(gpu, &a);
+        let c = random(3 + cols + 1, 4);
+        let want: Vec<f32> = (0..c.len())
+          .map(|i| match i.checked_sub(3) {
+            Some(j) if j < n => bias[j] + (0..k).map(|x| a[x] * wf[j * k + x]).sum::<f32>(),
+            Some(j) if j < cols => 0.0,
+            _ => c[i],
+          })
+          .collect();
+        assert_close(&run(gpu, &c, |p, out| p.gemv(&ab, &l, out, Epilogue::Bias, 3)), &want);
+      }
+    }
+
+    let (n, k) = (256, 256);
+    let bytes = blocks(n, k);
+    let bias = random(n, 2);
+    let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q5_K, &bytes)]);
+    let wf = file.tensor("w", &[k, n]).unwrap().to_f32().unwrap();
+    let pos = random(2 * k, 6);
+    for gpu in gpus() {
+      let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+      let pb = up(gpu, &pos);
+      let ids = up(gpu, &[f32::from_bits(1), f32::from_bits(7)]);
+      let want: Vec<f32> = (0..k).map(|i| wf[7 * k + i] + pos[k + i] + bias[i]).collect();
+      assert_close(&run(gpu, &vec![0.0; k], |p, out| p.embed(&l, &pb, out, (&ids, 1), k)), &want);
+    }
+  }
+
+  #[test]
   fn gemm_padded_k() {
     // k = 40 is padded to 64 at load; input rows are 64 wide with zeros after 40, as from im2col.
-    // A linear layer refuses it: its inputs are not padded.
-    let (n, k, m) = (64, 40, 37);
+    // Q4 and Q5 stay packed. F32, F16, and Q8_0 still gain zero columns in F32. A linear layer
+    // refuses the unaligned row: its inputs are not padded.
     let half = |x: &f32| f16::from_f32(*x).to_f32();
-    let mut a = random(m * 64, 3);
-    a.chunks_mut(64).for_each(|row| row[k..].fill(0.0));
-    for (ty, bytes) in weights(n, k).into_iter().take(2) {
-      let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
-      let t = file.tensor("w", &[k, n]).unwrap();
-      let wf: Vec<f32> = t.to_f32().unwrap().iter().map(half).collect();
-      for gpu in gpus() {
-        assert!(gpu.linear(std::slice::from_ref(&t), &[]).is_err());
-        let l = gpu.conv(file.tensor("w", &[k, n]).unwrap(), &[]).unwrap();
-        let ar: Vec<f32> = a.iter().map(half).collect();
-        let want: Vec<f32> = (0..m * n)
-          .map(|i| (0..k).map(|x| ar[i / n * 64 + x] * wf[i % n * k + x]).sum())
-          .collect();
-        let ab = up(gpu, &a);
-        let got = run(gpu, &vec![0.0; m * n], |p, c| p.gemm(&ab, &l, c, m, Epilogue::Bias));
-        assert_close(&got, &want);
+    let run_shape = |rows: usize, k: usize, m: usize| {
+      let cols = if rows.is_multiple_of(32) { rows } else { rows.next_multiple_of(64) };
+      let kp = k.next_multiple_of(32);
+      let mut a = random(m * kp, 3);
+      a.chunks_mut(kp).for_each(|row| row[k..].fill(0.0));
+      for (ty, bytes) in weights(rows, k) {
+        let file = Gguf::with_tensors(&[("w", &[k, rows], ty, &bytes)]);
+        let t = file.tensor("w", &[k, rows]).unwrap();
+        let wf: Vec<f32> = t.to_f32().unwrap().iter().map(half).collect();
+        let packed = matches!(ty, Type::Q4_0 | Type::Q4_1 | Type::Q5_0 | Type::Q5_1);
+        for gpu in gpus() {
+          assert!(gpu.linear(std::slice::from_ref(&t), &[]).is_err());
+          let l = gpu.conv(file.tensor("w", &[k, rows]).unwrap(), &[]).unwrap();
+          assert_eq!(l.k, kp);
+          assert_eq!(l.src_k, if packed { k } else { 0 });
+          // F16 and Q8_0 take the same F32 pad as F32. Q4 and Q5 keep their pipeline index.
+          let expect_ty = match ty {
+            Type::F32 | Type::F16 | Type::Q8_0 => 0,
+            Type::Q5_0 => 3,
+            Type::Q4_0 => 4,
+            Type::Q4_1 => 5,
+            Type::Q5_1 => 6,
+            // An unaligned Q4_K, Q5_K or Q6_K row is not packed. conv stores the zero-padded F32
+            // matrix.
+            Type::Q4_K | Type::Q5_K | Type::Q6_K => 0,
+          };
+          assert_eq!(l.weight.kind() as usize, expect_ty, "{ty:?}");
+          assert_eq!(l.weight.scales().is_some(), packed);
+          if packed {
+            let blocks = l.n * k / 32 + 1;
+            let data = blocks * if matches!(ty, Type::Q5_0 | Type::Q5_1) { 24 } else { 16 };
+            assert_eq!(l.weight.buffer().size(), data as u64, "{ty:?}");
+          }
+          // Every GEMM rounds a to f16, as kernel_mul_mm does. gemv does not.
+          let ar: Vec<f32> = a.iter().map(half).collect();
+          let want: Vec<f32> = (0..m * cols)
+            .map(|i| {
+              let (r, j) = (i / cols, i % cols);
+              if j >= rows { 0.0 } else { (0..k).map(|x| ar[r * kp + x] * wf[j * k + x]).sum() }
+            })
+            .collect();
+          let ab = up(gpu, &a);
+          let got = run(gpu, &vec![0.0; m * cols], |p, c| p.gemm(&ab, &l, c, m, Epilogue::Bias));
+          assert_close(&got, &want);
+        }
       }
+    };
+    // 64 rows, inner 40: every column of the quad past 40 is padding.
+    run_shape(64, 40, 37);
+    // 16 rows, inner 34: the quad at column 32 holds two stored codes and two padding lanes,
+    // and outputs past the 16 rows are the zero padding rows.
+    run_shape(16, 34, 5);
+    // One row of 40 is not a whole number of blocks.
+    let zeros = [0u8; 18];
+    let file = Gguf::with_tensors(&[("w", &[40, 1], Type::Q4_0, &zeros)]);
+    match gpus()[0].conv(file.tensor("w", &[40, 1]).unwrap(), &[]) {
+      Err(err) => assert!(err.to_string().contains("not a whole number of blocks"), "{err}"),
+      Ok(_) => panic!("a partial Q4_0 block was uploaded"),
     }
   }
 
@@ -5279,7 +5991,9 @@ mod tests {
     let n = 100;
     let cols = 128;
     let bias = random(n, 21);
-    for (ty, bytes) in weights(n, k) {
+    for (ty, bytes) in
+      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
+    {
       let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
       let w = t.to_f32().unwrap();
@@ -5345,7 +6059,10 @@ mod tests {
   fn gemv_batch_rms_matches_reference() {
     let (k, pairs, eps) = (96usize, 64usize, 1e-6f32);
     let nw = random(k, 131);
-    for (ty, bu) in weights(pairs, k) {
+    for (ty, bu) in weights(pairs, k)
+      .into_iter()
+      .filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
+    {
       let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
       let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
       let f_g = Gguf::with_tensors(&[("g", &[k, pairs], ty, &bg)]);
@@ -5415,7 +6132,11 @@ mod tests {
       let nw = random(k, 12 + k as u32);
       let rms = (x.iter().map(|v| v * v).sum::<f32>() / k as f32 + eps).sqrt();
       let xn: Vec<f32> = x.iter().zip(&nw).map(|(v, w)| v / rms * w).collect();
-      for ((ty, bu), (_, bg)) in weights(half, k).into_iter().zip(weights(half, k)) {
+      for ((ty, bu), (_, bg)) in weights(half, k)
+        .into_iter()
+        .zip(weights(half, k))
+        .filter(|((ty, _), _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
+      {
         let f_u = Gguf::with_tensors(&[("u", &[k, half], ty, &bu)]);
         let f_g = Gguf::with_tensors(&[("g", &[k, half], ty, &bg)]);
         let wu = f_u.tensor("u", &[k, half]).unwrap().to_f32().unwrap();

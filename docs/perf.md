@@ -18,8 +18,8 @@ Numbers a / b / c follow that clip order.
 
 **GigaAM.** Load reads the GGUF header and streams each tensor from the file into weight buffers
 mapped on unified memory (no staging copy), on a discrete GPU into wgpu staging buffers whose
-copies are submitted every 16 MB while the rest loads; weights stay Q8_0/F16 on the GPU, Q8_0
-scales as f16. Apart from those copies, load runs nothing on the GPU but the fast-kernel probes,
+copies are submitted every 16 MB while the rest loads; weights stay Q8_0/Q4_K/F16 on the GPU,
+Q8_0 scales as f16. Apart from those copies, load runs nothing on the GPU but the fast-kernel probes,
 in one submission. Metal caches compiled pipelines across runs by shader source, so new shaders
 cost 0.2–0.4 s once. Per call: CPU log-mel
 (autovectorized 8-frame real mixed-radix FFT, compact sparse mel dot + Estrin `ln`, 4 threads on
@@ -48,8 +48,10 @@ the 63 position rows of a 32 × 32 block and indexes each score's row directly. 
 longest T so far; its 2T + 15 rows are written per call. Subsampling runs in 8 chunks of output
 rows, with conv0 + ReLU fused into the first depthwise conv and the pointwise convs through the
 GEMM; BatchNorm is folded into a per-channel affine at load. The TDT loop and two LSTM layers run
-on the CPU over Q8_0 weights (`cpu::Q8`: int8 values and an f32 scale per 32) dequantized in NEON
-registers; `q·d` is exact in f32 and the lanes are `dot`'s, so results equal the F32 path bit for
+on the CPU. Q8_0 stays packed (`cpu::Q8`: int8 values and an f32 scale per 32) and is dequantized
+in NEON or AVX2 registers. Q4_K stays packed (`cpu::Q4K`: nibbles, and `d·scale` and `dmin·min`
+as f32 per 32) and is dequantized in AVX2 registers, or one row at a time elsewhere. `q·d` and
+`code·d − m` are exact in f32 and the lanes are `dot`'s, so results equal the F32 path bit for
 bit. A step's LSTM (6.6 MB) and V3 joint (5.2 MB) fit in the performance cores' 16 MB L2. Each
 product goes out in blocks of 64 rows to the caller and up to three persistent workers (running
 inline on the caller if all pools are busy) that take the next block when free (`matvecs`); a layer's `Wx·x` and `Wh·h`
@@ -345,11 +347,67 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
     273.0 / 285.5 / 273.7 ms). Rejected on M1 Metal (`simdgroup_load` with transpose and padded
     shared-memory stride cost more than the pre-transposed fragment staging).
 
+- 2026-11-19, Whisper Q5_K, Apple M1: cache `q4k_dm` in a private scale/minimum pair keyed
+  by the absolute group of 32 in `gemm_fast.wgsl`. At ROWS=64 each thread reuses it over four
+  K steps. `jfk`, warm median of 10, bytes / cache / bytes: turbo 1992.1 / 2016.7 / 1996.7 ms
+  (mins 1983.4 / 2005.8 / 1986.1), large-v3 2909.6 / 2916.5 / 2902.1 ms
+  (mins 2882.9 / 2903.2 / 2891.3). Baseline drift 0.23% and 0.26%. Rejected: turbo is slower
+  and large-v3 has no clear gain. Both transcripts match. The byte layout and Q4_K scale math
+  stay as before.
+
+- 2026-11-19, Whisper Q5_K: store the GPU codes as bytes 0..31, 256 per block, and load a quad with
+  `unpack4xI8`. On the Apple M1 nibble binary, turbo Q5 / Q4 / Q5 was 2136.6 / 2080.4 / 2132.3 ms.
+  `jfk`, warm median of 10. Apple M1, nibbles / bytes / nibbles: turbo 2131.5 / 1988.1 / 2136.6 ms,
+  large-v3 2983.6 / 2903.0 / 2981.4 ms. RX 5700 XT, nibbles / bytes / nibbles: large-v3
+  815.6 / 813.8 / 812.8 ms, turbo 587.2 / 579.8 / 576.7 ms. Transcripts match Q8. The two layouts
+  tie on the 5700 XT. Kept.
+
+- 2026-11-18, Apple M1, Metal 8×8 kernels, the Q5_K nibble plane unchanged. `jfk`, warm median of 10.
+  Q8 / Q5 / Q8: turbo 1934.1 / 2143.4 / 1945.3 ms, large-v3 2833.2 / 2986.3 / 2838.2 ms.
+  `WAVO_KERNELS=matrix8` on turbo Q5 was 2133.5 ms. Transcripts match Q8.
+
+- 2026-11-18, Whisper Q5_K: pack the GPU codes as low nibbles plus a fifth-bit plane, 160 bytes per
+  block, and load eight gemv weights from one word. RX 5700 XT, `jfk`, warm median of 10. Bytes /
+  nibbles / bytes: large-v3 796.7 / 774.6 / 795.6 ms. Turbo bytes 556.4, 556.9, 555.3 and nibbles
+  558.5, 558.3. Both jfk transcripts match Q8. Kept.
+
+- 2026-11-18, Whisper large-v3 Q5_K: timestamp each dispatch in its own pass on `jfk` (RX 5700 XT,
+  one warm call; the sums run a little high). One call's gemv is Q8 93.8 ms, Q4_K 103.6, Q5_K 119.2.
+  Attention and the other kernels match, about 194 ms. Encoder GEMMs are Q8 454 ms, Q4_K 460, Q5_K
+  463. The wall gap is that gemv. The 5-bit pack already cost more than these extra code bytes.
+  No shader change.
+
+- 2026-11-18, Whisper Q5_K: upload the codes as bytes 0..31, 256 per block, instead of the
+  Q5_0 5-bit pack. The gemv spent the difference on that extract. RX 5700 XT, `jfk`, warm
+  median. 5-bit pack, Q8 / Q5 / Q4 / Q8: turbo 554.9 / 576.9 / 552.9 / 545.3, large-v3
+  768.0 / 859.2 / 781.1 / 761.4. Bytes, Q8 / Q5 / Q8: turbo 545.3 / 556.6 / 545.8, large-v3
+  762.2 / 795.7 / 762.2. Both Q5 transcripts match Q8. Kept.
+
 - 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0), portable GEMM (`gemm.wgsl`) on RX 5700 XT
   (RADV NAVI10): staged the rounded weight tile as f16 pairs (`wt16`, 8 KiB vs 16 KiB LDS) for
   every weight type. `wavo bench -n 10` A/B/A (warm median ms): Parakeet Ultra `jfk` `113.4 / 108.9 /
   112.4`, GigaAM v3 `ru-long` `140.8 / 128.3 / 142.7`. Kept for portable adapters without
   `shader-f16`.
+
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T, portable GEMM on an RX 5700 XT (RADV NAVI10).
+  Every weight type stages the rounded K tile as f16 pairs, and Q4_K computes 64 columns per
+  workgroup instead of 128. `wavo bench -n 10`, warm medians, previous / this / previous: Q4
+  Ultra `jfk` 103.3 / 96.4 / 103.7, `dots` 246.6 / 249.9 / 252.8; GigaAM Q4 `ru-short` 52.8 /
+  50.2 / 52.9, `ru-long` 131.6 / 124.6 / 132.1. Q8 Ultra `jfk` 113.4 / 108.9 / 112.4, GigaAM Q8
+  `ru-long` 140.8 / 128.3 / 142.7 ms. The two previous runs agreed. Ultra `dots` stayed inside
+  that spread. Parakeet and GigaAM `jfk`, `dots`, `ru`, `ru-short`, `ru-long` match the previous
+  Q4 text. Kept. The cooperative-matrix GEMM is unchanged.
+
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an RX 5700 XT (RADV
+  NAVI10). The upload stores each group's `d·scale` and `dmin·min` as f32, and the K tile keeps
+  the rounded weights as f16 pairs instead of f32. `wavo bench -n 10`, warm medians, Q8 / Q4 /
+  Q8: Ultra `jfk` 111.5 / 102.3 / 111.6, `dots` 267.8 / 251.2 / 264.6; GigaAM `ru-short` 56.5 /
+  52.9 / 56.8, `ru-long` 140.5 / 129.7 / 140.5 ms. A `wavo serve whisper-medium` was already
+  resident; the two Q8 runs still agreed. Staging those weights as f32 left GigaAM tied
+  (`ru-long` 142.1 / 142.1 / 142.5) and Ultra about 3 ms ahead. `q4_k_gemm` matches. Parakeet
+  `jfk`, `dots`, `ru`, `ru-short`, `ru-long` and GigaAM `ru`, `ru-short`, `ru-long` match the
+  Q8 text and the Q4 text saved before this change. GigaAM `jfk` and `dots` differ from Q8.
+  Kept. The cooperative-matrix GEMM is unchanged.
 
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
@@ -768,6 +826,13 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   3.7 / 3.3 s. Kept; int8 activations, as faster-whisper's, rejected above.
 
 ### CPU decoders
+
+- 2026-11-18, Parakeet Ultra, Q4_K decoder weights stay packed: nibbles in weight order and the
+  f32 products `d·scale` and `dmin·min` per 32. The AVX2 tile uses `dot`'s 16-wide FMAs and
+  matches it bit for bit, including a short last group of rows (`256×6`) and a row that crosses
+  a block (`320×4`). Packing the decoder rows while the K tile was still f32 put Ultra about 3 ms
+  ahead of Q8 on `jfk` and `dots`, and GigaAM did not move. Kept with that GEMM change.
+  GigaAM's decoder still expands both quants to f32.
 
 - 2026-10-10, all models, x86_64: runtime-dispatched AVX2 + FMA versions of the decoder tiles and
   `Q8::rows`, bit-identical. N100 default build decoder ru-long 1243 → 55, dots 2031 → 236 ms;

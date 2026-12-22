@@ -317,6 +317,10 @@ pub mod hub;
 mod moonshine;
 mod moss;
 mod parakeet;
+#[cfg(all(test, feature = "hub"))]
+mod q4_fixture;
+#[cfg(all(test, feature = "hub"))]
+mod q5_fixture;
 mod qwen3;
 mod sentencepiece;
 mod sortformer;

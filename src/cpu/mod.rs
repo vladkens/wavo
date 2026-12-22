@@ -16,8 +16,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 
-use crate::error::Result;
-use crate::gguf::{Tensor, Type};
+use crate::error::{Result, bail};
+use crate::gguf::{Tensor, Type, q4_codes, q4k_group_dm, q4k_packed, q5_codes};
 use crate::{Api, Device, DeviceKind, Kernels};
 
 /// Dot product with 16 independent accumulators (four FMA vectors in flight), summed pairwise so
@@ -613,19 +613,58 @@ fn tile<const R: usize, const F: usize>(w: &[f32], z: &[f32], k: usize) -> [[f32
   std::array::from_fn(|f| std::array::from_fn(|r| dot(&w[r * k..][..k], &z[f * k..][..k])))
 }
 
-/// Weights `[rows][k]` for `matvecs`, kept as Q8_0 or, from an F32 or F16 tensor, as f32 (exact,
-/// as the reference reads them).
+/// Weights `[rows][k]` for `matvecs`. Q8_0, Q5_0 and Q4_0 keep signed codes and one f32 scale per
+/// 32 weights (`q · d`, exact in f32). Q4_K keeps nibbles and the f32 products `d·scale` and
+/// `dmin·min` per 32 (`code · d · scale − dmin · min`, exact in f32). Q4_1 and Q5_1 expand to
+/// f32, because each block also has a minimum; the flat length has to be a whole number of
+/// blocks, or the last row is short. Q5_K expands to f32: each block has a superblock scale and
+/// minimum. Q6_K expands to f32: each weight is a 6-bit code times an i8 scale times the
+/// superblock scale. F32 and F16 stay as f32, as the reference reads them.
 pub enum Matrix {
   Q8(Q8),
+  Q4K(Q4K),
   F32 { k: usize, w: Vec<f32> },
 }
 
 impl Matrix {
   pub fn new(t: &Tensor) -> Result<Self> {
     let k = t.dims[0];
+    if matches!(t.ty, Type::Q8_0 | Type::Q5_0 | Type::Q4_0) && !k.is_multiple_of(32) {
+      bail!("quantized rows of {k} weights are not a multiple of 32");
+    }
+    // Q4_1 and Q5_1 decode whole blocks into a flat buffer. A short buffer panics on the last row.
+    let n = t.len();
+    if matches!(t.ty, Type::Q4_1 | Type::Q5_1) && !n.is_multiple_of(32) {
+      bail!("quantized weights of {n} are not a whole number of blocks");
+    }
     Ok(match t.ty {
-      Type::F32 | Type::F16 => Self::F32 { k, w: t.to_f32()? },
+      Type::F32 | Type::F16 | Type::Q4_1 | Type::Q5_1 | Type::Q5_K | Type::Q6_K => {
+        Self::F32 { k, w: t.to_f32()? }
+      }
+      Type::Q4_K => Self::Q4K(Q4K::new(t)?),
       Type::Q8_0 => Self::Q8(Q8::new(&[t])?),
+      Type::Q5_0 => {
+        let mut b = Vec::new();
+        t.read(1 << 20, |_, piece| b.extend_from_slice(piece))?;
+        let blocks = b.as_chunks::<22>().0;
+        let d = blocks.iter().map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
+        let q = blocks.iter().flat_map(|b| q5_codes(b).map(|c| (c as i8) - 16)).collect();
+        Self::Q8(Q8 { k, q, d })
+      }
+      Type::Q4_0 => {
+        let mut b = Vec::new();
+        t.read(1 << 20, |_, piece| b.extend_from_slice(piece))?;
+        let blocks = b.as_chunks::<18>().0;
+        let d = blocks.iter().map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
+        let q = blocks
+          .iter()
+          .flat_map(|b| {
+            let qs: &[u8; 16] = b[2..].try_into().unwrap();
+            q4_codes(qs).map(|c| (c as i8) - 8)
+          })
+          .collect();
+        Self::Q8(Q8 { k, q, d })
+      }
     })
   }
 
@@ -633,6 +672,7 @@ impl Matrix {
   pub fn row(&self, r: usize) -> Vec<f32> {
     match self {
       Self::Q8(q8) => q8.row(r),
+      Self::Q4K(q4) => q4.row(r),
       Self::F32 { k, w } => w[r * k..][..*k].to_vec(),
     }
   }
@@ -641,6 +681,7 @@ impl Matrix {
   pub fn row_into(&self, r: usize, out: &mut [f32]) {
     match self {
       Self::Q8(q8) => q8.row_into(r, out),
+      Self::Q4K(q4) => q4.row_into(r, out),
       Self::F32 { k, w } => out.copy_from_slice(&w[r * k..][..*k]),
     }
   }
@@ -648,6 +689,7 @@ impl Matrix {
   pub(crate) fn len(&self) -> usize {
     match self {
       Self::Q8(q8) => q8.q.len() / q8.k,
+      Self::Q4K(q4) => q4.q.len() * 2 / q4.k,
       Self::F32 { k, w } => w.len() / k,
     }
   }
@@ -656,6 +698,7 @@ impl Matrix {
   fn rows(&self, r0: usize, x: &[f32], out: &mut [f32]) {
     match self {
       Self::Q8(q8) => q8.rows(r0, x, out),
+      Self::Q4K(q4) => q4.rows(r0, x, out),
       Self::F32 { k, w } => {
         for (o, w) in out.iter_mut().zip(w[r0 * k..].chunks_exact(*k)) {
           *o = dot(w, x);
@@ -665,8 +708,81 @@ impl Matrix {
   }
 }
 
-/// Q8_0 weights `[rows][k]` (k a multiple of 32) as int8 values and one f32 scale per 32. A
-/// weight is `q · d`, exact in f32, so every product below equals `dot` on the dequantized row.
+/// Q4_K weights `[rows][k]`. `q` holds two nibbles per byte in weight order (low nibble first).
+/// `d` and `m` are `d·scale` and `dmin·min` for each flat group of 32. A weight is
+/// `code · d − m`, the same f32 as [`Tensor::to_f32`](crate::gguf::Tensor::to_f32).
+pub(crate) struct Q4K {
+  k: usize,
+  q: Vec<u8>,
+  d: Vec<f32>,
+  m: Vec<f32>,
+}
+
+impl Q4K {
+  fn new(t: &Tensor) -> Result<Self> {
+    let n = t.len();
+    if !n.is_multiple_of(256) {
+      bail!("Q4_K weights of {n} are not a whole number of blocks");
+    }
+    let (mut q, mut d, mut m) =
+      (Vec::with_capacity(n / 2), Vec::with_capacity(n / 32), Vec::with_capacity(n / 32));
+    // Pieces of whole 144-byte blocks.
+    t.read(144 << 13, |_, piece| {
+      for block in piece.as_chunks::<144>().0 {
+        q.extend_from_slice(&q4k_packed(block));
+        for (dj, mj) in q4k_group_dm(block) {
+          d.push(dj);
+          m.push(mj);
+        }
+      }
+    })?;
+    Ok(Self { k: t.dims[0], q, d, m })
+  }
+
+  fn code(&self, flat: usize) -> f32 {
+    let byte = self.q[flat / 2];
+    let code = if flat.is_multiple_of(2) { byte & 15 } else { byte >> 4 };
+    self.d[flat / 32] * code as f32 - self.m[flat / 32]
+  }
+
+  #[cfg(test)]
+  fn row(&self, r: usize) -> Vec<f32> {
+    let mut out = vec![0.0; self.k];
+    self.row_into(r, &mut out);
+    out
+  }
+
+  fn row_into(&self, r: usize, out: &mut [f32]) {
+    let base = r * self.k;
+    for (i, o) in out.iter_mut().enumerate() {
+      *o = self.code(base + i);
+    }
+  }
+
+  /// Rows from `r0` times `x` into `out`. A row whose width is a multiple of 32 dequantizes in
+  /// the AVX2 tile; every other width dequantizes one row and calls [`dot`].
+  fn rows(&self, r0: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::avx2() && self.k.is_multiple_of(32) {
+      // SAFETY: the CPU has AVX2 and FMA, and each row is a whole number of groups of 32.
+      return unsafe { x86::q4k_rows(self, r0, x, out) };
+    }
+
+    let mut row = vec![0.0; self.k];
+    for (i, o) in out.iter_mut().enumerate() {
+      let base = (r0 + i) * self.k;
+      for (c, w) in row.iter_mut().enumerate() {
+        *w = self.code(base + c);
+      }
+      *o = dot(&row, x);
+    }
+  }
+}
+
+/// Q8_0, Q5_0 and Q4_0 weights `[rows][k]` (k a multiple of 32) as int8 codes and one f32 scale
+/// per 32. A Q8_0 code is the file's i8; a Q5_0 code is `code - 16` (−16..=15); a Q4_0 code is
+/// `code - 8` (−8..=7). A weight is `q · d`, exact in f32, so every product below equals `dot` on
+/// the dequantized row.
 pub struct Q8 {
   k: usize,
   q: Vec<i8>,
@@ -769,7 +885,7 @@ impl Q8 {
 mod x86 {
   use std::arch::x86_64::*;
 
-  use super::{OnceLock, Q8};
+  use super::{OnceLock, Q4K, Q8};
 
   pub fn avx2() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
@@ -1325,6 +1441,53 @@ mod x86 {
       }
     }
   }
+
+  /// `dot` of Q4_K rows: each group of 32 is `code · d − m` in registers, then the same 16-wide
+  /// FMAs as [`dot`](super::dot). A short last group of rows repeats its last row.
+  #[target_feature(enable = "avx2,fma")]
+  pub fn q4k_rows(q4: &Q4K, r0: usize, x: &[f32], out: &mut [f32]) {
+    let k = q4.k;
+    let (q, d, m, x) = (&q4.q, &q4.d, &q4.m, &x[..k]);
+    let nib = _mm_set1_epi8(0x0f);
+    for (g, out) in out.chunks_mut(4).enumerate() {
+      let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+      for i in (0..k).step_by(32) {
+        // SAFETY: 32 floats of `x` below k.
+        let xs = unsafe {
+          [
+            _mm256_loadu_ps(x.as_ptr().add(i)),
+            _mm256_loadu_ps(x.as_ptr().add(i + 8)),
+            _mm256_loadu_ps(x.as_ptr().add(i + 16)),
+            _mm256_loadu_ps(x.as_ptr().add(i + 24)),
+          ]
+        };
+        for (j, acc) in acc.iter_mut().enumerate() {
+          let flat = (r0 + 4 * g + j.min(out.len() - 1)) * k + i;
+          let scale = _mm256_set1_ps(d[flat / 32]);
+          let min = _mm256_set1_ps(m[flat / 32]);
+          for (half, xs) in xs.as_chunks::<2>().0.iter().enumerate() {
+            let at = flat + 16 * half;
+            // SAFETY: eight nibble bytes, weights `at..at + 16`, inside `q`. `movq` has no
+            // alignment requirement.
+            let raw = unsafe { _mm_loadl_epi64(q.as_ptr().add(at / 2).cast()) };
+            let lo = _mm_and_si128(raw, nib);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), nib);
+            let seq = _mm_unpacklo_epi8(lo, hi);
+            let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(seq));
+            let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(seq)));
+            let w0 = _mm256_sub_ps(_mm256_mul_ps(c0, scale), min);
+            let w1 = _mm256_sub_ps(_mm256_mul_ps(c1, scale), min);
+            acc[0] = _mm256_fmadd_ps(w0, xs[0], acc[0]);
+            acc[1] = _mm256_fmadd_ps(w1, xs[1], acc[1]);
+          }
+        }
+      }
+
+      for (o, [a, b]) in out.iter_mut().zip(acc) {
+        *o = sum(a, b);
+      }
+    }
+  }
 }
 
 /// Converts `src` f32 values to IEEE f16 in `dst`.
@@ -1544,6 +1707,40 @@ mod tests {
   use crate::gguf::{Gguf, Type};
 
   #[test]
+  fn quantized_matrices_require_block_aligned_rows() {
+    for (ty, block_size) in [(Type::Q8_0, 34), (Type::Q5_0, 22), (Type::Q4_0, 18)] {
+      let bytes = vec![0; block_size];
+      let g = Gguf::with_tensors(&[("w", &[40], ty, &bytes)]);
+      assert!(super::Matrix::new(&g.tensor("w", &[40]).unwrap()).is_err(), "{ty:?}");
+
+      let bytes = vec![0; block_size];
+      let g = Gguf::with_tensors(&[("w", &[32], ty, &bytes)]);
+      assert!(super::Matrix::new(&g.tensor("w", &[32]).unwrap()).is_ok(), "{ty:?}");
+    }
+  }
+
+  #[test]
+  fn affine_expansion_needs_whole_blocks() {
+    // [40, 2] stores two blocks (64 values). The second 40-wide row used to panic.
+    // Four rows of 40 are 160 values, five whole blocks, so a 40-wide row still loads.
+    for (ty, block) in [(Type::Q4_1, 20usize), (Type::Q5_1, 24)] {
+      let short = vec![0; 2 * block];
+      let g = Gguf::with_tensors(&[("w", &[40, 2], ty, &short)]);
+      match super::Matrix::new(&g.tensor("w", &[40, 2]).unwrap()) {
+        Err(err) => {
+          assert!(err.to_string().contains("not a whole number of blocks"), "{ty:?}: {err}")
+        }
+        Ok(_) => panic!("{ty:?} accepted a short expansion"),
+      }
+
+      let full = vec![0; 5 * block];
+      let g = Gguf::with_tensors(&[("w", &[40, 4], ty, &full)]);
+      let w = super::Matrix::new(&g.tensor("w", &[40, 4]).unwrap()).unwrap();
+      assert_eq!(w.row(3), vec![0.0; 40], "{ty:?}");
+    }
+  }
+
+  #[test]
   fn matmul_matches_dot() {
     let (k, rows, frames) = (333, 8, 5);
     let v: Vec<f32> =
@@ -1574,13 +1771,19 @@ mod tests {
   fn matrices_load_every_tensor_type() {
     // 70 rows of 64 weights q/8 with q in -15..=15: exact in all three types, Q8_0 with scale 1/8.
     let (k, rows) = (64, 70);
-    let v: Vec<f32> = (0..rows * k).map(|i| (i * 7919 % 31) as f32 / 8.0 - 15.0 / 8.0).collect();
+    let v: Vec<f32> = (0..rows * k)
+      .map(|i| {
+        let d = 0.5 * (1 + ((i / 32) % 3)) as f32;
+        ((i % 31) as f32 - 15.0) * d
+      })
+      .collect();
     let f32s: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
     let f16s: Vec<u8> = v.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
     let mut q8 = Vec::new();
-    for b in v.as_chunks::<32>().0 {
-      q8.extend(f16::from_f32(0.125).to_le_bytes());
-      q8.extend(b.map(|v| (v * 8.0) as i8 as u8));
+    for (i, b) in v.as_chunks::<32>().0.iter().enumerate() {
+      let d = 0.5 * (1 + (i % 3)) as f32;
+      q8.extend(f16::from_f32(d).to_le_bytes());
+      q8.extend(b.map(|v| (v / d) as i8 as u8));
     }
 
     let x: Vec<f32> = (0..k).map(|i| (i * 31 % 17) as f32 / 8.0 - 1.0).collect();
@@ -1588,7 +1791,9 @@ mod tests {
     for (ty, bytes) in [(Type::F32, f32s), (Type::F16, f16s), (Type::Q8_0, q8)] {
       let g = Gguf::with_tensors(&[("w", &[k, rows], ty, &bytes)]);
       let w = super::Matrix::new(&g.tensor("w", &[k, rows]).unwrap()).unwrap();
-      assert_eq!(w.row(69), v[69 * k..], "{ty:?}");
+      for r in 0..rows {
+        assert_eq!(w.row(r), v[r * k..(r + 1) * k], "{ty:?}, row {r}");
+      }
       let [got] = super::matvecs([(&w, &x)]);
       assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want, "{ty:?}");
     }
@@ -1604,5 +1809,83 @@ mod tests {
     assert_eq!(super::perf_core_count(&[(8, None), (4, None)]), Some(8));
     assert_eq!(super::perf_core_count(&[(4, Some("Efficiency"))]), None);
     assert_eq!(super::perf_core_count(&[]), None);
+  }
+
+  #[test]
+  fn q5_0_matches_dot() {
+    // Each block is codes 0..31 at scale 0.5, which quantizes back to itself. 70 rows: a full
+    // 64-row block and a short one whose last 4-row group has 2 rows.
+    let (k, rows) = (64, 70);
+    let v: Vec<f32> = (0..rows * k)
+      .map(|i| {
+        let d = 0.5 * (1 + ((i / 32) % 3)) as f32;
+        ((i % 32) as f32 - 16.0) * d
+      })
+      .collect();
+    let q5 = crate::gguf::quantize_q5_0(&v);
+    let x: Vec<f32> = (0..k).map(|i| (i * 31 % 17) as f32 / 8.0 - 1.0).collect();
+    let want: Vec<u32> = v.chunks_exact(k).map(|r| super::dot(r, &x).to_bits()).collect();
+    let g = Gguf::with_tensors(&[("w", &[k, rows], Type::Q5_0, &q5)]);
+    let w = super::Matrix::new(&g.tensor("w", &[k, rows]).unwrap()).unwrap();
+    for r in 0..rows {
+      assert_eq!(w.row(r), v[r * k..(r + 1) * k], "row {r}");
+    }
+    let [got] = super::matvecs([(&w, &x)]);
+    assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want);
+  }
+
+  #[test]
+  fn block32_matches_dot() {
+    // Grids that quantize back to themselves. Q4_0 stays on the Q8 tile; Q4_1 and Q5_1 expand.
+    // Q4_K stays packed; its block is 256, so it has its own test.
+    // 70 rows: a full 64-row block and a short one whose last 4-row group has 2 rows.
+    let (k, rows) = (64, 70);
+    let x: Vec<f32> = (0..k).map(|i| (i * 31 % 17) as f32 / 8.0 - 1.0).collect();
+    for (ty, levels, offset) in
+      [(Type::Q4_0, 16, -8.0), (Type::Q4_1, 16, -1.0), (Type::Q5_1, 32, 0.0)]
+    {
+      let v: Vec<f32> = (0..rows * k)
+        .map(|i| {
+          let scale = 0.5 * (1 + ((i / 32) % 3)) as f32;
+          let code = (i % levels) as f32;
+          if ty == Type::Q4_0 { (code - 8.0) * scale } else { code * scale + offset }
+        })
+        .collect();
+      let bytes = match ty {
+        Type::Q4_0 => crate::gguf::quantize_q4_0(&v),
+        Type::Q4_1 => crate::gguf::quantize_q4_1(&v),
+        Type::Q5_1 => crate::gguf::quantize_q5_1(&v),
+        _ => unreachable!(),
+      };
+      let want: Vec<u32> = v.chunks_exact(k).map(|r| super::dot(r, &x).to_bits()).collect();
+      let g = Gguf::with_tensors(&[("w", &[k, rows], ty, &bytes)]);
+      let w = super::Matrix::new(&g.tensor("w", &[k, rows]).unwrap()).unwrap();
+      for r in 0..rows {
+        assert_eq!(w.row(r), v[r * k..(r + 1) * k], "{ty:?}, row {r}");
+      }
+      let [got] = super::matvecs([(&w, &x)]);
+      assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want, "{ty:?}");
+    }
+  }
+
+  #[test]
+  fn q4_k_matches_dot() {
+    // The packed row matches the dequantized block, and the matvec matches a dot of that row.
+    // 256×6 hits a short last group of rows. 320×4 crosses a 256-weight block inside the row.
+    for (k, rows) in [(256, 6), (320, 4)] {
+      let v: Vec<f32> = (0..rows * k).map(|i| (i % 19) as f32 / 3.0 - 2.0).collect();
+      let bytes = crate::gguf::quantize_q4_k(&v);
+      let x: Vec<f32> = (0..k).map(|i| (i * 31 % 17) as f32 / 8.0 - 1.0).collect();
+      let g = Gguf::with_tensors(&[("w", &[k, rows], Type::Q4_K, &bytes)]);
+      let t = g.tensor("w", &[k, rows]).unwrap();
+      let deq = t.to_f32().unwrap();
+      let w = super::Matrix::new(&t).unwrap();
+      for r in 0..rows {
+        assert_eq!(w.row(r), deq[r * k..(r + 1) * k], "k {k}, row {r}");
+      }
+      let want: Vec<u32> = deq.chunks_exact(k).map(|r| super::dot(r, &x).to_bits()).collect();
+      let [got] = super::matvecs([(&w, &x)]);
+      assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want, "k {k}");
+    }
   }
 }

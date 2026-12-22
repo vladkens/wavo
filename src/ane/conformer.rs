@@ -165,8 +165,8 @@ impl Graph<'_> {
   }
 
   /// The linear layer `{name}.weight` (ggml `dims`, `[.., in, out]`) over the last axis of `x`,
-  /// with `{name}.bias` when `bias`. Q8_0 weights become int8 per output row when `int8`, others
-  /// F16.
+  /// with `{name}.bias` when `bias`. Q8_0 weights become int8 per output row when `int8`. Q4_0,
+  /// Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K and the float types are dequantized and stored as F16.
   pub fn linear(&mut self, x: &Var, name: &str, dims: &[usize], bias: bool) -> Result<Var> {
     let n_out = dims[dims.len() - 1];
     let t = self.g.tensor(&format!("{name}.weight"), dims)?;
