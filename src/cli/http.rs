@@ -4,7 +4,6 @@
 //! connection.
 
 use std::io::{self, BufRead, Read, Write};
-use std::ops::Range;
 
 /// The longest request head (request line and headers), and line of a chunked body, in bytes.
 const MAX_HEAD: usize = 64 << 10;
@@ -90,71 +89,190 @@ pub fn query<'a>(query: &'a str, key: &str) -> Option<&'a str> {
   query.split('&').find_map(|p| p.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
 }
 
+/// The request body with `head`, read by its Content-Length or chunked encoding, of up to
+/// `limit` bytes. Once the length is known to fit, it answers `Expect: 100-continue` on `w`.
+///
+/// It reads as the body's bytes arrive, so a form can be parsed as it is uploaded: at most a
+/// chunk or the caller's buffer is held in memory.
+pub struct BodyReader<'a, R: BufRead> {
+  r: &'a mut R,
+  framing: Framing,
+  /// The body bytes read so far, for `limit`.
+  read: usize,
+  limit: usize,
+}
+
+enum Framing {
+  /// Content-Length body with `left` bytes remaining.
+  Length(u64),
+  /// Chunked body with `left` bytes remaining in the current chunk (`0` before the next size line).
+  Chunked { left: u64 },
+  /// Clean EOF reached.
+  Done,
+  /// HTTP-level failure reported through `Read` as an `io::Error`, kept for `take_error`.
+  Failed(Option<Fail>),
+}
+
+impl<'a, R: BufRead> BodyReader<'a, R> {
+  pub fn new(
+    r: &'a mut R,
+    w: &mut impl Write,
+    head: &Head,
+    limit: usize,
+  ) -> Res<BodyReader<'a, R>> {
+    let encoding = head.header("transfer-encoding").map(str::to_ascii_lowercase);
+    let chunked = encoding.is_some_and(|e| e.ends_with("chunked"));
+    let framing = match head.header("content-length") {
+      _ if chunked => Framing::Chunked { left: 0 },
+      Some(len) => {
+        let len = len.trim().parse::<u64>().map_err(|_| fail(400, "bad Content-Length"))?;
+        if len > limit as u64 {
+          return Err(too_large(limit));
+        }
+        Framing::Length(len)
+      }
+      None => return Err(fail(411, "send the body with a Content-Length or chunked")),
+    };
+
+    if head.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
+      w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+      w.flush()?;
+    }
+
+    Ok(BodyReader { r, framing, read: 0, limit })
+  }
+
+  /// The length of a Content-Length body, for sizing a buffer up front.
+  pub fn len(&self) -> Option<usize> {
+    match self.framing {
+      Framing::Length(left) => usize::try_from(left).ok(),
+      _ => None,
+    }
+  }
+
+  /// The status of the last failure, when `Read` reported one.
+  pub fn take_error(&mut self) -> Option<Fail> {
+    match &mut self.framing {
+      Framing::Failed(error) => error.take(),
+      _ => None,
+    }
+  }
+
+  /// Converts a failed `Read` call into its HTTP-level `Fail` when recorded, else maps `err`.
+  fn finish_err(&mut self, err: io::Error) -> Fail {
+    self.take_error().unwrap_or_else(|| err.into())
+  }
+
+  fn http_error(&mut self, f: Fail) -> io::Error {
+    let message = f.message.clone();
+    self.framing = Framing::Failed(Some(f));
+    io::Error::new(io::ErrorKind::InvalidData, message)
+  }
+
+  /// A line of the framing, its HTTP-level failure kept for `take_error`.
+  fn next_line(&mut self) -> io::Result<Vec<u8>> {
+    match line(self.r) {
+      Ok(l) => Ok(l),
+      Err(f) => Err(self.http_error(f)),
+    }
+  }
+
+  /// Reads one chunked chunk: its size line, its data and line end, up to the empty chunk and
+  /// its trailers.
+  fn chunk(&mut self, mut left: u64, buf: &mut [u8]) -> io::Result<usize> {
+    if left == 0 {
+      let size = match httparse::parse_chunk_size(&self.next_line()?) {
+        Ok(httparse::Status::Complete((_, size))) => size,
+        _ => return Err(self.http_error(fail(400, "bad chunk size"))),
+      };
+      if size == 0 {
+        self.trailers()?;
+        self.framing = Framing::Done;
+        return Ok(0);
+      }
+      if size > self.limit.saturating_sub(self.read) as u64 {
+        return Err(self.http_error(too_large(self.limit)));
+      }
+      left = size;
+      self.framing = Framing::Chunked { left };
+    }
+
+    let want = (buf.len() as u64).min(left) as usize;
+    let n = self.r.read(&mut buf[..want])?;
+    if n == 0 {
+      return Err(self.http_error(fail(400, "a chunked body ended early")));
+    }
+    left -= n as u64;
+    self.read = self.read.saturating_add(n);
+    self.framing = Framing::Chunked { left };
+    if left == 0 && !matches!(&self.next_line()?[..], b"\r\n" | b"\n") {
+      return Err(self.http_error(fail(400, "bad chunk")));
+    }
+    Ok(n)
+  }
+
+  /// The trailer lines after the last chunk, up to an empty one.
+  fn trailers(&mut self) -> io::Result<()> {
+    let mut trailers = 0usize;
+    loop {
+      let l = self.next_line()?;
+      match &l[..] {
+        b"\r\n" | b"\n" => return Ok(()),
+        _ if trailers.saturating_add(l.len()) > MAX_HEAD => {
+          return Err(self.http_error(fail(431, "the trailers are over 64 KiB")));
+        }
+        _ => trailers = trailers.saturating_add(l.len()),
+      }
+    }
+  }
+}
+
+impl<R: BufRead> Read for BodyReader<'_, R> {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    match self.framing {
+      Framing::Done => Ok(0),
+      Framing::Failed(ref err) => {
+        let msg = err.as_ref().map_or("body reader already failed", |f| f.message.as_str());
+        Err(io::Error::new(io::ErrorKind::InvalidData, msg))
+      }
+      Framing::Length(0) => {
+        self.framing = Framing::Done;
+        Ok(0)
+      }
+      Framing::Length(left) => {
+        let want = (buf.len() as u64).min(left) as usize;
+        let n = self.r.read(&mut buf[..want])?;
+        if n == 0 {
+          return Err(self.http_error(fail(400, "the body ended early")));
+        }
+        let remaining = left - n as u64;
+        self.framing = if remaining == 0 { Framing::Done } else { Framing::Length(remaining) };
+        self.read = self.read.saturating_add(n);
+        Ok(n)
+      }
+      Framing::Chunked { left } => self.chunk(left, buf),
+    }
+  }
+}
+
 /// Reads the body of the request with `head`, of up to `limit` bytes, by its Content-Length or
 /// chunked. Once the length is known to fit, answers `Expect: 100-continue` on `w`.
 pub fn body(r: &mut impl BufRead, w: &mut impl Write, head: &Head, limit: usize) -> Res<Vec<u8>> {
-  let encoding = head.header("transfer-encoding").map(str::to_ascii_lowercase);
-  let chunked = encoding.is_some_and(|e| e.ends_with("chunked"));
-  let len = match head.header("content-length") {
-    _ if chunked => None,
-    Some(len) => Some(len.trim().parse::<usize>().map_err(|_| fail(400, "bad Content-Length"))?),
-    None => return Err(fail(411, "send the body with a Content-Length or chunked")),
-  };
-  if len.is_some_and(|len| len > limit) {
-    return Err(too_large(limit));
+  let mut body = BodyReader::new(r, w, head, limit)?;
+  // Reserve what a normal payload is, never what a forged Content-Length claims.
+  let len = body.len().unwrap_or(0).min(4 << 20);
+  let mut bytes = Vec::with_capacity(len);
+  match body.read_to_end(&mut bytes) {
+    Ok(_) => Ok(bytes),
+    Err(e) => Err(body.finish_err(e)),
   }
-
-  if head.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
-    w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-    w.flush()?;
-  }
-
-  let Some(len) = len else { return chunks(r, limit) };
-  let mut body = Vec::new();
-  r.by_ref().take(len as u64).read_to_end(&mut body)?;
-  if body.len() < len {
-    return Err(fail(400, "the body ended early"));
-  }
-
-  Ok(body)
 }
 
 fn too_large(limit: usize) -> Fail {
   fail(413, format!("the body is over {} MB", limit >> 20))
-}
-
-/// A chunked body: chunks of a hex size line (maybe with `;extensions`), the data and a line
-/// end, up to a chunk of size 0, then trailer lines up to an empty one.
-fn chunks(r: &mut impl BufRead, limit: usize) -> Res<Vec<u8>> {
-  let mut body = Vec::new();
-  loop {
-    let size = match httparse::parse_chunk_size(&line(r)?) {
-      Ok(httparse::Status::Complete((_, size))) => size,
-      _ => return Err(fail(400, "bad chunk size")),
-    };
-    if size == 0 {
-      break;
-    }
-
-    if size > (limit - body.len()) as u64 {
-      return Err(too_large(limit));
-    }
-
-    let n = r.by_ref().take(size).read_to_end(&mut body)?;
-    if n as u64 != size || !matches!(&line(r)?[..], b"\r\n" | b"\n") {
-      return Err(fail(400, "bad chunk"));
-    }
-  }
-
-  let mut trailers = 0;
-  loop {
-    let l = line(r)?;
-    match &l[..] {
-      b"\r\n" | b"\n" => return Ok(body),
-      _ if trailers + l.len() > MAX_HEAD => return Err(fail(431, "the trailers are over 64 KiB")),
-      _ => trailers += l.len(),
-    }
-  }
 }
 
 /// A line with its line end.
@@ -168,57 +286,6 @@ fn line(r: &mut impl BufRead) -> Res<Vec<u8>> {
   Ok(line)
 }
 
-/// One field of a `multipart/form-data` form.
-#[derive(Debug, PartialEq)]
-pub struct Part {
-  pub name: String,
-  pub filename: Option<String>,
-  /// Where its value lies in the body.
-  pub data: Range<usize>,
-}
-
-/// The fields of a form `body` sent with the Content-Type `content_type`.
-pub fn multipart(content_type: &str, body: &[u8]) -> Res<Vec<Part>> {
-  let kind = content_type.split(';').next().unwrap_or_default().trim();
-  let form = kind.eq_ignore_ascii_case("multipart/form-data");
-  let boundary = param(content_type, "boundary").filter(|_| form);
-  let boundary = boundary.ok_or_else(|| fail(415, "send the request as multipart/form-data"))?;
-  if !(1..=70).contains(&boundary.len()) {
-    return Err(fail(400, "a multipart boundary is 1 to 70 characters (RFC 2046)"));
-  }
-
-  let bad = || fail(400, "a broken multipart/form-data body");
-  // Each part ends at a line end and a delimiter; the first delimiter needs no line end.
-  let delimiter = format!("\r\n--{boundary}").into_bytes();
-  let mut pos = find(body, &delimiter[2..], 0).ok_or_else(bad)? + delimiter.len() - 2;
-  let mut parts = Vec::new();
-  while !body[pos..].starts_with(b"--") {
-    if !body[pos..].starts_with(b"\r\n") {
-      return Err(bad());
-    }
-
-    if parts.len() == MAX_PARTS {
-      return Err(fail(400, format!("a form of over {MAX_PARTS} fields")));
-    }
-
-    let mut headers = [httparse::EMPTY_HEADER; 16];
-    let Ok(httparse::Status::Complete((n, headers))) =
-      httparse::parse_headers(&body[pos + 2..], &mut headers)
-    else {
-      return Err(bad());
-    };
-    let disposition = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-disposition"));
-    let disposition = disposition.map(|h| String::from_utf8_lossy(h.value)).unwrap_or_default();
-    let start = pos + 2 + n;
-    let end = find(body, &delimiter, start).ok_or_else(bad)?;
-    let (name, filename) = (param(&disposition, "name"), param(&disposition, "filename"));
-    parts.push(Part { name: name.unwrap_or_default(), filename, data: start..end });
-    pos = end + delimiter.len();
-  }
-
-  Ok(parts)
-}
-
 /// The parameter `key` of a header value such as `form-data; name="file"`, unquoted.
 fn param(value: &str, key: &str) -> Option<String> {
   value.split(';').skip(1).find_map(|p| {
@@ -230,6 +297,276 @@ fn param(value: &str, key: &str) -> Option<String> {
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
   let i = haystack.get(from..)?.windows(needle.len()).position(|w| w == needle)?;
   Some(from + i)
+}
+
+/// The longest small form field `multipart_stream` keeps, in bytes.
+const MAX_FORM_FIELD: usize = 64 << 10;
+/// The buffer `multipart_stream` scans the boundary in: compacted before it grows past this size,
+/// so a file upload is never held in memory.
+const FORM_BUFFER: usize = 64 << 10;
+
+/// The audio field of a form being streamed: a `Read` of its bytes, from the request as they
+/// arrive.
+pub struct FileReader<'p, 'a, R: BufRead> {
+  form: &'p mut Form<'a, R>,
+}
+
+impl<R: BufRead> Read for FileReader<'_, '_, R> {
+  fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+    match self.form.read_part(out) {
+      Ok(n) => Ok(n),
+      Err(f) => {
+        let e = io::Error::new(io::ErrorKind::InvalidData, f.message.clone());
+        self.form.state = FormState::Failed(Some(f));
+        Err(e)
+      }
+    }
+  }
+}
+
+enum FormState {
+  /// Ready to scan for the next boundary delimiter (at form start or after a completed part).
+  Boundary,
+  /// Streaming bytes of the current part up to the next boundary delimiter.
+  Part,
+  /// Closing `--boundary--` delimiter reached.
+  Done,
+  /// HTTP/framing failure recorded while reading a part through `FileReader`.
+  Failed(Option<Fail>),
+}
+
+/// A `multipart/form-data` body streamed from `BodyReader`, with a sliding buffer over the
+/// boundary.
+struct Form<'a, R: BufRead> {
+  body: BodyReader<'a, R>,
+  buf: Vec<u8>,
+  pos: usize,
+  delim: Vec<u8>,
+  parts: usize,
+  state: FormState,
+}
+
+impl<'a, R: BufRead> Form<'a, R> {
+  fn new(r: &'a mut R, w: &mut impl Write, head: &Head, limit: usize) -> Res<Form<'a, R>> {
+    let content_type = head.header("content-type").unwrap_or_default();
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    if !kind.eq_ignore_ascii_case("multipart/form-data") {
+      return Err(fail(415, "send the request as multipart/form-data"));
+    }
+    let boundary = param(content_type, "boundary")
+      .ok_or_else(|| fail(415, "send the request as multipart/form-data"))?;
+    if !(1..=70).contains(&boundary.len()) {
+      return Err(fail(400, "a multipart boundary is 1 to 70 characters (RFC 2046)"));
+    }
+    let body = BodyReader::new(r, w, head, limit)?;
+    // A leading line end lets the first boundary match like every other one.
+    Ok(Form {
+      body,
+      buf: b"\r\n".to_vec(),
+      pos: 0,
+      delim: format!("\r\n--{boundary}").into_bytes(),
+      parts: 0,
+      state: FormState::Boundary,
+    })
+  }
+
+  fn take_error(&mut self) -> Option<Fail> {
+    match &mut self.state {
+      FormState::Failed(err) => err.take(),
+      _ => None,
+    }
+  }
+
+  /// Reads from the body until `want` bytes are unread, unless it ends first.
+  fn fill(&mut self, want: usize) -> Res<bool> {
+    let mut tmp = [0u8; 8192];
+    while self.buf.len() - self.pos < want {
+      let n = match self.body.read(&mut tmp) {
+        Ok(0) => return Ok(false),
+        Ok(n) => n,
+        Err(e) => return Err(self.body.finish_err(e)),
+      };
+      if self.pos > 0 && self.buf.len().saturating_add(n) > FORM_BUFFER {
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+      }
+      self.buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(true)
+  }
+
+  /// Moves to the next part, past its boundary: false after the closing one.
+  fn next_part(&mut self) -> Res<bool> {
+    match &mut self.state {
+      FormState::Done => return Ok(false),
+      FormState::Failed(err) => {
+        return Err(err.take().unwrap_or_else(|| fail(400, "a broken multipart/form-data body")));
+      }
+      FormState::Part => self.skip_part()?,
+      FormState::Boundary => {}
+    }
+    loop {
+      if let Some(i) = find(&self.buf[self.pos..], &self.delim, 0) {
+        self.pos += i + self.delim.len();
+        self.fill(2)?;
+        let rest = &self.buf[self.pos..];
+        if rest.starts_with(b"--") {
+          self.state = FormState::Done;
+          return Ok(false);
+        }
+        if rest.starts_with(b"\r\n") {
+          if self.parts == MAX_PARTS {
+            return Err(fail(400, format!("a form of over {MAX_PARTS} fields")));
+          }
+          self.parts += 1;
+          self.pos += 2;
+          return Ok(true);
+        }
+        return Err(fail(400, "a broken multipart/form-data body"));
+      }
+      let available = self.buf.len() - self.pos;
+      if available > MAX_HEAD + self.delim.len() {
+        return Err(fail(400, "a broken multipart/form-data body"));
+      }
+      if !self.fill(available + 1)? {
+        return Err(fail(400, "a broken multipart/form-data body"));
+      }
+    }
+  }
+
+  /// The headers of the current part: its field name and file name.
+  fn headers(&mut self) -> Res<(String, Option<String>)> {
+    let mut bytes = Vec::new();
+    loop {
+      let Some(nl) = self.buf[self.pos..].iter().position(|&b| b == b'\n') else {
+        let available = self.buf.len() - self.pos;
+        if bytes.len().saturating_add(available) > MAX_HEAD {
+          return Err(fail(431, "the part's headers are over 64 KiB"));
+        }
+        if !self.fill(available + 1)? {
+          return Err(fail(400, "a broken multipart/form-data body"));
+        }
+        continue;
+      };
+      let end = self.pos + nl + 1;
+      let line = &self.buf[self.pos..end];
+      let empty = matches!(line, b"\r\n" | b"\n");
+      if bytes.len().saturating_add(line.len()) > MAX_HEAD {
+        return Err(fail(431, "the part's headers are over 64 KiB"));
+      }
+      bytes.extend_from_slice(line);
+      self.pos = end;
+      if empty {
+        break;
+      }
+    }
+
+    let mut headers = [httparse::EMPTY_HEADER; 16];
+    let headers = match httparse::parse_headers(&bytes, &mut headers) {
+      Ok(httparse::Status::Complete((_, headers))) => headers,
+      _ => return Err(fail(400, "a broken multipart/form-data body")),
+    };
+    let disposition = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-disposition"));
+    let disposition = disposition.map(|h| String::from_utf8_lossy(h.value)).unwrap_or_default();
+    self.state = FormState::Part;
+    Ok((param(&disposition, "name").unwrap_or_default(), param(&disposition, "filename")))
+  }
+
+  /// Reads the current part's bytes into `out`, up to the boundary. 0 at its end.
+  fn read_part(&mut self, out: &mut [u8]) -> Res<usize> {
+    if out.is_empty() {
+      return Ok(0);
+    }
+    match &mut self.state {
+      FormState::Boundary | FormState::Done => return Ok(0),
+      FormState::Failed(err) => {
+        return Err(err.take().unwrap_or_else(|| fail(400, "a broken multipart/form-data body")));
+      }
+      FormState::Part => {}
+    }
+    loop {
+      if let Some(i) = find(&self.buf[self.pos..], &self.delim, 0) {
+        if i == 0 {
+          self.state = FormState::Boundary;
+          return Ok(0);
+        }
+        let n = out.len().min(i);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        return Ok(n);
+      }
+      let available = self.buf.len() - self.pos;
+      let safe = available.saturating_sub(self.delim.len() - 1);
+      if safe > 0 {
+        let n = out.len().min(safe);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        return Ok(n);
+      }
+      if !self.fill(self.delim.len())? {
+        return Err(fail(400, "a multipart/form-data body ended before its boundary"));
+      }
+    }
+  }
+
+  /// Reads the rest of the current part and drops it.
+  fn skip_part(&mut self) -> Res<()> {
+    let mut tmp = [0u8; 8192];
+    while self.read_part(&mut tmp)? > 0 {}
+    Ok(())
+  }
+
+  /// Reads the current part as a small field into `out`, failing past `MAX_FORM_FIELD`.
+  fn field(&mut self, out: &mut Vec<u8>) -> Res<()> {
+    let mut tmp = [0u8; 8192];
+    loop {
+      let n = self.read_part(&mut tmp)?;
+      if n == 0 {
+        return Ok(());
+      }
+      if out.len().saturating_add(n) > MAX_FORM_FIELD {
+        return Err(fail(400, format!("the form field is over {MAX_FORM_FIELD} bytes")));
+      }
+      out.extend_from_slice(&tmp[..n]);
+    }
+  }
+}
+
+/// Reads a `multipart/form-data` body as it arrives: the small fields into `fields` (name and
+/// value, in the order sent) and the field `file_field` into `file` as a streaming `Read`, so
+/// that a field's position in the form doesn't matter and the upload is never held whole.
+pub fn multipart_stream<'a, R: BufRead, T>(
+  r: &'a mut R,
+  w: &mut impl Write,
+  head: &Head,
+  limit: usize,
+  file_field: &str,
+  fields: &mut Vec<(String, Vec<u8>)>,
+  mut file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>) -> Res<T>,
+) -> Res<Option<T>> {
+  let mut form = Form::new(r, w, head, limit)?;
+  let mut found = None;
+  while form.next_part()? {
+    let (name, filename) = form.headers()?;
+    if name == file_field && found.is_none() {
+      let value = {
+        let mut reader = FileReader { form: &mut form };
+        file(filename.as_deref(), &mut reader)
+      };
+      if let Some(err) = form.take_error() {
+        return Err(err);
+      }
+      found = Some(value?);
+      form.skip_part()?;
+    } else if name == file_field {
+      form.skip_part()?;
+    } else {
+      let mut value = Vec::new();
+      form.field(&mut value)?;
+      fields.push((name, value));
+    }
+  }
+  Ok(found)
 }
 
 /// Writes a whole response, which closes the connection.
@@ -345,31 +682,39 @@ mod tests {
 
   #[test]
   fn forms() {
+    let stream_ct = |content_type: &str, body: &[u8]| {
+      let raw = format!(
+        "POST / HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+      );
+      let req = [raw.as_bytes(), body].concat();
+      stream_form(&mut &req[..], 1 << 20)
+    };
     let body = b"preamble\r\n--XyZ\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a b.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--X\r\n\r\n--XyZ\r\nContent-Disposition: form-data; name=model\r\n\r\nwhisper-1\r\n--XyZ--\r\n";
-    let parts = multipart("multipart/form-data; boundary=\"XyZ\"", body).unwrap();
-    let value = |i: usize| std::str::from_utf8(&body[parts[i].data.clone()]).unwrap();
-    assert_eq!((parts[0].name.as_str(), parts[0].filename.as_deref()), ("file", Some("a b.wav")));
-    assert_eq!(value(0), "RIFF\r\n--X\r\n", "a delimiter needs the whole boundary");
-    assert_eq!((parts[1].name.as_str(), parts[1].filename.as_deref()), ("model", None));
-    assert_eq!(value(1), "whisper-1");
-    let empty = multipart("Multipart/Form-Data; boundary=XyZ", b"--XyZ--\r\n").unwrap();
-    assert_eq!(empty, []);
-    assert_eq!(multipart("application/json", b"{}").unwrap_err().status, 415);
-    assert_eq!(multipart("multipart/form-data", b"").unwrap_err().status, 415);
+    let (file, fields) = stream_ct("multipart/form-data; boundary=\"XyZ\"", body);
+    let (filename, data) = file.unwrap().unwrap();
+    assert_eq!(filename.as_deref(), Some("a b.wav"));
+    assert_eq!(data, b"RIFF\r\n--X\r\n", "a delimiter needs the whole boundary");
+    assert_eq!(fields, [("model".into(), b"whisper-1".to_vec())]);
+
+    let (empty, fields) = stream_ct("Multipart/Form-Data; boundary=XyZ", b"--XyZ--\r\n");
+    assert_eq!((empty.unwrap(), fields), (None, Vec::new()));
+    assert_eq!(stream_ct("application/json", b"{}").0.unwrap_err().status, 415);
+    assert_eq!(stream_ct("multipart/form-data", b"").0.unwrap_err().status, 415);
     for boundary in ["\"\"", &"b".repeat(71)] {
       let content_type = format!("multipart/form-data; boundary={boundary}");
-      assert_eq!(multipart(&content_type, b"--\r\n").unwrap_err().status, 400, "{boundary}");
+      assert_eq!(stream_ct(&content_type, b"--\r\n").0.unwrap_err().status, 400, "{boundary}");
     }
     let longest = format!("multipart/form-data; boundary={}", "b".repeat(70));
-    assert_eq!(multipart(&longest, format!("--{}--", "b".repeat(70)).as_bytes()).unwrap(), []);
+    let (empty, _) = stream_ct(&longest, format!("--{}--", "b".repeat(70)).as_bytes());
+    assert_eq!(empty.unwrap(), None);
     let unclosed = b"--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nvalue";
-    assert_eq!(multipart("multipart/form-data; boundary=XyZ", unclosed).unwrap_err().status, 400);
+    assert_eq!(stream_ct("multipart/form-data; boundary=XyZ", unclosed).0.unwrap_err().status, 400);
     let form = |n: usize| format!("--XyZ{}--", "\r\n\r\n\r\n--XyZ".repeat(n)); // unnamed, empty
-    assert_eq!(
-      multipart("multipart/form-data; boundary=XyZ", form(32).as_bytes()).unwrap().len(),
-      32
-    );
-    let e = multipart("multipart/form-data; boundary=XyZ", form(33).as_bytes()).unwrap_err();
+    let (ok, fields) = stream_ct("multipart/form-data; boundary=XyZ", form(32).as_bytes());
+    assert!(ok.is_ok());
+    assert_eq!(fields.len(), 32);
+    let e = stream_ct("multipart/form-data; boundary=XyZ", form(33).as_bytes()).0.unwrap_err();
     assert_eq!(e, fail(400, "a form of over 32 fields"));
   }
 
@@ -382,5 +727,213 @@ mod tests {
       "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\
        Connection: close\r\nWWW-Authenticate: Bearer\r\n\r\n{}"
     );
+  }
+
+  /// A reader that gives at most `n` bytes per read, to split boundaries at every edge.
+  struct Trickle<'a> {
+    data: &'a [u8],
+    n: usize,
+  }
+
+  impl Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      let n = buf.len().min(self.n).min(self.data.len());
+      buf[..n].copy_from_slice(&self.data[..n]);
+      self.data = &self.data[n..];
+      Ok(n)
+    }
+  }
+
+  impl BufRead for Trickle<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+      Ok(&self.data[..self.n.min(self.data.len())])
+    }
+
+    fn consume(&mut self, amt: usize) {
+      self.data = &self.data[amt.min(self.data.len())..];
+    }
+  }
+
+  type StreamedFile = Option<(Option<String>, Vec<u8>)>;
+  type FormFields = Vec<(String, Vec<u8>)>;
+
+  /// The multipart form `body` streamed through `multipart_stream` from `r`: the file field's
+  /// name and bytes, and the other fields.
+  fn stream_form<R: BufRead>(r: &mut R, limit: usize) -> (Res<StreamedFile>, FormFields) {
+    let head = head(r).unwrap().unwrap();
+    let mut w = Vec::new();
+    let mut fields = Vec::new();
+    let file = multipart_stream(r, &mut w, &head, limit, "file", &mut fields, |name, reader| {
+      let mut data = Vec::new();
+      reader.read_to_end(&mut data).map_err(|e| fail(400, e.to_string()))?;
+      Ok((name.map(String::from), data))
+    });
+    (file, fields)
+  }
+
+  fn form_request(body: &[u8]) -> Vec<u8> {
+    let head = format!(
+      "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n\
+       Content-Length: {}\r\n\r\n",
+      body.len()
+    );
+    [head.as_bytes(), body].concat()
+  }
+
+  #[test]
+  fn streams_a_form_with_the_file_in_any_position() {
+    let body =
+      b"preamble\r\n--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n\
+      --XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+      Content-Type: audio/wav\r\n\r\nRIFF\r\n--X not the boundary\r\n--XyZ\r\n\
+      Content-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--XyZ--\r\n";
+    let (file, fields) = stream_form(&mut &form_request(body)[..], 1 << 20);
+    assert_eq!(
+      file.unwrap().unwrap(),
+      (Some("a.wav".into()), b"RIFF\r\n--X not the boundary".to_vec())
+    );
+    assert_eq!(
+      fields,
+      [("model".into(), b"whisper-1".to_vec()), ("language".into(), b"en".to_vec())]
+    );
+
+    // The same read one byte at a time: every boundary and header splits.
+    let (file, fields) = stream_form(&mut Trickle { data: &form_request(body), n: 1 }, 1 << 20);
+    assert_eq!(
+      file.unwrap().unwrap(),
+      (Some("a.wav".into()), b"RIFF\r\n--X not the boundary".to_vec())
+    );
+    assert_eq!(fields.len(), 2);
+
+    // An empty form, and a form whose file is empty.
+    let (file, fields) = stream_form(&mut &form_request(b"--XyZ--\r\n")[..], 1 << 20);
+    assert_eq!((file.unwrap(), fields), (None, Vec::new()));
+    let empty = b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n\r\n--XyZ--\r\n";
+    let (file, _) = stream_form(&mut &form_request(empty)[..], 1 << 20);
+    assert_eq!(file.unwrap().unwrap(), (None, Vec::new()));
+  }
+
+  #[test]
+  fn streams_a_chunked_form() {
+    let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nhello, world\r\n\
+      --XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--XyZ--\r\n";
+    // One byte per chunk, so every boundary crosses a chunk edge.
+    let mut chunked = Vec::new();
+    for &b in body {
+      chunked.extend_from_slice(b"1\r\n");
+      chunked.push(b);
+      chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    let request = [
+      b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n\
+        Transfer-Encoding: chunked\r\n\r\n"
+        .as_slice(),
+      &chunked,
+    ]
+    .concat();
+    let (file, fields) = stream_form(&mut &request[..], 1 << 20);
+    assert_eq!(file.unwrap().unwrap(), (None, b"hello, world".to_vec()));
+    assert_eq!(fields, [("model".into(), b"m".to_vec())]);
+  }
+
+  #[test]
+  fn streamed_forms_reject_bad_bodies() {
+    // Missing closing boundary and partial boundary at EOF.
+    for unclosed in [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nvalue".as_slice(),
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nvalue\r\n--Xy",
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nvalue\r\n--XyZ",
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nvalue\r\n--XyZ-",
+      b"--XyZ\nContent-Disposition: form-data; name=\"file\"\r\n\r\nvalue\r\n--XyZ--\r\n",
+    ] {
+      let (file, _) = stream_form(&mut &form_request(unclosed)[..], 1 << 20);
+      assert_eq!(status(&file.map(|_| ())), 400, "broken boundary");
+    }
+
+    // Oversized part headers and oversized small form field.
+    let big_head =
+      [b"--XyZ\r\nX-Big: ".as_slice(), &vec![b'a'; MAX_HEAD + 1], b"\r\n\r\n--XyZ--\r\n"].concat();
+    let (file, _) = stream_form(&mut &form_request(&big_head)[..], 1 << 20);
+    assert_eq!(status(&file.map(|_| ())), 431);
+
+    let big_field = [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n".as_slice(),
+      &vec![b'a'; MAX_FORM_FIELD + 1],
+      b"\r\n--XyZ--\r\n",
+    ]
+    .concat();
+    let (file, _) = stream_form(&mut &form_request(&big_field)[..], 1 << 20);
+    assert_eq!(status(&file.map(|_| ())), 400);
+
+    // A body over the limit is refused before it is read.
+    let body = b"--XyZ--\r\n";
+    let (file, _) = stream_form(&mut &form_request(body)[..], 4);
+    assert_eq!(status(&file.map(|_| ())), 413);
+
+    // A chunked upload exceeding the limit mid-file keeps its 413 status through FileReader.
+    let part_head = b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n";
+    let chunked = format!(
+      "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n\
+       Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n20\r\n",
+      part_head.len(),
+      std::str::from_utf8(part_head).unwrap()
+    );
+    let (file, _) = stream_form(&mut chunked.as_bytes(), part_head.len() + 10);
+    assert_eq!(status(&file.map(|_| ())), 413, "413 preserved inside file callback");
+  }
+
+  #[test]
+  fn early_callback_return_drains_part_and_bounds_buffer() {
+    let payload = vec![b'x'; 4 * FORM_BUFFER + 123];
+    let body = [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n".as_slice(),
+      &payload,
+      b"\r\n--XyZ\r\nContent-Disposition: form-data; name=\"after\"\r\n\r\nok\r\n--XyZ--\r\n",
+    ]
+    .concat();
+    let req = form_request(&body);
+    let mut r = &req[..];
+    let req_head = head(&mut r).unwrap().unwrap();
+    let (mut w, mut fields) = (Vec::new(), Vec::new());
+    let first4 =
+      multipart_stream(&mut r, &mut w, &req_head, 1 << 20, "file", &mut fields, |_, r| {
+        let mut head4 = [0u8; 4];
+        r.read_exact(&mut head4).map_err(|e| fail(400, e.to_string()))?;
+        Ok(head4)
+      })
+      .unwrap();
+    assert_eq!(first4, Some(*b"xxxx"));
+    assert_eq!(fields, [("after".into(), b"ok".to_vec())]);
+
+    // Streaming a large payload compacts the sliding buffer within FORM_BUFFER.
+    let mut r = &req[..];
+    let req_head = head(&mut r).unwrap().unwrap();
+    let mut form = Form::new(&mut r, &mut w, &req_head, 1 << 20).unwrap();
+    assert!(form.next_part().unwrap());
+    let _ = form.headers().unwrap();
+    let mut total = 0;
+    let mut tmp = [0u8; 4096];
+    loop {
+      let n = form.read_part(&mut tmp).unwrap();
+      if n == 0 {
+        break;
+      }
+      total += n;
+      assert!(form.buf.len() <= FORM_BUFFER, "buffer grew to {}", form.buf.len());
+    }
+    assert_eq!(total, payload.len());
+  }
+
+  #[test]
+  fn body_reader_keeps_its_status() {
+    let mut r = &b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n65\r\n"[..];
+    let head = head(&mut r).unwrap().unwrap();
+    let mut w = Vec::new();
+    let mut body = BodyReader::new(&mut r, &mut w, &head, 100).unwrap();
+    let mut bytes = Vec::new();
+    assert!(body.read_to_end(&mut bytes).is_err());
+    assert_eq!(body.take_error().unwrap().status, 413, "not a plain 400");
+    assert!(body.read(&mut [0u8; 4]).is_err(), "subsequent reads stay failed");
   }
 }
