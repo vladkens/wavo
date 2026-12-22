@@ -17,10 +17,13 @@ use crate::ane::{Backend, Target};
 use crate::cpu::transformer as on_cpu;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, Groups, Pass};
+use crate::gpu::{Buffer, Gpu, Groups};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::transformer::{self, Decoder, Steps};
 use crate::{Token, Transcript};
+
+/// Decoder steps in a GPU pass, each on the token the one before chose.
+const AHEAD: usize = 4;
 
 pub struct Moonshine {
   tok: Tokenizer,
@@ -51,7 +54,7 @@ struct Arena {
   dec: Steps,
   /// Per position (encoder frames or decoder positions) rot / 2 cosines, then as many sines.
   rope: Buffer,
-  /// The next token's id, as the bits of a float.
+  /// The next tokens' ids, as the bits of floats: the one a step reads, then each step's argmax.
   next: Buffer,
   read: Buffer,
   window: Groups,
@@ -131,8 +134,8 @@ impl Moonshine {
         enc: encoder.buffers(gpu, 0),
         dec: decoder.steps(gpu, 0),
         rope: gpu.buffer(1),
-        next: gpu.buffer(1),
-        read: gpu.readback(1),
+        next: gpu.buffer(AHEAD + 1),
+        read: gpu.readback(AHEAD + 1),
         window: Vec::new(),
         steps: Vec::new(),
       };
@@ -170,8 +173,8 @@ impl Moonshine {
         let table = self.table(t.max(self.context));
         let enc = on.encoder.run(pcm, &table);
         let mut cache = on.decoder.cache(&enc, t);
-        self.greedy(|token, pos| {
-          Ok(argmax(&on.decoder.step(&mut cache, token, pos, Some(&table), true)))
+        self.greedy(|token, pos, _| {
+          Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, Some(&table), true))])
         })?
       }
       Backend::Ane(_) => unreachable!("Moonshine has no Neural Engine program"),
@@ -187,58 +190,73 @@ impl Moonshine {
     })
   }
 
-  /// As the reference's loop: `step(token, pos)` gives the token after `token` at `pos`, from `<s>`
-  /// at 0, a step per position up to the context, the repetition guard after each token, and on a
-  /// stop at the context a repeating tail trimmed.
-  fn greedy(&self, mut step: impl FnMut(usize, usize) -> Result<usize>) -> Result<Vec<usize>> {
-    let mut token = step(self.bos, 0)?;
+  /// As the reference's loop: `step(token, pos, room)` gives the tokens after `token` at `pos`,
+  /// each from the one before, up to `room` in all; until `</s>` (left out), a repeating block
+  /// (its repeats dropped), or the context's tokens (a repeating tail trimmed at the budget).
+  fn greedy(
+    &self,
+    mut step: impl FnMut(usize, usize, usize) -> Result<Vec<usize>>,
+  ) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
-    while token != self.eos {
-      ids.push(token);
-      if repeat::stop(&mut ids) {
-        break;
+    let mut token = self.bos;
+    loop {
+      let room = self.context - ids.len();
+      let batch = step(token, ids.len(), room)?;
+      if consume(&mut ids, &batch, self.eos, self.context) || batch.is_empty() {
+        return Ok(ids);
       }
-
-      if ids.len() == self.context {
-        repeat::trim_at_budget(&mut ids);
-        break;
-      }
-
-      token = step(token, ids.len())?;
+      token = ids[ids.len() - 1];
     }
-
-    Ok(ids)
   }
 
   fn on_gpu(&self, gpu: &Gpu, on: &OnGpu, pcm: &[f32]) -> Result<Vec<usize>> {
-    let (n, t) = (pcm.len(), frames(pcm.len())[2]);
+    let (samples, t) = (pcm.len(), frames(pcm.len())[2]);
     let mut a = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    if n > a.enc.samples {
-      self.grow(gpu, on, &mut a, n);
+    if samples > a.enc.samples {
+      self.grow(gpu, on, &mut a, samples);
     }
     gpu.write(&a.enc.pcm, pcm);
     let Arena { enc, dec, rope, next, read, window, steps } = &mut *a;
     let (enc, dec, rope, next) = (&*enc, &*dec, &*rope, &*next);
-    // Records `step` and the argmax of its logits; returns the next token.
-    let run = |groups: &mut Groups, step: &dyn Fn(&mut Pass)| -> Result<usize> {
-      let out = gpu.run(groups, next, read, 1, |p| {
-        step(p);
-        p.argmax(&dec.logits, (next, 0), on.decoder.vocab);
-      })?;
-      Ok(out[0].to_bits() as usize)
+    let vocab = on.decoder.vocab;
+    // Records `n` steps from the token at `next[0]`, each leaving the next one in the slot after:
+    // a step reads `next[i]` and the argmax of its logits writes `next[i + 1]`.
+    let record = |groups: &mut Groups, pos: usize, n: usize| {
+      gpu.record(groups, next, read, n + 1, |p| {
+        for i in 0..n {
+          on.decoder.record_step(p, dec, (next, i), pos + i, t, Some(rope), true);
+          p.argmax(&dec.logits, (next, i + 1), vocab);
+        }
+      })
     };
-    // The encoder, the cross K/V and the step on `<s>` in one pass. Each step reads its token
-    // from `next`, where the step before left it.
-    self.greedy(|_, pos| match pos {
-      0 => {
+    // The batch recorded while the GPU runs the one before it.
+    let mut pending = None;
+    self.greedy(|token, pos, room| {
+      let n = AHEAD.min(room);
+      if pos == 0 {
+        // The encoder, the cross K/V and the first batch in one pass.
         gpu.write(next, &[f32::from_bits(self.bos as u32)]);
-        run(window, &|p| {
-          on.encoder.record(p, enc, n, rope);
+        let got = gpu.run(window, next, read, n + 1, |p| {
+          on.encoder.record(p, enc, samples, rope);
           on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, t);
-          on.decoder.record_step(p, dec, (next, 0), 0, t, Some(rope), true);
-        })
+          for i in 0..n {
+            on.decoder.record_step(p, dec, (next, i), i, t, Some(rope), true);
+            p.argmax(&dec.logits, (next, i + 1), vocab);
+          }
+        })?;
+        return Ok(got[1..].iter().map(|x| x.to_bits() as usize).collect());
       }
-      _ => run(steps, &|p| on.decoder.record_step(p, dec, (next, 0), pos, t, Some(rope), true)),
+      let r = match pending.take() {
+        Some((at, r)) if at == pos => r,
+        _ => record(steps, pos, n),
+      };
+      gpu.write(next, &[f32::from_bits(token as u32)]);
+      let got = gpu.finish(r, read, || {
+        if room > n {
+          pending = Some((pos + n, record(steps, pos + n, AHEAD.min(room - n))));
+        }
+      })?;
+      Ok(got[1..].iter().map(|x| x.to_bits() as usize).collect())
     })
   }
 
@@ -261,12 +279,57 @@ impl Moonshine {
     let table = self.table(t.max(self.context));
     a.rope = gpu.buffer(table.len());
     gpu.write(&a.rope, &table);
+    a.next = gpu.buffer(AHEAD + 1);
+    a.read = gpu.readback(AHEAD + 1);
     a.window.clear();
     a.steps.clear();
   }
 }
 
+/// Adds a batch of decoded tokens to `ids`, one at a time: until `eos` (left out), a repeating
+/// block (its repeats dropped), or `context` tokens (a repeating tail trimmed at the budget).
+/// Returns whether decoding stops, dropping the batch's tokens after that point.
+fn consume(ids: &mut Vec<usize>, batch: &[usize], eos: usize, context: usize) -> bool {
+  for &next in batch {
+    if next == eos {
+      return true;
+    }
+    ids.push(next);
+    if repeat::stop(ids) {
+      return true;
+    }
+    if ids.len() == context {
+      repeat::trim_at_budget(ids);
+      return true;
+    }
+  }
+  false
+}
+
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
 fn argmax(logits: &[f32]) -> usize {
   (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn batches_stop_like_one_step_at_a_time() {
+    // Nothing stops it: the whole batch goes in.
+    let mut ids = Vec::new();
+    assert!(!consume(&mut ids, &[1, 2, 3], 9, 10));
+    assert_eq!(ids, [1, 2, 3]);
+    // `</s>` stops without being emitted, dropping the rest of the batch.
+    assert!(consume(&mut ids, &[4, 9, 5], 9, 10));
+    assert_eq!(ids, [1, 2, 3, 4]);
+    // The context stops at its last token, dropping the rest.
+    assert!(consume(&mut ids, &[6, 7, 8, 1], 9, 7));
+    assert_eq!(ids, [1, 2, 3, 4, 6, 7, 8]);
+    // A loop trims to one copy and stops.
+    let mut ids = vec![1, 2];
+    assert!(consume(&mut ids, &[5; 64], 9, 1000));
+    assert_eq!(ids, [1, 2, 5]);
+  }
 }
