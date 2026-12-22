@@ -18,20 +18,6 @@ var<immediate> p: Params;
 
 var<workgroup> red: array<f32, 64>;
 
-fn total(v: f32, lid: u32) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var s = 32u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      red[lid] += red[lid + s];
-    }
-    workgroupBarrier();
-  }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
-}
-
 // Head wg.x of row wg.y in place: x · w / √(mean(x²) + eps) over its hd values, then with g = 1
 // pairs (i, i + hd/2) by the table's [position][cos | sin] of hd/2 frequencies each, at position
 // f + wg.y. a: floats per row, b: the first head's first float, c: hd, d: eps bits, e: the norm's

@@ -59,17 +59,6 @@ var<workgroup> tile: array<f16, AT + (KS / F) * 8u * F * TF>;
 var<workgroup> ct: array<f32, 8u * F * F>;
 
 // GELU as gemm.wgsl's.
-fn gelu(x: f32) -> f32 {
-  let z = abs(0.70710678118654752440 * x);
-  let t = 1.0 / (1.0 + 0.3275911 * z);
-  let e = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-z * z);
-  return 0.5 * x * (1.0 + sign(x) * e);
-}
-
-fn scale(block: u32) -> f32 {
-  let s = unpack2x16float(scales[block / 2u]);
-  return select(s.x, s.y, (block & 1u) == 1u);
-}
 
 fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
   let o = (kk / F * ROWS + r) * TF + kk % F;
@@ -80,172 +69,16 @@ fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
 }
 
 // Same load as gemm.wgsl's q5_word and q5_4. This module is not concatenated with that one.
-fn q5_word(x: u32) -> u32 {
-  let block = x / 32u;
-  let group = (x % 32u) / 4u;
-  let bit = group * 20u;
-  let byte = block * 24u + (bit >> 3u);
-  let i = byte >> 2u;
-  let s = (byte & 3u) * 8u;
-  var word = w[i];
-  if (s != 0u) {
-    word = (word >> s) | (w[i + 1u] << (32u - s));
-  }
-  return word >> (bit & 7u);
-}
-
-fn q5_codes4(x: u32) -> vec4<f32> {
-  let packed = q5_word(x);
-  return vec4(f32(packed & 31u), f32((packed >> 5u) & 31u), f32((packed >> 10u) & 31u), f32((packed >> 15u) & 31u));
-}
-
-fn q5_4(x: u32) -> vec4<f32> {
-  return (q5_codes4(x) - 16.0) * scale(x / 32u);
-}
 
 // Same Q4 load as gemm.wgsl. This module is not concatenated with that one.
-fn q4_codes4(x: u32) -> vec4<f32> {
-  let block = x / 32u;
-  let local = x % 32u;
-  let word = w[block * 4u + local / 8u];
-  let bits = (word >> ((local % 8u) * 4u)) & 0xFFFFu;
-  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
-}
-
-fn q4_4(x: u32) -> vec4<f32> {
-  return (q4_codes4(x) - 8.0) * scale(x / 32u);
-}
-
-fn dm(block: u32) -> vec2<f32> {
-  return unpack2x16float(scales[block]);
-}
-
-fn q41_4(x: u32) -> vec4<f32> {
-  let s = dm(x / 32u);
-  return q4_codes4(x) * s.x + s.y;
-}
-
-fn q51_4(x: u32) -> vec4<f32> {
-  let s = dm(x / 32u);
-  return q5_codes4(x) * s.x + s.y;
-}
-
-fn src_stride() -> u32 {
-  return select(p.k, p.src_k, p.src_k != 0u);
-}
-
-fn lane(v: vec4<f32>, x: u32) -> f32 {
-  switch x & 3u {
-    case 0u: { return v.x; }
-    case 1u: { return v.y; }
-    case 2u: { return v.z; }
-    default: { return v.w; }
-  }
-}
-
-fn q4_one(e: u32) -> f32 { return lane(q4_4(e & ~3u), e); }
-fn q5_one(e: u32) -> f32 { return lane(q5_4(e & ~3u), e); }
-fn q41_one(e: u32) -> f32 { return lane(q41_4(e & ~3u), e); }
-fn q51_one(e: u32) -> f32 { return lane(q51_4(e & ~3u), e); }
-
-fn q4_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) { return q4_4(row * p.k + col); }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q4_one(e), col < src),
-    select(0.0, q4_one(e + 1u), col + 1u < src),
-    select(0.0, q4_one(e + 2u), col + 2u < src),
-    select(0.0, q4_one(e + 3u), col + 3u < src),
-  );
-}
-
-fn q5_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) { return q5_4(row * p.k + col); }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q5_one(e), col < src),
-    select(0.0, q5_one(e + 1u), col + 1u < src),
-    select(0.0, q5_one(e + 2u), col + 2u < src),
-    select(0.0, q5_one(e + 3u), col + 3u < src),
-  );
-}
-
-fn q41_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) { return q41_4(row * p.k + col); }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q41_one(e), col < src),
-    select(0.0, q41_one(e + 1u), col + 1u < src),
-    select(0.0, q41_one(e + 2u), col + 2u < src),
-    select(0.0, q41_one(e + 3u), col + 3u < src),
-  );
-}
-
-fn q51_at(row: u32, col: u32) -> vec4<f32> {
-  if (p.src_k == 0u) { return q51_4(row * p.k + col); }
-  let src = src_stride();
-  let e = row * src + col;
-  return vec4<f32>(
-    select(0.0, q51_one(e), col < src),
-    select(0.0, q51_one(e + 1u), col + 1u < src),
-    select(0.0, q51_one(e + 2u), col + 2u < src),
-    select(0.0, q51_one(e + 3u), col + 3u < src),
-  );
-}
 
 // Same Q4_K load as gemm.wgsl. This module is not concatenated with that one.
-fn q4k_codes4(x: u32) -> vec4<f32> {
-  let bits = (w[x >> 3u] >> ((x & 4u) << 2u)) & 0xFFFFu;
-  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
-}
-
-fn q4k_dm(x: u32) -> vec2<f32> {
-  let i = (x >> 5u) << 1u;
-  return vec2(bitcast<f32>(scales[i]), bitcast<f32>(scales[i + 1u]));
-}
-
-fn q4k_4(x: u32) -> vec4<f32> {
-  let s = q4k_dm(x);
-  return q4k_codes4(x) * s.x - s.y;
-}
 
 // Same Q6_K load as gemm.wgsl. This module is not concatenated with that one.
-fn q6k_4(x: u32) -> vec4<f32> {
-  let block = x / 256u;
-  let local = x % 256u;
-  let codes = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u]));
-  let base = block * 5u;
-  let byte = 2u + local / 16u;
-  let shift = (byte % 4u) * 8u;
-  let raw = (scales[base + byte / 4u] >> shift) & 255u;
-  let sc = select(f32(raw), f32(raw) - 256.0, raw >= 128u);
-  let d = unpack2x16float(scales[base]).x;
-  return codes * (d * sc);
-}
 
 // Packed 20-byte Q5_K scale record (matches gemm.wgsl's q5k_dm).
-fn q5k_dm(x: u32) -> vec2<f32> {
-  let block = x / 256u;
-  let sub = (x % 256u) / 32u;
-  let base = block * 5u;
-  let hd = unpack2x16float(scales[base]);
-  let shift = (sub % 4u) * 8u;
-  let scale = (scales[base + 1u + sub / 4u] >> shift) & 255u;
-  let min = (scales[base + 3u + sub / 4u] >> shift) & 255u;
-  return vec2(hd.x * f32(scale), hd.y * f32(min));
-}
 
 // Same Q5_K load as gemm.wgsl. This module is not concatenated with that one.
-fn q5k_4(x: u32) -> vec4<f32> {
-  let block = x / 256u;
-  let local = x % 256u;
-  let codes = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u]));
-  let s = q5k_dm(x);
-  return codes * s.x - s.y;
-}
 
 // Stages a[m0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4].
 fn stage_a(m0: u32, k0: u32, i: u32) {
@@ -341,16 +174,6 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
     }
   }
   put_w4(r, kk, v);
-}
-
-fn swish_r(v: f32) -> f32 {
-  let u = 0.683202862739563 * v - 0.31602001190185547;
-  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
-}
-
-fn swish_l(v: f32) -> f32 {
-  let u = 0.639521598815918 * v - 2.087040662765503;
-  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
 }
 
 // Stages F16 W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4] directly as f16.
@@ -530,7 +353,7 @@ fn gemm(
     // Each thread stages a vec4 per WG of a and of W. The first ones stay out of the loops: with
     // them inside, GigaAM on 4.5 s took 3% longer on an M2.
     stage_a_tile(m0, k0, lane);
-    stage_w_tile(n0, k0, lane);
+    stage_w_entry(n0, k0, lane);
     workgroupBarrier();
     let ftf = F * TF;
     for (var f = 0u; f < KS / F; f++) {

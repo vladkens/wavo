@@ -6,6 +6,12 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 
+mod formats;
+mod pipelines;
+mod shader;
+
+use pipelines::{BatchCap, GemvCache, GemvOp};
+use shader::{FastStage, Reduction, WtStaging};
 use wgpu::BindGroup;
 pub use wgpu::Buffer;
 
@@ -513,9 +519,11 @@ impl Portable {
   ) -> (wgpu::ShaderModule, PortableGemm) {
     let gemm_module = match tile {
       PortableTile::Cpu => {
-        module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat())
+        module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, true))
       }
-      PortableTile::Rows64 | PortableTile::Rows32 => module(device, include_str!("gemm.wgsl")),
+      PortableTile::Rows64 | PortableTile::Rows32 => {
+        module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, false))
+      }
     };
     let pipes = match tile {
       PortableTile::Cpu => {
@@ -563,7 +571,7 @@ impl Portable {
     };
     let (cols, rows) = tile.dims();
     let pipes = self.gemm_wide.get_or_init(|| {
-      let m = module(device, &gemm_f32_wt_source());
+      let m = module(device, &shader::gemm_source(WtStaging::F32, Reduction::Portable, false));
       ByWeight::new(|w| {
         pipeline(device, &m, "gemm", &[("WTYPE", w.wtype()), ("ROWS", f64::from(rows))])
       })
@@ -576,7 +584,7 @@ impl Portable {
   }
 
   fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> Self {
-    let ops = module(device, include_str!("ops.wgsl"));
+    let ops = module(device, &shader::ops_source(Reduction::Portable));
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
     let (gemm_module, gemm) = match gemm_mode {
@@ -947,17 +955,13 @@ fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> 
   let mut fast = try_compile(device, || {
     let size = tier.matrix_size();
     let f = size.dim();
-    let source = format!("{}{}", tier.gemm_prelude(), include_str!("gemm_fast.wgsl"));
-    let packed_module = module(device, &source);
+    let packed_module =
+      module(device, &shader::gemm_fast_source(tier.gemm_prelude(), FastStage::Packed));
     // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed
     // view (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL
     // forbids one entry point from statically referencing both bindings at the same slot, so
-    // compile a separate module calling `stage_wf16_tile` rather than duplicating the ~90-line `fn
-    // gemm` body.
-    let f16_module = module(
-      device,
-      &replace_exact(&source, "stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"),
-    );
+    // compile a separate module selecting `fast_stage_f16.wgsl` rather than duplicating `fn gemm`.
+    let f16_module = module(device, &shader::gemm_fast_source(tier.gemm_prelude(), FastStage::F16));
     let compile_row = |rows: u16| {
       ByWeight::new(|ty| {
         let shader = match ty {
@@ -1011,14 +1015,7 @@ fn compile_pipeline(device: &wgpu::Device, source: &str, entry: &str) -> Option<
 /// subgroup.wgsl's.
 struct Decoder {
   layer_norm: Option<Pipeline>,
-  gemv: ByWeight<Pipeline>,
-  gemv_wide: ByWeight<Pipeline>,
-  gemv_b8: [ByWeight<Pipeline>; 3],
-  gemv_b8_rms: [ByWeight<Pipeline>; 3],
-  gemv_b8_rms_swiglu: [ByWeight<Pipeline>; 3],
-  gemv_wide_rms: ByWeight<Pipeline>,
-  gemv_wide_rms_swiglu: ByWeight<Pipeline>,
-  embed: ByWeight<Pipeline>,
+  gemvs: GemvCache,
   attend: Pipeline,
   combine: Pipeline,
   flash_causal: Option<Pipeline>,
@@ -1848,16 +1845,9 @@ impl Gpu {
       | Type::Q4_K
       | Type::Q5_K
       | Type::Q6_K) => {
-        let (elems, in_b, d_b, s_b, kind) = match ty {
-          Type::Q4_0 => (32, 18, 16, 2, GemmWeight::Q4_0),
-          Type::Q4_1 => (32, 20, 16, 4, GemmWeight::Q4_1),
-          Type::Q5_0 => (32, 22, 24, 2, GemmWeight::Q5_0),
-          Type::Q5_1 => (32, 24, 24, 4, GemmWeight::Q5_1),
-          Type::Q4_K => (256, 144, 128, 64, GemmWeight::Q4_K),
-          Type::Q5_K => (256, 176, 256, 20, GemmWeight::Q5_K),
-          Type::Q6_K => (256, 210, 256, 20, GemmWeight::Q6_K),
-          _ => unreachable!(),
-        };
+        let spec = formats::packed_spec(ty).expect("packed format spec");
+        let (elems, in_b, d_b, s_b, kind) =
+          (spec.elems, spec.file_bytes, spec.data_bytes, spec.scale_bytes, spec.gemm);
         if !k.is_multiple_of(elems) {
           bail!("linear layer {k}→{rows}: {ty:?} needs a multiple of {elems} weights");
         }
@@ -2273,17 +2263,12 @@ impl Gpu {
       let fast = self.fast.gemm.is_some();
       let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
       let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
-      let source =
-        |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl"), false) } else { s.into() };
-      let gemm_owned;
-      let gemm = match (sg, &self.kernels.gemm_module) {
-        (false, Some(m)) => m,
-        _ => {
-          gemm_owned = module(device, &source(include_str!("gemm.wgsl")));
-          &gemm_owned
-        }
+      let red = if sg { Reduction::Subgroup } else { Reduction::Portable };
+      let gemm_mod = match (sg, &self.kernels.gemm_module) {
+        (false, Some(m)) => m.clone(),
+        _ => module(device, &shader::gemm_source(WtStaging::F16, red, false)),
       };
-      let decode = module(device, &source(include_str!("decode.wgsl")));
+      let decode = module(device, &shader::decode_source(red));
       let flash_causal = (sg_sub
         && self.subgroups[0] >= 8
         && self.subgroups[0].is_multiple_of(8)
@@ -2291,29 +2276,10 @@ impl Gpu {
         && (self.fast.attention.is_some() || self.fast.relative.is_some()))
       .then(|| compile_pipeline(device, include_str!("flash_causal.wgsl"), "flash_causal"))
       .flatten();
-      let ops = sg.then(|| module(device, &source(include_str!("ops.wgsl"))));
+      let ops = sg.then(|| module(device, &shader::ops_source(Reduction::Subgroup)));
       Decoder {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
-        gemv: gemms(device, gemm, "gemv"),
-        gemv_wide: gemms(device, gemm, "gemv_wide"),
-        gemv_b8: [
-          gemms_m(device, gemm, "gemv_b8", 2.0),
-          gemms_m(device, gemm, "gemv_b8", 4.0),
-          gemms_m(device, gemm, "gemv_b8", 8.0),
-        ],
-        gemv_b8_rms: [
-          gemms_m(device, gemm, "gemv_b8_rms", 2.0),
-          gemms_m(device, gemm, "gemv_b8_rms", 4.0),
-          gemms_m(device, gemm, "gemv_b8_rms", 8.0),
-        ],
-        gemv_b8_rms_swiglu: [
-          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 2.0),
-          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 4.0),
-          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 8.0),
-        ],
-        gemv_wide_rms: gemms(device, gemm, "gemv_wide_rms"),
-        gemv_wide_rms_swiglu: gemms(device, gemm, "gemv_wide_rms_swiglu"),
-        embed: gemms(device, gemm, "embed"),
+        gemvs: GemvCache::new(gemm_mod),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
         flash_causal,
@@ -2322,17 +2288,21 @@ impl Gpu {
     })
   }
 
+  /// Number of weight-specialized decoder pipelines compiled so far (out of 140 possible).
+  #[cfg(test)]
+  pub(crate) fn decoder_pipeline_count(&self) -> usize {
+    self.kernels.decoder.get().map_or(0, |d| d.gemvs.compiled_count())
+  }
+
   fn zap(&self) -> &Zap {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
-      let sg = device.features().contains(wgpu::Features::SUBGROUP);
-      let src = if sg {
-        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn total64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("zap.wgsl"), rep, true)
+      let red = if device.features().contains(wgpu::Features::SUBGROUP) {
+        Reduction::Subgroup
       } else {
-        include_str!("zap.wgsl").into()
+        Reduction::Portable
       };
-      let m = module(device, &src);
+      let m = module(device, &shader::zap_source(red));
       let k = |entry: &str| pipeline(device, &m, entry, &[]);
       Zap {
         im2col2d: k("im2col2d"),
@@ -2352,14 +2322,12 @@ impl Gpu {
 
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
-      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
-      let src = if sg {
-        let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("cohere.wgsl"), rep, true)
+      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
+        Reduction::Subgroup
       } else {
-        include_str!("cohere.wgsl").into()
+        Reduction::Portable
       };
-      let m = module(&self.device, &src);
+      let m = module(&self.device, &shader::cohere_source(red));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Cohere {
         head_norm: k("head_norm"),
@@ -2371,14 +2339,12 @@ impl Gpu {
 
   fn qwen35(&self) -> &Qwen35 {
     self.kernels.qwen35.get_or_init(|| {
-      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
-      let src = if sg {
-        let rep = "\nfn group_sum(s: f32, lid: u32) -> f32 {\n  if (subgroupAdd(1u) == 32u) { return subgroupAdd(s); }\n  var t = s + subgroupShuffleXor(s, 16u);\n  t += subgroupShuffleXor(t, 8u);\n  t += subgroupShuffleXor(t, 4u);\n  t += subgroupShuffleXor(t, 2u);\n  return t + subgroupShuffleXor(t, 1u);\n}\n\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { att_red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = att_red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = att_red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, att_red[i]); } else { t += att_red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("qwen35.wgsl"), rep, true)
+      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
+        Reduction::Subgroup
       } else {
-        include_str!("qwen35.wgsl").into()
+        Reduction::Portable
       };
-      let m = module(&self.device, &src);
+      let m = module(&self.device, &shader::qwen35_source(red));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Qwen35 {
         conv_silu: k("conv_silu"),
@@ -2403,14 +2369,12 @@ impl Gpu {
 
   fn gemma4(&self) -> &Gemma4 {
     self.kernels.gemma4.get_or_init(|| {
-      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
-      let src = if sg {
-        let rep = "\nfn g4_max(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupMax(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = g4_red[0];\n  for (var i = 1u; i < count; i++) { t = max(t, g4_red[i]); }\n  workgroupBarrier();\n  return t;\n}\n\nfn g4_sum(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += g4_red[i]; }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("gemma4.wgsl"), rep, true)
+      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
+        Reduction::Subgroup
       } else {
-        include_str!("gemma4.wgsl").into()
+        Reduction::Portable
       };
-      let m = module(&self.device, &src);
+      let m = module(&self.device, &shader::gemma4_source(red));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Gemma4 {
         gelu_mul: k("g4_gelu_mul"),
@@ -2440,14 +2404,12 @@ impl Gpu {
 
   fn qwen3_batch(&self) -> &Qwen3Batch {
     self.kernels.qwen3_batch.get_or_init(|| {
-      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
-      let src = if sg {
-        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn max32(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  if (width == 32u) { return subgroupMax(v); }\n  if (width >= 64u) {\n    var t = max(v, subgroupShuffleXor(v, 16u));\n    t = max(t, subgroupShuffleXor(t, 8u));\n    t = max(t, subgroupShuffleXor(t, 4u));\n    t = max(t, subgroupShuffleXor(t, 2u));\n    return max(t, subgroupShuffleXor(t, 1u));\n  }\n  red[lid] = v;\n  workgroupBarrier();\n  let half_off = lid & 32u;\n  let sub = lid & 31u;\n  for (var s = 16u; s > 0u; s >>= 1u) {\n    if (sub < s) {\n      red[half_off + sub] = max(red[half_off + sub], red[half_off + sub + s]);\n    }\n    workgroupBarrier();\n  }\n  let r = red[half_off];\n  workgroupBarrier();\n  return r;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {\n  let width = subgroupAdd(1u);\n  let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);\n  let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);\n  if (width >= 256u) { return vec2(r0, r1); }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }\n  workgroupBarrier();\n  var t0: f32;\n  var t1: f32;\n  if (count <= width) {\n    let p0 = red[select(0u, sl, sl < count)];\n    let p1 = red2[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let m0 = select(pad, p0, sl < count);\n    let m1 = select(pad, p1, sl < count);\n    t0 = select(subgroupAdd(m0), subgroupMax(m0), is_max);\n    t1 = select(subgroupAdd(m1), subgroupMax(m1), is_max);\n  } else {\n    t0 = red[0];\n    t1 = red2[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t0 = max(t0, red[i]); t1 = max(t1, red2[i]); } else { t0 += red[i]; t1 += red2[i]; }\n    }\n  }\n  workgroupBarrier();\n  return vec2(t0, t1);\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("qwen3_batch.wgsl"), rep, true)
+      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
+        Reduction::Subgroup
       } else {
-        include_str!("qwen3_batch.wgsl").into()
+        Reduction::Portable
       };
-      let m = module(&self.device, &src);
+      let m = module(&self.device, &shader::qwen3_batch_source(red));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Qwen3Batch {
         qkv_norm_pack_b: k("qkv_norm_pack_b"),
@@ -2665,55 +2627,6 @@ const fn f32_fits_f16(x: f32) -> bool {
 #[inline]
 const fn q8_scale_abs(scale_le: [u8; 2]) -> u16 {
   u16::from_le_bytes(scale_le) & 0x7fff
-}
-
-/// `gemm.wgsl` with `wt` stored as full `vec4<f32>` instead of `wt16` f16 pairs so weights
-/// outside binary16's finite range keep their exponent.
-fn gemm_f32_wt_source() -> String {
-  const OLD_DECL: &str = "var<workgroup> wt16: array<vec2<u32>, WT>;";
-  const NEW_DECL: &str = "var<workgroup> wt: array<vec4<f32>, WT>;";
-  const OLD_STORE: &str =
-    "wt16[i] = vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));";
-  const NEW_STORE: &str = "wt[i] = v;";
-  const OLD_LOAD: &str =
-    "let p = wt16[i];\n  return vec4(unpack2x16float(p.x), unpack2x16float(p.y));";
-  const NEW_LOAD: &str = "return wt[i];";
-  let src = include_str!("gemm.wgsl");
-  let src = replace_exact(src, OLD_DECL, NEW_DECL);
-  let src = replace_exact(&src, OLD_STORE, NEW_STORE);
-  replace_exact(&src, OLD_LOAD, NEW_LOAD)
-}
-
-/// `source` with the single occurrence of `from` replaced by `to`.
-///
-/// Panics if `from` is absent or appears more than once: a shader edit that renames, removes or
-/// duplicates it must update the caller too, instead of the replacement silently doing nothing.
-fn replace_exact(source: &str, from: &str, to: &str) -> String {
-  let count = source.matches(from).count();
-  assert_eq!(count, 1, "shader pattern {from:?} appears {count} times, want exactly 1");
-  source.replace(from, to)
-}
-
-/// `source` with each function of `fns` (WGSL) in place of the function of the same name.
-///
-/// Panics if a named function appears more than once, and with `required`, if it is missing:
-/// the decoder shares one set across gemm, decode and ops, which each define only some of it.
-fn swap_fns(source: &str, fns: &str, required: bool) -> String {
-  let mut out = source.to_string();
-  for f in fns.split("\nfn ").skip(1) {
-    let name = &f[..f.find('(').unwrap()];
-    let pattern = format!("\nfn {name}(");
-    let count = out.matches(&pattern).count();
-    assert!(count <= 1, "fn {name} appears {count} times in the shader, want at most 1");
-    if count == 0 {
-      assert!(!required, "fn {name} is missing from the shader");
-      continue;
-    }
-    let start = out.find(&pattern).unwrap();
-    let end = start + out[start..].find("\n}").unwrap() + 2;
-    out.replace_range(start..end, &format!("\nfn {}", &f[..f.find("\n}").unwrap() + 2]));
-  }
-  out
 }
 
 fn fail(failure: &Mutex<Option<String>>, message: String) {
@@ -3318,21 +3231,6 @@ fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
   }
 }
 
-/// The `entry` specialized for each weight type.
-fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> ByWeight<Pipeline> {
-  ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype())]))
-}
-
-/// The `entry` specialized for each weight type and a compile-time batch ceiling `M_MAX`.
-fn gemms_m(
-  device: &wgpu::Device,
-  module: &wgpu::ShaderModule,
-  entry: &str,
-  m_max: f64,
-) -> ByWeight<Pipeline> {
-  ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype()), ("M_MAX", m_max)]))
-}
-
 /// Records kernel dispatches into a compute pass.
 pub struct Pass<'a> {
   gpu: &'a Gpu,
@@ -3566,10 +3464,10 @@ impl<'a> Pass<'a> {
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     if l.cols <= 8192 && l.k >= 512 {
-      let k = dec.gemv_wide.get(l.weight.kind());
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::Wide, l.weight.kind());
       self.run(k, &buffers, &params, [l.cols, 1, 1]);
     } else {
-      let k = dec.gemv.get(l.weight.kind());
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::Plain, l.weight.kind());
       self.run(k, &buffers, &params, [l.cols / 8, 1, 1]);
     }
   }
@@ -3693,20 +3591,14 @@ impl<'a> Pass<'a> {
     assert_eq!(l.src_k, 0, "gemv_batch does not support padded src_k");
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
-    let specs = &self.gpu.decoder().gemv_b8;
+    let dec = self.gpu.decoder();
     let wgs = l.cols.div_ceil(8);
     let gx = wgs.min(65535);
     let gy = wgs.div_ceil(65535);
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
-      let k = specs[if take <= 2 {
-        0
-      } else if take <= 4 {
-        1
-      } else {
-        2
-      }]
-      .get(l.weight.kind());
+      let k =
+        dec.gemvs.get(&self.gpu.device, GemvOp::Batch(BatchCap::for_rows(take)), l.weight.kind());
       let params = [take as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
       self.run(k, &buffers, &params, [gx, gy, 1]);
     }
@@ -3729,25 +3621,20 @@ impl<'a> Pass<'a> {
     assert_eq!(l.src_k, 0, "gemv_batch_rms does not support padded src_k");
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
-    let (specs, out_n, wgs) = if swiglu {
+    let (out_n, wgs) = if swiglu {
       assert!(l.cols.is_multiple_of(2), "gemv_batch_rms swiglu expects interleaved up/gate rows");
       let pairs = l.cols / 2;
-      (&dec.gemv_b8_rms_swiglu, pairs, pairs.div_ceil(4))
+      (pairs, pairs.div_ceil(4))
     } else {
-      (&dec.gemv_b8_rms, l.cols, l.cols.div_ceil(8))
+      (l.cols, l.cols.div_ceil(8))
     };
     let gx = wgs.min(65535);
     let gy = wgs.div_ceil(65535);
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
-      let k = specs[if take <= 2 {
-        0
-      } else if take <= 4 {
-        1
-      } else {
-        2
-      }]
-      .get(l.weight.kind());
+      let cap = BatchCap::for_rows(take);
+      let op = if swiglu { GemvOp::BatchRmsSwiGlu(cap) } else { GemvOp::BatchRms(cap) };
+      let k = dec.gemvs.get(&self.gpu.device, op, l.weight.kind());
       let params = [take as u32, out_n as u32, l.k as u32, 0, eps.to_bits(), 0, r0 as u32];
       self.run(k, &buffers, &params, [gx, gy, 1]);
     }
@@ -3780,10 +3667,10 @@ impl<'a> Pass<'a> {
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     if swiglu {
-      let k = dec.gemv_wide_rms_swiglu.get(l.weight.kind());
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::WideRmsSwiGlu, l.weight.kind());
       self.run(k, &buffers, &params, [l.cols / 2, 1, 1]);
     } else {
-      let k = dec.gemv_wide_rms.get(l.weight.kind());
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::WideRms, l.weight.kind());
       self.run(k, &buffers, &params, [l.cols, 1, 1]);
     }
   }
@@ -3814,7 +3701,7 @@ impl<'a> Pass<'a> {
   ) {
     let params = [i, row * l.k, l.k, 0, 0, 0, offset, l.src_k].map(|v| v as u32);
     let buffers = [pos, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias), ids];
-    let k = self.gpu.decoder().embed.get(l.weight.kind());
+    let k = self.gpu.decoder().gemvs.get(&self.gpu.device, GemvOp::Embed, l.weight.kind());
     self.run(k, &buffers, &params, [l.k.div_ceil(256), rows, 1]);
   }
 
@@ -5834,50 +5721,6 @@ mod tests {
   }
 
   #[test]
-  fn replace_exact_replaces_one_occurrence() {
-    assert_eq!(replace_exact("a b a", "b", "c"), "a c a");
-    assert_eq!(replace_exact("abc", "abc", "x"), "x");
-  }
-
-  #[test]
-  #[should_panic(expected = "appears 0 times")]
-  fn replace_exact_rejects_a_missing_pattern() {
-    replace_exact("a b", "c", "d");
-  }
-
-  #[test]
-  #[should_panic(expected = "appears 2 times")]
-  fn replace_exact_rejects_an_ambiguous_pattern() {
-    replace_exact("a a", "a", "b");
-  }
-
-  #[test]
-  fn swap_fns_replaces_the_named_function() {
-    let src = "fn a(x: u32) -> u32 {\n  return x;\n}\nfn b() -> u32 {\n  return 2u;\n}";
-    let swapped = swap_fns(src, "\nfn b() -> u32 {\n  return 3u;\n}", true);
-    let want = "fn a(x: u32) -> u32 {\n  return x;\n}\nfn b() -> u32 {\n  return 3u;\n}";
-    assert_eq!(swapped, want);
-  }
-
-  #[test]
-  fn swap_fns_allows_a_missing_function_when_shared() {
-    let src = "fn a() -> u32 {\n  return 1u;\n}";
-    assert_eq!(swap_fns(src, "\nfn missing() {\n}", false), src);
-  }
-
-  #[test]
-  #[should_panic(expected = "fn missing is missing from the shader")]
-  fn swap_fns_rejects_a_missing_function() {
-    swap_fns("fn a() {\n}", "\nfn missing() {\n}", true);
-  }
-
-  #[test]
-  #[should_panic(expected = "fn a appears 2 times")]
-  fn swap_fns_rejects_an_ambiguous_function() {
-    swap_fns("\nfn a() {\n}\nfn a() {\n}", "\nfn a() {\n  return;\n}", true);
-  }
-
-  #[test]
   fn tensor_chips() {
     let names = ["Apple M5", "Apple M5 Pro", "Apple M7 Max", "Apple A19 Pro", "Apple A20"];
     assert!(names.iter().all(|n| tensor_chip(n)));
@@ -5988,7 +5831,7 @@ mod tests {
     assert!(!q8_fits(f16::NEG_INFINITY));
     assert!(!q8_fits(f16::NAN));
 
-    let src = gemm_f32_wt_source();
+    let src = shader::gemm_source(WtStaging::F32, Reduction::Portable, false);
     let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
     assert!(code.contains("var<workgroup> wt: array<vec4<f32>, WT>;"));
     assert!(code.contains("wt[i] = v;"));
@@ -7832,5 +7675,31 @@ mod tests {
     for bad in [[0.0, 4.0], [4.0, 32.0], [32.0, 2.0], [64.0, 4.0]] {
       assert!(!Gpu::subgroup_aligned(bad));
     }
+  }
+
+  #[test]
+  fn decoder_compiles_only_requested_weight_pipelines() {
+    let gpu = Gpu::new(false, None).unwrap();
+    assert_eq!(gpu.decoder_pipeline_count(), 0);
+    let _ = gpu.decoder();
+    assert_eq!(gpu.decoder_pipeline_count(), 0, "decoder() must not eagerly compile all 140");
+
+    let (n, k) = (64usize, 256usize);
+    let bias = vec![0.0f32; n];
+    let q8_bytes =
+      weights(n, k).into_iter().find(|(ty, _)| *ty == Type::Q8_0).map(|(_, b)| b).unwrap();
+    let f_q8 = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8_bytes)]);
+    let l_q8 = gpu.linear(&[f_q8.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+    let x = up(&gpu, &vec![0.1f32; 4 * k]);
+    let _ = run(&gpu, &vec![0.0f32; n], |p, out| p.gemv(&x, &l_q8, out, Epilogue::Bias, 0));
+    assert_eq!(gpu.decoder_pipeline_count(), 1);
+
+    let q4_bytes =
+      weights(n, k).into_iter().find(|(ty, _)| *ty == Type::Q4_0).map(|(_, b)| b).unwrap();
+    let f_q4 = Gguf::with_tensors(&[("w", &[k, n], Type::Q4_0, &q4_bytes)]);
+    let l_q4 = gpu.linear(&[f_q4.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+    let _ =
+      run(&gpu, &vec![0.0f32; 4 * n], |p, out| p.gemv_batch(&x, &l_q4, out, 4, Epilogue::Bias));
+    assert_eq!(gpu.decoder_pipeline_count(), 2);
   }
 }
