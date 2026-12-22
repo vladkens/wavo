@@ -382,3 +382,19 @@ fn argmax_merge(@builtin(local_invocation_index) lid: u32) {
 fn mark() {
   mk_marks[p.t] = p.ch | (bitcast<u32>(mk_after[0]) & 0u);
 }
+
+// Copies `p.head_dim` floats per row from `cc_src` (stride `p.kernel`) into `cc_dst`
+// (stride `p.layer_norm`, column offset `p.stride`) for `p.t` rows.
+// Grid: (ceil(cols / 256), rows, 1).
+@group(0) @binding(0) var<storage, read> cc_src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> cc_dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn copy_cols(@builtin(global_invocation_id) id: vec3<u32>) {
+  let col = id.x;
+  let row = id.y;
+  if (col >= p.head_dim || row >= p.t) {
+    return;
+  }
+  cc_dst[row * p.layer_norm + p.stride + col] = cc_src[row * p.kernel + col];
+}

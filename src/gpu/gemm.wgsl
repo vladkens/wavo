@@ -766,20 +766,114 @@ fn load_w4(row: u32, j: u32) -> vec4<f32> {
   }
 }
 
+struct W8 {
+  a: vec4<f32>,
+  b: vec4<f32>,
+}
+
+fn w2_word(i: u32) -> u32 {
+  let v = w2[i >> 1u];
+  return select(v.x, v.y, (i & 1u) != 0u);
+}
+
+fn q5_codes4_w2(x: u32) -> vec4<f32> {
+  let block = x / 32u;
+  let group = (x % 32u) / 4u;
+  let bit = group * 20u;
+  let byte = block * 24u + (bit >> 3u);
+  let i = byte >> 2u;
+  let s = (byte & 3u) * 8u;
+  var word = w2_word(i);
+  if (s != 0u) {
+    word = (word >> s) | (w2_word(i + 1u) << (32u - s));
+  }
+  let packed = word >> (bit & 7u);
+  return vec4(f32(packed & 31u), f32((packed >> 5u) & 31u), f32((packed >> 10u) & 31u), f32((packed >> 15u) & 31u));
+}
+
+fn q4_codes4_w2(x: u32) -> vec4<f32> {
+  let block = x / 32u;
+  let local = x % 32u;
+  let word = w2_word(block * 4u + local / 8u);
+  let bits = (word >> ((local % 8u) * 4u)) & 0xFFFFu;
+  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
+}
+
+fn q6k_scale8(x: u32) -> f32 {
+  let block = x / 256u;
+  let local = x % 256u;
+  let base = block * 5u;
+  let byte = 2u + local / 16u;
+  let shift = (byte % 4u) * 8u;
+  let raw = (scales[base + byte / 4u] >> shift) & 255u;
+  let sc = select(f32(raw), f32(raw) - 256.0, raw >= 128u);
+  let d = unpack2x16float(scales[base]).x;
+  return d * sc;
+}
+
+// Loads 8 contiguous weights of `row` at 8-weight index `j` through `w2` (no `w` alias).
+fn load_w8(row: u32, j: u32) -> W8 {
+  let x = row * p.k + 8u * j;
+  switch WTYPE {
+    case 0u, 1u: {
+      let aj = 2u * j;
+      return W8(load_w4(row, aj), load_w4(row, aj + 1u));
+    }
+    case 3u: {
+      let s = scale(x / 32u);
+      return W8((q5_codes4_w2(x) - 16.0) * s, (q5_codes4_w2(x + 4u) - 16.0) * s);
+    }
+    case 4u: {
+      let s = scale(x / 32u);
+      return W8((q4_codes4_w2(x) - 8.0) * s, (q4_codes4_w2(x + 4u) - 8.0) * s);
+    }
+    case 5u: {
+      let s = dm(x / 32u);
+      return W8(q4_codes4_w2(x) * s.x + s.y, q4_codes4_w2(x + 4u) * s.x + s.y);
+    }
+    case 6u: {
+      let s = dm(x / 32u);
+      return W8(q5_codes4_w2(x) * s.x + s.y, q5_codes4_w2(x + 4u) * s.x + s.y);
+    }
+    case 7u: {
+      let s = q4k_dm(x);
+      let raw = w2_word(x >> 3u);
+      let c0 = vec4<f32>(f32(raw & 15u), f32((raw >> 4u) & 15u), f32((raw >> 8u) & 15u), f32((raw >> 12u) & 15u));
+      let c1 = vec4<f32>(f32((raw >> 16u) & 15u), f32((raw >> 20u) & 15u), f32((raw >> 24u) & 15u), f32((raw >> 28u) & 15u));
+      return W8(c0 * s.x - s.y, c1 * s.x - s.y);
+    }
+    case 8u: {
+      let wp = w2[x >> 3u];
+      let s = q6k_scale8(x);
+      return W8(vec4<f32>(unpack4xI8(wp.x)) * s, vec4<f32>(unpack4xI8(wp.y)) * s);
+    }
+    case 9u: {
+      let wp = w2[x >> 3u];
+      let s = q5k_dm(x);
+      return W8(vec4<f32>(unpack4xI8(wp.x)) * s.x - s.y, vec4<f32>(unpack4xI8(wp.y)) * s.x - s.y);
+    }
+    default: {
+      let wp = w2[x >> 3u];
+      let s = scale(x >> 5u);
+      return W8(vec4<f32>(unpack4xI8(wp.x)) * s, vec4<f32>(unpack4xI8(wp.y)) * s);
+    }
+  }
+}
+
 // Batched GEMV for up to 8 rows of `a` (`p.m` in 1..=8, starting at `p.offset`):
 // 4 independent 32-lane groups per 128-thread workgroup, 2 weight rows per group (8 rows/WG).
-// Uses `group_sum` (barrier-free on both Wave32 and Wave64). For Q8_0, 4 adjacent lanes share
-// one 32-weight block (each lane reads 8 contiguous weights = 2 u32 words, so 32 lanes read 256
-// contiguous bytes = 2 exact cache lines, unpacking each weight once and reusing across `m` rows).
+// Uses `group_sum` (barrier-free on both Wave32 and Wave64). For Q8_0 and packed quant types,
+// adjacent lanes read contiguous blocks through `w2`, unpacking each weight once and reusing
+// across `m` rows.
 // Grid: (min(ceil(n / 8), 65535), ceil(ceil(n / 8) / 65535), 1).
 // Split into even (`a_lds_lo`) and odd (`a_lds_hi`) vec4 planes (8,192 B total) so each
 // subgroup's `lane`-indexed reads hit stride-1 vec4s with zero 2×/8-way bank conflicts.
 var<workgroup> a_lds_lo: array<vec4<f32>, 256>;
 var<workgroup> a_lds_hi: array<vec4<f32>, 256>;
 
-// Batched Q8_0/F16/F32 GEMV for up to 8 rows (`M_MAX` = 2/4/8): 8 output rows per 128-thread
-// workgroup (4 subgroups × 2 rows/subgroup), staging 256 K-elements × up to 8 batch rows into
-// 8 KiB LDS so all 4 subgroups share one global load of `a4` per tile.
+// Batched GEMV for up to 8 rows (`M_MAX` = 2/4/8): 8 output rows per 128-thread workgroup
+// (4 subgroups × 2 rows/subgroup), staging 256 K-elements × up to 8 batch rows into 8 KiB LDS
+// so all 4 subgroups share one global load of `a4` per tile.
 @compute @workgroup_size(128)
 fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = lid % 32u;
@@ -800,7 +894,7 @@ fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   var s1_0 = 0.0; var s1_1 = 0.0; var s1_2 = 0.0; var s1_3 = 0.0;
   var s1_4 = 0.0; var s1_5 = 0.0; var s1_6 = 0.0; var s1_7 = 0.0;
 
-  if (WTYPE == 2u) {
+  if (WTYPE >= 2u) {
     let nj = p.k / 8u;
     let r0_w2 = r0w * nj;
     let r1_w2 = r1w * nj;
@@ -825,16 +919,25 @@ fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       workgroupBarrier();
       let j = base + lane;
       if (j < nj) {
-        let i0 = r0_w2 + j;
-        let i1 = r1_w2 + j;
-        let sc0 = scale(i0 >> 2u);
-        let sc1 = scale(i1 >> 2u);
-        let wp0 = w2[i0];
-        let wp1 = w2[i1];
-        let w0a = vec4<f32>(unpack4xI8(wp0.x)) * sc0;
-        let w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0;
-        let w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
-        let w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
+        var w0a: vec4<f32>; var w0b: vec4<f32>;
+        var w1a: vec4<f32>; var w1b: vec4<f32>;
+        if (WTYPE == 2u) {
+          let i0 = r0_w2 + j;
+          let i1 = r1_w2 + j;
+          let sc0 = scale(i0 >> 2u);
+          let sc1 = scale(i1 >> 2u);
+          let wp0 = w2[i0];
+          let wp1 = w2[i1];
+          w0a = vec4<f32>(unpack4xI8(wp0.x)) * sc0;
+          w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0;
+          w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
+          w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
+        } else {
+          let ww0 = load_w8(r0w, j);
+          let ww1 = load_w8(r1w, j);
+          w0a = ww0.a; w0b = ww0.b;
+          w1a = ww1.a; w1b = ww1.b;
+        }
         let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];
         s0_0 += dot(w0a, va0) + dot(w0b, vb0);
         s1_0 += dot(w1a, va0) + dot(w1b, vb0);
@@ -1031,11 +1134,10 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
         w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
       } else {
-        let aj = 2u * j;
-        w0a = load_w4(r0w, aj);
-        w0b = load_w4(r0w, aj + 1u);
-        w1a = load_w4(r1w, aj);
-        w1b = load_w4(r1w, aj + 1u);
+        let ww0 = load_w8(r0w, j);
+        let ww1 = load_w8(r1w, j);
+        w0a = ww0.a; w0b = ww0.b;
+        w1a = ww1.a; w1b = ww1.b;
       }
       let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];
       s0_0 += dot(w0a, va0) + dot(w0b, vb0);
@@ -1242,11 +1344,10 @@ fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         wga = vec4<f32>(unpack4xI8(wpg.x)) * scg;
         wgb = vec4<f32>(unpack4xI8(wpg.y)) * scg;
       } else {
-        let aj = 2u * j;
-        wua = load_w4(up_row, aj);
-        wub = load_w4(up_row, aj + 1u);
-        wga = load_w4(gate_row, aj);
-        wgb = load_w4(gate_row, aj + 1u);
+        let wwu = load_w8(up_row, j);
+        let wwg = load_w8(gate_row, j);
+        wua = wwu.a; wub = wwu.b;
+        wga = wwg.a; wgb = wwg.b;
       }
       let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];
       u0 += dot(wua, va0) + dot(wub, vb0);

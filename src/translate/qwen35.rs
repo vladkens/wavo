@@ -14,7 +14,9 @@ use crate::cpu::ops::{rms_norm as cpu_rms_norm, softmax_row, swiglu as cpu_swigl
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
+use crate::gpu::{
+  Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, StackedLinear, attend_len,
+};
 use crate::transformer::parallel;
 use crate::whisper::tokenizer::{Tokenizer, is_letter};
 
@@ -891,7 +893,7 @@ impl CpuModel {
 struct GpuRecurrent {
   /// Stacked `[attn_qkv | attn_gate | ssm_alpha | ssm_beta]` (`conv_dim + val_dim + 2 *
   /// num_v_heads`).
-  qkvz: GpuLinear,
+  qkvz: StackedLinear,
   conv_w: Buffer,
   dt_a: Buffer,
   ssm_norm: Buffer,
@@ -899,7 +901,7 @@ struct GpuRecurrent {
 }
 
 struct GpuFullAttn {
-  qkv: GpuLinear,
+  qkv: StackedLinear,
   heads: Buffer,
   out: GpuLinear,
 }
@@ -925,6 +927,8 @@ pub(crate) struct GpuModel {
   lm_head: Option<GpuLinear>,
   qkvz_stride: usize,
   attn_qkv_stride: usize,
+  /// Largest stacked-projection scratch width per row when any layer mixes quant types (`0` else).
+  qkv_scratch_width: usize,
   /// Reusable batched prefill + decode buffers (grown on demand, never shrunk).
   batch_cache: Mutex<Option<GpuBatchBuffers>>,
 }
@@ -936,6 +940,7 @@ pub(crate) struct GpuBuffers {
   pub x: Buffer,
   pub y: Buffer,
   qkvz: Buffer,
+  qkv_scratch: Buffer,
   qkv_conv: Buffer,
   att: Buffer,
   h: Buffer,
@@ -963,6 +968,7 @@ pub(crate) struct GpuBatchBuffers {
   x: Buffer,
   y: Buffer,
   qkvz: Buffer,
+  qkv_scratch: Buffer,
   qkv_conv: Buffer,
   att: Buffer,
   h: Buffer,
@@ -1006,15 +1012,12 @@ impl GpuModel {
       let w = |n: &str, dims: &[usize]| g.tensor(&format!("blk.{i}.{n}"), dims);
       let norm_attn = channels(&format!("blk.{i}.attn_norm.weight"))?;
       let kind = if cfg.recurrent[i] {
-        let qkvz = gpu.linear(
-          &[
-            w("attn_qkv.weight", &[d, cfg.conv_dim()])?,
-            w("attn_gate.weight", &[d, cfg.val_dim()])?,
-            w("ssm_alpha.weight", &[d, cfg.num_v_heads])?,
-            w("ssm_beta.weight", &[d, cfg.num_v_heads])?,
-          ],
-          &[],
-        )?;
+        let qkvz = gpu.linear_grouped(&[
+          w("attn_qkv.weight", &[d, cfg.conv_dim()])?,
+          w("attn_gate.weight", &[d, cfg.val_dim()])?,
+          w("ssm_alpha.weight", &[d, cfg.num_v_heads])?,
+          w("ssm_beta.weight", &[d, cfg.num_v_heads])?,
+        ])?;
         let conv_w =
           gpu.upload(&w("ssm_conv1d.weight", &[cfg.conv_k, cfg.conv_dim()])?.to_f32()?)?;
         let dt_a_data = [
@@ -1027,14 +1030,11 @@ impl GpuModel {
         let ssm_out = gpu.linear(&[w("ssm_out.weight", &[cfg.val_dim(), d])?], &[])?;
         GpuLayerKind::Recurrent(Box::new(GpuRecurrent { qkvz, conv_w, dt_a, ssm_norm, ssm_out }))
       } else {
-        let qkv = gpu.linear(
-          &[
-            w("attn_q.weight", &[d, cfg.attn_q_total()])?,
-            w("attn_k.weight", &[d, cfg.attn_kv_dim()])?,
-            w("attn_v.weight", &[d, cfg.attn_kv_dim()])?,
-          ],
-          &[],
-        )?;
+        let qkv = gpu.linear_grouped(&[
+          w("attn_q.weight", &[d, cfg.attn_q_total()])?,
+          w("attn_k.weight", &[d, cfg.attn_kv_dim()])?,
+          w("attn_v.weight", &[d, cfg.attn_kv_dim()])?,
+        ])?;
         let heads_data = [
           w("attn_q_norm.weight", &[cfg.hd])?.to_f32()?,
           w("attn_k_norm.weight", &[cfg.hd])?.to_f32()?,
@@ -1065,13 +1065,16 @@ impl GpuModel {
 
     let mut qkvz_stride = cfg.qkvz_dim() + 2 * cfg.num_v_heads;
     let mut attn_qkv_stride = cfg.attn_qkv_stride();
+    let mut qkv_scratch_width = 0usize;
     for l in &layers {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           qkvz_stride = r.qkvz.width();
+          qkv_scratch_width = qkv_scratch_width.max(r.qkvz.scratch_width());
         }
         GpuLayerKind::FullAttn(a) => {
           attn_qkv_stride = a.qkv.width();
+          qkv_scratch_width = qkv_scratch_width.max(a.qkv.scratch_width());
         }
       }
     }
@@ -1083,6 +1086,7 @@ impl GpuModel {
       lm_head,
       qkvz_stride,
       attn_qkv_stride,
+      qkv_scratch_width,
       batch_cache: Mutex::new(None),
     })
   }
@@ -1117,6 +1121,7 @@ impl GpuModel {
       x: gpu.buffer(r * c.d),
       y: gpu.buffer(r * c.d),
       qkvz: gpu.buffer(r * qkv_stride),
+      qkv_scratch: gpu.buffer((r * self.qkv_scratch_width).max(1)),
       qkv_conv: gpu.buffer(r * c.conv_dim()),
       att: gpu.buffer(r * att_dim),
       h: gpu.buffer(r * 2 * c.d_ff),
@@ -1152,7 +1157,15 @@ impl GpuModel {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
           let ba_off = c.qkvz_dim();
-          p.gemm(&b.y, &r.qkvz, &b.qkvz, rows, Epilogue::Bias);
+          p.gemm_stacked(
+            &b.y,
+            &r.qkvz,
+            &b.qkvz,
+            self.qkvz_stride,
+            &b.qkv_scratch,
+            rows,
+            Epilogue::Bias,
+          );
           p.q35_conv_silu(
             &b.qkvz,
             &r.conv_w,
@@ -1194,7 +1207,15 @@ impl GpuModel {
         }
         GpuLayerKind::FullAttn(a) => {
           let cache = b.kv[li].as_ref().unwrap();
-          p.gemm(&b.y, &a.qkv, &b.qkvz, rows, Epilogue::Bias);
+          p.gemm_stacked(
+            &b.y,
+            &a.qkv,
+            &b.qkvz,
+            self.attn_qkv_stride,
+            &b.qkv_scratch,
+            rows,
+            Epilogue::Bias,
+          );
           p.q35_attn_prep(
             &b.qkvz,
             &a.heads,
@@ -1233,7 +1254,7 @@ impl GpuModel {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
           let ba_off = c.qkvz_dim();
-          p.gemv_rms(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, c.rms_eps, false, 0);
+          p.gemv_rms_stacked(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, c.rms_eps);
           p.q35_conv_silu(
             &b.qkvz,
             &r.conv_w,
@@ -1275,7 +1296,7 @@ impl GpuModel {
         }
         GpuLayerKind::FullAttn(a) => {
           let cache = b.kv[li].as_ref().unwrap();
-          p.gemv_rms(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, c.rms_eps, false, 0);
+          p.gemv_rms_stacked(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, c.rms_eps);
           p.q35_attn_prep(
             &b.qkvz,
             &a.heads,
@@ -1363,6 +1384,7 @@ impl GpuModel {
       x: gpu.buffer(r * c.d),
       y: gpu.buffer(r * c.d),
       qkvz: gpu.buffer(r * qkv_stride),
+      qkv_scratch: gpu.buffer((r * self.qkv_scratch_width).max(1)),
       qkv_conv: gpu.buffer(r * c.conv_dim()),
       att: gpu.buffer(r * att_dim),
       h: gpu.buffer(r * 2 * c.d_ff),
@@ -1434,7 +1456,16 @@ impl GpuModel {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
-          p.gemv_batch_rms(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, rows, c.rms_eps, false);
+          p.gemv_batch_rms_stacked(
+            &b.x,
+            &l.norm_attn,
+            &r.qkvz,
+            &b.qkvz,
+            self.qkvz_stride,
+            &b.qkv_scratch,
+            rows,
+            c.rms_eps,
+          );
           p.q35_conv_silu_b_mapped(
             &b.qkvz,
             &r.conv_w,
@@ -1477,7 +1508,16 @@ impl GpuModel {
         }
         GpuLayerKind::FullAttn(a) => {
           let cache = b.kv[li].as_ref().unwrap();
-          p.gemv_batch_rms(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, rows, c.rms_eps, false);
+          p.gemv_batch_rms_stacked(
+            &b.x,
+            &l.norm_attn,
+            &a.qkv,
+            &b.qkvz,
+            self.attn_qkv_stride,
+            &b.qkv_scratch,
+            rows,
+            c.rms_eps,
+          );
           p.q35_attn_prep_b_mapped(
             &b.qkvz,
             &a.heads,
@@ -1590,7 +1630,15 @@ impl GpuModel {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
           let ba_off = c.qkvz_dim();
-          p.gemm(&b.y, &r.qkvz, &b.qkvz, total_rows, Epilogue::Bias);
+          p.gemm_stacked(
+            &b.y,
+            &r.qkvz,
+            &b.qkvz,
+            self.qkvz_stride,
+            &b.qkv_scratch,
+            total_rows,
+            Epilogue::Bias,
+          );
           for &lane in zero_lanes {
             p.zero(conv_state, lane * conv_len, conv_len);
             p.zero(ssm_state, lane * ssm_len, ssm_len);
@@ -1644,7 +1692,15 @@ impl GpuModel {
         GpuLayerKind::FullAttn(a) => {
           let cache = b.kv[li].as_ref().unwrap();
           let group = c.heads / c.kv_heads;
-          p.gemm(&b.y, &a.qkv, &b.qkvz, total_rows, Epilogue::Bias);
+          p.gemm_stacked(
+            &b.y,
+            &a.qkv,
+            &b.qkvz,
+            self.attn_qkv_stride,
+            &b.qkv_scratch,
+            total_rows,
+            Epilogue::Bias,
+          );
           for &(lane, start, len) in ranges {
             p.q35_attn_prep_at(
               &b.qkvz,

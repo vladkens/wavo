@@ -397,6 +397,7 @@ struct Portable {
   argmax_part: Pipeline,
   argmax_merge: Pipeline,
   mark: Pipeline,
+  copy_cols: Pipeline,
   /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
   /// models skip compiling `gemm.wgsl`.
   gemm_module: Option<wgpu::ShaderModule>,
@@ -588,6 +589,7 @@ impl Portable {
       argmax_part: pipeline(device, &ops, "argmax_part", &[]),
       argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
+      copy_cols: pipeline(device, &ops, "copy_cols", &[]),
       gemm_module,
       gemm_wide: OnceLock::new(),
       decoder: OnceLock::new(),
@@ -1180,6 +1182,29 @@ impl Linear {
   }
 }
 
+/// One or more consecutive same-type [`Linear`] projections stacked into a single output width.
+/// Single-type models store one `Linear` (zero extra dispatch or scratch); mixed-type `Q4_K_M`
+/// models keep each tensor in its original GGUF quantization without re-quantizing or inflating.
+pub(crate) struct StackedLinear {
+  /// `(part, dst_col_offset, dst_cols)` for each contiguous same-type run.
+  parts: Vec<(Linear, usize, usize)>,
+  total: usize,
+  /// Largest `part.width()` when `parts.len() > 1`, else `0`.
+  scratch_width: usize,
+}
+
+impl StackedLinear {
+  /// Output width of the stacked projection (equals `parts[0].0.width()` when unsplit).
+  pub(crate) fn width(&self) -> usize {
+    if self.parts.len() == 1 { self.parts[0].0.width() } else { self.total }
+  }
+
+  /// Required scratch width per row when split (`0` when unsplit).
+  pub(crate) fn scratch_width(&self) -> usize {
+    self.scratch_width
+  }
+}
+
 /// Per-channel weights and biases: a LayerNorm's gain and bias, a per-channel affine `x·w + b`, or
 /// a depthwise conv's taps and bias.
 pub struct Channels {
@@ -1690,6 +1715,37 @@ impl Gpu {
     self.upload_linear(weights, bias, false)
   }
 
+  /// Uploads biasless `[k, rows_i]` weights, grouping consecutive tensors of the same GGUF type
+  /// so mixed-type `Q4_K_M` projections stay packed in their original types.
+  pub(crate) fn linear_grouped(&self, weights: &[Tensor]) -> Result<StackedLinear> {
+    if weights.is_empty() {
+      bail!("linear_grouped needs at least one tensor");
+    }
+    let k = weights[0].len() / weights[0].dims.last().unwrap();
+    let mut parts = Vec::new();
+    let mut col = 0usize;
+    let mut i = 0usize;
+    while i < weights.len() {
+      let ty = weights[i].ty;
+      let mut j = i + 1;
+      while j < weights.len() && weights[j].ty == ty {
+        j += 1;
+      }
+      let run = &weights[i..j];
+      let run_rows: usize = run.iter().map(|t| *t.dims.last().unwrap()).sum();
+      if run.iter().any(|t| t.len() / t.dims.last().unwrap() != k) {
+        bail!("stacked weights differ in shape");
+      }
+      let lin = self.upload_linear(run, &[], false)?;
+      parts.push((lin, col, run_rows));
+      col += run_rows;
+      i = j;
+    }
+    let scratch_width =
+      if parts.len() == 1 { 0 } else { parts.iter().map(|(l, _, _)| l.width()).max().unwrap_or(0) };
+    Ok(StackedLinear { parts, total: col, scratch_width })
+  }
+
   /// Uploads two biasless `[k, rows]` weights row-interleaved as `[a_0, b_0, a_1, b_1, ...]` so a
   /// fused SwiGLU matvec reads each paired `up`/`gate` row contiguously.
   pub fn linear_interleaved(&self, a: &Tensor, b: &Tensor) -> Result<Linear> {
@@ -1758,7 +1814,87 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
-      ty => bail!("interleaved weights: {ty:?} is not supported"),
+      ty @ (Type::Q4_0
+      | Type::Q4_1
+      | Type::Q5_0
+      | Type::Q5_1
+      | Type::Q4_K
+      | Type::Q5_K
+      | Type::Q6_K) => {
+        let (elems, in_b, d_b, s_b, kind) = match ty {
+          Type::Q4_0 => (32, 18, 16, 2, GemmWeight::Q4_0),
+          Type::Q4_1 => (32, 20, 16, 4, GemmWeight::Q4_1),
+          Type::Q5_0 => (32, 22, 24, 2, GemmWeight::Q5_0),
+          Type::Q5_1 => (32, 24, 24, 4, GemmWeight::Q5_1),
+          Type::Q4_K => (256, 144, 128, 64, GemmWeight::Q4_K),
+          Type::Q5_K => (256, 176, 256, 20, GemmWeight::Q5_K),
+          Type::Q6_K => (256, 210, 256, 20, GemmWeight::Q6_K),
+          _ => unreachable!(),
+        };
+        if !k.is_multiple_of(elems) {
+          bail!("linear layer {k}→{rows}: {ty:?} needs a multiple of {elems} weights");
+        }
+        let bpr = k / elems;
+        let row_bytes = bpr * in_b;
+        let chunk = row_bytes * (262_144 / row_bytes).max(1);
+        let (mut dv, mut sv) = (
+          self.fill(n * bpr * d_b, rows * bpr * d_b)?,
+          self.fill(n * bpr * s_b, rows * bpr * s_b)?,
+        );
+        for (side, w) in [(0, a), (1, b)] {
+          w.read(chunk, |off, piece| {
+            let base_row = off / row_bytes;
+            for (j, row_data) in piece.chunks_exact(row_bytes).enumerate() {
+              let dst_block = (2 * (base_row + j) + side) * bpr;
+              let mut d_dst = dv.slice(dst_block * d_b..(dst_block + bpr) * d_b);
+              let mut s_dst = sv.slice(dst_block * s_b..(dst_block + bpr) * s_b);
+              for (bi, blk) in row_data.chunks_exact(in_b).enumerate() {
+                let mut d_out = d_dst.slice(bi * d_b..(bi + 1) * d_b);
+                let mut s_out = s_dst.slice(bi * s_b..(bi + 1) * s_b);
+                match ty {
+                  Type::Q4_0 => {
+                    let q: &[u8; 18] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q4_0_packed(q));
+                    s_out.copy_from_slice(&q[..2]);
+                  }
+                  Type::Q4_1 => {
+                    let q: &[u8; 20] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q4_1_packed(q));
+                    s_out.copy_from_slice(&q[..4]);
+                  }
+                  Type::Q5_0 => {
+                    let q: &[u8; 22] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q5_packed(q));
+                    s_out.copy_from_slice(&q[..2]);
+                  }
+                  Type::Q5_1 => {
+                    let q: &[u8; 24] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q5_1_packed(q));
+                    s_out.copy_from_slice(&q[..4]);
+                  }
+                  Type::Q4_K => {
+                    let q: &[u8; 144] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q4k_packed(q));
+                    s_out.copy_from_slice(&q4k_dm_bytes(q));
+                  }
+                  Type::Q5_K => {
+                    let q: &[u8; 176] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q5k_codes(q));
+                    s_out.copy_from_slice(&q5k_scales(q));
+                  }
+                  Type::Q6_K => {
+                    let q: &[u8; 210] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q6k_packed(q));
+                    s_out.copy_from_slice(&q6k_scales(q));
+                  }
+                  _ => unreachable!(),
+                }
+              }
+            }
+          })?;
+        }
+        LinearWeight::Quant { kind, data: self.filled(dv), scales: self.filled(sv) }
+      }
     };
     Ok(Linear {
       n,
@@ -3339,6 +3475,111 @@ impl<'a> Pass<'a> {
     }
   }
 
+  /// Copies `cols` floats per row from `src` (stride `src_stride`) into `dst` (stride
+  /// `dst_stride`, column offset `dst_off`) for `rows` rows.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn copy_cols(
+    &mut self,
+    src: &Buffer,
+    src_stride: usize,
+    dst: &Buffer,
+    dst_stride: usize,
+    dst_off: usize,
+    cols: usize,
+    rows: usize,
+  ) {
+    if cols == 0 || rows == 0 {
+      return;
+    }
+    let params =
+      [rows as u32, 0, cols as u32, 0, src_stride as u32, dst_stride as u32, dst_off as u32];
+    self.run(&self.gpu.kernels.copy_cols, &[src, dst], &params, [cols.div_ceil(256), rows, 1]);
+  }
+
+  /// `Pass::gemm` for a [`StackedLinear`], copying parts through `scratch` only when mixed types
+  /// split the projection.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemm_stacked(
+    &mut self,
+    a: &Buffer,
+    l: &StackedLinear,
+    dst: &Buffer,
+    dst_stride: usize,
+    scratch: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+  ) {
+    if l.parts.len() == 1 {
+      self.gemm(a, &l.parts[0].0, dst, m, epilogue);
+      return;
+    }
+    for (part, col_off, cols) in &l.parts {
+      self.gemm(a, part, scratch, m, epilogue);
+      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    }
+  }
+
+  /// `Pass::gemv_rms` for a [`StackedLinear`] (writes straight to `dst[col_off..]`, zero scratch).
+  pub(crate) fn gemv_rms_stacked(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &StackedLinear,
+    dst: &Buffer,
+    eps: f32,
+  ) {
+    for (part, col_off, _) in &l.parts {
+      self.gemv_rms(x, n, part, dst, eps, false, *col_off);
+    }
+  }
+
+  /// `Pass::gemv_batch` for a [`StackedLinear`], copying parts through `scratch` only when split.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemv_batch_stacked(
+    &mut self,
+    a: &Buffer,
+    l: &StackedLinear,
+    dst: &Buffer,
+    dst_stride: usize,
+    scratch: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+  ) {
+    if l.parts.len() == 1 {
+      self.gemv_batch(a, &l.parts[0].0, dst, m, epilogue);
+      return;
+    }
+    for (part, col_off, cols) in &l.parts {
+      self.gemv_batch(a, part, scratch, m, epilogue);
+      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    }
+  }
+
+  /// `Pass::gemv_batch_rms` for a [`StackedLinear`], copying parts through `scratch` only when
+  /// split.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemv_batch_rms_stacked(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &StackedLinear,
+    dst: &Buffer,
+    dst_stride: usize,
+    scratch: &Buffer,
+    m: usize,
+    eps: f32,
+  ) {
+    if l.parts.len() == 1 {
+      self.gemv_batch_rms(x, n, &l.parts[0].0, dst, m, eps, false);
+      return;
+    }
+    for (part, col_off, cols) in &l.parts {
+      self.gemv_batch_rms(x, n, part, scratch, m, eps, false);
+      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    }
+  }
+
   /// `c[r][..]` = `epilogue(a[r]·Wᵀ + b)` for `m` rows, reading each weight row once per up to 8
   /// rows without the GEMM's 64-row tile padding or f16 activation rounding.
   pub(crate) fn gemv_batch(
@@ -3350,11 +3591,7 @@ impl<'a> Pass<'a> {
     epilogue: Epilogue,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
-    assert!(
-      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
-      "gemv_batch only supports F32, F16 and Q8_0 (got {:?})",
-      l.weight.kind()
-    );
+    assert_eq!(l.src_k, 0, "gemv_batch does not support padded src_k");
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let specs = &self.gpu.decoder().gemv_b8;
@@ -3390,11 +3627,7 @@ impl<'a> Pass<'a> {
     swiglu: bool,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
-    assert!(
-      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
-      "gemv_batch_rms only supports F32, F16 and Q8_0 (got {:?})",
-      l.weight.kind()
-    );
+    assert_eq!(l.src_k, 0, "gemv_batch_rms does not support padded src_k");
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     let (specs, out_n, wgs) = if swiglu {
@@ -5987,13 +6220,11 @@ mod tests {
 
   #[test]
   fn gemv_batch_matches_gemv() {
-    let k = 96;
+    let k = 256;
     let n = 100;
     let cols = 128;
     let bias = random(n, 21);
-    for (ty, bytes) in
-      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
-    {
+    for (ty, bytes) in weights(n, k) {
       let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
       let w = t.to_f32().unwrap();
@@ -6057,12 +6288,9 @@ mod tests {
 
   #[test]
   fn gemv_batch_rms_matches_reference() {
-    let (k, pairs, eps) = (96usize, 64usize, 1e-6f32);
+    let (k, pairs, eps) = (256usize, 64usize, 1e-6f32);
     let nw = random(k, 131);
-    for (ty, bu) in weights(pairs, k)
-      .into_iter()
-      .filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
-    {
+    for (ty, bu) in weights(pairs, k) {
       let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
       let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
       let f_g = Gguf::with_tensors(&[("g", &[k, pairs], ty, &bg)]);

@@ -374,13 +374,13 @@ impl Config {
         qwen35: Some(q),
       });
     }
-    let (arch, prefix, expected_pre) = match arch_str {
-      "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", "hunyuan-dense"),
-      "qwen3" => (Arch::Qwen3, "qwen3", "qwen2"),
+    let (arch, prefix, expected_pre): (Arch, &str, &[&str]) = match arch_str {
+      "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", &["hunyuan-dense", "hunyuan"]),
+      "qwen3" => (Arch::Qwen3, "qwen3", &["qwen2"]),
       other => bail!("unsupported translator architecture: {other:?}"),
     };
     g.check("tokenizer.ggml.model", &["gpt2"])?;
-    g.check("tokenizer.ggml.pre", &[expected_pre])?;
+    g.check("tokenizer.ggml.pre", expected_pre)?;
     let key = |s: &str| format!("{prefix}.{s}");
     let u = |k: &str| Ok::<usize, crate::Error>(g.get::<u32>(&key(k))? as usize);
     let layers = u("block_count")?;
@@ -415,7 +415,7 @@ impl Config {
     let max_pos = u("context_length")?;
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let vocab_size = tokens.len();
-    let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
+    let mut eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
     let find = |piece: &str| {
       tok
@@ -423,27 +423,44 @@ impl Config {
         .map(|id| id as u32)
         .ok_or_else(|| crate::Error::Model(format!("{prefix} vocabulary lacks {piece:?}")))
     };
+    let (mut think_start, mut think_end) = (None, None);
     let (bos, user, assistant, eot, end_of_sentence) = match arch {
       Arch::HunyuanDense => {
         let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
         if bos as usize >= vocab_size {
           bail!("{prefix} bos token out of vocab range ({vocab_size})");
         }
+        if let Some(hy_user) = tok.find("<｜hy_User｜>").map(|id| id as u32) {
+          (
+            Some(bos),
+            hy_user,
+            find("<｜hy_Assistant｜>")?,
+            tok.find("<｜hy_EOT｜>").map(|id| id as u32),
+            tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
+          )
+        } else {
+          // Hy-MT2-7B / Hy-MT3-7B template: `<|startoftext|>{prompt}<|extra_0|>`, stop `<|eos|>`.
+          let start = tok.find("<|startoftext|>").map_or(bos, |id| id as u32);
+          let extra0 = find("<|extra_0|>")?;
+          if let Some(hy_eos) = tok.find("<|eos|>").map(|id| id as u32) {
+            eos = hy_eos;
+          }
+          (Some(start), start, extra0, tok.find("<|endoftext|>").map(|id| id as u32), None)
+        }
+      }
+      Arch::Qwen3 => {
+        if g.get::<&str>("tokenizer.chat_template").is_ok_and(|t| t.contains("enable_thinking")) {
+          think_start = tok.find("<think>").map(|id| id as u32);
+          think_end = tok.find("</think>").map(|id| id as u32);
+        }
         (
-          Some(bos),
-          find("<｜hy_User｜>")?,
-          find("<｜hy_Assistant｜>")?,
-          tok.find("<｜hy_EOT｜>").map(|id| id as u32),
-          tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
+          None,
+          find("<|im_start|>")?,
+          find("<|im_end|>")?,
+          tok.find("<|endoftext|>").map(|id| id as u32),
+          None,
         )
       }
-      Arch::Qwen3 => (
-        None,
-        find("<|im_start|>")?,
-        find("<|im_end|>")?,
-        tok.find("<|endoftext|>").map(|id| id as u32),
-        None,
-      ),
       Arch::Qwen35 => unreachable!(),
     };
     if eos as usize >= vocab_size {
@@ -473,8 +490,8 @@ impl Config {
       assistant,
       eot,
       end_of_sentence,
-      think_start: None,
-      think_end: None,
+      think_start,
+      think_end,
       special_from,
       qwen35: None,
     })
@@ -1001,12 +1018,13 @@ impl Engine {
         target,
         |gpu| match &cfg.qwen35 {
           Some(qcfg) => Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?))),
-          None => Ok(OnGpu::Dense(Box::new(GpuLm::load_with(
+          None => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
             gpu,
             g,
             cfg.lm_config(),
             cfg.vocab_size,
             "token_embd.weight",
+            Some("output.weight"),
             "output_norm.weight",
             lm_layer_name,
           )?))),
@@ -1091,8 +1109,11 @@ impl Engine {
     let mut ids = Vec::with_capacity(prompt.len() + 16);
     match self.cfg.arch {
       Arch::HunyuanDense => {
-        ids.push(self.cfg.bos.unwrap());
-        ids.push(self.cfg.user);
+        let bos = self.cfg.bos.unwrap();
+        ids.push(bos);
+        if self.cfg.user != bos {
+          ids.push(self.cfg.user);
+        }
         ids.extend(self.tok.encode(self.cfg.arch, prompt));
         ids.push(self.cfg.assistant);
       }
@@ -1104,6 +1125,12 @@ impl Engine {
         ids.extend(self.tok.encode(self.cfg.arch, "\n"));
         ids.push(self.cfg.user); // <|im_start|>
         ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
+        if let (Some(ts), Some(te)) = (self.cfg.think_start, self.cfg.think_end) {
+          ids.push(ts);
+          ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+          ids.push(te);
+          ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+        }
       }
       Arch::Qwen35 => {
         ids.push(self.cfg.user); // <|im_start|>
