@@ -3882,7 +3882,9 @@ impl<'a> Pass<'a> {
     );
   }
 
-  /// L2-normalizes Q and K heads in `qkv` and computes `g` and `beta` in place in `ba`.
+  /// L2-normalizes Q and K heads in `qkv` and computes `g` and `beta` in place in `ba` at column
+  /// offset `0`.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_gdn_prep(
     &mut self,
@@ -3893,6 +3895,28 @@ impl<'a> Pass<'a> {
     [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride]: [usize; 5],
     eps: f32,
   ) {
+    self.q35_gdn_prep_at(
+      qkv,
+      ba,
+      dt_a,
+      rows,
+      [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride, 0],
+      eps,
+    );
+  }
+
+  /// Like [`q35_gdn_prep`](Self::q35_gdn_prep) reading/writing `alpha` and `beta` at column
+  /// offset `ba_off` inside `ba` (for example stacked at the tail of `qkvz`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_prep_at(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    dt_a: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
+    eps: f32,
+  ) {
     let params = [
       conv_dim as u32,
       num_k_heads as u32,
@@ -3900,7 +3924,7 @@ impl<'a> Pass<'a> {
       num_v_heads as u32,
       ba_stride as u32,
       eps.to_bits(),
-      0,
+      ba_off as u32,
       0,
     ];
     self.run(
@@ -3913,6 +3937,7 @@ impl<'a> Pass<'a> {
 
   /// Gated DeltaNet recurrence over `rows` tokens, updating `state` (`[H_v][S_v][S_k]`) and
   /// writing `out` (`[rows][H_v * S_v]`).
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_gdn_recur(
     &mut self,
@@ -3929,7 +3954,7 @@ impl<'a> Pass<'a> {
       state,
       out,
       rows,
-      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride],
+      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, 0],
       0,
       0,
       false,
@@ -3937,7 +3962,8 @@ impl<'a> Pass<'a> {
   }
 
   /// Like [`q35_gdn_recur`](Self::q35_gdn_recur) over packed rows `start_row..start_row + rows`
-  /// into flat batch `state` slot `lane`, optionally resetting initial state to zeros.
+  /// into flat batch `state` slot `lane`, reading `g`/`beta` at `ba_off` and optionally resetting
+  /// initial state to zeros.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_gdn_recur_at(
     &mut self,
@@ -3946,7 +3972,7 @@ impl<'a> Pass<'a> {
     state: &Buffer,
     out: &Buffer,
     rows: usize,
-    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
     start_row: usize,
     lane: usize,
     reset: bool,
@@ -3958,7 +3984,7 @@ impl<'a> Pass<'a> {
       num_k_heads as u32,
       head_dim as u32,
       (num_v_heads as u32) | ((lane as u32) << 16),
-      ba_stride as u32,
+      (ba_stride as u32) | ((ba_off as u32) << 16),
       scale,
       start_row as u32,
     ];
@@ -4139,6 +4165,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_conv_silu_b(
     &mut self,
@@ -4152,7 +4179,37 @@ impl<'a> Pass<'a> {
     in_stride: usize,
     active_mask: u32,
   ) {
-    let params = [conv_dim as u32, conv_k as u32, in_stride as u32, active_mask, 0, 0, 0, 0];
+    self.q35_conv_silu_b_mapped(
+      input,
+      weight,
+      state,
+      out,
+      batch,
+      conv_dim,
+      conv_k,
+      in_stride,
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_conv_silu_b`](Self::q35_conv_silu_b) with optional 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu_b_mapped(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
+    let a = (conv_dim as u32 & 0x7fffffff) | if lane_map.is_some() { 1 << 31 } else { 0 };
+    let params = [a, conv_k as u32, in_stride as u32, active_mask, lane_map.unwrap_or(0), 0, 0, 0];
     self.run(
       &self.gpu.qwen35().conv_silu_b,
       &[input, weight, state, out],
@@ -4162,6 +4219,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched single-row Gated DeltaNet recurrence over `batch` lanes.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_gdn_recur_b(
     &mut self,
@@ -4173,16 +4231,43 @@ impl<'a> Pass<'a> {
     [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
     active_mask: u32,
   ) {
+    self.q35_gdn_recur_b_mapped(
+      qkv,
+      ba,
+      state,
+      out,
+      batch,
+      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, 0],
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_gdn_recur_b`](Self::q35_gdn_recur_b) reading `g`/`beta` at `ba_off` with optional
+  /// 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur_b_mapped(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let a = (conv_dim as u32 & 0x7fffffff) | if lane_map.is_some() { 1 << 31 } else { 0 };
     let params = [
-      conv_dim as u32,
+      a,
       num_k_heads as u32,
       head_dim as u32,
       num_v_heads as u32,
-      ba_stride as u32,
+      (ba_stride as u32) | ((ba_off as u32) << 16),
       scale,
       active_mask,
-      0,
+      lane_map.unwrap_or(0),
     ];
     self.run(
       &self.gpu.qwen35().gdn_recur_b,
@@ -4193,6 +4278,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched single-row full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV pack.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_attn_prep_b(
     &mut self,
@@ -4206,11 +4292,40 @@ impl<'a> Pass<'a> {
     eps: f32,
     active_mask: u32,
   ) {
+    self.q35_attn_prep_b_mapped(
+      qkv,
+      head_norms,
+      rope,
+      cache,
+      pos_buf,
+      batch,
+      [heads, kv_heads, hd, rope_dim, cols, stride],
+      eps,
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_attn_prep_b`](Self::q35_attn_prep_b) with optional 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep_b_mapped(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim, cols, stride]: [usize; 6],
+    eps: f32,
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
     let params = [
-      heads as u32,
-      kv_heads as u32,
-      hd as u32,
-      rope_dim as u32,
+      (heads as u32) | ((kv_heads as u32) << 16),
+      lane_map.unwrap_or(0),
+      (hd as u32) | ((rope_dim as u32) << 16),
+      lane_map.is_some() as u32,
       eps.to_bits(),
       cols as u32,
       stride as u32,
@@ -4225,6 +4340,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_attend_gated_b(
     &mut self,
@@ -4238,9 +4354,47 @@ impl<'a> Pass<'a> {
     [heads, hd, group]: [usize; 3],
     active_mask: u32,
   ) {
+    self.q35_attend_gated_b_mapped(
+      q,
+      kv,
+      part,
+      o,
+      pos_buf,
+      batch,
+      [max_n, cols, stride],
+      [heads, hd, group],
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_attend_gated_b`](Self::q35_attend_gated_b) with optional 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated_b_mapped(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [max_n, cols, stride]: [usize; 3],
+    [heads, hd, group]: [usize; 3],
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let params =
-      [max_n as u32, hd as u32, scale, cols as u32, group as u32, stride as u32, active_mask, 0];
+    let a = (max_n as u32 & 0x7fffffff) | if lane_map.is_some() { 1 << 31 } else { 0 };
+    let params = [
+      a,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      stride as u32,
+      active_mask,
+      lane_map.unwrap_or(0),
+    ];
     let k = self.gpu.qwen35();
     self.run(
       &k.attend_gated_b,

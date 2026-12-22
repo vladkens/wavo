@@ -889,8 +889,9 @@ impl CpuModel {
 // ============================================================================
 
 struct GpuRecurrent {
+  /// Stacked `[attn_qkv | attn_gate | ssm_alpha | ssm_beta]` (`conv_dim + val_dim + 2 *
+  /// num_v_heads`).
   qkvz: GpuLinear,
-  ba: GpuLinear,
   conv_w: Buffer,
   dt_a: Buffer,
   ssm_norm: Buffer,
@@ -923,7 +924,6 @@ pub(crate) struct GpuModel {
   embed: GpuLinear,
   lm_head: Option<GpuLinear>,
   qkvz_stride: usize,
-  ba_stride: usize,
   attn_qkv_stride: usize,
   /// Reusable batched prefill + decode buffers (grown on demand, never shrunk).
   batch_cache: Mutex<Option<GpuBatchBuffers>>,
@@ -931,12 +931,12 @@ pub(crate) struct GpuModel {
 
 pub(crate) struct GpuBuffers {
   pub cols: usize,
+  #[allow(dead_code)]
   pub rows: usize,
   pub x: Buffer,
   pub y: Buffer,
   qkvz: Buffer,
   qkv_conv: Buffer,
-  ba: Buffer,
   att: Buffer,
   h: Buffer,
   f: Buffer,
@@ -964,7 +964,6 @@ pub(crate) struct GpuBatchBuffers {
   y: Buffer,
   qkvz: Buffer,
   qkv_conv: Buffer,
-  ba: Buffer,
   att: Buffer,
   h: Buffer,
   f: Buffer,
@@ -990,11 +989,6 @@ impl GpuModel {
           &[
             w("attn_qkv.weight", &[d, cfg.conv_dim()])?,
             w("attn_gate.weight", &[d, cfg.val_dim()])?,
-          ],
-          &[],
-        )?;
-        let ba = gpu.linear(
-          &[
             w("ssm_alpha.weight", &[d, cfg.num_v_heads])?,
             w("ssm_beta.weight", &[d, cfg.num_v_heads])?,
           ],
@@ -1010,14 +1004,7 @@ impl GpuModel {
         let dt_a = gpu.upload(&dt_a_data)?;
         let ssm_norm = gpu.upload(&w("ssm_norm.weight", &[cfg.head_k_dim])?.to_f32()?)?;
         let ssm_out = gpu.linear(&[w("ssm_out.weight", &[cfg.val_dim(), d])?], &[])?;
-        GpuLayerKind::Recurrent(Box::new(GpuRecurrent {
-          qkvz,
-          ba,
-          conv_w,
-          dt_a,
-          ssm_norm,
-          ssm_out,
-        }))
+        GpuLayerKind::Recurrent(Box::new(GpuRecurrent { qkvz, conv_w, dt_a, ssm_norm, ssm_out }))
       } else {
         let qkv = gpu.linear(
           &[
@@ -1055,14 +1042,12 @@ impl GpuModel {
     })?;
     let norm = channels("output_norm.weight")?;
 
-    let mut qkvz_stride = cfg.qkvz_dim();
-    let mut ba_stride = 2 * cfg.num_v_heads;
+    let mut qkvz_stride = cfg.qkvz_dim() + 2 * cfg.num_v_heads;
     let mut attn_qkv_stride = cfg.attn_qkv_stride();
     for l in &layers {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           qkvz_stride = r.qkvz.width();
-          ba_stride = r.ba.width();
         }
         GpuLayerKind::FullAttn(a) => {
           attn_qkv_stride = a.qkv.width();
@@ -1076,7 +1061,6 @@ impl GpuModel {
       embed,
       lm_head,
       qkvz_stride,
-      ba_stride,
       attn_qkv_stride,
       batch_cache: Mutex::new(None),
     })
@@ -1113,7 +1097,6 @@ impl GpuModel {
       y: gpu.buffer(r * c.d),
       qkvz: gpu.buffer(r * qkv_stride),
       qkv_conv: gpu.buffer(r * c.conv_dim()),
-      ba: gpu.buffer(r * self.ba_stride),
       att: gpu.buffer(r * att_dim),
       h: gpu.buffer(r * 2 * c.d_ff),
       f: gpu.buffer(r * c.d_ff),
@@ -1147,8 +1130,8 @@ impl GpuModel {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let ba_off = c.qkvz_dim();
           p.gemm(&b.y, &r.qkvz, &b.qkvz, rows, Epilogue::Bias);
-          p.gemm(&b.y, &r.ba, &b.ba, rows, Epilogue::Bias);
           p.q35_conv_silu(
             &b.qkvz,
             &r.conv_w,
@@ -1159,21 +1142,24 @@ impl GpuModel {
             c.conv_k,
             self.qkvz_stride,
           );
-          p.q35_gdn_prep(
+          p.q35_gdn_prep_at(
             &b.qkv_conv,
-            &b.ba,
+            &b.qkvz,
             &r.dt_a,
             rows,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
             c.rms_eps,
           );
-          p.q35_gdn_recur(
+          p.q35_gdn_recur_at(
             &b.qkv_conv,
-            &b.ba,
+            &b.qkvz,
             ssm_state,
             &b.att,
             rows,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
+            0,
+            0,
+            false,
           );
           p.q35_norm_gated(
             &b.att,
@@ -1225,8 +1211,8 @@ impl GpuModel {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let ba_off = c.qkvz_dim();
           p.gemv_rms(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, c.rms_eps, false, 0);
-          p.gemv_rms(&b.x, &l.norm_attn, &r.ba, &b.ba, c.rms_eps, false, 0);
           p.q35_conv_silu(
             &b.qkvz,
             &r.conv_w,
@@ -1237,21 +1223,24 @@ impl GpuModel {
             c.conv_k,
             self.qkvz_stride,
           );
-          p.q35_gdn_prep(
+          p.q35_gdn_prep_at(
             &b.qkv_conv,
-            &b.ba,
+            &b.qkvz,
             &r.dt_a,
             1,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
             c.rms_eps,
           );
-          p.q35_gdn_recur(
+          p.q35_gdn_recur_at(
             &b.qkv_conv,
-            &b.ba,
+            &b.qkvz,
             ssm_state,
             &b.att,
             1,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
+            0,
+            0,
+            false,
           );
           p.q35_norm_gated(
             &b.att,
@@ -1354,7 +1343,6 @@ impl GpuModel {
       y: gpu.buffer(r * c.d),
       qkvz: gpu.buffer(r * qkv_stride),
       qkv_conv: gpu.buffer(r * c.conv_dim()),
-      ba: gpu.buffer(r * self.ba_stride),
       att: gpu.buffer(r * att_dim),
       h: gpu.buffer(r * 2 * c.d_ff),
       f: gpu.buffer(r * c.d_ff),
@@ -1399,10 +1387,124 @@ impl GpuModel {
     last
   }
 
-  /// Records one batched decode step for all active lanes (`active_mask` bit `l`), reading input
-  /// token IDs from `token_ids[token_off..token_off + b.batch]`, per-lane positions from
-  /// `pos_buf[0..b.batch]`, and writing each active lane's argmax token ID into
-  /// `out_ids[out_off + l]`.
+  /// Records one batched decode step for `rows` active rows (with optional 4-bit `lane_map`
+  /// mapping compact row `i` to physical state/KV lane `(lane_map >> 4*i) & 0xf` when `batch <=
+  /// 8`), reading input token IDs from `token_ids[token_off..token_off + rows]`, per-lane positions
+  /// from `pos_buf`, and writing each active row's argmax token ID into `out_ids[out_off + i]`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn record_step_batched_mapped(
+    &self,
+    p: &mut Pass,
+    b: &GpuBatchBuffers,
+    rows: usize,
+    token_ids: &Buffer,
+    token_off: usize,
+    pos_buf: &Buffer,
+    max_n: usize,
+    active_mask: u32,
+    lane_map: Option<u32>,
+    out_ids: &Buffer,
+    out_off: usize,
+  ) {
+    let c = &self.cfg;
+    let ba_off = c.qkvz_dim();
+    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (token_ids, token_off), rows, 0);
+    for (li, l) in self.layers.iter().enumerate() {
+      match &l.kind {
+        GpuLayerKind::Recurrent(r) => {
+          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          p.gemv_batch_rms(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, rows, c.rms_eps, false);
+          p.q35_conv_silu_b_mapped(
+            &b.qkvz,
+            &r.conv_w,
+            conv_state,
+            &b.qkv_conv,
+            rows,
+            c.conv_dim(),
+            c.conv_k,
+            self.qkvz_stride,
+            active_mask,
+            lane_map,
+          );
+          p.q35_gdn_prep_at(
+            &b.qkv_conv,
+            &b.qkvz,
+            &r.dt_a,
+            rows,
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
+            c.rms_eps,
+          );
+          p.q35_gdn_recur_b_mapped(
+            &b.qkv_conv,
+            &b.qkvz,
+            ssm_state,
+            &b.att,
+            rows,
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
+            active_mask,
+            lane_map,
+          );
+          p.q35_norm_gated(
+            &b.att,
+            &b.qkvz,
+            &r.ssm_norm,
+            rows,
+            [c.num_v_heads, c.head_k_dim, self.qkvz_stride, c.conv_dim()],
+            c.rms_eps,
+          );
+          p.gemv_batch(&b.att, &r.ssm_out, &b.x, rows, Epilogue::Residual(1.0));
+        }
+        GpuLayerKind::FullAttn(a) => {
+          let cache = b.kv[li].as_ref().unwrap();
+          p.gemv_batch_rms(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, rows, c.rms_eps, false);
+          p.q35_attn_prep_b_mapped(
+            &b.qkvz,
+            &a.heads,
+            &b.rope,
+            cache,
+            pos_buf,
+            rows,
+            [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, self.attn_qkv_stride],
+            c.rms_eps,
+            active_mask,
+            lane_map,
+          );
+          let group = c.heads / c.kv_heads;
+          p.q35_attend_gated_b_mapped(
+            &b.qkvz,
+            cache,
+            &b.part,
+            &b.att,
+            pos_buf,
+            rows,
+            [max_n, b.cols, self.attn_qkv_stride],
+            [c.heads, c.hd, group],
+            active_mask,
+            lane_map,
+          );
+          p.gemv_batch(&b.att, &a.out, &b.x, rows, Epilogue::Residual(1.0));
+        }
+      }
+      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, rows, c.rms_eps, true);
+      p.gemv_batch(&b.f, &l.down, &b.x, rows, Epilogue::Residual(1.0));
+    }
+    p.rms_norm(&b.x, &self.norm, &b.y, None, rows, c.d, c.rms_eps);
+    let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+    p.gemv_batch(&b.y, head, &b.logits, rows, Epilogue::Bias);
+    p.q35_argmax_b(
+      &b.logits,
+      &b.argmax_scratch,
+      out_ids,
+      rows,
+      c.vocab_size,
+      head.width(),
+      out_off,
+      active_mask,
+    );
+  }
+
+  /// Uncompacted wrapper used by unit tests.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub fn record_step_batched(
     &self,
@@ -1416,97 +1518,18 @@ impl GpuModel {
     out_ids: &Buffer,
     out_off: usize,
   ) {
-    let c = &self.cfg;
-    let batch = b.batch;
-    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (token_ids, token_off), batch, 0);
-    for (li, l) in self.layers.iter().enumerate() {
-      match &l.kind {
-        GpuLayerKind::Recurrent(r) => {
-          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
-          p.gemv_batch_rms(&b.x, &l.norm_attn, &r.qkvz, &b.qkvz, batch, c.rms_eps, false);
-          p.gemv_batch_rms(&b.x, &l.norm_attn, &r.ba, &b.ba, batch, c.rms_eps, false);
-          p.q35_conv_silu_b(
-            &b.qkvz,
-            &r.conv_w,
-            conv_state,
-            &b.qkv_conv,
-            batch,
-            c.conv_dim(),
-            c.conv_k,
-            self.qkvz_stride,
-            active_mask,
-          );
-          p.q35_gdn_prep(
-            &b.qkv_conv,
-            &b.ba,
-            &r.dt_a,
-            batch,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
-            c.rms_eps,
-          );
-          p.q35_gdn_recur_b(
-            &b.qkv_conv,
-            &b.ba,
-            ssm_state,
-            &b.att,
-            batch,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
-            active_mask,
-          );
-          p.q35_norm_gated(
-            &b.att,
-            &b.qkvz,
-            &r.ssm_norm,
-            batch,
-            [c.num_v_heads, c.head_k_dim, self.qkvz_stride, c.conv_dim()],
-            c.rms_eps,
-          );
-          p.gemv_batch(&b.att, &r.ssm_out, &b.x, batch, Epilogue::Residual(1.0));
-        }
-        GpuLayerKind::FullAttn(a) => {
-          let cache = b.kv[li].as_ref().unwrap();
-          p.gemv_batch_rms(&b.x, &l.norm_attn, &a.qkv, &b.qkvz, batch, c.rms_eps, false);
-          p.q35_attn_prep_b(
-            &b.qkvz,
-            &a.heads,
-            &b.rope,
-            cache,
-            pos_buf,
-            batch,
-            [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, self.attn_qkv_stride],
-            c.rms_eps,
-            active_mask,
-          );
-          let group = c.heads / c.kv_heads;
-          p.q35_attend_gated_b(
-            &b.qkvz,
-            cache,
-            &b.part,
-            &b.att,
-            pos_buf,
-            batch,
-            [max_n, b.cols, self.attn_qkv_stride],
-            [c.heads, c.hd, group],
-            active_mask,
-          );
-          p.gemv_batch(&b.att, &a.out, &b.x, batch, Epilogue::Residual(1.0));
-        }
-      }
-      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, batch, c.rms_eps, true);
-      p.gemv_batch(&b.f, &l.down, &b.x, batch, Epilogue::Residual(1.0));
-    }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, batch, c.d, c.rms_eps);
-    let head = self.lm_head.as_ref().unwrap_or(&self.embed);
-    p.gemv_batch(&b.y, head, &b.logits, batch, Epilogue::Bias);
-    p.q35_argmax_b(
-      &b.logits,
-      &b.argmax_scratch,
-      out_ids,
-      batch,
-      c.vocab_size,
-      head.width(),
-      out_off,
+    self.record_step_batched_mapped(
+      p,
+      b,
+      b.batch,
+      token_ids,
+      token_off,
+      pos_buf,
+      max_n,
       active_mask,
+      None,
+      out_ids,
+      out_off,
     );
   }
 
@@ -1545,8 +1568,8 @@ impl GpuModel {
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          let ba_off = c.qkvz_dim();
           p.gemm(&b.y, &r.qkvz, &b.qkvz, total_rows, Epilogue::Bias);
-          p.gemm(&b.y, &r.ba, &b.ba, total_rows, Epilogue::Bias);
           for &lane in zero_lanes {
             p.zero(conv_state, lane * conv_len, conv_len);
             p.zero(ssm_state, lane * ssm_len, ssm_len);
@@ -1566,22 +1589,22 @@ impl GpuModel {
               true,
             );
           }
-          p.q35_gdn_prep(
+          p.q35_gdn_prep_at(
             &b.qkv_conv,
-            &b.ba,
+            &b.qkvz,
             &r.dt_a,
             total_rows,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
             c.rms_eps,
           );
           for &(lane, start, len) in ranges {
             p.q35_gdn_recur_at(
               &b.qkv_conv,
-              &b.ba,
+              &b.qkvz,
               ssm_state,
               &b.att,
               len,
-              [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+              [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
               start,
               lane,
               true,
@@ -1711,6 +1734,7 @@ impl GpuModel {
       })?;
     }
 
+    let use_compact = batch <= 8;
     const AHEAD: usize = 4;
     let out_bufs = [gpu.buffer((AHEAD + 1) * batch), gpu.buffer((AHEAD + 1) * batch)];
     let pos_bufs = [gpu.buffer(batch), gpu.buffer(batch)];
@@ -1726,55 +1750,80 @@ impl GpuModel {
       n: usize,
       max_pos: usize,
       active_mask: u32,
+      active_lanes: Vec<usize>,
       ping: usize,
     }
     let mut pending: Option<Pending> = None;
 
     while active_mask != 0 {
-      let (rec, cur_n, _cur_max_pos, rec_mask, cur_ping) = if let Some(p) = pending.take() {
-        (p.rec, p.n, p.max_pos, p.active_mask, p.ping)
+      let (rec, cur_n, _cur_max_pos, rec_mask, rec_lanes, cur_ping) = if let Some(p) =
+        pending.take()
+      {
+        (p.rec, p.n, p.max_pos, p.active_mask, p.active_lanes, p.ping)
       } else {
+        let mut active_lanes = Vec::with_capacity(batch);
         let mut max_pos = 0usize;
         let mut n = AHEAD;
         for lane in 0..batch {
-          tok_bits[lane] = f32::from_bits(cur_tok[lane]);
           pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
           if ((active_mask >> lane) & 1) != 0 {
+            if use_compact {
+              tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
+              active_lanes.push(lane);
+            } else {
+              tok_bits[lane] = f32::from_bits(cur_tok[lane]);
+            }
             max_pos = max_pos.max(cur_pos[lane]);
             let rem = limits[lane] - out[lane].len();
             let room = cols - cur_pos[lane];
             n = n.min(rem).min(room);
+          } else if !use_compact {
+            tok_bits[lane] = f32::from_bits(cur_tok[lane]);
           }
         }
         if n == 0 {
           break;
         }
-        gpu.write(&out_bufs[ping], &tok_bits);
+        let (rows, step_mask, lane_map) = if use_compact {
+          let na = active_lanes.len();
+          let lm =
+            active_lanes.iter().enumerate().fold(0u32, |m, (ci, &l)| m | ((l as u32) << (4 * ci)));
+          (na, (1u32 << na) - 1, Some(lm))
+        } else {
+          (batch, active_mask, None)
+        };
+        gpu.write(&out_bufs[ping], &tok_bits[..rows]);
         gpu.write(&pos_bufs[ping], &pos_bits);
-        let rec = gpu.record(
-          &mut fresh_groups[ping],
-          &out_bufs[ping],
-          &read_buf,
-          (n + 1) * batch,
-          |pass| {
+        let rec =
+          gpu.record(&mut fresh_groups[ping], &out_bufs[ping], &read_buf, (n + 1) * rows, |pass| {
             for k in 0..n {
               let max_n = max_pos + 1 + k;
-              self.record_step_batched(
+              self.record_step_batched_mapped(
                 pass,
                 &batched,
+                rows,
                 &out_bufs[ping],
-                k * batch,
+                k * rows,
                 &pos_bufs[ping],
                 max_n,
-                active_mask,
+                step_mask,
+                lane_map,
                 &out_bufs[ping],
-                (k + 1) * batch,
+                (k + 1) * rows,
               );
               pass.q35_inc_pos(&pos_bufs[ping], batch, active_mask);
             }
-          },
-        );
-        (rec, n, max_pos, active_mask, ping)
+          });
+        (rec, n, max_pos, active_mask, active_lanes, ping)
+      };
+
+      let (rows, step_mask, lane_map) = if use_compact {
+        let na = rec_lanes.len();
+        let lm =
+          rec_lanes.iter().enumerate().fold(0u32, |m, (ci, &l)| m | ((l as u32) << (4 * ci)));
+        (na, (1u32 << na) - 1, Some(lm))
+      } else {
+        (batch, rec_mask, None)
       };
 
       let mut next: Option<Pending> = None;
@@ -1806,22 +1855,24 @@ impl GpuModel {
           &mut spec_groups[next_ping],
           &out_bufs[next_ping],
           &read_buf,
-          (next_n + 1) * batch,
+          (next_n + 1) * rows,
           |pass| {
             // Copy previous batch's last outputs into slot 0 as next inputs.
-            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * batch, &out_bufs[next_ping], 0, batch);
+            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * rows, &out_bufs[next_ping], 0, rows);
             for k in 0..next_n {
               let max_n = next_max_pos + 1 + k;
-              self.record_step_batched(
+              self.record_step_batched_mapped(
                 pass,
                 &batched,
+                rows,
                 &out_bufs[next_ping],
-                k * batch,
+                k * rows,
                 &pos_bufs[next_ping],
                 max_n,
-                rec_mask,
+                step_mask,
+                lane_map,
                 &out_bufs[next_ping],
-                (k + 1) * batch,
+                (k + 1) * rows,
               );
               pass.q35_inc_pos(&pos_bufs[next_ping], batch, rec_mask);
             }
@@ -1832,28 +1883,50 @@ impl GpuModel {
           n: next_n,
           max_pos: next_max_pos,
           active_mask: rec_mask,
+          active_lanes: rec_lanes.clone(),
           ping: next_ping,
         });
       })?;
 
       let mut stopped_any = false;
       for k in 0..cur_n {
-        for lane in 0..batch {
-          if ((active_mask >> lane) & 1) == 0 {
-            continue;
+        if use_compact {
+          for (ci, &lane) in rec_lanes.iter().enumerate() {
+            if ((active_mask >> lane) & 1) == 0 {
+              continue;
+            }
+            let id = got[(k + 1) * rows + ci].to_bits();
+            if is_stop(id) || out[lane].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              stopped_any = true;
+              continue;
+            }
+            out[lane].push(id);
+            cur_tok[lane] = id;
+            cur_pos[lane] += 1;
+            if out[lane].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              stopped_any = true;
+            }
           }
-          let id = got[(k + 1) * batch + lane].to_bits();
-          if is_stop(id) || out[lane].len() >= limits[lane] {
-            active_mask &= !(1u32 << lane);
-            stopped_any = true;
-            continue;
-          }
-          out[lane].push(id);
-          cur_tok[lane] = id;
-          cur_pos[lane] += 1;
-          if out[lane].len() >= limits[lane] {
-            active_mask &= !(1u32 << lane);
-            stopped_any = true;
+        } else {
+          for lane in 0..batch {
+            if ((active_mask >> lane) & 1) == 0 {
+              continue;
+            }
+            let id = got[(k + 1) * batch + lane].to_bits();
+            if is_stop(id) || out[lane].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              stopped_any = true;
+              continue;
+            }
+            out[lane].push(id);
+            cur_tok[lane] = id;
+            cur_pos[lane] += 1;
+            if out[lane].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              stopped_any = true;
+            }
           }
         }
       }

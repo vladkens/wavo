@@ -174,7 +174,7 @@ fn gdn_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     return;
   }
   let hv = p.d;
-  let ba_base = r * p.e;
+  let ba_base = r * p.e + p.g;
   for (var h = lid; h < hv; h += 64u) {
     let alpha = gp_ba[ba_base + h];
     let beta_raw = gp_ba[ba_base + hv + h];
@@ -206,7 +206,8 @@ fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let hd = p.d;
   let num_v_heads = p.e & 0xffffu;
   let lane = p.e >> 16u;
-  let ba_stride = p.f;
+  let ba_stride = p.f & 0xffffu;
+  let ba_off = p.f >> 16u;
   let scale = bitcast<f32>(p.g);
   let start_row = p.h;
   let j = wg.x;
@@ -226,8 +227,8 @@ fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
       let q_base = row_qkv + hk * 128u;
       let k_base = row_qkv + key_dim + hk * 128u;
       let v_val = gr_qkv[row_qkv + 2u * key_dim + hv * 128u + j];
-      let dec = exp(gr_ba[r * ba_stride + hv]);
-      let beta = gr_ba[r * ba_stride + num_v_heads + hv];
+      let dec = exp(gr_ba[r * ba_stride + ba_off + hv]);
+      let beta = gr_ba[r * ba_stride + ba_off + num_v_heads + hv];
       m0 *= dec;
       m1 *= dec;
       m2 *= dec;
@@ -264,8 +265,8 @@ fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let q_base = row_qkv + hk * hd;
     let k_base = row_qkv + key_dim + hk * hd;
     let v_val = gr_qkv[row_qkv + 2u * key_dim + hv * hd + j];
-    let dec = exp(gr_ba[r * ba_stride + hv]);
-    let beta = gr_ba[r * ba_stride + num_v_heads + hv];
+    let dec = exp(gr_ba[r * ba_stride + ba_off + hv]);
+    let beta = gr_ba[r * ba_stride + ba_off + num_v_heads + hv];
     var pred_part = 0.0;
     for (var i = lid; i < hd; i += 32u) {
       let prev = select(gr_state[state_base + i], 0.0, reset && ri == 0u);
@@ -571,7 +572,8 @@ fn combine_gated(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let hd = p.b;
-  let parts = (p.a + KEYS - 1u) / KEYS;
+  let max_n = p.a & 0x7fffffffu;
+  let parts = (max_n + KEYS - 1u) / KEYS;
   let h = wg.x;
   let r = wg.y;
   let head = r * num_workgroups.x + h;
@@ -619,7 +621,9 @@ fn copy_u32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 }
 
 // Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
-// a: conv_dim, b: conv_k, c: in_stride, d: active_mask. Grid: (ceil(conv_dim / 256), batch, 1).
+// When bit 31 of `p.a` is set, compact row `wg.y` maps to physical state lane `(p.e >> 4*wg.y) & 0xf`.
+// a: conv_dim | (use_map << 31), b: conv_k, c: in_stride, d: active_mask, e: lane_map.
+// Grid: (ceil(conv_dim / 256), batch, 1).
 @compute @workgroup_size(256)
 fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = wg.y;
@@ -627,15 +631,17 @@ fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     return;
   }
   let c = wg.x * 256u + lid;
-  let conv_dim = p.a;
+  let use_map = (p.a >> 31u) != 0u;
+  let conv_dim = p.a & 0x7fffffffu;
   if (c >= conv_dim) {
     return;
   }
+  let phys = select(lane, (p.e >> (4u * lane)) & 0xfu, use_map);
   let k = p.b;
   let st_len = k - 1u;
   let in_base = lane * p.c + c;
   let out_base = lane * conv_dim + c;
-  let state_lane = lane * conv_dim * st_len;
+  let state_lane = phys * conv_dim * st_len;
   let wb = c * k;
   let x = cs_in[in_base];
   if (k == 4u) {
@@ -665,31 +671,36 @@ fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 }
 
 // Batched single-row Gated DeltaNet recurrence over `batch` lanes.
-// a: conv_dim, b: num_k_heads, c: head_dim, d: num_v_heads, e: ba_stride, f: scale bits,
-// g: active_mask. Grid: (head_dim, num_v_heads, batch).
+// When bit 31 of `p.a` is set, compact row `wg.z` maps to physical state lane `(p.h >> 4*wg.z) & 0xf`.
+// a: conv_dim | (use_map << 31), b: num_k_heads, c: head_dim, d: num_v_heads,
+// e: ba_stride | (ba_off << 16), f: scale bits, g: active_mask, h: lane_map.
+// Grid: (head_dim, num_v_heads, batch).
 @compute @workgroup_size(32)
 fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = wg.z;
   if (((p.g >> lane) & 1u) == 0u) {
     return;
   }
-  let conv_dim = p.a;
+  let use_map = (p.a >> 31u) != 0u;
+  let conv_dim = p.a & 0x7fffffffu;
+  let phys = select(lane, (p.h >> (4u * lane)) & 0xfu, use_map);
   let num_k_heads = p.b;
   let hd = p.c;
   let num_v_heads = p.d;
-  let ba_stride = p.e;
+  let ba_stride = p.e & 0xffffu;
+  let ba_off = p.e >> 16u;
   let scale = bitcast<f32>(p.f);
   let j = wg.x;
   let hv = wg.y;
   let hk = hv % num_k_heads;
   let key_dim = num_k_heads * hd;
-  let state_base = ((lane * num_v_heads + hv) * hd + j) * hd;
+  let state_base = ((phys * num_v_heads + hv) * hd + j) * hd;
   let row_qkv = lane * conv_dim;
   let q_base = row_qkv + hk * hd;
   let k_base = row_qkv + key_dim + hk * hd;
   let v_val = gr_qkv[row_qkv + 2u * key_dim + hv * hd + j];
-  let dec = exp(gr_ba[lane * ba_stride + hv]);
-  let beta = gr_ba[lane * ba_stride + num_v_heads + hv];
+  let dec = exp(gr_ba[lane * ba_stride + ba_off + hv]);
+  let beta = gr_ba[lane * ba_stride + ba_off + num_v_heads + hv];
 
   if (hd == 128u) {
     var m0 = gr_state[state_base + lid] * dec;
@@ -743,28 +754,29 @@ fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 
 @group(0) @binding(4) var<storage, read> ab_pos: array<u32>;
 
-// Batched single-row full-attention prep over `batch` lanes using per-lane `ab_pos[lane]`.
-// a: heads, b: kv_heads, c: hd (<= 256), d: rope_dim, e: eps bits, f: cols, g: stride,
-// h: active_mask. Grid: (heads + 2 * kv_heads, batch, 1).
+// Batched single-row full-attention prep over `batch` lanes using per-lane `ab_pos[phys]`.
+// a: heads | (kv_heads << 16), b: lane_map, c: hd | (rope_dim << 16), d: use_map, e: eps bits,
+// f: cols, g: stride, h: active_mask. Grid: (heads + 2 * kv_heads, batch, 1).
 @compute @workgroup_size(64)
 fn attn_prep_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = wg.y;
   if (((p.h >> lane) & 1u) == 0u) {
     return;
   }
-  let heads = p.a;
-  let kvh = p.b;
-  let hd = p.c;
-  let rope_dim = p.d;
+  let heads = p.a & 0xffffu;
+  let kvh = p.a >> 16u;
+  let hd = p.c & 0xffffu;
+  let rope_dim = p.c >> 16u;
+  let phys = select(lane, (p.b >> (4u * lane)) & 0xfu, p.d != 0u);
   let half_rot = rope_dim / 2u;
   let cols = p.f;
-  let p_pos = ab_pos[lane];
+  let p_pos = ab_pos[phys];
   let row_base = lane * p.g;
   let q_total = heads * 2u * hd;
   let kv_len = kvh * hd;
   let pairs = hd / 2u;
   let kv_pairs = kvh * pairs;
-  let kv_lane = lane * kvh * hd * cols;
+  let kv_lane = phys * kvh * hd * cols;
   let h = wg.x;
 
   if (h >= heads + kvh) {
@@ -824,9 +836,10 @@ fn attn_prep_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   }
 }
 
-// Batched causal GQA attention over `batch` lanes using per-lane `ab_pos[lane]`.
-// a: max_n, b: hd, c: scale bits, d: cols, e: group, f: stride, g: active_mask.
-// Grid: (ceil(max_n / 256), heads, batch).
+// Batched causal GQA attention over `batch` lanes using per-lane `ab_pos[phys]`.
+// When bit 31 of `p.a` is set, compact row `wg.z` maps to physical KV lane `(p.h >> 4*wg.z) & 0xf`.
+// a: max_n | (use_map << 31), b: hd, c: scale bits, d: cols, e: group, f: stride, g: active_mask,
+// h: lane_map. Grid: (ceil(max_n / 256), heads, batch).
 @compute @workgroup_size(256)
 fn attend_gated_b(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -837,6 +850,9 @@ fn attend_gated_b(
   if (((p.g >> lane) & 1u) == 0u) {
     return;
   }
+  let use_map = (p.a >> 31u) != 0u;
+  let max_n = p.a & 0x7fffffffu;
+  let phys = select(lane, (p.h >> (4u * lane)) & 0xfu, use_map);
   let hd = p.b;
   let pairs = hd / 2u;
   let scale = bitcast<f32>(p.c);
@@ -845,15 +861,15 @@ fn attend_gated_b(
   let h = wg.y;
   let kv = h / group;
   let kvh = num_workgroups.y / group;
-  let kv_lane = lane * kvh * hd * cols;
+  let kv_lane = phys * kvh * hd * cols;
   let k0 = kv_lane + kv * pairs * cols;
   let v_stride = kvh * pairs;
   let v0 = kv_lane + v_stride * cols + kv * pairs;
   let q_base = lane * p.f + h * 2u * hd;
 
   let j0 = wg.x * KEYS;
-  let keys = ab_pos[lane] + 1u;
-  let parts = (p.a + KEYS - 1u) / KEYS;
+  let keys = ab_pos[phys] + 1u;
+  let parts = (max_n + KEYS - 1u) / KEYS;
   let part = ((lane * num_workgroups.y + h) * parts + wg.x) * (hd + 2u);
   if (lid < hd) {
     att_q[lid] = at_q[q_base + lid];
@@ -955,7 +971,8 @@ fn combine_gated_b(
     return;
   }
   let hd = p.b;
-  let parts = (p.a + KEYS - 1u) / KEYS;
+  let max_n = p.a & 0x7fffffffu;
+  let parts = (max_n + KEYS - 1u) / KEYS;
   let h = wg.x;
   let head = lane * num_workgroups.x + h;
   let base = head * parts * (hd + 2u);
