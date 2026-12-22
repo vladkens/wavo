@@ -991,7 +991,8 @@ impl Model {
 
   /// Transcribes 16 kHz mono PCM samples in [-1, 1] of any length: cut at pauses by [`split`]
   /// into pieces of up to [`Options::window_ms`] (by default the model's
-  /// [`max_audio_ms`](Self::max_audio_ms), or 60 s for Parakeet and Qwen3-ASR), or into the speech
+  /// [`max_audio_ms`](Self::max_audio_ms), 60 s for Parakeet and Qwen3-ASR, or 60 s when MOSS
+  /// splits audio longer than `max_audio_ms()` on the GPU), or into the speech
   /// that [`Options::vad`] finds, each transcribed by [`transcribe_with`](Self::transcribe_with) on
   /// its own. The texts are joined with a space (an empty one is skipped), but where Chinese or
   /// Japanese text goes on, and the tokens follow each other with `start_ms` from the start of
@@ -1044,6 +1045,13 @@ impl Model {
     }
 
     if let Family::Moss(m) = &self.family {
+      if options.window_ms.is_none()
+        && options.vad.is_none()
+        && m.gpu_batched()
+        && pcm.len() > window as usize * 16
+      {
+        window = moss::GPU_LONG_WINDOW_MS;
+      }
       let lang = match &options.language {
         Some(code) => language(code, &self.languages, self.language_tokens())?
           .map(|i| self.languages[i].as_str()),

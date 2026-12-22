@@ -50,8 +50,11 @@ fn lm_layer_name(i: usize, n: &str) -> String {
 }
 
 pub(crate) const ARCH: &str = "moss_transcribe_diarize";
-/// Default window for [`crate::Model::transcribe_long`] (2 min: 4 encoder chunks, ~1.6 GiB VRAM).
+/// Maximum single-window length for [`crate::Model::max_audio_ms`] (2 min: 4 encoder chunks).
 pub(crate) const WINDOW_MS: u32 = 120_000;
+/// Default multi-window length on GPU when audio exceeds [`WINDOW_MS`]: halves per-lane KV so
+/// 6–8 windows decode together (~33–40% faster on long episodes/movies and safer on modest VRAM).
+pub(crate) const GPU_LONG_WINDOW_MS: u32 = 60_000;
 /// Peak amplitude below which a recording is treated as digital silence (~-80 dBFS).
 const SILENCE_PEAK: f32 = 1e-4;
 /// Maximum consecutive identical `(speaker, text)` segments kept before breaking a decode loop.
@@ -110,11 +113,15 @@ const MAX_GPU_CTX: usize = 16_384;
 const MIN_GEN_RESERVE: usize = 128;
 /// Windows decoded together at most: matches `gemv_b8`'s 8-row pass.
 const MAX_LANES: usize = 8;
-/// Bytes of KV cache batched window decoding may use on shared-memory / modest GPUs.
+/// Bytes of KV cache batched window decoding may use when adapter VRAM is unknown.
 const BATCH_KV_BUDGET: usize = 2 << 30;
-/// Bytes of KV cache batched window decoding may use on discrete GPUs (fits 7–8 60 s windows
-/// together without splitting or refilling, while leaving headroom for weights and translator).
-const DISCRETE_KV_BUDGET: usize = 2560 << 20;
+/// Upper bound on batched KV cache when OS reports >= 8 GiB dedicated VRAM (fits 7–8 60 s windows
+/// together while leaving headroom for weights, encoder and co-resident translation models).
+const MAX_DISCRETE_KV_BUDGET: usize = 2560 << 20;
+/// Lower bound on batched KV cache for small dedicated GPUs so at least 1–2 windows still run.
+const MIN_KV_BUDGET: usize = 512 << 20;
+/// Headroom reserved out of reported dedicated VRAM for weights, encoder, desktop and translator.
+const VRAM_RESERVE: u64 = 2560 << 20;
 
 /// Whisper audio encoder dimensions from `mtd.audio.*`.
 #[allow(dead_code)]
@@ -1147,12 +1154,16 @@ impl Moss {
     Ok(out)
   }
 
-  /// KV-cache budget for batched decoding on the active backend.
+  /// Whether this model runs batched GPU window decoding (GPU without ANE).
+  pub(crate) fn gpu_batched(&self) -> bool {
+    matches!(self.backend, Backend::Gpu(_)) && self.ane.is_none()
+  }
+
+  /// KV-cache budget for batched decoding on the active backend, sized from reported dedicated
+  /// VRAM when available so 4–6 GiB cards stay well within VRAM and 8+ GiB cards fill 8 lanes.
   fn kv_budget(&self) -> usize {
     match &self.backend {
-      Backend::Gpu(b) if b.0.info().kind == crate::gpu::DeviceKind::DiscreteGpu => {
-        DISCRETE_KV_BUDGET
-      }
+      Backend::Gpu(b) => kv_budget_for_vram(b.0.vram_bytes()),
       _ => BATCH_KV_BUDGET,
     }
   }
@@ -2071,6 +2082,16 @@ impl Moss {
   }
 }
 
+/// Chooses a safe KV-cache budget from OS-reported dedicated VRAM (or a conservative 2 GiB
+/// fallback when unknown).
+fn kv_budget_for_vram(vram_bytes: Option<u64>) -> usize {
+  let Some(total) = vram_bytes else {
+    return BATCH_KV_BUDGET;
+  };
+  let avail = total.saturating_sub(VRAM_RESERVE) / 2;
+  (avail as usize).clamp(MIN_KV_BUDGET, MAX_DISCRETE_KV_BUDGET)
+}
+
 /// Periodic Hann window of length `n` (matches PyTorch `torch.hann_window(n, periodic=True)`).
 fn periodic_hann(n: usize) -> Vec<f32> {
   (0..n)
@@ -2442,6 +2463,16 @@ mod tests {
     assert!(is_unstructured_artifact("[8.00][S01]I'm sorry, I can't assist with that request."));
     assert!(is_unstructured_artifact("I'm sorry, I can't assist with that request."));
     assert!(!is_unstructured_artifact("Plain spoken fallback"));
+  }
+
+  #[test]
+  fn kv_budget_scales_safely_with_vram() {
+    assert_eq!(kv_budget_for_vram(None), 2 << 30);
+    assert_eq!(kv_budget_for_vram(Some(4 << 30)), 768 << 20);
+    assert_eq!(kv_budget_for_vram(Some(6 << 30)), 1792 << 20);
+    assert_eq!(kv_budget_for_vram(Some(8 << 30)), 2560 << 20);
+    assert_eq!(kv_budget_for_vram(Some(24 << 30)), 2560 << 20);
+    assert_eq!(kv_budget_for_vram(Some(2 << 30)), 512 << 20);
   }
 
   #[test]

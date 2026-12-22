@@ -234,6 +234,8 @@ pub struct Gpu {
   halves: Mutex<Option<Buffer>>,
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
   subgroups: [u32; 2],
+  /// Dedicated VRAM reported by the OS for this adapter, when available (Linux DRM sysfs).
+  vram_bytes: Option<u64>,
 }
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
@@ -1209,6 +1211,7 @@ impl Gpu {
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
+    let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
       device,
@@ -1226,6 +1229,7 @@ impl Gpu {
       failure,
       halves: Mutex::new(None),
       subgroups: facts.subgroups,
+      vram_bytes,
     };
     match compiled {
       CompiledFast::None | CompiledFast::Subgroup { .. } => {
@@ -1273,6 +1277,11 @@ impl Gpu {
   /// The adapter this runs on.
   pub fn info(&self) -> &Device {
     &self.info
+  }
+
+  /// Dedicated VRAM in bytes when reported by the OS for this adapter.
+  pub(crate) fn vram_bytes(&self) -> Option<u64> {
+    self.vram_bytes
   }
 
   /// Dispatches each present probe in one submission with zeroed params and reads back
@@ -2656,6 +2665,45 @@ fn pipeline(
     },
     cache: None,
   })
+}
+
+/// Reads total dedicated VRAM for `info` from Linux DRM sysfs when a card's PCI vendor and
+/// device IDs match (for example AMD GPUs exposing `mem_info_vram_total`). Returns `None` on
+/// other platforms or drivers so callers fall back to a conservative budget.
+fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
+  #[cfg(target_os = "linux")]
+  {
+    if info.device_type != wgpu::DeviceType::DiscreteGpu || info.vendor == 0 || info.device == 0 {
+      return None;
+    }
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+      let name = entry.file_name();
+      let name = name.to_string_lossy();
+      if !name.starts_with("card") || name.contains('-') {
+        continue;
+      }
+      let dev = entry.path().join("device");
+      let parse_hex = |file: &str| -> Option<u32> {
+        let s = std::fs::read_to_string(dev.join(file)).ok()?;
+        u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok()
+      };
+      if parse_hex("vendor") == Some(info.vendor) && parse_hex("device") == Some(info.device) {
+        let total = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok()?;
+        if let Ok(bytes) = total.trim().parse::<u64>()
+          && bytes > 0
+        {
+          return Some(bytes);
+        }
+      }
+    }
+    None
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    let _ = info;
+    None
+  }
 }
 
 /// The `entry` specialized for each weight type.
