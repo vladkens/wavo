@@ -412,6 +412,8 @@ struct Portable {
   cohere: OnceLock<Cohere>,
   /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
   qwen35: OnceLock<Qwen35>,
+  /// Compiled on first use: only Gemma 3 translation models need them.
+  gemma3: OnceLock<Gemma3>,
   /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
   qwen3_batch: OnceLock<Qwen3Batch>,
 }
@@ -456,6 +458,16 @@ struct Qwen35 {
   argmax_b_part: Pipeline,
   argmax_b_merge: Pipeline,
   inc_pos: Pipeline,
+}
+
+/// `gemma3.wgsl`.
+struct Gemma3 {
+  geglu: Pipeline,
+  rms_add: Pipeline,
+  scale: Pipeline,
+  kv_pack: Pipeline,
+  attend: Pipeline,
+  combine: Pipeline,
 }
 
 /// `qwen3_batch.wgsl`.
@@ -596,6 +608,7 @@ impl Portable {
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
       qwen35: OnceLock::new(),
+      gemma3: OnceLock::new(),
       qwen3_batch: OnceLock::new(),
     }
   }
@@ -2357,6 +2370,21 @@ impl Gpu {
         argmax_b_part: k("argmax_b_part"),
         argmax_b_merge: k("argmax_b_merge"),
         inc_pos: k("inc_pos"),
+      }
+    })
+  }
+
+  fn gemma3(&self) -> &Gemma3 {
+    self.kernels.gemma3.get_or_init(|| {
+      let m = module(&self.device, include_str!("gemma3.wgsl"));
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Gemma3 {
+        geglu: k("geglu"),
+        rms_add: k("rms_add"),
+        scale: k("scale"),
+        kv_pack: k("kv_pack"),
+        attend: k("attend"),
+        combine: k("combine"),
       }
     })
   }
@@ -5286,6 +5314,95 @@ impl<'a> Pass<'a> {
     let params = [batch as u32, active_mask, 0, 0, 0, 0, 0, 0];
     self.run(&self.gpu.qwen35().inc_pos, &[pos_buf], &params, [1, 1, 1]);
   }
+
+  /// GeGLU over `rows` rows of `ch`: `out = gelu(gate) · up`, in place when `out` is `up`.
+  pub(crate) fn g3_geglu(
+    &mut self,
+    up: &Buffer,
+    gate: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    ch: usize,
+  ) {
+    let params = [ch as u32, 0, 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().geglu, &[up, gate, out], &params, [ch.div_ceil(256), rows, 1]);
+  }
+
+  /// `x[offset..] += RMSNorm(t, w, eps)` over `rows` rows of `cols`, in place on `x`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_rms_add(
+    &mut self,
+    x: &Buffer,
+    t: &Buffer,
+    w: &Channels,
+    rows: usize,
+    cols: usize,
+    offset: usize,
+    eps: f32,
+  ) {
+    let params = [cols as u32, offset as u32, eps.to_bits(), 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().rms_add, &[x, t, &w.w], &params, [rows, 1, 1]);
+  }
+
+  /// `x[offset..offset + n] *= s`.
+  pub(crate) fn g3_scale(&mut self, x: &Buffer, offset: usize, n: usize, s: f32) {
+    let params = [n as u32, s.to_bits(), offset as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().scale, &[x], &params, [n.div_ceil(256).min(65535), 1, 1]);
+  }
+
+  /// Packs `rows` rows of K and V into the F16 cache at positions `pos..`, K then V by position.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_kv_pack(
+    &mut self,
+    k: &Buffer,
+    v: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    pos: usize,
+    kv_heads: usize,
+    hd: usize,
+    cols: usize,
+  ) {
+    let params = [kv_heads as u32, hd as u32, cols as u32, pos as u32, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().kv_pack, &[k, v, cache], &params, [kv_heads, rows, 1]);
+  }
+
+  /// Causal GQA attention of `rows` query rows over the F16 cache, each row over at most the
+  /// last `window` keys (every key when 0), through `part` (`attend_len` floats).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_attend(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+    window: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let per = (len / attend_len(n, heads, hd)).max(1);
+    for first in (0..rows).step_by(per) {
+      let r = per.min(rows - first);
+      let keys = n + first + r - rows;
+      let params = [
+        keys as u32,
+        hd as u32,
+        scale,
+        cols as u32,
+        group as u32,
+        first as u32,
+        stride as u32,
+        window as u32,
+      ];
+      let k = self.gpu.gemma3();
+      self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      if keys > ATTEND_KEYS {
+        self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+      }
+    }
+  }
 }
 
 #[cfg(test)]
@@ -6452,6 +6569,105 @@ mod tests {
       let got =
         run(gpu, &vec![0.0; rows * ch], |p, out| p.swiglu_rows_layout(&hb, out, rows, ch, true));
       assert_close(&got, &want);
+    }
+  }
+
+  #[test]
+  fn gemma3_rms_add_matches_norm_then_add() {
+    let eps = 1e-6f32;
+    for cols in [256, 300, 1024] {
+      let x = random(cols, 21 + cols as u32);
+      let t = random(cols, 22 + cols as u32);
+      let w = random(cols, 23 + cols as u32);
+      let mean = t.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+      let r = 1.0 / (mean + eps).sqrt();
+      let want: Vec<f32> = x.iter().zip(&t).zip(&w).map(|((x, t), w)| x + t * r * w).collect();
+      for gpu in gpus() {
+        let tb = up(gpu, &t);
+        let ch = gpu.channels(&w, &vec![0.0; cols]).unwrap();
+        let got = run(gpu, &x, |p, out| p.g3_rms_add(out, &tb, &ch, 1, cols, 0, eps));
+        assert_close(&got, &want);
+      }
+    }
+  }
+
+  #[test]
+  fn gemma3_kv_pack_and_attend_match_f32() {
+    let half = |x: f32| f16::from_f32(x).to_f32();
+    // 3 rows at position 297 (n = 300: two key parts), 8 Q heads over 4 K/V heads of 256 (the
+    // largest head, where one pair per lane leaves 2 groups), then 4 over 2 of 64 (8 groups);
+    // over the whole history and in a window of 8.
+    let (rows, pos, cols) = (3usize, 297usize, 320usize);
+    let n = pos + rows;
+    for (heads, kv_heads, hd) in [(8usize, 4usize, 256usize), (4, 2, 64)] {
+      let (q_dim, kv_dim, group) = (heads * hd, kv_heads * hd, heads / kv_heads);
+      let (q, k, v) = (
+        random(rows * q_dim, 31 + hd as u32),
+        random(n * kv_dim, 32 + hd as u32),
+        random(n * kv_dim, 33 + hd as u32),
+      );
+      let k16: Vec<f32> = k.iter().map(|x| half(*x)).collect();
+      let v16: Vec<f32> = v.iter().map(|x| half(*x)).collect();
+      let scale = 1.0 / (hd as f32).sqrt();
+      for window in [0usize, 8] {
+        let mut want = vec![0.0; rows * q_dim];
+        for r in 0..rows {
+          let keys = pos + r + 1;
+          let start = if window == 0 { 0 } else { keys.saturating_sub(window) };
+          for h in 0..heads {
+            let kh = h / group;
+            let q_h = &q[r * q_dim + h * hd..][..hd];
+            let s: Vec<f32> = (start..keys)
+              .map(|j| (0..hd).map(|c| q_h[c] * k16[j * kv_dim + kh * hd + c]).sum::<f32>() * scale)
+              .collect();
+            let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+            let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            for c in 0..hd {
+              want[r * q_dim + h * hd + c] = (start..keys)
+                .enumerate()
+                .map(|(i, j)| e[i] * v16[j * kv_dim + kh * hd + c])
+                .sum::<f32>()
+                / sum;
+            }
+          }
+        }
+        for gpu in gpus() {
+          let (qb, k0, v0, k1, v1) = (
+            up(gpu, &q),
+            up(gpu, &k[..pos * kv_dim]),
+            up(gpu, &v[..pos * kv_dim]),
+            up(gpu, &k[pos * kv_dim..]),
+            up(gpu, &v[pos * kv_dim..]),
+          );
+          let cache = gpu.buffer(cols * kv_heads * hd);
+          // All rows at once, then a row at a time (one row's scratch).
+          for &r_len in &[rows, 1] {
+            let len = r_len * attend_len(n, heads, hd);
+            let part = gpu.buffer(len);
+            let got = run(gpu, &vec![0.0; rows * q_dim], |p, o| {
+              p.g3_kv_pack(&k0, &v0, &cache, pos, 0, kv_heads, hd, cols);
+              p.g3_kv_pack(&k1, &v1, &cache, rows, pos, kv_heads, hd, cols);
+              p.g3_attend(
+                &qb,
+                &cache,
+                (&part, len),
+                o,
+                [n, cols],
+                [rows, q_dim],
+                [heads, hd, group],
+                window,
+              );
+            });
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+              assert!(
+                (g - w).abs() < 1e-2,
+                "hd {hd}, window {window}, {r_len} rows per pass, [{i}]: {g} vs {w}"
+              );
+            }
+          }
+        }
+      }
     }
   }
 

@@ -428,6 +428,7 @@ fn config(g: &Gguf) -> Result<Config> {
     d_ff: u("decoder.intermediate_size")?,
     eps: g.get::<f32>(&key("decoder.rms_norm_eps"))?,
     rope_first: false,
+    qk_norm: true,
   };
   lm.check()?;
   let shape = lm.heads.checked_mul(lm.hd) == Some(lm.d)

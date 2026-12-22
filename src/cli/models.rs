@@ -64,9 +64,10 @@ pub fn speakers(path: &Path) -> bool {
   architecture(path).as_deref() == Some("moss_transcribe_diarize")
 }
 
-/// Whether the model file is a text translation GGUF (`qwen35`, `hunyuan-dense`, or `qwen3`).
+/// Whether the model file is a text translation GGUF (`qwen35`, `hunyuan-dense`, `qwen3` or
+/// `gemma3`).
 pub fn translation(path: &Path) -> bool {
-  matches!(architecture(path).as_deref(), Some("qwen35" | "hunyuan-dense" | "qwen3"))
+  matches!(architecture(path).as_deref(), Some("qwen35" | "hunyuan-dense" | "qwen3" | "gemma3"))
 }
 
 /// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other
