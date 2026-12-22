@@ -270,8 +270,9 @@ fn relu(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
-// The index of the largest of x[0..p.t], the lowest one on a tie, as the bits of am_out[p.ch]: the
-// maximum, then the largest −i where it occurs (exact in f32 below 2^24).
+// The index of the largest of x[p.head_dim..p.head_dim + p.t], the lowest one on a tie, as the
+// bits of am_out[p.ch]: the maximum, then the largest −i where it occurs (exact in f32 below
+// 2^24). The offset lets a batch's lane read its own row of logits; it is 0 for one sequence.
 
 @group(0) @binding(0) var<storage, read> am_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> am_out: array<u32>;
@@ -281,10 +282,16 @@ fn relu(@builtin(global_invocation_id) id: vec3<u32>) {
 fn argmax(@builtin(local_invocation_index) lid: u32) {
   var mx = -3.0e38;
   var at = 0u;
+  let base = p.head_dim;
   for (var i = lid; i < p.t; i += 1024u) {
     // Loads past the end read the last value, skipped below.
     let e = p.t - 1u;
-    let v = vec4(am_x[i], am_x[min(i + 256u, e)], am_x[min(i + 512u, e)], am_x[min(i + 768u, e)]);
+    let v = vec4(
+      am_x[base + i],
+      am_x[base + min(i + 256u, e)],
+      am_x[base + min(i + 512u, e)],
+      am_x[base + min(i + 768u, e)],
+    );
     for (var k = 0u; k < 4u; k++) {
       let j = i + 256u * k;
       if (j < p.t && v[k] > mx) {
@@ -310,8 +317,9 @@ var<workgroup> am_i: array<u32, 256>;
 fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   var best_v = -3.0e38;
   var best_i = 0xffffffffu;
+  let base = p.head_dim;
   for (var i = wg.x * 256u + lid; i < p.t; i += 64u * 256u) {
-    let v = am_x[i];
+    let v = am_x[base + i];
     if (v > best_v || (v == best_v && i < best_i)) {
       best_v = v;
       best_i = i;

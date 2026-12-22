@@ -3005,6 +3005,34 @@ impl<'a> Pass<'a> {
     }
   }
 
+  /// Attention of one query row `row` of `q` (`stride` floats per row) over keys `0..n` of the
+  /// F16 cache `kv` of `cols` positions, into row `row` of `o`, through `part`
+  /// (`attend_len(n, heads, hd)` floats): [`attend_rows`](Self::attend_rows) for one lane of a
+  /// batch, whose query and output row are explicit.
+  #[allow(clippy::too_many_arguments)]
+  pub fn attend_lane(
+    &mut self,
+    q: &Buffer,
+    row: usize,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    n: usize,
+    cols: usize,
+    heads: usize,
+    hd: usize,
+    group: usize,
+    stride: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let k = self.gpu.decoder();
+    let params = [n as u32, hd as u32, scale, cols as u32, group as u32, row as u32, stride as u32];
+    self.run(&k.attend, &[q, kv, part, o], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
+    if n > ATTEND_KEYS {
+      self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
+    }
+  }
+
   /// Packs `rows` rows of `x` from float `src` on, `stride` floats apart, each K then V of `d`
   /// floats, into the F16 cache `y` of `cols` positions at positions `col..`. The cache holds K
   /// transposed (pair i of position j at word i·cols + j), then V by position (word d/2·cols +
@@ -3195,12 +3223,19 @@ impl<'a> Pass<'a> {
 
   /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
   pub fn argmax(&mut self, x: &Buffer, (out, i): (&Buffer, usize), n: usize) {
+    self.argmax_at(x, 0, (out, i), n);
+  }
+
+  /// [`argmax`](Self::argmax) of `x[offset..offset + n]`, a batch's lane of logits.
+  pub fn argmax_at(&mut self, x: &Buffer, offset: usize, (out, i): (&Buffer, usize), n: usize) {
     if n > 4096 {
       let part = &self.gpu.argmax_part;
-      self.run(&self.gpu.kernels.argmax_part, &[x, part], &[n as u32, 0], [64, 1, 1]);
+      let params = [n as u32, 0, offset as u32];
+      self.run(&self.gpu.kernels.argmax_part, &[x, part], &params, [64, 1, 1]);
       self.run(&self.gpu.kernels.argmax_merge, &[part, out], &[0, i as u32], [1, 1, 1]);
     } else {
-      self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+      let params = [n as u32, i as u32, offset as u32];
+      self.run(&self.gpu.kernels.argmax, &[x, out], &params, [1, 1, 1]);
     }
   }
 
@@ -3411,6 +3446,31 @@ impl<'a> Pass<'a> {
       heads,
       eps,
       rope,
+      rope_first,
+    );
+  }
+
+  /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
+  /// `stride` floats apart, at the position `rope.1`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qk_norm_lane(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    row: usize,
+    [stride, heads, kv_heads, hd]: [usize; 4],
+    eps: f32,
+    rope: (&Buffer, usize),
+    rope_first: bool,
+  ) {
+    self.head_norms_order(
+      x,
+      (w, 0),
+      1,
+      [stride, row * stride, heads + kv_heads, hd],
+      heads,
+      eps,
+      Some(rope),
       rope_first,
     );
   }

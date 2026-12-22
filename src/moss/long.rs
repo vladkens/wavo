@@ -599,63 +599,70 @@ pub(super) fn transcribe_long(
   let mut last_fallback: Option<String> = None;
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
-  for (index, win) in windows.iter().enumerate() {
-    let win_start_ms = (win.samples.start / 16) as u32;
-    let win_end_ms = (win.samples.end / 16) as u32;
-    let (raw, raw_segs, mel_all) =
-      moss.infer_window(&pcm[win.samples.clone()], language, hotwords)?;
-    let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+  let mut index = 0;
+  while index < count {
+    let end = (index + super::MAX_LANES).min(count);
+    let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
+    let results = moss.infer_windows(&slices, language, hotwords)?;
+    for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
+      let index = index + offset;
+      let win = &windows[index];
+      let win_start_ms = (win.samples.start / 16) as u32;
+      let win_end_ms = (win.samples.end / 16) as u32;
+      let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
 
-    // Shift segment timestamps into global audio time.
-    let mut shifted = raw_segs;
-    for seg in &mut shifted {
-      seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
-      seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
+      // Shift segment timestamps into global audio time.
+      let mut shifted = raw_segs;
+      for seg in &mut shifted {
+        seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
+        seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
+      }
+
+      let overlap_range =
+        (index > 0 && prev_win_end_ms > win_start_ms).then_some((win_start_ms, prev_win_end_ms));
+      let mapping =
+        tracker.reconcile(&prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
+
+      let global_segs: Vec<Segment> = shifted
+        .into_iter()
+        .map(|mut seg| {
+          if let Some(&g_spk) = mapping.get(&seg.speaker) {
+            seg.speaker = g_spk;
+          }
+          seg
+        })
+        .collect();
+
+      let (kept, next_deferred) = select_kept_segments(
+        &global_segs,
+        &prev_emitted,
+        &prev_deferred,
+        win.cut_left_ms,
+        win.cut_right_ms,
+      );
+      let piece_start_ms = win.cut_left_ms.unwrap_or(0);
+      let piece_transcript = finish_window_transcript(
+        &kept,
+        global_segs.is_empty(),
+        &raw,
+        &mut last_fallback,
+        lang_owned.clone(),
+        piece_start_ms,
+        win_end_ms,
+      );
+      if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
+        .is_break()
+      {
+        return Err(Error::Cancelled);
+      }
+
+      crate::split::append(&mut out, piece_transcript, true);
+      prev_all_global = global_segs;
+      prev_emitted = kept;
+      prev_deferred = next_deferred;
+      prev_win_end_ms = win_end_ms;
     }
-
-    let overlap_range =
-      (index > 0 && prev_win_end_ms > win_start_ms).then_some((win_start_ms, prev_win_end_ms));
-    let mapping =
-      tracker.reconcile(&prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
-
-    let global_segs: Vec<Segment> = shifted
-      .into_iter()
-      .map(|mut seg| {
-        if let Some(&g_spk) = mapping.get(&seg.speaker) {
-          seg.speaker = g_spk;
-        }
-        seg
-      })
-      .collect();
-
-    let (kept, next_deferred) = select_kept_segments(
-      &global_segs,
-      &prev_emitted,
-      &prev_deferred,
-      win.cut_left_ms,
-      win.cut_right_ms,
-    );
-    let piece_start_ms = win.cut_left_ms.unwrap_or(0);
-    let piece_transcript = finish_window_transcript(
-      &kept,
-      global_segs.is_empty(),
-      &raw,
-      &mut last_fallback,
-      lang_owned.clone(),
-      piece_start_ms,
-      win_end_ms,
-    );
-    if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
-      .is_break()
-    {
-      return Err(Error::Cancelled);
-    }
-
-    crate::split::append(&mut out, piece_transcript, true);
-    prev_all_global = global_segs;
-    prev_emitted = kept;
-    prev_deferred = next_deferred;
-    prev_win_end_ms = win_end_ms;
+    index = end;
   }
 
   Ok(out)
