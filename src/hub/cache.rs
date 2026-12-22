@@ -482,12 +482,17 @@ fn download(
   let have = out.metadata()?.len();
   let mut hash = Sha256::new();
   if let Some(mut done) = resume_at(have, size) {
+    // An `.incomplete` part longer than `size` restarts from 0: truncate it before requesting
+    // `bytes=0-` so a 206 reply neither trips a `done != have` mismatch nor leaves trailing bytes.
+    if done == 0 && have > 0 {
+      out.set_len(0)?;
+    }
     let resp = agent.get(url).header("Range", format!("bytes={done}-")).call();
     let resp = check(url, resp)?;
     // A server that ignores Range answers 200 with the whole file.
     if resp.status() == 206 {
       let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
-      if done != have || !content_range_matches(range, done, size) {
+      if !content_range_matches(range, done, size) {
         let got = range.unwrap_or("missing");
         return Err(
           Error::Hub(format!("{url}: Content-Range {got:?} does not match bytes {done}-/{size}"))
@@ -719,6 +724,45 @@ mod tests {
     prepared.sort();
     prepared.dedup();
     assert_eq!(prepared, ["a", "b", "c"]);
+  }
+
+  #[test]
+  fn download_restarts_oversized_part_on_206() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let payload = b"0123456789";
+    let mut sha = Sha256::new();
+    sha.update(payload);
+    let expected = sha.hex();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      let mut buf = [0u8; 1024];
+      let n = stream.read(&mut buf).unwrap();
+      let req = String::from_utf8_lossy(&buf[..n]);
+      assert!(req.to_ascii_lowercase().contains("range: bytes=0-"), "{req}");
+      let resp = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+        payload.len(),
+        payload.len() - 1,
+        payload.len()
+      );
+      stream.write_all(resp.as_bytes()).unwrap();
+      stream.write_all(payload).unwrap();
+    });
+
+    let dir = temp("oversized-206");
+    std::fs::create_dir_all(&dir.root).unwrap();
+    let part = dir.root.join("model.gguf.incomplete");
+    std::fs::write(&part, b"0123456789extra-garbage").unwrap();
+    let agent = super::agent(Duration::from_secs(5));
+    let mut noop = |_: Progress<'_>| ControlFlow::Continue(());
+    download(&agent, &url, &part, payload.len() as u64, &expected, &mut noop).unwrap();
+    server.join().unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), payload);
   }
 
   #[cfg(unix)]
