@@ -275,11 +275,13 @@ var<workgroup> rv1: array<vec2<f32>, 256>;
 
 // GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache.
 // Compact row `wg.z` maps to physical KV lane `(p.g >> (4*wg.z)) & 0xf`.
+// Each workgroup processes `tpw * KEYS` keys (`tpw = max(p.h >> 16, 1)`) via online softmax so
+// medium contexts (`<= 1024` keys at `tpw = 4`) finish in a single part without `combine_b`.
 // For `group == 2` (MOSS / Qwen3), each workgroup loads a KV head once and computes both Q heads
 // `2*kv` and `2*kv + 1` in registers (cutting KV DRAM traffic in half).
 // a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride, g: lane_map,
-// h: heads.
-// Grid: (ceil(max_n / 256), kv_heads, n_active).
+// h: heads | (tpw << 16).
+// Grid: (ceil(max_n / (tpw * 256)), kv_heads, n_active).
 @compute @workgroup_size(256)
 fn attend_b(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -294,17 +296,18 @@ fn attend_b(
   let cols = p.d;
   let group = max(p.e, 1u);
   let stride = p.f;
-  let heads = p.h;
+  let heads = p.h & 0xffffu;
+  let tpw = max(p.h >> 16u, 1u);
   let kv_heads = num_workgroups.y;
   let kv = wg.y;
   let kv_pairs = kv_heads * pairs;
   let kv_lane = phys * 2u * kv_pairs * cols;
   let k0 = kv_lane + kv * pairs * cols;
   let v0 = kv_lane + kv_pairs * cols + kv * pairs;
-  let j0 = wg.x * KEYS;
+  let part_keys = tpw * KEYS;
+  let part_start = wg.x * part_keys;
   let keys = at_pos[phys] + 1u;
-  let parts = (p.a + KEYS - 1u) / KEYS;
-  let n = select(0u, min(keys - j0, KEYS), keys > j0);
+  let parts = (p.a + part_keys - 1u) / part_keys;
 
   if (group == 2u) {
     let h0 = kv * 2u;
@@ -317,85 +320,122 @@ fn attend_b(
     }
     workgroupBarrier();
 
-    var x0 = -3.0e38;
-    var x1 = -3.0e38;
-    if (lid < n) {
-      var acc0 = 0.0;
-      var acc1 = 0.0;
-      let kp = k0 + j0 + lid;
-      var i = 0u;
-      for (; i + 7u < pairs; i += 8u) {
-        let kv0 = unpack2x16float(at_kv[kp + i * cols]);
-        let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * cols]);
-        let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * cols]);
-        let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * cols]);
-        let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * cols]);
-        let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * cols]);
-        let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * cols]);
-        let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * cols]);
-        let d = 2u * i;
-        acc0 += q0[d] * kv0.x + q0[d + 1u] * kv0.y
-          + q0[d + 2u] * kv1.x + q0[d + 3u] * kv1.y
-          + q0[d + 4u] * kv2.x + q0[d + 5u] * kv2.y
-          + q0[d + 6u] * kv3.x + q0[d + 7u] * kv3.y
-          + q0[d + 8u] * kv4.x + q0[d + 9u] * kv4.y
-          + q0[d + 10u] * kv5.x + q0[d + 11u] * kv5.y
-          + q0[d + 12u] * kv6.x + q0[d + 13u] * kv6.y
-          + q0[d + 14u] * kv7.x + q0[d + 15u] * kv7.y;
-        acc1 += q1[d] * kv0.x + q1[d + 1u] * kv0.y
-          + q1[d + 2u] * kv1.x + q1[d + 3u] * kv1.y
-          + q1[d + 4u] * kv2.x + q1[d + 5u] * kv2.y
-          + q1[d + 6u] * kv3.x + q1[d + 7u] * kv3.y
-          + q1[d + 8u] * kv4.x + q1[d + 9u] * kv4.y
-          + q1[d + 10u] * kv5.x + q1[d + 11u] * kv5.y
-          + q1[d + 12u] * kv6.x + q1[d + 13u] * kv6.y
-          + q1[d + 14u] * kv7.x + q1[d + 15u] * kv7.y;
-      }
-      for (; i < pairs; i++) {
-        let k = unpack2x16float(at_kv[kp + i * cols]);
-        acc0 += q0[2u * i] * k.x + q0[2u * i + 1u] * k.y;
-        acc1 += q1[2u * i] * k.x + q1[2u * i + 1u] * k.y;
-      }
-      x0 = acc0 * scale;
-      x1 = acc1 * scale;
-    }
-
-    let mv = reduce256_pair(x0, x1, lid, true);
-    let m0 = mv.x;
-    let m1 = mv.y;
-    let e0 = select(0.0, exp(x0 - m0), lid < n);
-    let e1 = select(0.0, exp(x1 - m1), lid < n);
-    s0[lid] = e0;
-    s1[lid] = e1;
-    let lv = reduce256_pair(e0, e1, lid, false);
-    let l0 = lv.x;
-    let l1 = lv.y;
-
     let groups = 256u / pairs;
     let c = lid % pairs;
     let g = lid / pairs;
-    var o0 = vec2(0.0);
-    var o1 = vec2(0.0);
-    if (g < groups) {
-      let vp = v0 + j0 * kv_pairs + c;
-      var j = g;
-      let step = groups;
-      for (; j + 3u * step < n; j += 4u * step) {
-        let w0 = unpack2x16float(at_kv[vp + j * kv_pairs]);
-        let w1 = unpack2x16float(at_kv[vp + (j + step) * kv_pairs]);
-        let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * kv_pairs]);
-        let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * kv_pairs]);
-        o0 += s0[j] * w0 + s0[j + step] * w1 + s0[j + 2u * step] * w2 + s0[j + 3u * step] * w3;
-        o1 += s1[j] * w0 + s1[j + step] * w1 + s1[j + 2u * step] * w2 + s1[j + 3u * step] * w3;
+    var m0 = -3.0e38;
+    var l0 = 0.0;
+    var m1 = -3.0e38;
+    var l1 = 0.0;
+    var acc_o0 = vec2(0.0);
+    var acc_o1 = vec2(0.0);
+
+    for (var t = 0u; t < tpw; t++) {
+      let j0 = part_start + t * KEYS;
+      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      var x0 = -3.0e38;
+      var x1 = -3.0e38;
+      if (lid < n) {
+        var acc0 = 0.0;
+        var acc1 = 0.0;
+        let kp = k0 + j0 + lid;
+        var i = 0u;
+        for (; i + 7u < pairs; i += 8u) {
+          let kv0 = unpack2x16float(at_kv[kp + i * cols]);
+          let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * cols]);
+          let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * cols]);
+          let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * cols]);
+          let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * cols]);
+          let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * cols]);
+          let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * cols]);
+          let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * cols]);
+          let d = 2u * i;
+          acc0 += q0[d] * kv0.x + q0[d + 1u] * kv0.y
+            + q0[d + 2u] * kv1.x + q0[d + 3u] * kv1.y
+            + q0[d + 4u] * kv2.x + q0[d + 5u] * kv2.y
+            + q0[d + 6u] * kv3.x + q0[d + 7u] * kv3.y
+            + q0[d + 8u] * kv4.x + q0[d + 9u] * kv4.y
+            + q0[d + 10u] * kv5.x + q0[d + 11u] * kv5.y
+            + q0[d + 12u] * kv6.x + q0[d + 13u] * kv6.y
+            + q0[d + 14u] * kv7.x + q0[d + 15u] * kv7.y;
+          acc1 += q1[d] * kv0.x + q1[d + 1u] * kv0.y
+            + q1[d + 2u] * kv1.x + q1[d + 3u] * kv1.y
+            + q1[d + 4u] * kv2.x + q1[d + 5u] * kv2.y
+            + q1[d + 6u] * kv3.x + q1[d + 7u] * kv3.y
+            + q1[d + 8u] * kv4.x + q1[d + 9u] * kv4.y
+            + q1[d + 10u] * kv5.x + q1[d + 11u] * kv5.y
+            + q1[d + 12u] * kv6.x + q1[d + 13u] * kv6.y
+            + q1[d + 14u] * kv7.x + q1[d + 15u] * kv7.y;
+        }
+        for (; i < pairs; i++) {
+          let k = unpack2x16float(at_kv[kp + i * cols]);
+          acc0 += q0[2u * i] * k.x + q0[2u * i + 1u] * k.y;
+          acc1 += q1[2u * i] * k.x + q1[2u * i + 1u] * k.y;
+        }
+        x0 = acc0 * scale;
+        x1 = acc1 * scale;
       }
-      for (; j < n; j += step) {
-        let wv = unpack2x16float(at_kv[vp + j * kv_pairs]);
-        o0 += s0[j] * wv;
-        o1 += s1[j] * wv;
+
+      let mv = reduce256_pair(x0, x1, lid, true);
+      let mt0 = mv.x;
+      let mt1 = mv.y;
+      let e0 = select(0.0, exp(x0 - mt0), lid < n);
+      let e1 = select(0.0, exp(x1 - mt1), lid < n);
+      s0[lid] = e0;
+      s1[lid] = e1;
+      let lv = reduce256_pair(e0, e1, lid, false);
+      let lt0 = lv.x;
+      let lt1 = lv.y;
+
+      var o0 = vec2(0.0);
+      var o1 = vec2(0.0);
+      if (g < groups) {
+        let vp = v0 + j0 * kv_pairs + c;
+        var j = g;
+        let step = groups;
+        for (; j + 3u * step < n; j += 4u * step) {
+          let w0 = unpack2x16float(at_kv[vp + j * kv_pairs]);
+          let w1 = unpack2x16float(at_kv[vp + (j + step) * kv_pairs]);
+          let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * kv_pairs]);
+          let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * kv_pairs]);
+          o0 += s0[j] * w0 + s0[j + step] * w1 + s0[j + 2u * step] * w2 + s0[j + 3u * step] * w3;
+          o1 += s1[j] * w0 + s1[j + step] * w1 + s1[j + 2u * step] * w2 + s1[j + 3u * step] * w3;
+        }
+        for (; j < n; j += step) {
+          let wv = unpack2x16float(at_kv[vp + j * kv_pairs]);
+          o0 += s0[j] * wv;
+          o1 += s1[j] * wv;
+        }
+      }
+
+      if (t == 0u) {
+        m0 = mt0;
+        l0 = lt0;
+        acc_o0 = o0;
+        m1 = mt1;
+        l1 = lt1;
+        acc_o1 = o1;
+      } else {
+        let nm0 = max(m0, mt0);
+        let a0 = select(0.0, exp(m0 - nm0), l0 > 0.0);
+        let b0 = select(0.0, exp(mt0 - nm0), lt0 > 0.0);
+        acc_o0 = acc_o0 * a0 + o0 * b0;
+        l0 = l0 * a0 + lt0 * b0;
+        m0 = nm0;
+
+        let nm1 = max(m1, mt1);
+        let a1 = select(0.0, exp(m1 - nm1), l1 > 0.0);
+        let b1 = select(0.0, exp(mt1 - nm1), lt1 > 0.0);
+        acc_o1 = acc_o1 * a1 + o1 * b1;
+        l1 = l1 * a1 + lt1 * b1;
+        m1 = nm1;
+      }
+      if (t + 1u < tpw) {
+        workgroupBarrier();
       }
     }
-    rv0[lid] = o0;
-    rv1[lid] = o1;
+    rv0[lid] = acc_o0;
+    rv1[lid] = acc_o1;
     workgroupBarrier();
 
     let p0 = ((lane * heads + h0) * parts + wg.x) * (hd + 2u);
@@ -441,42 +481,64 @@ fn attend_b(
       q0[i] = to_half(at_q[qb + i]);
     }
     workgroupBarrier();
-    var x = -3.0e38;
-    if (lid < n) {
-      var acc = 0.0;
-      let kp = k0 + j0 + lid;
-      for (var i = 0u; i < pairs; i++) {
-        let k = unpack2x16float(at_kv[kp + i * cols]);
-        acc += q0[2u * i] * k.x + q0[2u * i + 1u] * k.y;
+    var m = -3.0e38;
+    var l = 0.0;
+    var acc_o = vec2(0.0);
+    for (var t = 0u; t < tpw; t++) {
+      let j0 = part_start + t * KEYS;
+      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      var x = -3.0e38;
+      if (lid < n) {
+        var acc = 0.0;
+        let kp = k0 + j0 + lid;
+        for (var i = 0u; i < pairs; i++) {
+          let k = unpack2x16float(at_kv[kp + i * cols]);
+          acc += q0[2u * i] * k.x + q0[2u * i + 1u] * k.y;
+        }
+        x = acc * scale;
       }
-      x = acc * scale;
-    }
-    let m = reduce256(x, lid, true);
-    let e = select(0.0, exp(x - m), lid < n);
-    s0[lid] = e;
-    let l = reduce256(e, lid, false);
-    var o = vec2(0.0);
-    if (g < groups) {
-      let vp = v0 + j0 * kv_pairs + c;
-      for (var j = g; j < n; j += groups) {
-        o += s0[j] * unpack2x16float(at_kv[vp + j * kv_pairs]);
+      let mt = reduce256(x, lid, true);
+      let e = select(0.0, exp(x - mt), lid < n);
+      s0[lid] = e;
+      let lt = reduce256(e, lid, false);
+      var o = vec2(0.0);
+      if (g < groups) {
+        let vp = v0 + j0 * kv_pairs + c;
+        for (var j = g; j < n; j += groups) {
+          o += s0[j] * unpack2x16float(at_kv[vp + j * kv_pairs]);
+        }
+      }
+      if (t == 0u) {
+        m = mt;
+        l = lt;
+        acc_o = o;
+      } else {
+        let nm = max(m, mt);
+        let a = select(0.0, exp(m - nm), l > 0.0);
+        let b = select(0.0, exp(mt - nm), lt > 0.0);
+        acc_o = acc_o * a + o * b;
+        l = l * a + lt * b;
+        m = nm;
+      }
+      if (t + 1u < tpw) {
+        workgroupBarrier();
       }
     }
-    rv0[lid] = o;
+    rv0[lid] = acc_o;
     workgroupBarrier();
     let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
     if (lid < pairs) {
-      var t = vec2(0.0);
+      var t_sum = vec2(0.0);
       for (var k = 0u; k < groups; k++) {
-        t += rv0[k * pairs + lid];
+        t_sum += rv0[k * pairs + lid];
       }
       if (parts == 1u) {
         let at = (lane * heads + h) * hd + 2u * lid;
-        at_o[at] = t.x / l;
-        at_o[at + 1u] = t.y / l;
+        at_o[at] = t_sum.x / l;
+        at_o[at + 1u] = t_sum.y / l;
       } else {
-        at_part[part + 2u * lid] = t.x;
-        at_part[part + 2u * lid + 1u] = t.y;
+        at_part[part + 2u * lid] = t_sum.x;
+        at_part[part + 2u * lid + 1u] = t_sum.y;
       }
     }
     if (lid == 0u) {
@@ -492,9 +554,9 @@ fn attend_b(
 
 var<workgroup> cb_w: array<f32, 256>;
 
-// Merges `attend_b` parts for all compact active lanes when `max_n > KEYS`.
-// a: max_n, b: hd. Grid: (heads, n_active, 1).
-// Requires `parts = ceil(max_n / KEYS) <= 256`.
+// Merges `attend_b` parts for all compact active lanes when `max_n > tpw * KEYS`.
+// a: max_n, b: hd, h: heads | (tpw << 16). Grid: (heads, n_active, 1).
+// Requires `parts = ceil(max_n / (tpw * KEYS)) <= 256`.
 @compute @workgroup_size(128)
 fn combine_b(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -504,7 +566,9 @@ fn combine_b(
   let lane = wg.y;
   let hd = p.b;
   let heads = num_workgroups.x;
-  let parts = (p.a + KEYS - 1u) / KEYS;
+  let tpw = max(p.h >> 16u, 1u);
+  let part_keys = tpw * KEYS;
+  let parts = (p.a + part_keys - 1u) / part_keys;
   let head = lane * heads + wg.x;
   let base = head * parts * (hd + 2u);
   let stride = hd + 2u;

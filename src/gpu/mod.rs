@@ -3263,6 +3263,15 @@ impl<'a> Pass<'a> {
   ) {
     let group = heads / kv_heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    // When `max_n <= 4 * ATTEND_KEYS` and `batch * kv_heads` already fills a 40-CU GPU, run
+    // `ceil(max_n / 256)` online-softmax tiles per workgroup so `parts == 1` (zero `combine_b`
+    // dispatches/barriers and zero wasted empty tiles); keep `tpw = 1` for wide/small-batch runs.
+    let tpw: usize = if max_n > ATTEND_KEYS && max_n <= 4 * ATTEND_KEYS && batch * kv_heads >= 40 {
+      max_n.div_ceil(ATTEND_KEYS)
+    } else {
+      1
+    };
+    let part_keys = tpw * ATTEND_KEYS;
     let params = [
       max_n as u32,
       hd as u32,
@@ -3271,17 +3280,17 @@ impl<'a> Pass<'a> {
       group as u32,
       stride as u32,
       lane_map,
-      heads as u32,
+      (heads as u32) | ((tpw as u32) << 16),
     ];
     let k = self.gpu.qwen3_batch();
     self.run(
       &k.attend_b,
       &[q, kv, part, o, pos_buf],
       &params,
-      [max_n.div_ceil(ATTEND_KEYS), kv_heads, batch],
+      [max_n.div_ceil(part_keys), kv_heads, batch],
     );
-    if max_n > ATTEND_KEYS {
-      assert!(max_n <= ATTEND_KEYS * 256, "qwen3 combine_b supports at most 256 parts");
+    if max_n > part_keys {
+      assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
       self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
     }
   }
@@ -3834,7 +3843,37 @@ impl<'a> Pass<'a> {
     conv_k: usize,
     in_stride: usize,
   ) {
-    let params = [rows, conv_dim, conv_k, in_stride, 0, 0, 0, 0].map(|v| v as u32);
+    self
+      .q35_conv_silu_at(input, weight, state, out, rows, conv_dim, conv_k, in_stride, 0, 0, false);
+  }
+
+  /// Like [`q35_conv_silu`](Self::q35_conv_silu) starting at packed row `start_row` and flat
+  /// `state[state_off..]`, optionally resetting the initial state to zeros in registers.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu_at(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+    start_row: usize,
+    state_off: usize,
+    reset: bool,
+  ) {
+    let params = [
+      rows as u32,
+      conv_dim as u32,
+      conv_k as u32,
+      in_stride as u32,
+      start_row as u32,
+      state_off as u32,
+      reset as u32,
+      0,
+    ];
     self.run(
       &self.gpu.qwen35().conv_silu,
       &[input, weight, state, out],
@@ -3884,16 +3923,44 @@ impl<'a> Pass<'a> {
     rows: usize,
     [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
   ) {
+    self.q35_gdn_recur_at(
+      qkv,
+      ba,
+      state,
+      out,
+      rows,
+      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride],
+      0,
+      0,
+      false,
+    );
+  }
+
+  /// Like [`q35_gdn_recur`](Self::q35_gdn_recur) over packed rows `start_row..start_row + rows`
+  /// into flat batch `state` slot `lane`, optionally resetting initial state to zeros.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur_at(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
+    start_row: usize,
+    lane: usize,
+    reset: bool,
+  ) {
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
     let params = [
-      rows as u32,
+      (rows as u32 & 0x7fffffff) | if reset { 1 << 31 } else { 0 },
       conv_dim as u32,
       num_k_heads as u32,
       head_dim as u32,
-      num_v_heads as u32,
+      (num_v_heads as u32) | ((lane as u32) << 16),
       ba_stride as u32,
       scale,
-      0,
+      start_row as u32,
     ];
     self.run(
       &self.gpu.qwen35().gdn_recur,
@@ -3940,11 +4007,39 @@ impl<'a> Pass<'a> {
     [heads, kv_heads, hd, rope_dim, cols, pos, stride]: [usize; 7],
     eps: f32,
   ) {
+    self.q35_attn_prep_at(
+      qkv,
+      head_norms,
+      rope,
+      cache,
+      rows,
+      [heads, kv_heads, hd, rope_dim, cols, pos, stride],
+      eps,
+      0,
+      0,
+    );
+  }
+
+  /// Like [`q35_attn_prep`](Self::q35_attn_prep) over packed rows `start_row..start_row + rows`
+  /// writing into flat batch KV `cache` slot `lane`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep_at(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    [heads, kv_heads, hd, rope_dim, cols, pos, stride]: [usize; 7],
+    eps: f32,
+    start_row: usize,
+    lane: usize,
+  ) {
     let params = [
-      heads as u32,
-      kv_heads as u32,
-      hd as u32,
-      rope_dim as u32,
+      (heads as u32) | ((kv_heads as u32) << 16),
+      start_row as u32,
+      (hd as u32) | ((rope_dim as u32) << 16),
+      lane as u32,
       eps.to_bits(),
       cols as u32,
       pos as u32,
@@ -3970,13 +4065,49 @@ impl<'a> Pass<'a> {
     [rows, stride]: [usize; 2],
     [heads, hd, group]: [usize; 3],
   ) {
+    self.q35_attend_gated_at(
+      q,
+      kv,
+      (part, len),
+      o,
+      [n, cols],
+      [rows, stride],
+      [heads, hd, group],
+      0,
+      0,
+    );
+  }
+
+  /// Like [`q35_attend_gated`](Self::q35_attend_gated) over packed rows `start_row..start_row + rows`
+  /// reading flat batch KV `kv` slot `lane`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated_at(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+    start_row: usize,
+    lane: usize,
+  ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let per = (len / attend_len(n, heads, hd)).max(1);
     for first in (0..rows).step_by(per) {
       let r = per.min(rows - first);
       let keys = n + first + r - rows;
-      let params =
-        [keys as u32, hd as u32, scale, cols as u32, group as u32, first as u32, stride as u32, 0];
+      let params = [
+        keys as u32,
+        hd as u32,
+        scale,
+        cols as u32,
+        group as u32,
+        (start_row + first) as u32,
+        stride as u32,
+        lane as u32,
+      ];
       let k = self.gpu.qwen35();
       self.run(&k.attend_gated, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
       if keys > ATTEND_KEYS {

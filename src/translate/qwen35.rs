@@ -925,9 +925,7 @@ pub(crate) struct GpuModel {
   qkvz_stride: usize,
   ba_stride: usize,
   attn_qkv_stride: usize,
-  /// Reusable single-lane prefill buffers (grown on demand, never shrunk).
-  prefill_cache: Mutex<Option<GpuBuffers>>,
-  /// Reusable batched decode buffers (grown on demand, never shrunk).
+  /// Reusable batched prefill + decode buffers (grown on demand, never shrunk).
   batch_cache: Mutex<Option<GpuBatchBuffers>>,
 }
 
@@ -960,6 +958,7 @@ pub(crate) struct GpuBuffers {
 /// weights once per group of up to 8 rows per decode step.
 pub(crate) struct GpuBatchBuffers {
   pub batch: usize,
+  pub rows: usize,
   pub cols: usize,
   x: Buffer,
   y: Buffer,
@@ -970,6 +969,7 @@ pub(crate) struct GpuBatchBuffers {
   h: Buffer,
   f: Buffer,
   part: Buffer,
+  part_len: usize,
   logits: Buffer,
   argmax_scratch: Buffer,
   zeros: Buffer,
@@ -1078,7 +1078,6 @@ impl GpuModel {
       qkvz_stride,
       ba_stride,
       attn_qkv_stride,
-      prefill_cache: Mutex::new(None),
       batch_cache: Mutex::new(None),
     })
   }
@@ -1298,6 +1297,7 @@ impl GpuModel {
   }
 
   /// Allocates flat per-lane state buffers for batched single-step decode across `batch` lanes.
+  #[cfg(test)]
   pub fn batch_buffers(
     &self,
     gpu: &Gpu,
@@ -1305,10 +1305,25 @@ impl GpuModel {
     cols: usize,
     table: &[f32],
   ) -> GpuBatchBuffers {
+    self.batch_buffers_for(gpu, batch, batch, cols, table)
+  }
+
+  /// Allocates flat per-lane state buffers sized for both packed prefill (`rows` flattened rows)
+  /// and batched single-step decode across `batch` lanes.
+  pub fn batch_buffers_for(
+    &self,
+    gpu: &Gpu,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    table: &[f32],
+  ) -> GpuBatchBuffers {
     assert!((1..=32).contains(&batch), "qwen35 batch size must be in 1..=32");
     let c = &self.cfg;
-    let r = batch;
-    let part_len = batch * attend_len(cols, c.heads, c.hd);
+    let min_rows = rows.max(batch);
+    let r = min_rows.next_multiple_of(64);
+    let one_part = attend_len(cols, c.heads, c.hd);
+    let part_len = (min_rows * one_part).min(PART).max(batch * one_part);
     let rope = gpu.buffer(cols * c.rope_dim);
     gpu.write(&rope, &table[..cols * c.rope_dim]);
     let head = self.lm_head.as_ref().unwrap_or(&self.embed);
@@ -1333,6 +1348,7 @@ impl GpuModel {
       .collect();
     GpuBatchBuffers {
       batch,
+      rows: min_rows,
       cols,
       x: gpu.buffer(r * c.d),
       y: gpu.buffer(r * c.d),
@@ -1343,7 +1359,8 @@ impl GpuModel {
       h: gpu.buffer(r * 2 * c.d_ff),
       f: gpu.buffer(r * c.d_ff),
       part: gpu.buffer(part_len),
-      logits: gpu.buffer(r * head.width()),
+      part_len,
+      logits: gpu.buffer(batch * head.width()),
       argmax_scratch: gpu.buffer(batch * crate::gpu::Q35_ARGMAX_PARTS * 2),
       zeros: gpu.buffer(c.d),
       rope,
@@ -1353,7 +1370,7 @@ impl GpuModel {
   }
 
   /// Copies a single-lane prefill's recurrent and KV state into `lane` of `dst`.
-  /// Returns a buffer written by this copy (for `Gpu::run` completion marking).
+  #[cfg(test)]
   pub fn record_copy_lane_state<'b>(
     &self,
     p: &mut Pass,
@@ -1493,10 +1510,137 @@ impl GpuModel {
     );
   }
 
+  /// Records a single packed, lane-isolated prefill across all prompts (`ranges` holds
+  /// `(lane, start_row, len)` for non-empty prefixes; `zero_lanes` holds lanes with 0 prefix
+  /// tokens that still need zeroed recurrent state). All linear projections, norms, and SwiGLU run
+  /// once across `total_rows` while conv/GDN/attention write directly into each lane's batch slot.
+  fn record_packed_prefill(
+    &self,
+    p: &mut Pass,
+    b: &GpuBatchBuffers,
+    id_buf: &Buffer,
+    total_rows: usize,
+    ranges: &[(usize, usize, usize)],
+    zero_lanes: &[usize],
+  ) {
+    let c = &self.cfg;
+    let conv_len = c.conv_dim() * (c.conv_k - 1);
+    let ssm_len = c.num_v_heads * c.head_k_dim * c.head_k_dim;
+    if total_rows > 0 {
+      p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (id_buf, 0), total_rows, 0);
+    }
+    let items: Vec<usize> = (0..self.layers.len()).collect();
+    p.layers(&items, |p, &li| {
+      let l = &self.layers[li];
+      if total_rows == 0 {
+        if let Some((dc, ds)) = &b.recr[li] {
+          for &lane in zero_lanes {
+            p.zero(dc, lane * conv_len, conv_len);
+            p.zero(ds, lane * ssm_len, ssm_len);
+          }
+        }
+        return &b.x;
+      }
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, total_rows, c.d, c.rms_eps);
+      match &l.kind {
+        GpuLayerKind::Recurrent(r) => {
+          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          p.gemm(&b.y, &r.qkvz, &b.qkvz, total_rows, Epilogue::Bias);
+          p.gemm(&b.y, &r.ba, &b.ba, total_rows, Epilogue::Bias);
+          for &lane in zero_lanes {
+            p.zero(conv_state, lane * conv_len, conv_len);
+            p.zero(ssm_state, lane * ssm_len, ssm_len);
+          }
+          for &(lane, start, len) in ranges {
+            p.q35_conv_silu_at(
+              &b.qkvz,
+              &r.conv_w,
+              conv_state,
+              &b.qkv_conv,
+              len,
+              c.conv_dim(),
+              c.conv_k,
+              self.qkvz_stride,
+              start,
+              lane * conv_len,
+              true,
+            );
+          }
+          p.q35_gdn_prep(
+            &b.qkv_conv,
+            &b.ba,
+            &r.dt_a,
+            total_rows,
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            c.rms_eps,
+          );
+          for &(lane, start, len) in ranges {
+            p.q35_gdn_recur_at(
+              &b.qkv_conv,
+              &b.ba,
+              ssm_state,
+              &b.att,
+              len,
+              [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+              start,
+              lane,
+              true,
+            );
+          }
+          p.q35_norm_gated(
+            &b.att,
+            &b.qkvz,
+            &r.ssm_norm,
+            total_rows,
+            [c.num_v_heads, c.head_k_dim, self.qkvz_stride, c.conv_dim()],
+            c.rms_eps,
+          );
+          p.gemm(&b.att, &r.ssm_out, &b.x, total_rows, Epilogue::Residual(1.0));
+        }
+        GpuLayerKind::FullAttn(a) => {
+          let cache = b.kv[li].as_ref().unwrap();
+          let group = c.heads / c.kv_heads;
+          p.gemm(&b.y, &a.qkv, &b.qkvz, total_rows, Epilogue::Bias);
+          for &(lane, start, len) in ranges {
+            p.q35_attn_prep_at(
+              &b.qkvz,
+              &a.heads,
+              &b.rope,
+              cache,
+              len,
+              [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, 0, self.attn_qkv_stride],
+              c.rms_eps,
+              start,
+              lane,
+            );
+            p.q35_attend_gated_at(
+              &b.qkvz,
+              cache,
+              (&b.part, b.part_len),
+              &b.att,
+              [len, b.cols],
+              [len, self.attn_qkv_stride],
+              [c.heads, c.hd, group],
+              start,
+              lane,
+            );
+          }
+          p.gemm(&b.att, &a.out, &b.x, total_rows, Epilogue::Residual(1.0));
+        }
+      }
+      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, total_rows, c.d, c.rms_eps);
+      p.gemm(&b.y, &l.up, &b.h, total_rows, Epilogue::Bias);
+      p.swiglu_rows_layout(&b.h, &b.f, total_rows, c.d_ff, true);
+      p.gemm(&b.f, &l.down, &b.x, total_rows, Epilogue::Residual(1.0));
+      &b.x
+    });
+  }
+
   /// Generates up to `max_new` tokens for up to 32 independent prompts in parallel on GPU.
   ///
-  /// Each lane prefills its own prompt without left-padding, copies its state into the flat batch
-  /// buffers, and then decodes step-by-step in lockstep with independent per-lane EOS stopping.
+  /// All prompts are prefilled together in one packed, lane-isolated pass directly into the flat
+  /// batch state/KV buffers (reading quantized weights once instead of once per prompt), then
+  /// decoded step-by-step in lockstep with independent per-lane EOS stopping.
   pub fn generate_batch(
     &self,
     gpu: &Gpu,
@@ -1514,65 +1658,28 @@ impl GpuModel {
       return Ok(vec![Vec::new(); batch]);
     }
     let cols = (max_prompt + max_new).min(table.len() / self.cfg.rope_dim);
-    let cached_batch = self.batch_cache.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let batched = match cached_batch {
-      Some(b) if b.batch == batch && b.cols >= cols => b,
-      _ => self.batch_buffers(gpu, batch, cols, table),
-    };
-    let kv_cols = batched.cols;
-    let cached_single = self.prefill_cache.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let (single, single_reused) = match cached_single {
-      Some(b) if b.cols == kv_cols && b.rows >= max_prompt => (b, true),
-      _ => (self.buffers(gpu, max_prompt.max(1), kv_cols, table), false),
-    };
-    let id_buf = gpu.buffer(max_prompt.max(batch));
-    let read_pre = gpu.readback(batch);
 
+    let mut flat_ids = Vec::new();
+    let mut ranges = Vec::with_capacity(batch);
+    let mut zero_lanes = Vec::new();
     let mut cur_tok = vec![0u32; batch];
     let mut cur_pos = vec![0usize; batch];
     let mut limits = vec![0usize; batch];
     let mut active_mask: u32 = 0;
-    let mut pre_groups = Groups::new();
     let mut out = vec![Vec::new(); batch];
-
-    let conv_len = self.cfg.conv_dim() * (self.cfg.conv_k - 1);
-    let ssm_len = self.cfg.num_v_heads * self.cfg.head_k_dim * self.cfg.head_k_dim;
-    // The prefill pass always copies lane state into `batched`; mark a buffer it writes.
-    let prefill_mark: &Buffer = {
-      let mut b: &Buffer = &batched.x;
-      for li in 0..self.layers.len() {
-        if let Some((_, ds)) = &batched.recr[li] {
-          b = ds;
-        }
-        if let Some(dk) = &batched.kv[li] {
-          b = dk;
-        }
-      }
-      b
-    };
 
     for (lane, prompt) in prompts.iter().enumerate() {
       if prompt.is_empty() || prompt.len() >= cols {
         continue;
       }
       let last_slot = prompt.len() - 1;
-      let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
-      bits.resize(max_prompt.max(batch), 0.0);
-      gpu.write(&id_buf, &bits);
-      let _ = gpu.run(&mut pre_groups, prefill_mark, &read_pre, batch, |pass| {
-        if lane > 0 || single_reused {
-          // Clear recurrent state left over from the previous lane (or call) before prefilling.
-          for (sc, ss) in single.recr.iter().flatten() {
-            pass.zero(sc, 0, conv_len);
-            pass.zero(ss, 0, ssm_len);
-          }
-        }
-        if last_slot > 0 {
-          self.record_embed(pass, &single, (&id_buf, 0), last_slot, 0);
-          self.record_rows(pass, &single, last_slot, 0);
-        }
-        let _ = self.record_copy_lane_state(pass, &single, &batched, lane);
-      })?;
+      if last_slot > 0 {
+        let start = flat_ids.len();
+        flat_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
+        ranges.push((lane, start, last_slot));
+      } else {
+        zero_lanes.push(lane);
+      }
       cur_tok[lane] = prompt[last_slot];
       cur_pos[lane] = last_slot;
       limits[lane] = max_new.min(cols - prompt.len());
@@ -1580,7 +1687,29 @@ impl GpuModel {
         active_mask |= 1u32 << lane;
       }
     }
-    *self.prefill_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(single);
+    let total_rows = flat_ids.len();
+    let need_rows = total_rows.max(batch);
+    let cached_batch = self.batch_cache.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let batched = match cached_batch {
+      Some(b) if b.batch == batch && b.cols >= cols && b.rows >= need_rows => b,
+      _ => self.batch_buffers_for(gpu, batch, need_rows, cols, table),
+    };
+    let id_buf = gpu.buffer(need_rows);
+    let read_pre = gpu.readback(1);
+    if !flat_ids.is_empty() {
+      gpu.write(&id_buf, &flat_ids);
+    }
+    let mut pre_groups = Groups::new();
+    if !ranges.is_empty() || !zero_lanes.is_empty() {
+      let mark = if total_rows > 0 {
+        &batched.x
+      } else {
+        batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
+      };
+      let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
+        self.record_packed_prefill(pass, &batched, &id_buf, total_rows, &ranges, &zero_lanes);
+      })?;
+    }
 
     const AHEAD: usize = 4;
     let out_bufs = [gpu.buffer((AHEAD + 1) * batch), gpu.buffer((AHEAD + 1) * batch)];

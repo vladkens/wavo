@@ -70,10 +70,12 @@ fn to_half(x: f32) -> f32 {
   return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
 }
 
-// Causal depthwise conv1d over rows of the first `conv_dim` channels of `cs_in` (`[rows][stride]`),
-// updating `cs_state` (`[conv_dim][conv_k - 1]`) and writing SiLU(conv) into `cs_out`
-// (`[rows][conv_dim]`).
-// a: rows, b: conv_dim, c: conv_k, d: in_stride. Grid: (ceil(conv_dim / 256), 1, 1).
+// Causal depthwise conv1d over `rows` rows starting at `p.e` of the first `conv_dim` channels of
+// `cs_in` (`[total_rows][stride]`), updating `cs_state` at offset `p.f` (`[conv_dim][conv_k - 1]`)
+// and writing SiLU(conv) into `cs_out` (`[total_rows][conv_dim]`). When `p.g != 0`, initial state
+// is zeroed in registers instead of reading `cs_state`.
+// a: rows, b: conv_dim, c: conv_k, d: in_stride, e: start_row, f: state_off, g: reset.
+// Grid: (ceil(conv_dim / 256), 1, 1).
 
 @group(0) @binding(0) var<storage, read> cs_in: array<f32>;
 @group(0) @binding(1) var<storage, read> cs_w: array<f32>;
@@ -90,17 +92,21 @@ fn conv_silu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let rows = p.a;
   let k = p.c;
   let stride = p.d;
+  let start = p.e;
+  let state_off = p.f;
+  let reset = p.g != 0u;
   if (k == 4u) {
-    let sb = c * 3u;
+    let sb = state_off + c * 3u;
     let wb = c * 4u;
-    var s0 = cs_state[sb];
-    var s1 = cs_state[sb + 1u];
-    var s2 = cs_state[sb + 2u];
+    var s0 = select(cs_state[sb], 0.0, reset);
+    var s1 = select(cs_state[sb + 1u], 0.0, reset);
+    var s2 = select(cs_state[sb + 2u], 0.0, reset);
     let w0 = cs_w[wb];
     let w1 = cs_w[wb + 1u];
     let w2 = cs_w[wb + 2u];
     let w3 = cs_w[wb + 3u];
-    for (var r = 0u; r < rows; r++) {
+    for (var ri = 0u; ri < rows; ri++) {
+      let r = start + ri;
       let x = cs_in[r * stride + c];
       let y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
       cs_out[r * conv_dim + c] = silu(y);
@@ -114,13 +120,14 @@ fn conv_silu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     return;
   }
   let st_len = k - 1u;
-  let sb = c * st_len;
+  let sb = state_off + c * st_len;
   let wb = c * k;
   var st: array<f32, 16>;
   for (var i = 0u; i < st_len; i++) {
-    st[i] = cs_state[sb + i];
+    st[i] = select(cs_state[sb + i], 0.0, reset);
   }
-  for (var r = 0u; r < rows; r++) {
+  for (var ri = 0u; ri < rows; ri++) {
+    let r = start + ri;
     let x = cs_in[r * stride + c];
     var y = x * cs_w[wb + st_len];
     for (var i = 0u; i < st_len; i++) {
@@ -178,36 +185,43 @@ fn gdn_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   }
 }
 
-// Gated DeltaNet recurrence over `rows` tokens. State `gr_state` is `[H_v][S_v][S_k]` (transposed
-// so row `j` of head `hv` is `S[0..S_k][j]` contiguous). Each workgroup owns one `(j, hv)` row,
-// keeping the state row in registers across all `rows` tokens when `S_k == 128`.
-// a: rows, b: conv_dim, c: num_k_heads, d: head_dim (S_k == S_v), e: num_v_heads, f: ba_stride,
-// g: scale bits (1 / sqrt(S_v)). Grid: (S_v, H_v, 1).
+// Gated DeltaNet recurrence over `rows` tokens starting at `p.h` for lane `p.e >> 16`.
+// State `gr_state` is `[batch][H_v][S_v][S_k]`. Uses 32 threads (1 Wave32 = 0 barriers with
+// `group_sum`, 4 elements/thread when `S_k == 128`). Bit 31 of `p.a` resets initial state to 0.
+// a: rows | (reset << 31), b: conv_dim, c: num_k_heads, d: head_dim (S_k == S_v),
+// e: num_v_heads | (lane << 16), f: ba_stride, g: scale bits (1 / sqrt(S_v)), h: start_row.
+// Grid: (S_v, H_v, 1).
 
 @group(0) @binding(0) var<storage, read> gr_qkv: array<f32>;
 @group(0) @binding(1) var<storage, read> gr_ba: array<f32>;
 @group(0) @binding(2) var<storage, read_write> gr_state: array<f32>;
 @group(0) @binding(3) var<storage, read_write> gr_out: array<f32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(32)
 fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let rows = p.a;
+  let rows = p.a & 0x7fffffffu;
+  let reset = (p.a >> 31u) != 0u;
   let conv_dim = p.b;
   let num_k_heads = p.c;
   let hd = p.d;
-  let num_v_heads = p.e;
+  let num_v_heads = p.e & 0xffffu;
+  let lane = p.e >> 16u;
   let ba_stride = p.f;
   let scale = bitcast<f32>(p.g);
+  let start_row = p.h;
   let j = wg.x;
   let hv = wg.y;
   let hk = hv % num_k_heads;
   let key_dim = num_k_heads * hd;
-  let state_base = (hv * hd + j) * hd;
+  let state_base = ((lane * num_v_heads + hv) * hd + j) * hd;
 
   if (hd == 128u) {
-    var m0 = gr_state[state_base + lid];
-    var m1 = gr_state[state_base + lid + 64u];
-    for (var r = 0u; r < rows; r++) {
+    var m0 = select(gr_state[state_base + lid], 0.0, reset);
+    var m1 = select(gr_state[state_base + lid + 32u], 0.0, reset);
+    var m2 = select(gr_state[state_base + lid + 64u], 0.0, reset);
+    var m3 = select(gr_state[state_base + lid + 96u], 0.0, reset);
+    for (var ri = 0u; ri < rows; ri++) {
+      let r = start_row + ri;
       let row_qkv = r * conv_dim;
       let q_base = row_qkv + hk * 128u;
       let k_base = row_qkv + key_dim + hk * 128u;
@@ -216,25 +230,36 @@ fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
       let beta = gr_ba[r * ba_stride + num_v_heads + hv];
       m0 *= dec;
       m1 *= dec;
+      m2 *= dec;
+      m3 *= dec;
       let k0 = gr_qkv[k_base + lid];
-      let k1 = gr_qkv[k_base + lid + 64u];
-      let pred = total(m0 * k0 + m1 * k1, lid);
+      let k1 = gr_qkv[k_base + lid + 32u];
+      let k2 = gr_qkv[k_base + lid + 64u];
+      let k3 = gr_qkv[k_base + lid + 96u];
+      let pred = group_sum(m0 * k0 + m1 * k1 + m2 * k2 + m3 * k3, lid);
       let delta = (v_val - pred) * beta;
       m0 += delta * k0;
       m1 += delta * k1;
+      m2 += delta * k2;
+      m3 += delta * k3;
       let q0 = gr_qkv[q_base + lid];
-      let q1 = gr_qkv[q_base + lid + 64u];
-      let out_val = total(m0 * q0 + m1 * q1, lid) * scale;
+      let q1 = gr_qkv[q_base + lid + 32u];
+      let q2 = gr_qkv[q_base + lid + 64u];
+      let q3 = gr_qkv[q_base + lid + 96u];
+      let out_val = group_sum(m0 * q0 + m1 * q1 + m2 * q2 + m3 * q3, lid) * scale;
       if (lid == 0u) {
         gr_out[(r * num_v_heads + hv) * 128u + j] = out_val;
       }
     }
     gr_state[state_base + lid] = m0;
-    gr_state[state_base + lid + 64u] = m1;
+    gr_state[state_base + lid + 32u] = m1;
+    gr_state[state_base + lid + 64u] = m2;
+    gr_state[state_base + lid + 96u] = m3;
     return;
   }
 
-  for (var r = 0u; r < rows; r++) {
+  for (var ri = 0u; ri < rows; ri++) {
+    let r = start_row + ri;
     let row_qkv = r * conv_dim;
     let q_base = row_qkv + hk * hd;
     let k_base = row_qkv + key_dim + hk * hd;
@@ -242,20 +267,21 @@ fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let dec = exp(gr_ba[r * ba_stride + hv]);
     let beta = gr_ba[r * ba_stride + num_v_heads + hv];
     var pred_part = 0.0;
-    for (var i = lid; i < hd; i += 64u) {
-      let mv = gr_state[state_base + i] * dec;
+    for (var i = lid; i < hd; i += 32u) {
+      let prev = select(gr_state[state_base + i], 0.0, reset && ri == 0u);
+      let mv = prev * dec;
       gr_state[state_base + i] = mv;
       pred_part += mv * gr_qkv[k_base + i];
     }
-    let pred = total(pred_part, lid);
+    let pred = group_sum(pred_part, lid);
     let delta = (v_val - pred) * beta;
     var out_part = 0.0;
-    for (var i = lid; i < hd; i += 64u) {
+    for (var i = lid; i < hd; i += 32u) {
       let mv = gr_state[state_base + i] + delta * gr_qkv[k_base + i];
       gr_state[state_base + i] = mv;
       out_part += mv * gr_qkv[q_base + i];
     }
-    let out_val = total(out_part, lid) * scale;
+    let out_val = group_sum(out_part, lid) * scale;
     if (lid == 0u) {
       gr_out[(r * num_v_heads + hv) * hd + j] = out_val;
     }
@@ -308,24 +334,27 @@ var<workgroup> ap_tmp: array<f32, 256>;
 
 @compute @workgroup_size(64)
 fn attn_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let heads = p.a;
-  let kvh = p.b;
-  let hd = p.c;
-  let rope_dim = p.d;
+  let heads = p.a & 0xffffu;
+  let kvh = p.a >> 16u;
+  let start_row = p.b;
+  let hd = p.c & 0xffffu;
+  let rope_dim = p.c >> 16u;
+  let kv_lane_idx = p.d;
   let half_rot = rope_dim / 2u;
   let cols = p.f;
   let p_pos = p.g + wg.y;
-  let row_base = wg.y * p.h;
+  let row_base = (start_row + wg.y) * p.h;
   let q_total = heads * 2u * hd;
   let kv_len = kvh * hd;
   let pairs = hd / 2u;
   let kv_pairs = kvh * pairs;
+  let kv_lane = kv_lane_idx * kvh * hd * cols;
   let h = wg.x;
 
   if (h >= heads + kvh) {
     let vh = h - heads - kvh;
     let src = row_base + q_total + kv_len + vh * hd;
-    let dst = kv_pairs * cols + p_pos * kv_pairs + vh * pairs;
+    let dst = kv_lane + kv_pairs * cols + p_pos * kv_pairs + vh * pairs;
     for (var i = lid; i < pairs; i += 64u) {
       let v0 = to_half(ap_qkv[src + 2u * i]);
       let v1 = to_half(ap_qkv[src + 2u * i + 1u]);
@@ -370,7 +399,7 @@ fn attn_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   }
   if (is_k) {
     workgroupBarrier();
-    let dst_base = idx * pairs * cols + p_pos;
+    let dst_base = kv_lane + idx * pairs * cols + p_pos;
     for (var i = lid; i < pairs; i += 64u) {
       let v0 = to_half(ap_tmp[2u * i]);
       let v1 = to_half(ap_tmp[2u * i + 1u]);
@@ -428,9 +457,10 @@ fn attend_gated(
   let h = wg.y;
   let r = wg.z;
   let kv = h / group;
-  let k0 = kv * pairs * cols;
   let v_stride = (num_workgroups.y / group) * pairs;
-  let v0 = v_stride * cols + kv * pairs;
+  let kv_lane = p.h * 2u * v_stride * cols;
+  let k0 = kv_lane + kv * pairs * cols;
+  let v0 = kv_lane + v_stride * cols + kv * pairs;
   let q_base = (p.f + r) * p.g + h * 2u * hd;
   if (lid < hd) {
     att_q[lid] = at_q[q_base + lid];

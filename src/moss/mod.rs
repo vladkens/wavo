@@ -1882,33 +1882,164 @@ impl Moss {
         }
       }
 
-      // Refill any free slots immediately so all lanes stay busy across long episodes.
+      // Refill all free slots immediately; when multiple slots open in the same round, batch
+      // their encoder chunks (up to `batch_max`) and LM prefills into a single GPU pass.
       let mut refilled = false;
       if let Some(sids) = &slot_ids {
-        for (lane, slot) in slot_item.iter_mut().enumerate() {
+        let mut to_refill: Vec<(usize, usize)> = Vec::new();
+        for (lane, slot) in slot_item.iter().enumerate() {
           if slot.is_some() {
             continue;
           }
           while next_order < order.len() {
             let wi = order[next_order];
             next_order += 1;
-            let w = &items[wi];
-            if w.budget == 0 {
+            if items[wi].budget == 0 {
               continue;
             }
-            let mut rbits = vec![0.0f32; cap];
-            for (j, &id) in w.plan.text_ids.iter().enumerate() {
-              rbits[j] = f32::from_bits(id);
-            }
-            gpu.write(sids, &rbits);
-            prefill_one(&mut refill_groups, w, lane, sids, 0)?;
-            *slot = Some(wi);
-            cur_tok[lane] = *w.plan.text_ids.last().unwrap();
-            cur_pos[lane] = w.plan.prompt_len - 1;
-            active_mask |= 1u32 << lane;
-            refilled = true;
+            to_refill.push((lane, wi));
             break;
           }
+        }
+        if to_refill.len() == 1 {
+          let (lane, wi) = to_refill[0];
+          let w = &items[wi];
+          let mut rbits = vec![0.0f32; cap];
+          for (j, &id) in w.plan.text_ids.iter().enumerate() {
+            rbits[j] = f32::from_bits(id);
+          }
+          gpu.write(sids, &rbits);
+          prefill_one(&mut refill_groups, w, lane, sids, 0)?;
+          slot_item[lane] = Some(wi);
+          cur_tok[lane] = *w.plan.text_ids.last().unwrap();
+          cur_pos[lane] = w.plan.prompt_len - 1;
+          active_mask |= 1u32 << lane;
+          refilled = true;
+        } else if to_refill.len() > 1 {
+          // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during
+          // decode) and batch encoder chunks up to `batch_max` into one pass.
+          let mut r_bits = vec![0.0f32; ids_len];
+          for &(lane, wi) in &to_refill {
+            for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
+              r_bits[lane * cap + j] = f32::from_bits(id);
+            }
+          }
+          gpu.write(&a.ids, &r_bits);
+          let max_enc = a.enc.as_ref().map_or(0, |e| e.enc_chunks);
+          let mut idx = 0;
+          while idx < to_refill.len() {
+            let mut end = idx;
+            let mut chunks_sum = 0usize;
+            while end < to_refill.len() {
+              let c = items[to_refill[end].1].chunk_toks.len();
+              if end > idx && chunks_sum + c > max_enc {
+                break;
+              }
+              chunks_sum += c;
+              end += 1;
+              if c > batch_max {
+                break;
+              }
+            }
+            let slice = &to_refill[idx..end];
+            if slice.len() == 1 || batch_max <= 1 || items[slice[0].1].chunk_toks.len() > batch_max
+            {
+              for &(lane, wi) in slice {
+                prefill_one(&mut refill_groups, &items[wi], lane, &a.ids, lane * cap)?;
+              }
+            } else {
+              let mut mel_offs = Vec::with_capacity(slice.len());
+              let mut mels_batch = Vec::new();
+              let mut base = 0usize;
+              for &(_, wi) in slice {
+                mel_offs.push(base);
+                base += items[wi].chunk_toks.len();
+                mels_batch.extend_from_slice(&items[wi].mel_all);
+              }
+              if let Some(enc) = &a.enc {
+                gpu.write(&enc.enc_mels, &mels_batch);
+              }
+              gpu.run(&mut refill_groups, &a.ids, &a.read, 1, |pass| {
+                let (Some(enc), Some(encoder), Some(pos_buf), Some(adaptor)) =
+                  (&a.enc, &on.encoder, &on.pos_buf, &on.adaptor)
+                else {
+                  for &(lane, wi) in slice {
+                    let w = &items[wi];
+                    pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                    for &(ids_off, row, len) in &w.plan.text_spans {
+                      on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                    }
+                    on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                  }
+                  return;
+                };
+                let mut pos_i = 0;
+                while pos_i < slice.len() {
+                  let mut take = 0;
+                  let mut total = 0;
+                  while pos_i + take < slice.len()
+                    && total + items[slice[pos_i + take].1].chunk_toks.len() <= batch_max
+                  {
+                    total += items[slice[pos_i + take].1].chunk_toks.len();
+                    take += 1;
+                  }
+                  let mut row = 0;
+                  for k in pos_i..pos_i + take {
+                    let (_, wi) = slice[k];
+                    for ci in 0..items[wi].chunk_toks.len() {
+                      pass.copy_rows(
+                        &enc.enc_mels,
+                        &enc.enc_mel,
+                        &[((mel_offs[k] + ci) * mel_frames, 0, mel_frames)],
+                        mels,
+                      );
+                      pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+                      encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
+                      pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
+                      row += 1;
+                    }
+                  }
+                  encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
+                  let mut y = 0;
+                  for &(lane, wi) in &slice[pos_i..pos_i + take] {
+                    let w = &items[wi];
+                    let mut copies = Vec::with_capacity(w.chunk_toks.len());
+                    let mut dst = 0;
+                    for &toks in &w.chunk_toks {
+                      let enc_frames = toks * merge;
+                      copies.push((y * src, dst, enc_frames));
+                      dst += enc_frames;
+                      y += 1;
+                    }
+                    pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+                    let total_audio: usize = w.chunk_toks.iter().sum();
+                    adaptor.record(
+                      pass,
+                      &enc.adaptor_in,
+                      &a.adaptor_h,
+                      &enc.adaptor_out,
+                      total_audio,
+                      h,
+                    );
+                    pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                    for &(ids_off, row, len) in &w.plan.text_spans {
+                      on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                    }
+                    on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                  }
+                  pos_i += take;
+                }
+              })?;
+            }
+            idx = end;
+          }
+          for &(lane, wi) in &to_refill {
+            slot_item[lane] = Some(wi);
+            cur_tok[lane] = *items[wi].plan.text_ids.last().unwrap();
+            cur_pos[lane] = items[wi].plan.prompt_len - 1;
+            active_mask |= 1u32 << lane;
+          }
+          refilled = true;
         }
       }
 
