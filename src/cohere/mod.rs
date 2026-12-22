@@ -57,10 +57,9 @@ pub struct Cohere {
   /// The longest sequence, the prompt included.
   context: usize,
   chunks: Chunks,
-  /// Rotary tables, per position head_dim / 2 cosines, then as many sines: the encoder's for
-  /// `table_frames` frames, the decoder's for its context.
-  enc_table: Vec<f32>,
-  dec_table: Vec<f32>,
+  /// The encoder's and decoder's rotary frequency bases (θ).
+  enc_theta: f32,
+  dec_theta: f32,
   backend: Backend<OnGpu, OnCpu>,
   /// The encoder on the Neural Engine, the decoder on the GPU.
   ane: Option<crate::ane::Model>,
@@ -76,6 +75,9 @@ struct OnGpu {
 struct OnCpu {
   encoder: cpu::Encoder,
   decoder: on_cpu::Decoder,
+  /// Rotary tables, the encoder's for the longest piece's frames, the decoder's for its context.
+  enc_table: Vec<f32>,
+  dec_table: Vec<f32>,
 }
 
 /// Activations, caches and the bind groups recorded over them, for the longest piece so far.
@@ -232,10 +234,7 @@ impl Cohere {
     };
 
     let theta = |part: &str| g.get::<f32>(&key(&format!("{part}.rope_theta")));
-    // Encoder frames of the longest piece, as `on_gpu` rounds them.
-    let frames = half(half(half(chunks.size / HOP + 1)));
-    let enc_table = rope_table(theta("encoder")?, enc.head_dim(), frames.next_multiple_of(64));
-    let dec_table = rope_table(theta("decoder")?, dec.head_dim(), context);
+    let (enc_theta, dec_theta) = (theta("encoder")?, theta("decoder")?);
     let ch = u("encoder.subsampling_channels")?;
     // On the Neural Engine the decoder runs on the GPU wavo picks.
     let (target, ane) = match target {
@@ -252,7 +251,12 @@ impl Cohere {
     };
     let cpu = || {
       let encoder = cpu::Encoder::load(g, enc, ch, d)?;
-      Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, dec, vocab.len(), context)? })
+      let decoder = on_cpu::Decoder::load(g, dec, vocab.len(), context)?;
+      // Encoder frames of the longest piece, rounded up as `on_gpu` does.
+      let frames = half(half(half(chunks.size / HOP + 1))).next_multiple_of(64);
+      let enc_table = rope_table(enc_theta, enc.head_dim(), frames);
+      let dec_table = rope_table(dec_theta, dec.head_dim(), context);
+      Ok(OnCpu { encoder, decoder, enc_table, dec_table })
     };
     let backend = Backend::new(target, gpu, cpu)?;
     Ok(Self {
@@ -267,8 +271,8 @@ impl Cohere {
       eos,
       context,
       chunks,
-      enc_table,
-      dec_table,
+      enc_theta,
+      dec_theta,
       backend,
       ane,
     })
@@ -332,9 +336,9 @@ impl Cohere {
     match &self.backend {
       Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, valid, t, prompt),
       Backend::Cpu(on) => {
-        let enc = on.encoder.run(&mel, valid, t, &self.enc_table);
+        let enc = on.encoder.run(&mel, valid, t, &on.enc_table);
         let mut cache = on.decoder.cache(&enc, t);
-        let table = Some(&self.dec_table[..]);
+        let table = Some(&on.dec_table[..]);
         let last = prompt.len() - 1;
         for (pos, &token) in prompt[..last].iter().enumerate() {
           on.decoder.step(&mut cache, token as usize, pos, table, false);
@@ -441,10 +445,13 @@ impl Cohere {
   /// Buffers for up to `frames` encoder frames.
   fn arena(&self, gpu: &Gpu, on: &OnGpu, frames: usize) -> Arena {
     let d = on.decoder.cfg.d;
-    let rope = gpu.buffer(self.dec_table.len());
-    gpu.write(&rope, &self.dec_table);
-    let enc = (on.encoder.as_ref())
-      .map(|e| (e.buffers(gpu, frames, d, &self.enc_table), gpu.buffer(8 * frames * MELS)));
+    let dec_table = rope_table(self.dec_theta, on.decoder.cfg.head_dim(), self.context);
+    let rope = gpu.buffer(dec_table.len());
+    gpu.write(&rope, &dec_table);
+    let enc = (on.encoder.as_ref()).map(|e| {
+      let table = rope_table(self.enc_theta, e.conformer.cfg.head_dim(), frames);
+      (e.buffers(gpu, frames, d, &table), gpu.buffer(8 * frames * MELS))
+    });
     Arena {
       frames,
       enc,

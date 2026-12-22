@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use half::f16;
@@ -982,18 +982,29 @@ impl Gguf {
   pub fn open(path: &Path) -> Result<Self> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    let (mut head, mut want) = (Vec::new(), len.min(FIRST as u64) as usize);
+    let limit = len.min(MAX_HEADER as u64) as usize;
+    let (mut head, mut want) = (Vec::new(), limit.min(FIRST));
     loop {
-      (&mut file).take((want - head.len()) as u64).read_to_end(&mut head)?;
-      if head.len() < want {
-        bail!("the file shrank while read");
+      let old = head.len();
+      if want > old {
+        head.reserve_exact(want - old);
+        head.resize(want, 0);
+        file.read_exact(&mut head[old..want]).map_err(|e| match e.kind() {
+          ErrorKind::UnexpectedEof => Error::Model("the file shrank while read".into()),
+          _ => e.into(),
+        })?;
       }
 
       match parse(&head, len) {
         Ok(p) => return Ok(Self::new(Some(path.into()), head, p)),
-        // `take` asks only for bytes inside the file and `MAX_HEADER`.
+        // `want` stays inside the file and `MAX_HEADER`, and advances strictly on every step.
         Err(Parse::Short(need)) => {
-          want = need.max(2 * head.len()).min(len as usize).min(MAX_HEADER)
+          let step = (head.len() / 2).max(FIRST);
+          let grown = head.len().checked_add(step).unwrap_or(limit);
+          want = need.max(grown).min(limit);
+          if want <= head.len() {
+            return Err(Parse::Short(need).into_error());
+          }
         }
         Err(Parse::Bad(e)) => return Err(e),
       }
@@ -2630,17 +2641,23 @@ pub(crate) mod tests {
     f.build()
   }
 
-  /// `open` reads past its first MiB when the header is longer.
+  /// `open` reads past its first MiB when the header is longer, and rejects empty or truncated
+  /// files cleanly without looping.
   #[test]
   fn long_headers() {
     let path = std::env::temp_dir().join(format!("wavo-{}-long.gguf", std::process::id()));
     std::fs::write(&path, long()).unwrap();
     let g = Gguf::open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
     assert_eq!(g.get::<&str>("a").unwrap().len(), 3 << 20);
     assert_eq!(g.tensor("w", &[2]).unwrap().to_f32().unwrap(), [1.5, -2.0]);
     #[cfg(feature = "hub")]
     assert_eq!(g.without_data().tensor("w", &[2]).unwrap().to_f32().unwrap(), [0.0, 0.0]);
+
+    for bytes in [&[][..], &b"GGUF\x03\0\0\0"[..]] {
+      std::fs::write(&path, bytes).unwrap();
+      assert!(Gguf::open(&path).is_err());
+    }
+    std::fs::remove_file(&path).unwrap();
   }
 
   /// `peek` finds a key in a part of a header, and a header alone reads its tensors as zeros.

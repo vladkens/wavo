@@ -290,7 +290,6 @@ impl Whisper {
     };
     let Arena { enc, dec, ids, read, window, .. } = a;
     gpu.write(&enc.mel, mel);
-    gpu.write(&enc.t.x, &on.encoder.positions);
     gpu.write(ids, &[f32::from_bits(self.sot as u32)]);
     gpu.run(window, &dec.logits, read, on.decoder.vocab, |p| {
       on.encoder.record(p, enc, FRAMES);

@@ -618,8 +618,6 @@ pub(crate) struct GpuModel {
   embed: GpuLinear,
   /// `sqrt(hidden)`: Gemma scales the input embedding by it.
   scale_d: f32,
-  /// The local-layer RoPE table, `[max_pos][hd]`, from the local base.
-  rope_local: Vec<f32>,
 }
 
 pub(crate) struct GpuBuffers {
@@ -692,8 +690,7 @@ impl GpuModel {
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
     let norm = channels("output_norm.weight")?;
-    let rope_local = rope_table(cfg.rope_theta_local, hd, cfg.max_pos.min(super::MAX_CTX));
-    Ok(Self { cfg, layers, norm, embed, scale_d: (d as f32).sqrt(), rope_local })
+    Ok(Self { cfg, layers, norm, embed, scale_d: (d as f32).sqrt() })
   }
 
   pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize, table: &[f32]) -> GpuBuffers {
@@ -729,7 +726,7 @@ impl GpuModel {
     let rope_global = gpu.buffer(cols * hd);
     gpu.write(&rope_global, &table[..cols * hd]);
     let rope_local = gpu.buffer(cols * hd);
-    gpu.write(&rope_local, &self.rope_local[..cols * hd]);
+    gpu.write(&rope_local, &rope_table(c.rope_theta_local, hd, cols));
     let cache = || gpu.buffer(2 * cols * c.kv_heads * c.pairs());
     let kv: Vec<Vec<Buffer>> =
       (0..lanes).map(|_| (0..c.layers).map(|_| cache()).collect()).collect();

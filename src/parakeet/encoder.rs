@@ -29,11 +29,19 @@ struct Arena {
   bufs: Buffers,
   /// Sinusoidal positions for `frames`: `pos_rows(frames)` rows of d, row r is position
   /// `frames + 15 − r`. A call over t frames takes its `pos_rows(t)` rows from row `frames − t`.
-  table: Vec<f32>,
+  pos_table: Buffer,
   mel: Buffer,
   out: Buffer,
   read: Buffer,
   groups: Groups,
+}
+
+/// Position rows to copy from the arena's table into `Buffers::pos`.
+#[derive(Clone, Copy)]
+struct PosSlice<'a> {
+  table: &'a Buffer,
+  start_row: usize,
+  rows: usize,
 }
 
 impl Encoder {
@@ -54,7 +62,7 @@ impl Encoder {
   /// valid lengths.
   pub fn run(&self, gpu: &Gpu, mel: &[f32], valid: usize) -> Result<(Vec<f32>, usize)> {
     let mel_frames = mel.len() / MELS;
-    let (t, d, width) = (encoder_frames(mel_frames), self.conformer.cfg.d, self.joint.width());
+    let (t, width) = (encoder_frames(mel_frames), self.joint.width());
     // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
     let all = half(half(half(mel_frames)));
     let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
@@ -66,16 +74,30 @@ impl Encoder {
       }
     };
     gpu.write(&a.mel, mel);
-    gpu.write(&a.bufs.pos, &a.table[(a.frames - t) * d..][..pos_rows(t) * d]);
-    let Arena { bufs, mel, out, read, groups, .. } = a;
+    let start_row = a.frames - t;
+    let rows = pos_rows(t);
+    debug_assert!(start_row + rows <= pos_rows(a.frames));
+    let Arena { bufs, pos_table, mel, out, read, groups, .. } = a;
+    let pos = PosSlice { table: pos_table, start_row, rows };
     let frames = [mel_frames, valid];
-    let out = gpu.run(groups, out, read, t * width, |p| self.record(p, bufs, mel, out, frames))?;
+    let out =
+      gpu.run(groups, out, read, t * width, |p| self.record(p, bufs, pos, mel, out, frames))?;
     Ok((out, width))
   }
 
-  /// `frames` are the mel frames and the valid ones of them.
-  fn record(&self, p: &mut Pass, b: &Buffers, mel: &Buffer, out: &Buffer, frames: [usize; 2]) {
+  /// `frames` are the mel frames and the valid ones of them; `pos` selects this call's rows from
+  /// the arena's position table.
+  fn record(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    pos: PosSlice<'_>,
+    mel: &Buffer,
+    out: &Buffer,
+    frames: [usize; 2],
+  ) {
     let t = encoder_frames(frames[0]);
+    p.copy_rows(pos.table, &b.pos, &[(pos.start_row, 0, pos.rows)], self.conformer.cfg.d);
     self.subsampling.record(p, b, mel, frames, t);
     let x = self.conformer.record(p, b, t);
     p.gemm(x, &self.joint, out, t, Epilogue::Bias);
@@ -84,7 +106,10 @@ impl Encoder {
   fn arena(&self, gpu: &Gpu, frames: usize) -> Result<Arena> {
     let c = &self.conformer.cfg;
     let (d, n) = (c.d, pos_rows(frames));
-    let table = conformer::rel_positions(d, frames as i64 + 15, n);
+    let positions = conformer::rel_positions(d, frames as i64 + 15, n);
+    debug_assert_eq!(positions.len(), n * d);
+    let pos_table = gpu.buffer(positions.len());
+    gpu.write(&pos_table, &positions);
     let [chunk, third] = self.subsampling.lens(frames);
     let width = self.joint.width();
     let bufs = Buffers {
@@ -99,7 +124,7 @@ impl Encoder {
     Ok(Arena {
       frames,
       bufs,
-      table,
+      pos_table,
       mel: gpu.buffer(8 * frames * MELS),
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
