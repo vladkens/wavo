@@ -238,7 +238,18 @@ impl Block {
       Attention::Relative => {
         let w = ["q", "k", "v"].map(|n| g.tensor(&p(&format!("attn.linear_{n}.weight")), &[d, d]));
         let uv = |n: &str| f32s(&format!("attn.pos_bias_{n}"), &[c.head_dim(), c.heads]);
-        let bias = [uv("u")?, vec![0.0; 2 * d], uv("v")?].concat();
+        let (u, v) = (uv("u")?, uv("v")?);
+        // The kernel reads q twice: with u for the keys, and with v for the positions. Each is a
+        // fresh q·W, so both carry q's own bias; k and v are written once.
+        let bias = if c.bias {
+          let b = |n: &str| f32s(&format!("attn.linear_{n}.bias"), &[d]);
+          let add =
+            |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| *a + *b).collect::<Vec<_>>();
+          let (bq, bk, bv) = (b("q")?, b("k")?, b("v")?);
+          [add(&u, &bq), bk, bv, add(&v, &bq)].concat()
+        } else {
+          [u, vec![0.0; 2 * d], v].concat()
+        };
         Mhsa::Relative {
           qkv: gpu.linear(&w.into_iter().collect::<Result<Vec<_>>>()?, &bias)?,
           pos: self::linear(gpu, g, &[p("attn.linear_pos")], &[d, d], false)?,

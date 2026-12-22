@@ -952,8 +952,9 @@ fn run(args: &[&str]) -> Result<()> {
   // before a download is offered; a link not downloaded yet, after it.
   let known = Hub::new().lookup(model).ok();
   // Moonshine, Cohere Transcribe and Qwen3-ASR time no words.
-  let untimed =
-    |arch: Option<String>| matches!(arch.as_deref(), Some("moonshine" | "cohere_v2" | "qwen3_asr"));
+  let untimed = |arch: Option<String>| {
+    matches!(arch.as_deref(), Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary_qwen"))
+  };
   let words = match known {
     Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR"),
     None => !untimed(models::architecture(Path::new(model))),

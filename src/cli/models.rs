@@ -94,7 +94,14 @@ fn meta(path: &Path, key: &str) -> Option<String> {
 pub fn timed(path: &Path) -> bool {
   !matches!(
     architecture(path).as_deref(),
-    Some("whisper" | "moonshine" | "cohere_v2" | "qwen3_asr" | "moss_transcribe_diarize")
+    Some(
+      "whisper"
+        | "moonshine"
+        | "cohere_v2"
+        | "qwen3_asr"
+        | "moss_transcribe_diarize"
+        | "canary_qwen"
+    )
   )
 }
 

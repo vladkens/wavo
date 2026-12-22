@@ -302,6 +302,8 @@
 #![warn(missing_docs)]
 
 mod ane;
+mod canary;
+mod canary_qwen;
 mod cohere;
 mod conformer;
 mod cpu;
@@ -438,6 +440,7 @@ enum Family {
   Cohere(Box<cohere::Cohere>),
   Qwen3(Box<qwen3::Qwen3>),
   Moss(Box<moss::Moss>),
+  CanaryQwen(Box<canary_qwen::CanaryQwen>),
 }
 
 /// A piece of the audio that [`Model::transcribe_long`] has transcribed, passed to its callback.
@@ -775,6 +778,7 @@ impl Model {
       "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
       "cohere_v2" => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
       "moss_transcribe_diarize" => Family::Moss(Box::new(moss::Moss::load(g, target)?)),
+      "canary_qwen" => Family::CanaryQwen(Box::new(canary_qwen::CanaryQwen::load(g, target)?)),
       _ => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
     };
     Ok(Self { family, languages })
@@ -845,7 +849,8 @@ impl Model {
       | Family::Moonshine(_)
       | Family::Cohere(_)
       | Family::Qwen3(_)
-      | Family::Moss(_) => None,
+      | Family::Moss(_)
+      | Family::CanaryQwen(_) => None,
     }
   }
 
@@ -895,6 +900,7 @@ impl Model {
       Family::Moss(m) => {
         m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
       }
+      Family::CanaryQwen(m) => m.transcribe(pcm)?,
     };
 
     if let (None, [only]) = (&transcript.language, &self.languages[..]) {
@@ -989,6 +995,7 @@ impl Model {
       Family::Cohere(_) => Some(35_000),
       // Bounded overlapping windows keep KV-cache VRAM within 8 GiB while stitching speakers.
       Family::Moss(_) => Some(moss::WINDOW_MS),
+      Family::CanaryQwen(m) => Some(m.max_audio_ms()),
       Family::Parakeet(_) | Family::Qwen3(_) => None,
     }
   }
@@ -1250,6 +1257,7 @@ impl Model {
       Family::Cohere(m) => m.device(),
       Family::Qwen3(m) => m.device(),
       Family::Moss(m) => m.device(),
+      Family::CanaryQwen(m) => m.device(),
     }
   }
 
@@ -1505,6 +1513,7 @@ const ARCHS: &[&str] = &[
   "cohere_v2",
   "qwen3_asr",
   "moss_transcribe_diarize",
+  "canary_qwen",
 ];
 
 /// The architecture of `g`, one of `ARCHS`; an error naming the loader of a diarization model or a
@@ -1528,7 +1537,7 @@ pub(crate) fn supported(arch: &str) -> Result<()> {
   if !ARCHS.contains(&arch) {
     bail!(
       "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
-       qwen3_asr and moss_transcribe_diarize are supported"
+       qwen3_asr, moss_transcribe_diarize and canary_qwen are supported"
     );
   }
   Ok(())
@@ -1577,7 +1586,9 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
     hotwords: match &model.family {
       Family::Gigaam(m) => m.rnnt(),
       Family::Parakeet(_) | Family::Qwen3(_) | Family::Moss(_) => true,
-      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) => false,
+      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) | Family::CanaryQwen(_) => {
+        false
+      }
     },
     word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
     neural_engine: program_of(&g)?.is_some(),
