@@ -332,7 +332,10 @@ fn attend_b(
 
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
-      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
       var x0 = -3.0e38;
       var x1 = -3.0e38;
       if (lid < n) {
@@ -486,7 +489,10 @@ fn attend_b(
     var acc_o = vec2(0.0);
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
-      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
       var x = -3.0e38;
       if (lid < n) {
         var acc = 0.0;
@@ -624,5 +630,708 @@ fn combine_b(
       }
     }
     cb_o[head * hd + i] = o;
+  }
+}
+
+// Max over each 32-thread half of a 64-thread workgroup. Replaced with subgroupMax on SUBGROUP GPUs.
+fn max32(v: f32, lid: u32) -> f32 {
+  red[lid] = v;
+  workgroupBarrier();
+  let half_off = lid & 32u;
+  let sub = lid & 31u;
+  for (var s = 16u; s > 0u; s >>= 1u) {
+    if (sub < s) {
+      red[half_off + sub] = max(red[half_off + sub], red[half_off + sub + s]);
+    }
+    workgroupBarrier();
+  }
+  let r = red[half_off];
+  workgroupBarrier();
+  return r;
+}
+
+// Clamps to finite binary16 max so extreme outliers never pack `inf` scales and poison softmax.
+fn half_scale(amax: f32) -> f32 {
+  return to_half(min(amax / 127.0, 65504.0));
+}
+
+fn pack_i8x4(a: i32, b: i32, c: i32, d: i32) -> u32 {
+  return (u32(a) & 0xffu)
+    | ((u32(b) & 0xffu) << 8u)
+    | ((u32(c) & 0xffu) << 16u)
+    | ((u32(d) & 0xffu) << 24u);
+}
+
+// Quantizes `rows` of K and V from `[rows][stride]` F32 into a lane's per-32-element Q8_0 KV
+// cache (`cache`: `[lanes][2][kv_heads][quads][cols]` K / `[cols][kv_heads][quads]` V;
+// `scales`: `[lanes][2][kv_heads][sc_pairs][cols]` K / `[cols][kv_heads][sc_pairs]` V).
+// Each 64-thread workgroup handles one scale pair (up to 2 consecutive 32-element blocks) for
+// one `(row, head)`, avoiding any cross-workgroup races on packed F16 scale words.
+// a: rows, b: kv_heads, c: hd (multiple of 32, <= 128), d: cols, e: pos, f: src, g: stride,
+// h: lane.
+// Grid: (rows, 2 * kv_heads * sc_pairs, 1).
+@group(0) @binding(0) var<storage, read> pq8_x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> pq8_kv: array<u32>;
+@group(0) @binding(2) var<storage, read_write> pq8_sc: array<u32>;
+
+var<workgroup> pq8_abs: array<f32, 64>;
+var<workgroup> pq8_q: array<i32, 64>;
+
+@compute @workgroup_size(64)
+fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let kv_heads = p.b;
+  let hd = p.c;
+  let cols = p.d;
+  let pos = p.e + wg.x;
+  let src_off = p.f;
+  let stride = p.g;
+  let lane = p.h;
+  let quads = hd / 4u;
+  let kv_quads = kv_heads * quads;
+  let blocks = hd / 32u;
+  let sc_pairs = (blocks + 1u) / 2u;
+  let total_k = kv_heads * sc_pairs;
+  let is_v = wg.y >= total_k;
+  let y = select(wg.y, wg.y - total_k, is_v);
+  let kh = y / sc_pairs;
+  let sp = y % sc_pairs;
+  let dim0 = sp * 64u;
+  let valid = (dim0 + lid) < hd;
+  let row_base = wg.x * stride + src_off + select(0u, kv_heads * hd, is_v) + kh * hd;
+  var val = 0.0;
+  if (valid) {
+    val = pq8_x[row_base + dim0 + lid];
+  }
+  let half_off = lid & 32u;
+  let sub = lid & 31u;
+  let amax = max32(abs(val), lid);
+  let sc = half_scale(amax);
+  let inv = select(0.0, 1.0 / sc, sc > 0.0);
+  pq8_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+  if (sub == 0u) {
+    pq8_abs[half_off] = sc;
+  }
+  workgroupBarrier();
+
+  let kv_lane = lane * 2u * kv_quads * cols;
+  let sc_lane = lane * 2u * kv_heads * sc_pairs * cols;
+  let q_base = sp * 16u;
+  if (lid < 16u && q_base + lid < quads) {
+    let word = pack_i8x4(
+      pq8_q[4u * lid],
+      pq8_q[4u * lid + 1u],
+      pq8_q[4u * lid + 2u],
+      pq8_q[4u * lid + 3u],
+    );
+    if (!is_v) {
+      pq8_kv[kv_lane + kh * quads * cols + (q_base + lid) * cols + pos] = word;
+    } else {
+      pq8_kv[kv_lane + kv_quads * cols + pos * kv_quads + kh * quads + q_base + lid] = word;
+    }
+  }
+  if (lid == 0u) {
+    let sc0 = pq8_abs[0];
+    let sc1 = select(0.0, pq8_abs[32], dim0 + 32u < hd);
+    let packed = pack2x16float(vec2(sc0, sc1));
+    if (!is_v) {
+      pq8_sc[sc_lane + kh * sc_pairs * cols + sp * cols + pos] = packed;
+    } else {
+      pq8_sc[sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + kh) * sc_pairs + sp] =
+        packed;
+    }
+  }
+}
+
+// Per-lane Q/K RMSNorm + NeoX RoPE (in place on compact `qkv`) and per-32-element Q8_0 KV pack
+// into contiguous `[lanes][2][kv_heads][quads][cols]` data + `[lanes][2][kv_heads][sc_pairs][cols]`
+// F16 scale buffers.
+// a: heads, b: kv_heads, c: hd (multiple of 32, <= 128), d: eps bits, e: cols, f: stride,
+// g: lane_map (4 bits/lane), h: rope_dim | (rope_first << 31).
+// Grid: (heads + 2 * kv_heads, n_active, 1).
+@group(0) @binding(5) var<storage, read_write> qnp_sc: array<u32>;
+
+var<workgroup> qnp_abs: array<f32, 64>;
+var<workgroup> qnp_q: array<i32, 64>;
+
+@compute @workgroup_size(64)
+fn qkv_norm_pack_b_q8(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
+) {
+  let heads = p.a;
+  let kv_heads = p.b;
+  let hd = p.c;
+  let cols = p.e;
+  let stride = p.f;
+  let rope_first = (p.h >> 31u) != 0u;
+  let rope_dim = p.h & 0x7fffffffu;
+  let compact = wg.y;
+  let phys = (p.g >> (4u * compact)) & 0xfu;
+  let head = wg.x;
+  let pos = qnp_pos[phys];
+  let quads = hd / 4u;
+  let kv_quads = kv_heads * quads;
+  let blocks = hd / 32u;
+  let sc_pairs = (blocks + 1u) / 2u;
+  let kv_lane = phys * 2u * kv_quads * cols;
+  let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
+
+  // V head: quantize directly from compact `qkv` into V data + V scales.
+  if (head >= heads + kv_heads) {
+    let vh = head - (heads + kv_heads);
+    let src = compact * stride + (heads + kv_heads + vh) * hd;
+    let v_dst = kv_lane + kv_quads * cols + pos * kv_quads + vh * quads;
+    let vs_dst = sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + vh) * sc_pairs;
+    let half_off = lid & 32u;
+    let sub = lid & 31u;
+    for (var sp = 0u; sp < sc_pairs; sp++) {
+      let dim0 = sp * 64u;
+      let valid = (dim0 + lid) < hd;
+      var val = 0.0;
+      if (valid) {
+        val = qnp_x[src + dim0 + lid];
+      }
+      let amax = max32(abs(val), lid);
+      let sc = half_scale(amax);
+      let inv = select(0.0, 1.0 / sc, sc > 0.0);
+      qnp_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+      if (sub == 0u) {
+        qnp_abs[half_off] = sc;
+      }
+      workgroupBarrier();
+      let q_base = sp * 16u;
+      if (lid < 16u && q_base + lid < quads) {
+        qnp_kv[v_dst + q_base + lid] = pack_i8x4(
+          qnp_q[4u * lid],
+          qnp_q[4u * lid + 1u],
+          qnp_q[4u * lid + 2u],
+          qnp_q[4u * lid + 3u],
+        );
+      }
+      if (lid == 0u) {
+        let sc0 = qnp_abs[0];
+        let sc1 = select(0.0, qnp_abs[32], dim0 + 32u < hd);
+        qnp_sc[vs_dst + sp] = pack2x16float(vec2(sc0, sc1));
+      }
+      if (sp + 1u < sc_pairs) {
+        workgroupBarrier();
+      }
+    }
+    return;
+  }
+
+  let is_k = head >= heads;
+  let eps = bitcast<f32>(p.d);
+  let base = compact * stride + head * hd;
+  let w_off = select(0u, hd, is_k);
+
+  if (hd == 128u && rope_dim == 128u) {
+    let x0 = qnp_x[base + lid];
+    let x1 = qnp_x[base + lid + 64u];
+    let inv = inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps);
+    let tbl = pos * 128u;
+    let co = qnp_rope[tbl + lid];
+    let si = qnp_rope[tbl + 64u + lid];
+    let w0 = qnp_w[w_off + lid];
+    let w1 = qnp_w[w_off + 64u + lid];
+    var r0: f32;
+    var r1: f32;
+    if (rope_first) {
+      let a0 = x0 * inv;
+      let a1 = x1 * inv;
+      r0 = (a0 * co - a1 * si) * w0;
+      r1 = (a1 * co + a0 * si) * w1;
+    } else {
+      let a0 = x0 * inv * w0;
+      let a1 = x1 * inv * w1;
+      r0 = a0 * co - a1 * si;
+      r1 = a1 * co + a0 * si;
+    }
+    if (!is_k) {
+      qnp_x[base + lid] = r0;
+      qnp_x[base + lid + 64u] = r1;
+      return;
+    }
+    qnp_tmp[lid] = r0;
+    qnp_tmp[lid + 64u] = r1;
+    workgroupBarrier();
+  } else {
+    var ss = 0.0;
+    for (var i = lid; i < hd; i += 64u) {
+      let v = qnp_x[base + i];
+      qnp_tmp[i] = v;
+      ss += v * v;
+    }
+    let inv = inverseSqrt(sum64(ss, lid) / f32(hd) + eps);
+    workgroupBarrier();
+    if (rope_first) {
+      let half = rope_dim / 2u;
+      let tbl = pos * rope_dim;
+      for (var i = lid; i < hd; i += 64u) {
+        qnp_tmp[i] *= inv;
+      }
+      workgroupBarrier();
+      for (var i = lid; i < half; i += 64u) {
+        let x0 = qnp_tmp[i];
+        let x1 = qnp_tmp[i + half];
+        let co = qnp_rope[tbl + i];
+        let si = qnp_rope[tbl + half + i];
+        qnp_tmp[i] = x0 * co - x1 * si;
+        qnp_tmp[i + half] = x1 * co + x0 * si;
+      }
+      workgroupBarrier();
+      for (var i = lid; i < hd; i += 64u) {
+        let v = qnp_tmp[i] * qnp_w[w_off + i];
+        qnp_tmp[i] = v;
+        if (!is_k) {
+          qnp_x[base + i] = v;
+        }
+      }
+    } else {
+      for (var i = lid; i < hd; i += 64u) {
+        qnp_tmp[i] = qnp_tmp[i] * inv * qnp_w[w_off + i];
+      }
+      workgroupBarrier();
+      let half = rope_dim / 2u;
+      let tbl = pos * rope_dim;
+      for (var i = lid; i < half; i += 64u) {
+        let x0 = qnp_tmp[i];
+        let x1 = qnp_tmp[i + half];
+        let co = qnp_rope[tbl + i];
+        let si = qnp_rope[tbl + half + i];
+        qnp_tmp[i] = x0 * co - x1 * si;
+        qnp_tmp[i + half] = x1 * co + x0 * si;
+      }
+      workgroupBarrier();
+      if (!is_k) {
+        for (var i = lid; i < hd; i += 64u) {
+          qnp_x[base + i] = qnp_tmp[i];
+        }
+      }
+    }
+    if (!is_k) {
+      return;
+    }
+  }
+
+  let kh = head - heads;
+  let k_dst = kv_lane + kh * quads * cols + pos;
+  let ks_dst = sc_lane + kh * sc_pairs * cols + pos;
+  let half_off = lid & 32u;
+  let sub = lid & 31u;
+  for (var sp = 0u; sp < sc_pairs; sp++) {
+    let dim0 = sp * 64u;
+    let valid = (dim0 + lid) < hd;
+    var val = 0.0;
+    if (valid) {
+      val = qnp_tmp[dim0 + lid];
+    }
+    let amax = max32(abs(val), lid);
+    let sc = half_scale(amax);
+    let inv = select(0.0, 1.0 / sc, sc > 0.0);
+    qnp_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+    if (sub == 0u) {
+      qnp_abs[half_off] = sc;
+    }
+    workgroupBarrier();
+    let q_base = sp * 16u;
+    if (lid < 16u && q_base + lid < quads) {
+      qnp_kv[k_dst + (q_base + lid) * cols] = pack_i8x4(
+        qnp_q[4u * lid],
+        qnp_q[4u * lid + 1u],
+        qnp_q[4u * lid + 2u],
+        qnp_q[4u * lid + 3u],
+      );
+    }
+    if (lid == 0u) {
+      let sc0 = qnp_abs[0];
+      let sc1 = select(0.0, qnp_abs[32], dim0 + 32u < hd);
+      qnp_sc[ks_dst + sp * cols] = pack2x16float(vec2(sc0, sc1));
+    }
+    if (sp + 1u < sc_pairs) {
+      workgroupBarrier();
+    }
+  }
+}
+
+@group(0) @binding(5) var<storage, read> at_sc: array<u32>;
+
+var<workgroup> q0v: array<vec4<f32>, 32>;
+var<workgroup> q1v: array<vec4<f32>, 32>;
+var<workgroup> vsc: array<vec2<u32>, 256>;
+var<workgroup> rv0q: array<vec4<f32>, 256>;
+var<workgroup> rv1q: array<vec4<f32>, 256>;
+
+// GQA-paired batched attention over per-32-element Q8_0 KV cache (47% less KV bandwidth and VRAM
+// than F16). Writes the same `at_part`/`at_o` layout as `attend_b` so `combine_b` is reused.
+// a: max_n, b: hd (multiple of 32, <= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride,
+// g: lane_map, h: heads | (tpw << 16).
+// Grid: (ceil(max_n / (tpw * 256)), kv_heads, n_active).
+@compute @workgroup_size(256)
+fn attend_b_q8(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(num_workgroups) num_workgroups: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
+) {
+  let lane = wg.z;
+  let phys = (p.g >> (4u * lane)) & 0xfu;
+  let hd = p.b;
+  let quads = hd / 4u;
+  let blocks = hd / 32u;
+  let sc_pairs = (blocks + 1u) / 2u;
+  let scale = bitcast<f32>(p.c);
+  let cols = p.d;
+  let group = max(p.e, 1u);
+  let stride = p.f;
+  let heads = p.h & 0xffffu;
+  let tpw = max(p.h >> 16u, 1u);
+  let kv_heads = num_workgroups.y;
+  let kv = wg.y;
+  let kv_quads = kv_heads * quads;
+  let kv_lane = phys * 2u * kv_quads * cols;
+  let k0 = kv_lane + kv * quads * cols;
+  let v0 = kv_lane + kv_quads * cols + kv * quads;
+  let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
+  let ks0 = sc_lane + kv * sc_pairs * cols;
+  let vs0 = sc_lane + kv_heads * sc_pairs * cols + kv * sc_pairs;
+  let vs_stride = kv_heads * sc_pairs;
+  let part_keys = tpw * KEYS;
+  let part_start = wg.x * part_keys;
+  let keys = at_pos[phys] + 1u;
+  let parts = (p.a + part_keys - 1u) / part_keys;
+
+  let groups = 256u / quads;
+  let c = lid % quads;
+  let g = lid / quads;
+  let blk_v = c >> 3u;
+
+  if (group == 2u) {
+    let h0 = kv * 2u;
+    let h1 = h0 + 1u;
+    let qb0 = lane * stride + h0 * hd;
+    let qb1 = lane * stride + h1 * hd;
+    if (lid < quads) {
+      let d = 4u * lid;
+      q0v[lid] = vec4(
+        to_half(at_q[qb0 + d]),
+        to_half(at_q[qb0 + d + 1u]),
+        to_half(at_q[qb0 + d + 2u]),
+        to_half(at_q[qb0 + d + 3u]),
+      );
+      q1v[lid] = vec4(
+        to_half(at_q[qb1 + d]),
+        to_half(at_q[qb1 + d + 1u]),
+        to_half(at_q[qb1 + d + 2u]),
+        to_half(at_q[qb1 + d + 3u]),
+      );
+    }
+    workgroupBarrier();
+
+    var m0 = -3.0e38;
+    var l0 = 0.0;
+    var m1 = -3.0e38;
+    var l1 = 0.0;
+    var acc_o0 = vec4(0.0);
+    var acc_o1 = vec4(0.0);
+
+    for (var t = 0u; t < tpw; t++) {
+      let j0 = part_start + t * KEYS;
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
+      var x0 = -3.0e38;
+      var x1 = -3.0e38;
+      if (lid < n) {
+        let kp = k0 + j0 + lid;
+        let ksp = ks0 + j0 + lid;
+        var acc0 = 0.0;
+        var acc1 = 0.0;
+        for (var sp = 0u; sp < sc_pairs; sp++) {
+          let ks = unpack2x16float(at_sc[ksp + sp * cols]);
+          let q_lo = sp * 16u;
+          var b0 = 0.0;
+          var b1 = 0.0;
+          let k0w = vec4<f32>(unpack4xI8(at_kv[kp + q_lo * cols]));
+          let k1w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 1u) * cols]));
+          let k2w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 2u) * cols]));
+          let k3w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 3u) * cols]));
+          let k4w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 4u) * cols]));
+          let k5w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 5u) * cols]));
+          let k6w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 6u) * cols]));
+          let k7w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 7u) * cols]));
+          b0 = dot(q0v[q_lo], k0w) + dot(q0v[q_lo + 1u], k1w)
+            + dot(q0v[q_lo + 2u], k2w) + dot(q0v[q_lo + 3u], k3w)
+            + dot(q0v[q_lo + 4u], k4w) + dot(q0v[q_lo + 5u], k5w)
+            + dot(q0v[q_lo + 6u], k6w) + dot(q0v[q_lo + 7u], k7w);
+          b1 = dot(q1v[q_lo], k0w) + dot(q1v[q_lo + 1u], k1w)
+            + dot(q1v[q_lo + 2u], k2w) + dot(q1v[q_lo + 3u], k3w)
+            + dot(q1v[q_lo + 4u], k4w) + dot(q1v[q_lo + 5u], k5w)
+            + dot(q1v[q_lo + 6u], k6w) + dot(q1v[q_lo + 7u], k7w);
+          acc0 += b0 * ks.x;
+          acc1 += b1 * ks.x;
+          if (q_lo + 8u < quads) {
+            let q_hi = q_lo + 8u;
+            let h0w = vec4<f32>(unpack4xI8(at_kv[kp + q_hi * cols]));
+            let h1w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 1u) * cols]));
+            let h2w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 2u) * cols]));
+            let h3w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 3u) * cols]));
+            let h4w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 4u) * cols]));
+            let h5w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 5u) * cols]));
+            let h6w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 6u) * cols]));
+            let h7w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 7u) * cols]));
+            let c0 = dot(q0v[q_hi], h0w) + dot(q0v[q_hi + 1u], h1w)
+              + dot(q0v[q_hi + 2u], h2w) + dot(q0v[q_hi + 3u], h3w)
+              + dot(q0v[q_hi + 4u], h4w) + dot(q0v[q_hi + 5u], h5w)
+              + dot(q0v[q_hi + 6u], h6w) + dot(q0v[q_hi + 7u], h7w);
+            let c1 = dot(q1v[q_hi], h0w) + dot(q1v[q_hi + 1u], h1w)
+              + dot(q1v[q_hi + 2u], h2w) + dot(q1v[q_hi + 3u], h3w)
+              + dot(q1v[q_hi + 4u], h4w) + dot(q1v[q_hi + 5u], h5w)
+              + dot(q1v[q_hi + 6u], h6w) + dot(q1v[q_hi + 7u], h7w);
+            acc0 += c0 * ks.y;
+            acc1 += c1 * ks.y;
+          }
+        }
+        x0 = acc0 * scale;
+        x1 = acc1 * scale;
+
+        let vsp = vs0 + (j0 + lid) * vs_stride;
+        let vs01 = at_sc[vsp];
+        var vs23 = 0u;
+        if (sc_pairs > 1u) {
+          vs23 = at_sc[vsp + 1u];
+        }
+        vsc[lid] = vec2(vs01, vs23);
+      }
+
+      let mv = reduce256_pair(x0, x1, lid, true);
+      let mt0 = mv.x;
+      let mt1 = mv.y;
+      let e0 = select(0.0, exp(x0 - mt0), lid < n);
+      let e1 = select(0.0, exp(x1 - mt1), lid < n);
+      s0[lid] = e0;
+      s1[lid] = e1;
+      let lv = reduce256_pair(e0, e1, lid, false);
+      let lt0 = lv.x;
+      let lt1 = lv.y;
+
+      var o0 = vec4(0.0);
+      var o1 = vec4(0.0);
+      if (g < groups) {
+        let vp = v0 + j0 * kv_quads + c;
+        let v_word = blk_v >> 1u;
+        let v_lane = blk_v & 1u;
+        var j = g;
+        let step = groups;
+        for (; j + 3u * step < n; j += 4u * step) {
+          let w0 = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
+          let w1 = vec4<f32>(unpack4xI8(at_kv[vp + (j + step) * kv_quads]));
+          let w2 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 2u * step) * kv_quads]));
+          let w3 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 3u * step) * kv_quads]));
+          let sc0 = unpack2x16float(vsc[j][v_word])[v_lane];
+          let sc1 = unpack2x16float(vsc[j + step][v_word])[v_lane];
+          let sc2 = unpack2x16float(vsc[j + 2u * step][v_word])[v_lane];
+          let sc3 = unpack2x16float(vsc[j + 3u * step][v_word])[v_lane];
+          o0 += (s0[j] * sc0) * w0
+            + (s0[j + step] * sc1) * w1
+            + (s0[j + 2u * step] * sc2) * w2
+            + (s0[j + 3u * step] * sc3) * w3;
+          o1 += (s1[j] * sc0) * w0
+            + (s1[j + step] * sc1) * w1
+            + (s1[j + 2u * step] * sc2) * w2
+            + (s1[j + 3u * step] * sc3) * w3;
+        }
+        for (; j < n; j += step) {
+          let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
+          let sc = unpack2x16float(vsc[j][v_word])[v_lane];
+          o0 += (s0[j] * sc) * wv;
+          o1 += (s1[j] * sc) * wv;
+        }
+      }
+
+      if (t == 0u) {
+        m0 = mt0;
+        l0 = lt0;
+        acc_o0 = o0;
+        m1 = mt1;
+        l1 = lt1;
+        acc_o1 = o1;
+      } else {
+        let nm0 = max(m0, mt0);
+        let a0 = select(0.0, exp(m0 - nm0), l0 > 0.0);
+        let b0 = select(0.0, exp(mt0 - nm0), lt0 > 0.0);
+        acc_o0 = acc_o0 * a0 + o0 * b0;
+        l0 = l0 * a0 + lt0 * b0;
+        m0 = nm0;
+
+        let nm1 = max(m1, mt1);
+        let a1 = select(0.0, exp(m1 - nm1), l1 > 0.0);
+        let b1 = select(0.0, exp(mt1 - nm1), lt1 > 0.0);
+        acc_o1 = acc_o1 * a1 + o1 * b1;
+        l1 = l1 * a1 + lt1 * b1;
+        m1 = nm1;
+      }
+      if (t + 1u < tpw) {
+        workgroupBarrier();
+      }
+    }
+    rv0q[lid] = acc_o0;
+    rv1q[lid] = acc_o1;
+    workgroupBarrier();
+
+    let p0 = ((lane * heads + h0) * parts + wg.x) * (hd + 2u);
+    let p1 = ((lane * heads + h1) * parts + wg.x) * (hd + 2u);
+    if (lid < quads) {
+      var t0 = vec4(0.0);
+      var t1 = vec4(0.0);
+      for (var k = 0u; k < groups; k++) {
+        t0 += rv0q[k * quads + lid];
+        t1 += rv1q[k * quads + lid];
+      }
+      if (parts == 1u) {
+        let o_base0 = (lane * heads + h0) * hd + 4u * lid;
+        let o_base1 = (lane * heads + h1) * hd + 4u * lid;
+        let inv0 = 1.0 / l0;
+        let inv1 = 1.0 / l1;
+        at_o[o_base0] = t0.x * inv0;
+        at_o[o_base0 + 1u] = t0.y * inv0;
+        at_o[o_base0 + 2u] = t0.z * inv0;
+        at_o[o_base0 + 3u] = t0.w * inv0;
+        at_o[o_base1] = t1.x * inv1;
+        at_o[o_base1 + 1u] = t1.y * inv1;
+        at_o[o_base1 + 2u] = t1.z * inv1;
+        at_o[o_base1 + 3u] = t1.w * inv1;
+      } else {
+        at_part[p0 + 4u * lid] = t0.x;
+        at_part[p0 + 4u * lid + 1u] = t0.y;
+        at_part[p0 + 4u * lid + 2u] = t0.z;
+        at_part[p0 + 4u * lid + 3u] = t0.w;
+        at_part[p1 + 4u * lid] = t1.x;
+        at_part[p1 + 4u * lid + 1u] = t1.y;
+        at_part[p1 + 4u * lid + 2u] = t1.z;
+        at_part[p1 + 4u * lid + 3u] = t1.w;
+      }
+    }
+    if (lid == 0u) {
+      at_part[p0 + hd] = m0;
+      at_part[p0 + hd + 1u] = l0;
+      at_part[p1 + hd] = m1;
+      at_part[p1 + hd + 1u] = l1;
+    }
+    return;
+  }
+
+  // General GQA fallback (`group != 2`).
+  for (var qh = 0u; qh < group; qh++) {
+    let h = kv * group + qh;
+    let qb = lane * stride + h * hd;
+    if (lid < quads) {
+      let d = 4u * lid;
+      q0v[lid] = vec4(
+        to_half(at_q[qb + d]),
+        to_half(at_q[qb + d + 1u]),
+        to_half(at_q[qb + d + 2u]),
+        to_half(at_q[qb + d + 3u]),
+      );
+    }
+    workgroupBarrier();
+    var m = -3.0e38;
+    var l = 0.0;
+    var acc_o = vec4(0.0);
+    for (var t = 0u; t < tpw; t++) {
+      let j0 = part_start + t * KEYS;
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
+      var x = -3.0e38;
+      if (lid < n) {
+        let kp = k0 + j0 + lid;
+        let ksp = ks0 + j0 + lid;
+        var acc = 0.0;
+        for (var sp = 0u; sp < sc_pairs; sp++) {
+          let ks = unpack2x16float(at_sc[ksp + sp * cols]);
+          let q_lo = sp * 16u;
+          var b0 = 0.0;
+          for (var i = 0u; i < 8u; i++) {
+            b0 += dot(q0v[q_lo + i], vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + i) * cols])));
+          }
+          acc += b0 * ks.x;
+          if (q_lo + 8u < quads) {
+            let q_hi = q_lo + 8u;
+            var b1 = 0.0;
+            for (var i = 0u; i < 8u; i++) {
+              b1 += dot(q0v[q_hi + i], vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + i) * cols])));
+            }
+            acc += b1 * ks.y;
+          }
+        }
+        x = acc * scale;
+        let vsp = vs0 + (j0 + lid) * vs_stride;
+        let vs01 = at_sc[vsp];
+        var vs23 = 0u;
+        if (sc_pairs > 1u) {
+          vs23 = at_sc[vsp + 1u];
+        }
+        vsc[lid] = vec2(vs01, vs23);
+      }
+      let mt = reduce256(x, lid, true);
+      let e = select(0.0, exp(x - mt), lid < n);
+      s0[lid] = e;
+      let lt = reduce256(e, lid, false);
+      var o = vec4(0.0);
+      if (g < groups) {
+        let vp = v0 + j0 * kv_quads + c;
+        let v_word = blk_v >> 1u;
+        let v_lane = blk_v & 1u;
+        for (var j = g; j < n; j += groups) {
+          let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
+          let sc = unpack2x16float(vsc[j][v_word])[v_lane];
+          o += (s0[j] * sc) * wv;
+        }
+      }
+      if (t == 0u) {
+        m = mt;
+        l = lt;
+        acc_o = o;
+      } else {
+        let nm = max(m, mt);
+        let a = select(0.0, exp(m - nm), l > 0.0);
+        let b = select(0.0, exp(mt - nm), lt > 0.0);
+        acc_o = acc_o * a + o * b;
+        l = l * a + lt * b;
+        m = nm;
+      }
+      if (t + 1u < tpw) {
+        workgroupBarrier();
+      }
+    }
+    rv0q[lid] = acc_o;
+    workgroupBarrier();
+    let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
+    if (lid < quads) {
+      var t_sum = vec4(0.0);
+      for (var k = 0u; k < groups; k++) {
+        t_sum += rv0q[k * quads + lid];
+      }
+      if (parts == 1u) {
+        let at = (lane * heads + h) * hd + 4u * lid;
+        let inv = 1.0 / l;
+        at_o[at] = t_sum.x * inv;
+        at_o[at + 1u] = t_sum.y * inv;
+        at_o[at + 2u] = t_sum.z * inv;
+        at_o[at + 3u] = t_sum.w * inv;
+      } else {
+        at_part[part + 4u * lid] = t_sum.x;
+        at_part[part + 4u * lid + 1u] = t_sum.y;
+        at_part[part + 4u * lid + 2u] = t_sum.z;
+        at_part[part + 4u * lid + 3u] = t_sum.w;
+      }
+    }
+    if (lid == 0u) {
+      at_part[part + hd] = m;
+      at_part[part + hd + 1u] = l;
+    }
+    workgroupBarrier();
   }
 }

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use wavo::{Transcript, TranslateOptions, Translator, Utterance};
 
 use crate::lid;
+use crate::review_tags::{ErrorTag, tag_translation};
 use crate::subtitles::{self, Cue};
 
 const MAX_HISTORY: usize = 4;
@@ -310,6 +311,146 @@ fn build_options(
   opts
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DedupKey {
+  text: String,
+  source: Option<String>,
+  target: String,
+  context: Option<String>,
+  glossary: Vec<(String, String)>,
+  max_tokens: usize,
+}
+
+fn dedup_key(text: &str, opts: &TranslateOptions) -> DedupKey {
+  DedupKey {
+    text: text.to_string(),
+    source: opts.source.clone(),
+    target: opts.target.clone(),
+    context: opts.context.clone(),
+    glossary: opts.glossary.clone(),
+    max_tokens: opts.max_tokens,
+  }
+}
+
+fn retry_options(opts: &TranslateOptions) -> TranslateOptions {
+  let mut retry = TranslateOptions::new(opts.target.clone()).glossary(opts.glossary.clone());
+  if let Some(source) = &opts.source {
+    retry = retry.source(source.clone());
+  }
+  retry.max_tokens = opts.max_tokens;
+  retry
+}
+
+fn hard_failures(
+  source: &str,
+  hypothesis: &str,
+  source_lang: Option<&str>,
+  target_lang: &str,
+) -> Vec<ErrorTag> {
+  let direction = format!("{}->{}", source_lang.unwrap_or("unk"), normalize_code(target_lang));
+  let row = tag_translation("cue", &direction, "ep", source, hypothesis);
+  row
+    .tags
+    .into_iter()
+    .filter(|t| match t {
+      ErrorTag::EmptyOutput | ErrorTag::PromptLeakage | ErrorTag::RepeatedSpan => true,
+      ErrorTag::UntranslatedCopy => script_mismatch(source, &normalize_code(target_lang)),
+      ErrorTag::NegationMismatch | ErrorTag::DroppedNumber | ErrorTag::AddedNumber => false,
+    })
+    .collect()
+}
+
+fn needs_retry(
+  source: &str,
+  hypothesis: &str,
+  source_lang: Option<&str>,
+  target_lang: &str,
+) -> bool {
+  !hard_failures(source, hypothesis, source_lang, target_lang).is_empty()
+}
+
+fn should_adopt_retry(
+  source: &str,
+  original: &str,
+  retry: &str,
+  source_lang: Option<&str>,
+  target_lang: &str,
+) -> bool {
+  if retry.trim().is_empty() {
+    return false;
+  }
+  let old = hard_failures(source, original, source_lang, target_lang);
+  let new = hard_failures(source, retry, source_lang, target_lang);
+  new.is_empty() || new.len() < old.len()
+}
+
+fn dedup_translate<F>(items: &[(&str, &TranslateOptions)], translate: &mut F) -> Result<Vec<String>>
+where
+  F: FnMut(&[(&str, &TranslateOptions)]) -> Result<Vec<String>>,
+{
+  if items.is_empty() {
+    return Ok(Vec::new());
+  }
+  let mut unique: Vec<(&str, &TranslateOptions)> = Vec::new();
+  let mut index_by_key: HashMap<DedupKey, usize> = HashMap::with_capacity(items.len());
+  let mut map: Vec<usize> = Vec::with_capacity(items.len());
+  for &(text, opts) in items {
+    let key = dedup_key(text, opts);
+    if let Some(&pos) = index_by_key.get(&key) {
+      map.push(pos);
+    } else {
+      let pos = unique.len();
+      index_by_key.insert(key, pos);
+      map.push(pos);
+      unique.push((text, opts));
+    }
+  }
+  let unique_out = translate(&unique)?;
+  ensure!(
+    unique_out.len() == unique.len(),
+    "translator returned {} items for {} inputs",
+    unique_out.len(),
+    unique.len()
+  );
+  Ok(map.iter().map(|&i| unique_out[i].clone()).collect())
+}
+
+fn translate_pending_with<F>(
+  items: &[(&str, &TranslateOptions)],
+  translate: &mut F,
+) -> Result<Vec<String>>
+where
+  F: FnMut(&[(&str, &TranslateOptions)]) -> Result<Vec<String>>,
+{
+  let mut out = dedup_translate(items, translate)?;
+
+  let flagged: Vec<usize> = items
+    .iter()
+    .zip(out.iter())
+    .enumerate()
+    .filter_map(|(i, ((text, opts), hyp))| {
+      needs_retry(text, hyp, opts.source.as_deref(), &opts.target).then_some(i)
+    })
+    .collect();
+  if flagged.is_empty() {
+    return Ok(out);
+  }
+
+  let retry_opts: Vec<TranslateOptions> =
+    flagged.iter().map(|&i| retry_options(items[i].1)).collect();
+  let retry_items: Vec<(&str, &TranslateOptions)> =
+    flagged.iter().zip(retry_opts.iter()).map(|(&i, opts)| (items[i].0, opts)).collect();
+  let retried = dedup_translate(&retry_items, translate)?;
+  for (pos, &i) in flagged.iter().enumerate() {
+    let retry_hyp = &retried[pos];
+    let (src, opts) = items[i];
+    if should_adopt_retry(src, &out[i], retry_hyp, opts.source.as_deref(), &opts.target) {
+      out[i] = retry_hyp.clone();
+    }
+  }
+  Ok(out)
+}
+
 /// Translates only non-target utterances or cues in `transcript`, preserving speaker IDs, start/end
 /// timestamps, acoustic events (kept on `transcript.events`), and untimed fallback entries without
 /// inventing translated word timestamps. Each utterance's language comes from
@@ -350,7 +491,8 @@ pub fn transcript(
     if !pending.is_empty() {
       let batch: Vec<(&str, &TranslateOptions)> =
         pending.iter().map(|(i, opts)| (transcript.utterances[*i].text.as_str(), opts)).collect();
-      let translated = translator.translate_batch_options(&batch)?;
+      let translated =
+        translate_pending_with(&batch, &mut |b| Ok(translator.translate_batch_options(b)?))?;
       for ((i, _), text) in pending.into_iter().zip(translated) {
         out_utts[i].text = text;
       }
@@ -400,7 +542,8 @@ pub fn transcript(
   if !pending.is_empty() {
     let batch: Vec<(&str, &TranslateOptions)> =
       pending.iter().map(|(i, opts)| (input_cues[*i].text.as_str(), opts)).collect();
-    let translated = translator.translate_batch_options(&batch)?;
+    let translated =
+      translate_pending_with(&batch, &mut |b| Ok(translator.translate_batch_options(b)?))?;
     for ((i, _), text) in pending.into_iter().zip(translated) {
       out_cues[i].text = text;
       // Never invent word timestamps for translated text.
@@ -765,5 +908,104 @@ mod tests {
       Vec::new(),
       "Cyrillic boundaries are Unicode-aware"
     );
+  }
+
+  #[test]
+  fn dedup_batches_identical_requests_once() {
+    let opts_a = TranslateOptions::new("en").source("ru");
+    let opts_b = TranslateOptions::new("en").source("ru").context("prev");
+    let items: Vec<(&str, &TranslateOptions)> =
+      vec![("Привет", &opts_a), ("Пока", &opts_b), ("Привет", &opts_a), ("Спасибо", &opts_a)];
+    type Call = (String, Option<String>, Option<String>);
+    let mut calls: Vec<Vec<Call>> = Vec::new();
+    let mut translate = |batch: &[(&str, &TranslateOptions)]| -> Result<Vec<String>> {
+      calls.push(
+        batch.iter().map(|(t, o)| (t.to_string(), o.source.clone(), o.context.clone())).collect(),
+      );
+      Ok(batch.iter().map(|(t, _)| format!("EN:{t}")).collect())
+    };
+    let out = translate_pending_with(&items, &mut translate).unwrap();
+    assert_eq!(calls.len(), 1, "only one backend call");
+    assert_eq!(calls[0].len(), 3, "deduped to 3 unique items");
+    assert_eq!(out, vec!["EN:Привет", "EN:Пока", "EN:Привет", "EN:Спасибо"]);
+  }
+
+  #[test]
+  fn guard_retries_empty_leakage_and_repeat_without_context() {
+    let ctx = Some("scene history".to_string());
+    let mk = || TranslateOptions::new("en").source("ru").context(ctx.clone().unwrap());
+    let opts_clean = mk();
+    let opts_empty = mk();
+    let opts_leak = mk();
+    let opts_repeat = mk();
+    let opts_untr = mk();
+    let opts_worse = mk();
+
+    let items: Vec<(&str, &TranslateOptions)> = vec![
+      ("clean", &opts_clean),
+      ("empty", &opts_empty),
+      ("leak", &opts_leak),
+      ("repeat", &opts_repeat),
+      ("Привет мир", &opts_untr),
+      ("worse", &opts_worse),
+    ];
+
+    type Call = (String, Option<String>, Option<String>, String);
+    let mut calls: Vec<Vec<Call>> = Vec::new();
+    let mut translate = |batch: &[(&str, &TranslateOptions)]| -> Result<Vec<String>> {
+      calls.push(
+        batch
+          .iter()
+          .map(|(t, o)| (t.to_string(), o.source.clone(), o.context.clone(), o.target.clone()))
+          .collect(),
+      );
+      Ok(
+        batch
+          .iter()
+          .map(|(t, o)| {
+            if o.context.is_some() {
+              match *t {
+                "clean" => "Fine".to_string(),
+                "empty" => "   ".to_string(),
+                "leak" => "【Constraints】 leaked".to_string(),
+                "repeat" => "I am fine I am fine I am fine".to_string(),
+                "Привет мир" => "Привет мир".to_string(),
+                "worse" => "【Constraints】 still bad".to_string(),
+                _ => "ok".to_string(),
+              }
+            } else {
+              match *t {
+                "empty" => "Hello".to_string(),
+                "leak" => "Clean answer".to_string(),
+                "repeat" => "I am fine".to_string(),
+                "Привет мир" => "Hello world".to_string(),
+                "worse" => "   ".to_string(),
+                _ => "unexpected".to_string(),
+              }
+            }
+          })
+          .collect(),
+      )
+    };
+
+    let out = translate_pending_with(&items, &mut translate).unwrap();
+
+    assert_eq!(calls.len(), 2, "main batch + one retry batch");
+    // first call has all 6 items with context
+    assert_eq!(calls[0].len(), 6);
+    assert!(calls[0].iter().all(|(_, _, ctx, _)| ctx.as_deref() == Some("scene history")));
+
+    // retry call only flagged items, without context, preserving target/source/glossary
+    let retry_texts: Vec<&str> = calls[1].iter().map(|(t, _, _, _)| t.as_str()).collect();
+    assert_eq!(retry_texts, vec!["empty", "leak", "repeat", "Привет мир", "worse"]);
+    assert!(calls[1].iter().all(|(_, _, ctx, _)| ctx.is_none()), "retry must drop context");
+    assert!(calls[1].iter().all(|(_, src, _, tgt)| src.as_deref() == Some("ru") && tgt == "en"));
+
+    assert_eq!(out[0], "Fine", "clean cue never retried/replaced");
+    assert_eq!(out[1], "Hello", "empty output retried and adopted");
+    assert_eq!(out[2], "Clean answer", "prompt leakage retried and adopted");
+    assert_eq!(out[3], "I am fine", "repeated span retried and adopted");
+    assert_eq!(out[4], "Hello world", "cross-script untranslated copy retried and adopted");
+    assert_eq!(out[5], "【Constraints】 still bad", "worse retry is ignored");
   }
 }

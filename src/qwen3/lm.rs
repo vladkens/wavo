@@ -105,12 +105,25 @@ pub struct Buffers {
   pub logits: Buffer,
   /// Zeros: the embedding's position row.
   zeros: Buffer,
-  /// Per-layer contiguous KV cache (`lanes * cols * kv` u32 words per layer), `Pass::pack`'s
-  /// layout per lane.
+  /// Per-layer contiguous KV cache (`lanes * cols * kv` u32 words per layer for F16, or half as
+  /// many for per-32-element Q8_0 when `q8_scales` is `Some`).
   cache: Vec<Buffer>,
+  /// Optional per-layer F16 block scales (`lanes * 2 * kv_heads * sc_pairs * cols` u32 words) for
+  /// Q8_0 batched KV caches.
+  q8_scales: Option<Vec<Buffer>>,
+  /// Single-layer F16 prefill KV scratch (`rows * kv` u32 words) shared across all layers during
+  /// `record_rows_at` when `q8_scales` is `Some`, keeping prefill flash attention untouched.
+  prefill_kv: Option<Buffer>,
   /// Scratch buffer for 2-stage batched argmax (`lanes * Q35_ARGMAX_PARTS * 2` u32 words).
   pub arg_scratch: Buffer,
   rope: Buffer,
+}
+
+impl Buffers {
+  /// Whether this buffer set uses per-32-element Q8_0 KV caches.
+  pub fn is_q8(&self) -> bool {
+    self.q8_scales.is_some()
+  }
 }
 
 impl Lm {
@@ -167,12 +180,13 @@ impl Lm {
   /// Buffers for prompts of up to `rows` rows at a time and `cols` positions, with `table` the
   /// rotary table of the positions (`rope_table`).
   pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize, table: &[f32]) -> Buffers {
-    self.alloc(gpu, rows, cols, 1, table)
+    self.alloc(gpu, rows, cols, 1, table, false)
   }
 
   /// Buffers for `lanes` independent sequences decoded together: activations of up to `rows` rows,
   /// one KV cache of `cols` positions per lane and `lanes` logits rows. `rows` must be at least
   /// `lanes` (a step uses one row per lane).
+  #[cfg(test)]
   pub fn batch_buffers(
     &self,
     gpu: &Gpu,
@@ -181,10 +195,36 @@ impl Lm {
     lanes: usize,
     table: &[f32],
   ) -> Buffers {
-    self.alloc(gpu, rows.max(lanes), cols, lanes.max(1), table)
+    self.alloc(gpu, rows.max(lanes), cols, lanes.max(1), table, false)
   }
 
-  fn alloc(&self, gpu: &Gpu, rows: usize, cols: usize, lanes: usize, table: &[f32]) -> Buffers {
+  /// Like [`batch_buffers`](Self::batch_buffers), storing the KV cache in per-32-element Q8_0
+  /// (~47% smaller VRAM and decode KV bandwidth) with a tiny shared F16 scratch for prefill.
+  pub fn batch_buffers_q8(
+    &self,
+    gpu: &Gpu,
+    rows: usize,
+    cols: usize,
+    lanes: usize,
+    table: &[f32],
+  ) -> Buffers {
+    assert!(
+      self.cfg.hd.is_multiple_of(32) && self.cfg.hd <= 128,
+      "batch_buffers_q8 requires hd in {{32, 64, 96, 128}}, got {}",
+      self.cfg.hd
+    );
+    self.alloc(gpu, rows.max(lanes), cols, lanes.max(1), table, true)
+  }
+
+  fn alloc(
+    &self,
+    gpu: &Gpu,
+    rows: usize,
+    cols: usize,
+    lanes: usize,
+    table: &[f32],
+    q8: bool,
+  ) -> Buffers {
     let c = &self.cfg;
     let r = rows.next_multiple_of(64);
     // All rows' attention at once up to 64 MB, else in groups that fit it.
@@ -192,6 +232,17 @@ impl Lm {
     let part_len = (rows.max(lanes) * one_part).min(PART).max(lanes * one_part);
     let rope = gpu.buffer(cols * c.hd);
     gpu.write(&rope, &table[..cols * c.hd]);
+    let (cache, q8_scales, prefill_kv) = if q8 {
+      let sc_pairs = (c.hd / 32).div_ceil(2);
+      let cache = (0..c.layers).map(|_| gpu.buffer(lanes * cols * (c.kv() / 2))).collect();
+      let scales =
+        (0..c.layers).map(|_| gpu.buffer(lanes * 2 * c.kv_heads * sc_pairs * cols)).collect();
+      let prefill = gpu.buffer(rows * c.kv());
+      (cache, Some(scales), Some(prefill))
+    } else {
+      let cache = (0..c.layers).map(|_| gpu.buffer(lanes * cols * c.kv())).collect();
+      (cache, None, None)
+    };
     Buffers {
       rows,
       cols,
@@ -206,7 +257,9 @@ impl Lm {
       part_len,
       logits: gpu.buffer(lanes * self.embed.width()),
       zeros: gpu.buffer(c.d),
-      cache: (0..c.layers).map(|_| gpu.buffer(lanes * cols * c.kv())).collect(),
+      cache,
+      q8_scales,
+      prefill_kv,
       arg_scratch: gpu.buffer(lanes * crate::gpu::Q35_ARGMAX_PARTS * 2),
       rope,
     }
@@ -248,7 +301,14 @@ impl Lm {
     let (d, q, kv, stride) = (c.d, c.q(), c.kv(), c.qkv());
     let rope = Some((&b.rope, pos));
     let kv_off = lane * b.cols * kv;
-    p.layers(&self.layers.iter().zip(&b.cache).collect::<Vec<_>>(), |p, &(l, cache)| {
+    let q8_layers: Vec<(&Layer, &Buffer, Option<&Buffer>)> = match &b.q8_scales {
+      Some(scales) => {
+        assert_eq!(pos, 0, "record_rows_at with Q8_0 KV requires pos == 0");
+        self.layers.iter().zip(&b.cache).zip(scales).map(|((l, c), s)| (l, c, Some(s))).collect()
+      }
+      None => self.layers.iter().zip(&b.cache).map(|(l, c)| (l, c, None)).collect(),
+    };
+    p.layers(&q8_layers, |p, &(l, cache, scales)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.qkv, &b.qkv, rows, Epilogue::Bias);
       p.qk_norm_order(
@@ -260,21 +320,47 @@ impl Lm {
         rope,
         c.rope_first,
       );
-      p.pack_at(&b.qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
       let group = c.heads / c.kv_heads;
-      let (n, at) = ([pos + rows, b.cols], [rows, stride]);
-      p.attend_rows_at(
-        &b.qkv,
-        cache,
-        kv_off,
-        (&b.part, b.part_len),
-        &b.att,
-        n,
-        at,
-        c.heads,
-        c.hd,
-        group,
-      );
+      if let (Some(scales), Some(prefill_kv)) = (scales, b.prefill_kv.as_ref()) {
+        p.pack_at(&b.qkv, [q, stride], prefill_kv, 0, rows, kv, [rows, 0]);
+        p.attend_rows_at(
+          &b.qkv,
+          prefill_kv,
+          0,
+          (&b.part, b.part_len),
+          &b.att,
+          [rows, rows],
+          [rows, stride],
+          c.heads,
+          c.hd,
+          group,
+        );
+        p.q3b_pack_q8(
+          &b.qkv,
+          [q, stride],
+          cache,
+          scales,
+          lane,
+          rows,
+          [b.cols, 0],
+          [c.kv_heads, c.hd],
+        );
+      } else {
+        p.pack_at(&b.qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
+        let (n, at) = ([pos + rows, b.cols], [rows, stride]);
+        p.attend_rows_at(
+          &b.qkv,
+          cache,
+          kv_off,
+          (&b.part, b.part_len),
+          &b.att,
+          n,
+          at,
+          c.heads,
+          c.hd,
+          group,
+        );
+      }
       p.gemm(&b.att, &l.out, &b.x, rows, Epilogue::Residual(1.0));
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
@@ -408,40 +494,68 @@ impl Lm {
       lane_map |= (phys as u32) << (4 * ci);
     }
     let c = &self.cfg;
-    let (d, stride) = (c.d, c.qkv());
+    let stride = c.qkv();
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
-    for (l, cache) in self.layers.iter().zip(&b.cache) {
+    for (i, (l, cache)) in self.layers.iter().zip(&b.cache).enumerate() {
       p.gemv_batch_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, n_active, c.eps, false);
-      p.q3b_qkv_norm_pack(
-        &b.qkv,
-        &l.heads,
-        &b.rope,
-        cache,
-        pos_buf,
-        n_active,
-        [c.heads, c.kv_heads, c.hd, c.hd],
-        c.eps,
-        [b.cols, stride],
-        c.rope_first,
-        lane_map,
-      );
-      p.q3b_attend(
-        &b.qkv,
-        cache,
-        &b.part,
-        &b.att,
-        pos_buf,
-        n_active,
-        max_pos + 1,
-        [b.cols, c.heads, c.kv_heads, c.hd, stride],
-        lane_map,
-      );
+      if let Some(scales) = b.q8_scales.as_ref().map(|s| &s[i]) {
+        p.q3b_qkv_norm_pack_q8(
+          &b.qkv,
+          &l.heads,
+          &b.rope,
+          cache,
+          scales,
+          pos_buf,
+          n_active,
+          [c.heads, c.kv_heads, c.hd, c.hd],
+          c.eps,
+          [b.cols, stride],
+          c.rope_first,
+          lane_map,
+        );
+        p.q3b_attend_q8(
+          &b.qkv,
+          cache,
+          scales,
+          &b.part,
+          &b.att,
+          pos_buf,
+          n_active,
+          max_pos + 1,
+          [b.cols, c.heads, c.kv_heads, c.hd, stride],
+          lane_map,
+        );
+      } else {
+        p.q3b_qkv_norm_pack(
+          &b.qkv,
+          &l.heads,
+          &b.rope,
+          cache,
+          pos_buf,
+          n_active,
+          [c.heads, c.kv_heads, c.hd, c.hd],
+          c.eps,
+          [b.cols, stride],
+          c.rope_first,
+          lane_map,
+        );
+        p.q3b_attend(
+          &b.qkv,
+          cache,
+          &b.part,
+          &b.att,
+          pos_buf,
+          n_active,
+          max_pos + 1,
+          [b.cols, c.heads, c.kv_heads, c.hd, stride],
+          lane_map,
+        );
+      }
       p.gemv_batch(&b.att, &l.out, &b.x, n_active, Epilogue::Residual(1.0));
       p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, n_active, d, c.eps);
-    p.gemv_batch(&b.y, &self.embed, &b.logits, n_active, Epilogue::Bias);
+    p.gemv_batch_rms(&b.x, &self.norm, &self.embed, &b.logits, n_active, c.eps, false);
   }
 }
 
@@ -775,6 +889,115 @@ mod tests {
       for (l, active_steps) in [steps, 2, steps].into_iter().enumerate() {
         assert_eq!(&got_lanes[l][..], &want[l][..active_steps], "rope_first={rope_first} lane {l}");
       }
+    }
+  }
+
+  /// Per-32-element Q8_0 batched KV (`batch_buffers_q8`) matches F16 batched logits closely across
+  /// both `hd = 32` (1 block) and `hd = 128` (4 blocks, MOSS geometry), including multi-part
+  /// attention (`> 256` keys -> `combine_b`) and live-lane compaction.
+  #[test]
+  fn batch_step_fast_q8_matches_f16_logits() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    for (hd, cols, prompt_len) in [(32usize, 64usize, 5usize), (128, 320, 270)] {
+      let d = 2 * hd;
+      let cfg =
+        Config { d, heads: 2, kv_heads: 1, hd, layers: 2, d_ff: d, eps: 1e-6, rope_first: false };
+      let vocab = 40usize;
+      let mut ts = Vec::new();
+      add(&mut ts, "dec.token_embd.weight", &[d, vocab], 101);
+      add(&mut ts, "dec.output_norm.weight", &[d], 102);
+      for i in 0..cfg.layers {
+        let p = |n: &str| format!("dec.blocks.{i}.{n}.weight");
+        let s = 200 + 20 * i as u32;
+        add(&mut ts, &p("norm_attn"), &[d], s + 1);
+        add(&mut ts, &p("attn.q"), &[d, 2 * hd], s + 2);
+        add(&mut ts, &p("attn.k"), &[d, hd], s + 3);
+        add(&mut ts, &p("attn.v"), &[d, hd], s + 4);
+        add(&mut ts, &p("attn.q_norm"), &[hd], s + 5);
+        add(&mut ts, &p("attn.k_norm"), &[hd], s + 6);
+        add(&mut ts, &p("attn.o"), &[2 * hd, d], s + 7);
+        add(&mut ts, &p("norm_ffn"), &[d], s + 8);
+        add(&mut ts, &p("ffn.up"), &[d, d], s + 9);
+        add(&mut ts, &p("ffn.gate"), &[d, d], s + 10);
+        add(&mut ts, &p("ffn.down"), &[d, d], s + 11);
+      }
+      let bytes: Vec<Vec<u8>> = ts.iter().map(|t| bytemuck::cast_slice(&t.2).to_vec()).collect();
+      let refs: Vec<(&str, &[usize], Type, &[u8])> = ts
+        .iter()
+        .zip(&bytes)
+        .map(|(t, b)| (t.0.as_str(), t.1.as_slice(), Type::F32, b.as_slice()))
+        .collect();
+      let lm = Lm::load(&gpu, &Gguf::with_tensors(&refs), cfg, vocab).unwrap();
+      let table = rope_table(10_000.0, hd, cols);
+      let p0: Vec<u32> = (0..prompt_len).map(|i| (i % vocab) as u32).collect();
+      let p1: Vec<u32> =
+        (0..prompt_len.saturating_sub(2).max(2)).map(|i| ((i * 3 + 1) % vocab) as u32).collect();
+      let p2: Vec<u32> =
+        (0..prompt_len.saturating_sub(1).max(3)).map(|i| ((i * 7 + 2) % vocab) as u32).collect();
+      let prompts: [&[u32]; 3] = [&p0, &p1, &p2];
+      let lanes = prompts.len();
+      let max_pre = prompts.iter().map(|p| p.len()).max().unwrap();
+
+      let run_mode = |q8: bool| -> Vec<f32> {
+        let bb = if q8 {
+          lm.batch_buffers_q8(&gpu, max_pre, cols, lanes, &table)
+        } else {
+          lm.batch_buffers(&gpu, max_pre, cols, lanes, &table)
+        };
+        let pre_ids = gpu.buffer(lanes * max_pre);
+        let mut pbits = vec![0.0f32; lanes * max_pre];
+        for (l, p) in prompts.iter().enumerate() {
+          for (j, &t) in p.iter().enumerate() {
+            pbits[l * max_pre + j] = f32::from_bits(t);
+          }
+        }
+        gpu.write(&pre_ids, &pbits);
+        let pre_read = gpu.readback(1);
+        gpu
+          .run(&mut Vec::new(), &bb.x, &pre_read, 1, |p| {
+            for (l, prompt) in prompts.iter().enumerate() {
+              let last = prompt.len() - 1;
+              if last > 0 {
+                p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
+                lm.record_rows_at(p, &bb, last, 0, l);
+              }
+            }
+          })
+          .unwrap();
+
+        let pos_buf = gpu.buffer(lanes);
+        let pos_bits: Vec<f32> =
+          prompts.iter().map(|p| f32::from_bits((p.len() - 1) as u32)).collect();
+        gpu.write(&pos_buf, &pos_bits);
+        // Step 0 with all 3 lanes, step 1 with compact active lanes [0, 2].
+        let tok_buf = gpu.buffer(3);
+        let tbits: Vec<f32> = prompts.iter().map(|p| f32::from_bits(*p.last().unwrap())).collect();
+        gpu.write(&tok_buf, &tbits);
+        let max_pos = prompts.iter().map(|p| p.len() - 1).max().unwrap();
+        let w = lm.logits_width();
+        let read = gpu.readback(2 * w);
+        gpu
+          .run(&mut Vec::new(), &bb.logits, &read, 2 * w, |p| {
+            lm.record_batch_step_fast(p, &bb, &[0, 1, 2], (&tok_buf, 0), &pos_buf, max_pos);
+            p.q35_inc_pos(&pos_buf, lanes, 0b111);
+            lm.record_batch_step_fast(p, &bb, &[0, 2], (&tok_buf, 0), &pos_buf, max_pos + 1);
+          })
+          .unwrap()
+      };
+
+      let f16_logits = run_mode(false);
+      let q8_logits = run_mode(true);
+      let w = lm.logits_width();
+      let mut max_err = 0.0f32;
+      for row in 0..2 {
+        for j in 0..vocab {
+          let a = f16_logits[row * w + j];
+          let b = q8_logits[row * w + j];
+          assert!(a.is_finite() && b.is_finite(), "hd={hd} non-finite logit");
+          max_err = max_err.max((a - b).abs());
+        }
+      }
+      assert!(max_err < 0.08, "hd={hd}: Q8_0 KV max logit diff {max_err} too large");
     }
   }
 }

@@ -223,7 +223,9 @@ impl Translator {
     let mut out = vec![String::new(); texts.len()];
     let mut slots = Vec::with_capacity(texts.len());
     let mut prompts = Vec::with_capacity(texts.len());
+    let mut caps = Vec::with_capacity(texts.len());
     let target = options.target.trim();
+    let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
     for (i, text) in texts.iter().enumerate() {
       if text.trim().is_empty() {
         continue;
@@ -232,14 +234,14 @@ impl Translator {
         bail!("translation target language must not be empty");
       }
       slots.push(i);
+      caps.push(cue_max_new(text, max_new));
       prompts.push(self.format_prompt_for(text, options, target));
     }
     if prompts.is_empty() {
       return Ok(out);
     }
-    let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
-    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
-    let translated = self.0.translate_batch_prompts(&refs, max_new)?;
+    let items: Vec<(&str, usize)> = prompts.iter().map(String::as_str).zip(caps).collect();
+    let translated = self.0.translate_batch_prompts_capped(&items)?;
     for (slot, text) in slots.into_iter().zip(translated) {
       out[slot] = text;
     }
@@ -264,7 +266,7 @@ impl Translator {
     let mut out = vec![String::new(); items.len()];
     let mut slots = Vec::with_capacity(items.len());
     let mut prompts = Vec::with_capacity(items.len());
-    let mut max_new = 0usize;
+    let mut caps = Vec::with_capacity(items.len());
     for (i, (text, options)) in items.iter().enumerate() {
       if text.trim().is_empty() {
         continue;
@@ -274,15 +276,15 @@ impl Translator {
         bail!("translation target language must not be empty");
       }
       let item_max = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
-      max_new = max_new.max(item_max);
+      caps.push(cue_max_new(text, item_max));
       slots.push(i);
       prompts.push(self.format_prompt_for(text, options, target));
     }
     if prompts.is_empty() {
       return Ok(out);
     }
-    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
-    let translated = self.0.translate_batch_prompts(&refs, max_new)?;
+    let pairs: Vec<(&str, usize)> = prompts.iter().map(String::as_str).zip(caps).collect();
+    let translated = self.0.translate_batch_prompts_capped(&pairs)?;
     for (slot, text) in slots.into_iter().zip(translated) {
       out[slot] = text;
     }
@@ -1145,54 +1147,378 @@ impl Engine {
     Ok(self.tok.decode(&out_ids).trim().to_string())
   }
 
-  /// Translates independent prompts together on GPU when running `Qwen35`; falls back to
-  /// sequential [`Self::translate_prompt`] on dense models and CPU.
-  ///
-  /// Single-item slices bypass the batched kernels so they get fused single-lane decode. Larger
-  /// `Qwen35` batches are length-sorted and chunked to at most 8 prompts to match `gemv_batch`'s
-  /// 8-row pass without exceeding `generate_batch`'s lane limit, then restored to caller order.
+  /// Translates independent prompts together on GPU when supported; falls back to sequential
+  /// [`Self::translate_prompt`] on CPU or when batched decode is unavailable.
   pub(crate) fn translate_batch_prompts(
     &self,
     prompts: &[&str],
     max_new: usize,
   ) -> Result<Vec<String>> {
+    let capped: Vec<(&str, usize)> = prompts.iter().map(|&p| (p, max_new)).collect();
+    self.translate_batch_prompts_capped(&capped)
+  }
+
+  /// Translates independent `(prompt, max_new)` pairs, batching on GPU when supported.
+  pub(crate) fn translate_batch_prompts_capped(
+    &self,
+    prompts: &[(&str, usize)],
+  ) -> Result<Vec<String>> {
     if prompts.is_empty() {
       return Ok(Vec::new());
     }
     if prompts.len() == 1 {
-      return Ok(vec![self.translate_prompt(prompts[0], max_new)?]);
+      return Ok(vec![self.translate_prompt(prompts[0].0, prompts[0].1)?]);
     }
-    if let DeviceBackend::Gpu(g) = &self.backend
-      && let OnGpu::Qwen35(lm) = &g.1
-    {
-      let cols = self.cfg.max_pos.min(MAX_CTX);
-      let encoded: Vec<Vec<u32>> = prompts.iter().map(|p| self.encode_prompt(p)).collect();
-      for ids in &encoded {
-        if ids.len() + 1 >= cols {
-          bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+    if let DeviceBackend::Gpu(g) = &self.backend {
+      match &g.1 {
+        OnGpu::Qwen35(lm) => {
+          let cols = self.cfg.max_pos.min(MAX_CTX);
+          let items: Vec<(usize, Vec<u32>, usize)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap))
+            .collect();
+          for (_, ids, _) in &items {
+            if ids.len() + 1 >= cols {
+              bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+            }
+          }
+          let mut order: Vec<usize> = (0..items.len()).collect();
+          order.sort_by_key(|&i| items[i].1.len());
+          let refs: Vec<&[u32]> = order.iter().map(|&i| items[i].1.as_slice()).collect();
+          let caps: Vec<usize> = order
+            .iter()
+            .map(|&i| items[i].2.min(cols.saturating_sub(items[i].1.len() + 1)))
+            .collect();
+          let outs =
+            lm.generate_batch_stream(&g.0, &refs, &caps, 8, |id| self.cfg.is_stop(id), &self.rope)?;
+          let mut out = vec![String::new(); items.len()];
+          for (ord, ids) in order.into_iter().zip(outs) {
+            out[ord] = self.tok.decode(&ids).trim().to_string();
+          }
+          return Ok(out);
+        }
+        OnGpu::Dense(lm) => {
+          if prompts.len() >= 2 && self.cfg.head_dim.is_multiple_of(32) && self.cfg.head_dim <= 128
+          {
+            return self.translate_dense_batched(&g.0, lm, prompts);
+          }
         }
       }
-      let mut order: Vec<usize> = (0..encoded.len()).collect();
-      order.sort_by_key(|&i| encoded[i].len());
-      let mut out = vec![String::new(); encoded.len()];
-      for chunk in order.chunks(8) {
-        if chunk.len() == 1 {
-          let i = chunk[0];
-          let limit = max_new.min(cols - encoded[i].len());
-          let ids = self.run_gpu(&g.0, &g.1, &encoded[i], limit, None)?;
-          out[i] = self.tok.decode(&ids).trim().to_string();
+    }
+    prompts.iter().map(|(p, cap)| self.translate_prompt(p, *cap)).collect()
+  }
+
+  fn translate_dense_batched(
+    &self,
+    gpu: &Gpu,
+    lm: &GpuLm,
+    prompts: &[(&str, usize)],
+  ) -> Result<Vec<String>> {
+    let cols = self.cfg.max_pos.min(MAX_CTX);
+    let items: Vec<(usize, Vec<u32>, usize)> =
+      prompts.iter().enumerate().map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap)).collect();
+    for (_, ids, _) in &items {
+      if ids.len() + 1 >= cols {
+        bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+      }
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| items[b].1.len().cmp(&items[a].1.len()).then(a.cmp(&b)));
+
+    let lanes = dense_batch_lanes(&self.cfg, items.len());
+    let max_prompt_all = items.iter().map(|(_, ids, _)| ids.len()).max().unwrap_or(1);
+    let max_need = items
+      .iter()
+      .map(|(_, ids, cap)| ids.len() + (*cap).min(cols.saturating_sub(ids.len() + 1)))
+      .max()
+      .unwrap_or(1);
+    let buf_cols = max_need.min(cols);
+    let bufs = lm.batch_buffers_q8(gpu, max_prompt_all, buf_cols, lanes, &self.rope);
+    let width = lm.logits_width();
+    let vocab = self.cfg.vocab_size;
+
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); items.len()];
+    let mut slot_item: Vec<Option<usize>> = vec![None; lanes];
+    let mut cur_tok = vec![0u32; lanes];
+    let mut cur_pos = vec![0usize; lanes];
+    let mut limits = vec![0usize; lanes];
+    let mut active_mask: u32 = 0;
+    let mut next_order = 0usize;
+
+    let prefill_one = |lane: usize, ids: &[u32]| -> Result<()> {
+      let last_slot = ids.len() - 1;
+      let mut bits: Vec<f32> = ids[..last_slot].iter().map(|&id| f32::from_bits(id)).collect();
+      if bits.is_empty() {
+        bits.push(0.0);
+      }
+      let id_buf = gpu.buffer(bits.len());
+      gpu.write(&id_buf, &bits);
+      let read = gpu.readback(1);
+      let mut groups = Groups::new();
+      gpu.run(&mut groups, &id_buf, &read, 1, |pass| {
+        if last_slot > 0 {
+          lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+          lm.record_rows_at(pass, &bufs, last_slot, 0, lane);
+        }
+      })?;
+      Ok(())
+    };
+
+    for lane in 0..lanes {
+      if next_order >= order.len() {
+        break;
+      }
+      let oi = order[next_order];
+      next_order += 1;
+      let ids = &items[oi].1;
+      let cap = items[oi].2;
+      let limit = cap.min(buf_cols.saturating_sub(ids.len()));
+      if ids.is_empty() || limit == 0 {
+        continue;
+      }
+      prefill_one(lane, ids)?;
+      slot_item[lane] = Some(oi);
+      cur_tok[lane] = *ids.last().unwrap();
+      cur_pos[lane] = ids.len() - 1;
+      limits[lane] = limit;
+      active_mask |= 1u32 << lane;
+    }
+
+    const AHEAD: usize = 4;
+    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
+    let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
+    let read_buf = gpu.readback((AHEAD + 1) * lanes);
+    let mut fresh_groups = [Groups::new(), Groups::new()];
+    let mut spec_groups = [Groups::new(), Groups::new()];
+    let mut tok_bits = vec![0.0f32; lanes];
+    let mut pos_bits = vec![0.0f32; lanes];
+    let mut ping = 0usize;
+
+    let batch_len = |slot_item: &[Option<usize>],
+                     out: &[Vec<u32>],
+                     mask: u32,
+                     after: usize,
+                     limits: &[usize]|
+     -> usize {
+      if mask == 0 {
+        return 0;
+      }
+      AHEAD.min(
+        slot_item
+          .iter()
+          .enumerate()
+          .filter_map(|(l, &opt)| ((mask >> l) & 1 != 0).then_some((l, opt?)))
+          .map(|(l, oi)| limits[l].saturating_sub(out[oi].len() + after))
+          .min()
+          .unwrap_or(0),
+      )
+    };
+
+    struct Pending {
+      rec: crate::gpu::Recorded,
+      n: usize,
+      max_pos: usize,
+      active_mask: u32,
+      active_lanes: Vec<usize>,
+      ping: usize,
+    }
+    let mut pending: Option<Pending> = None;
+
+    while active_mask != 0 {
+      let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
+      } else {
+        let n = batch_len(&slot_item, &out, active_mask, 0, &limits);
+        if n == 0 {
+          break;
+        }
+        let mut active_lanes = Vec::with_capacity(lanes);
+        let mut max_pos = 0usize;
+        for lane in 0..lanes {
+          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          if ((active_mask >> lane) & 1) != 0 {
+            tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
+            active_lanes.push(lane);
+            max_pos = max_pos.max(cur_pos[lane]);
+          }
+        }
+        let na = active_lanes.len();
+        let compact_mask = (1u32 << na) - 1;
+        gpu.write(&out_bufs[ping], &tok_bits[..na]);
+        gpu.write(&pos_bufs[ping], &pos_bits);
+        let rec =
+          gpu.record(&mut fresh_groups[ping], &out_bufs[ping], &read_buf, (n + 1) * na, |pass| {
+            for k in 0..n {
+              lm.record_batch_step_fast(
+                pass,
+                &bufs,
+                &active_lanes,
+                (&out_bufs[ping], k * na),
+                &pos_bufs[ping],
+                max_pos + k,
+              );
+              pass.q35_argmax_b(
+                &bufs.logits,
+                &bufs.arg_scratch,
+                &out_bufs[ping],
+                na,
+                vocab,
+                width,
+                (k + 1) * na,
+                compact_mask,
+              );
+              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
+            }
+          });
+        (rec, n, active_mask, active_lanes, ping)
+      };
+
+      let na = rec_lanes.len();
+      let compact_mask = (1u32 << na) - 1;
+      let mut next: Option<Pending> = None;
+      let got = gpu.finish(rec, &read_buf, || {
+        let next_n = batch_len(&slot_item, &out, rec_mask, cur_n, &limits);
+        if next_n == 0 {
+          return;
+        }
+        let mut next_max_pos = 0usize;
+        for lane in 0..lanes {
+          if ((rec_mask >> lane) & 1) != 0 {
+            let pos_after = cur_pos[lane] + cur_n;
+            next_max_pos = next_max_pos.max(pos_after);
+            pos_bits[lane] = f32::from_bits(pos_after as u32);
+          } else {
+            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          }
+        }
+        if next_max_pos + next_n >= bufs.cols {
+          return;
+        }
+        let next_ping = 1 - cur_ping;
+        gpu.write(&pos_bufs[next_ping], &pos_bits);
+        let rec2 = gpu.record(
+          &mut spec_groups[next_ping],
+          &out_bufs[next_ping],
+          &read_buf,
+          (next_n + 1) * na,
+          |pass| {
+            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[next_ping], 0, na);
+            for k in 0..next_n {
+              lm.record_batch_step_fast(
+                pass,
+                &bufs,
+                &rec_lanes,
+                (&out_bufs[next_ping], k * na),
+                &pos_bufs[next_ping],
+                next_max_pos + k,
+              );
+              pass.q35_argmax_b(
+                &bufs.logits,
+                &bufs.arg_scratch,
+                &out_bufs[next_ping],
+                na,
+                vocab,
+                width,
+                (k + 1) * na,
+                compact_mask,
+              );
+              pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
+            }
+          },
+        );
+        next = Some(Pending {
+          rec: rec2,
+          n: next_n,
+          max_pos: next_max_pos,
+          active_mask: rec_mask,
+          active_lanes: rec_lanes.clone(),
+          ping: next_ping,
+        });
+      })?;
+
+      let mut stopped = false;
+      for (ci, &lane) in rec_lanes.iter().enumerate() {
+        let Some(oi) = slot_item[lane] else { continue };
+        for s in 0..cur_n {
+          let token = got[(s + 1) * na + ci].to_bits();
+          if self.cfg.is_stop(token) {
+            active_mask &= !(1u32 << lane);
+            slot_item[lane] = None;
+            stopped = true;
+            break;
+          }
+          out[oi].push(token);
+          cur_tok[lane] = token;
+          cur_pos[lane] += 1;
+          if out[oi].len() >= limits[lane] {
+            active_mask &= !(1u32 << lane);
+            slot_item[lane] = None;
+            stopped = true;
+            break;
+          }
+          if let Some(keep) = repeat_loop_trim(&out[oi], 4, 12, 4) {
+            out[oi].truncate(keep);
+            active_mask &= !(1u32 << lane);
+            slot_item[lane] = None;
+            stopped = true;
+            break;
+          }
+        }
+      }
+
+      // Refill free slots (LPT queue).
+      let mut refilled = false;
+      for lane in 0..lanes {
+        if slot_item[lane].is_some() {
           continue;
         }
-        let refs: Vec<&[u32]> = chunk.iter().map(|&i| encoded[i].as_slice()).collect();
-        let outs =
-          lm.generate_batch(&g.0, &refs, max_new, |id| self.cfg.is_stop(id), &self.rope)?;
-        for (&i, ids) in chunk.iter().zip(outs) {
-          out[i] = self.tok.decode(&ids).trim().to_string();
+        while next_order < order.len() {
+          let oi = order[next_order];
+          next_order += 1;
+          let ids = &items[oi].1;
+          let cap = items[oi].2;
+          let limit = cap.min(buf_cols.saturating_sub(ids.len()));
+          if ids.is_empty() || limit == 0 {
+            continue;
+          }
+          prefill_one(lane, ids)?;
+          slot_item[lane] = Some(oi);
+          cur_tok[lane] = *ids.last().unwrap();
+          cur_pos[lane] = ids.len() - 1;
+          limits[lane] = limit;
+          active_mask |= 1u32 << lane;
+          refilled = true;
+          break;
         }
       }
-      return Ok(out);
+
+      let now = batch_len(&slot_item, &out, active_mask, 0, &limits);
+      if let Some(nr) = next {
+        let mut max_pos2 = 0usize;
+        for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
+          if ((active_mask >> lane) & 1) != 0 {
+            max_pos2 = max_pos2.max(pos);
+          }
+        }
+        if !stopped
+          && !refilled
+          && active_mask == nr.active_mask
+          && now == nr.n
+          && max_pos2 == nr.max_pos
+        {
+          ping = nr.ping;
+          pending = Some(nr);
+        } else {
+          drop(nr);
+          ping = 1 - cur_ping;
+        }
+      } else {
+        ping = 1 - cur_ping;
+      }
     }
-    prompts.iter().map(|p| self.translate_prompt(p, max_new)).collect()
+
+    Ok(out.into_iter().map(|ids| self.tok.decode(&ids).trim().to_string()).collect())
   }
 
   fn run_cpu(
@@ -1433,6 +1759,52 @@ fn model_id(cfg: &Config) -> String {
   )
 }
 
+/// A per-cue generation cap that keeps short subtitle lines from stalling a batch.
+fn cue_max_new(source_text: &str, max_new: usize) -> usize {
+  if max_new < 64 {
+    return max_new;
+  }
+  let src_tokens = estimate_src_tokens(source_text);
+  (src_tokens.saturating_mul(3) + 48).clamp(64, max_new)
+}
+
+fn estimate_src_tokens(text: &str) -> usize {
+  let mut n = 0usize;
+  for tok in text.split_whitespace() {
+    let mut cjk = 0usize;
+    let mut non_cjk = 0usize;
+    for c in tok.chars() {
+      if is_cjk(c) {
+        cjk += 1;
+      } else {
+        non_cjk += 1;
+      }
+    }
+    n += cjk + non_cjk.div_ceil(4).max(usize::from(non_cjk > 0));
+  }
+  n.max(1)
+}
+
+/// Max concurrent dense decode lanes for a batched translation.
+fn dense_batch_lanes(cfg: &Config, prompts: usize) -> usize {
+  let max = if cfg.hidden >= 2560 { 4 } else { 8 };
+  prompts.min(max).max(1)
+}
+
+fn repeat_loop_trim(out: &[u32], min_p: usize, max_p: usize, times: usize) -> Option<usize> {
+  for p in min_p..=max_p {
+    let need = p * times;
+    if out.len() < need {
+      continue;
+    }
+    let tail = &out[out.len() - need..];
+    if (1..times).all(|t| tail[t * p..(t + 1) * p] == tail[0..p]) {
+      return Some(out.len() - (times - 1) * p);
+    }
+  }
+  None
+}
+
 fn prefix_key_for(
   cfg: &Config,
   device: &Device,
@@ -1549,6 +1921,40 @@ mod tests {
     assert_ne!(key, prefix_key_for(&wider, &cpu, Some("ru"), "en", "client-a"));
     let other = test_config(Arch::HunyuanDense, 28, 8);
     assert_ne!(key, prefix_key_for(&other, &cpu, Some("ru"), "en", "client-a"));
+  }
+
+  #[test]
+  fn cue_max_new_scales_and_clamps() {
+    // short cue: a couple of words should get a tight cap well below 256.
+    let short = cue_max_new("Hi there.", 256);
+    assert!((64..96).contains(&short), "short cap: {short}");
+
+    // medium cue: scales with source length but stays bounded.
+    let medium = cue_max_new("This is a medium subtitle line with several words.", 256);
+    assert!(medium > short && medium <= 256, "medium cap: {medium}");
+
+    // long cue: reaches the configured max_new ceiling.
+    let long_text = "word ".repeat(120);
+    let long = cue_max_new(&long_text, 256);
+    assert_eq!(long, 256, "long cap should clamp to max_new");
+
+    // explicit small max_new (< 64) is preserved unchanged.
+    assert_eq!(cue_max_new("Anything at all.", 32), 32);
+    assert_eq!(cue_max_new("Short.", 0), 0);
+  }
+
+  #[test]
+  fn dense_batch_lanes_bounds_by_hidden_size() {
+    let mut big = test_config(Arch::Qwen3, 1, 1);
+    big.hidden = 2560;
+    assert_eq!(dense_batch_lanes(&big, 8), 4);
+    assert_eq!(dense_batch_lanes(&big, 2), 2);
+
+    let mut small = test_config(Arch::HunyuanDense, 1, 1);
+    small.hidden = 2048;
+    assert_eq!(dense_batch_lanes(&small, 8), 8);
+    assert_eq!(dense_batch_lanes(&small, 16), 8);
+    assert_eq!(dense_batch_lanes(&small, 3), 3);
   }
 
   #[test]

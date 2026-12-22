@@ -977,6 +977,27 @@ pub(crate) struct GpuBatchBuffers {
   kv: Vec<Option<Buffer>>,
 }
 
+/// Detects a repeated n-gram loop at the tail of `tokens`.
+///
+/// If any n-gram of length `n` in `4..=12` repeats `4` consecutive times at the tail
+/// (`tokens[len - 4*n .. len]`), returns `Some(len - 3 * n)` to keep the first occurrence and
+/// trim the 3 trailing duplicates. Returns `None` for normal (non-looping) tails.
+fn detect_repeat_loop(tokens: &[u32]) -> Option<usize> {
+  let len = tokens.len();
+  for n in 4..=12usize {
+    let need = 4 * n;
+    if len < need {
+      continue;
+    }
+    let tail = &tokens[len - need..];
+    let pat = &tail[..n];
+    if tail[n..2 * n] == *pat && tail[2 * n..3 * n] == *pat && tail[3 * n..4 * n] == *pat {
+      return Some(len - 3 * n);
+    }
+  }
+  None
+}
+
 impl GpuModel {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config) -> Result<Self> {
     let (d, f) = (cfg.d, cfg.d_ff);
@@ -1672,77 +1693,138 @@ impl GpuModel {
     is_stop: impl Fn(u32) -> bool,
     table: &[f32],
   ) -> Result<Vec<Vec<u32>>> {
-    let batch = prompts.len();
-    if batch == 0 || max_new == 0 {
-      return Ok(vec![Vec::new(); batch]);
-    }
-    let max_prompt = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
-    if max_prompt == 0 {
-      return Ok(vec![Vec::new(); batch]);
-    }
-    let cols = (max_prompt + max_new).min(table.len() / self.cfg.rope_dim);
+    let caps = vec![max_new; prompts.len()];
+    let max_lanes = prompts.len().clamp(1, 32);
+    self.generate_batch_stream(gpu, prompts, &caps, max_lanes, is_stop, table)
+  }
 
-    let mut flat_ids = Vec::new();
-    let mut ranges = Vec::with_capacity(batch);
-    let mut zero_lanes = Vec::new();
-    let mut cur_tok = vec![0u32; batch];
-    let mut cur_pos = vec![0usize; batch];
-    let mut limits = vec![0usize; batch];
-    let mut active_mask: u32 = 0;
-    let mut out = vec![Vec::new(); batch];
-
-    for (lane, prompt) in prompts.iter().enumerate() {
-      if prompt.is_empty() || prompt.len() >= cols {
-        continue;
-      }
-      let last_slot = prompt.len() - 1;
-      if last_slot > 0 {
-        let start = flat_ids.len();
-        flat_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
-        ranges.push((lane, start, last_slot));
-      } else {
-        zero_lanes.push(lane);
-      }
-      cur_tok[lane] = prompt[last_slot];
-      cur_pos[lane] = last_slot;
-      limits[lane] = max_new.min(cols - prompt.len());
-      if limits[lane] > 0 {
-        active_mask |= 1u32 << lane;
-      }
+  /// Generates tokens for independent prompts with per-prompt caps and continuous slot refill.
+  ///
+  /// Prompts are scheduled longest-first (tie-break by original index). Up to `max_lanes`
+  /// physical lanes run in parallel; when a lane finishes (EOS, cap, or repetition loop) its slot
+  /// is refilled with the next pending prompt in one packed prefill pass without touching active
+  /// lanes' recurrent/KV state. Results are returned in original caller order.
+  pub fn generate_batch_stream(
+    &self,
+    gpu: &Gpu,
+    prompts: &[&[u32]],
+    max_new_per_prompt: &[usize],
+    max_lanes: usize,
+    is_stop: impl Fn(u32) -> bool,
+    table: &[f32],
+  ) -> Result<Vec<Vec<u32>>> {
+    assert_eq!(prompts.len(), max_new_per_prompt.len());
+    let n_prompts = prompts.len();
+    if n_prompts == 0 {
+      return Ok(Vec::new());
     }
-    let total_rows = flat_ids.len();
-    let need_rows = total_rows.max(batch);
+    if prompts.iter().all(|p| p.is_empty()) && max_new_per_prompt.iter().all(|&m| m == 0) {
+      return Ok(vec![Vec::new(); n_prompts]);
+    }
+
+    let max_need = prompts
+      .iter()
+      .zip(max_new_per_prompt.iter())
+      .map(|(p, &m)| p.len().saturating_add(m))
+      .max()
+      .unwrap_or(0);
+    if max_need == 0 {
+      return Ok(vec![Vec::new(); n_prompts]);
+    }
+    let cols = max_need.min(table.len() / self.cfg.rope_dim);
+    if cols == 0 {
+      return Ok(vec![Vec::new(); n_prompts]);
+    }
+
+    let lanes = if max_lanes > 8 {
+      n_prompts.min(max_lanes.min(32))
+    } else {
+      n_prompts.min(max_lanes.clamp(1, 8))
+    };
+    let lanes = lanes.max(1);
+
+    let mut order: Vec<usize> = (0..n_prompts).collect();
+    order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
+
+    // Sum of the `lanes` longest prompt lengths so any refill batch fits in id_buf / batched rows.
+    let mut lens: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    lens.sort_unstable_by(|a, b| b.cmp(a));
+    let need_rows_sum: usize = lens.iter().take(lanes).sum();
+    let need_rows = need_rows_sum.max(lanes);
+
     let cached_batch = self.batch_cache.lock().unwrap_or_else(PoisonError::into_inner).take();
     let batched = match cached_batch {
-      Some(b) if b.batch == batch && b.cols >= cols && b.rows >= need_rows => b,
-      _ => self.batch_buffers_for(gpu, batch, need_rows, cols, table),
+      Some(b) if b.batch == lanes && b.cols >= cols && b.rows >= need_rows => b,
+      _ => self.batch_buffers_for(gpu, lanes, need_rows, cols, table),
     };
-    let id_buf = gpu.buffer(need_rows);
+    let id_buf = gpu.buffer(need_rows.max(1));
     let read_pre = gpu.readback(1);
-    if !flat_ids.is_empty() {
-      gpu.write(&id_buf, &flat_ids);
+
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_prompts];
+    let mut cur_tok = vec![0u32; lanes];
+    let mut cur_pos = vec![0usize; lanes];
+    let mut limits = vec![0usize; lanes];
+    let mut lane_owner: Vec<Option<usize>> = vec![None; lanes];
+    let mut active_mask: u32 = 0;
+    let mut next_sched: usize = 0;
+
+    let mut fill_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut fill_zero: Vec<usize> = Vec::new();
+    let mut fill_ids: Vec<f32> = Vec::new();
+
+    // Initial fill.
+    for lane in 0..lanes {
+      while next_sched < order.len() {
+        let oi = order[next_sched];
+        next_sched += 1;
+        let prompt = prompts[oi];
+        let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
+        if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
+          // No generation possible/needed; out[oi] stays empty.
+          continue;
+        }
+        let last_slot = prompt.len() - 1;
+        if last_slot > 0 {
+          let start = fill_ids.len();
+          fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
+          fill_ranges.push((lane, start, last_slot));
+        } else {
+          fill_zero.push(lane);
+        }
+        lane_owner[lane] = Some(oi);
+        cur_tok[lane] = prompt[last_slot];
+        cur_pos[lane] = last_slot;
+        limits[lane] = limit;
+        active_mask |= 1u32 << lane;
+        break;
+      }
     }
+
     let mut pre_groups = Groups::new();
-    if !ranges.is_empty() || !zero_lanes.is_empty() {
+    if !fill_ranges.is_empty() || !fill_zero.is_empty() {
+      let total_rows = fill_ids.len();
+      if !fill_ids.is_empty() {
+        gpu.write(&id_buf, &fill_ids);
+      }
       let mark = if total_rows > 0 {
         &batched.x
       } else {
         batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
       };
       let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
-        self.record_packed_prefill(pass, &batched, &id_buf, total_rows, &ranges, &zero_lanes);
+        self.record_packed_prefill(pass, &batched, &id_buf, total_rows, &fill_ranges, &fill_zero);
       })?;
     }
 
-    let use_compact = batch <= 8;
+    let use_compact = lanes <= 8;
     const AHEAD: usize = 4;
-    let out_bufs = [gpu.buffer((AHEAD + 1) * batch), gpu.buffer((AHEAD + 1) * batch)];
-    let pos_bufs = [gpu.buffer(batch), gpu.buffer(batch)];
-    let read_buf = gpu.readback((AHEAD + 1) * batch);
+    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
+    let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
+    let read_buf = gpu.readback((AHEAD + 1) * lanes);
     let mut fresh_groups = [Groups::new(), Groups::new()];
     let mut spec_groups = [Groups::new(), Groups::new()];
-    let mut tok_bits = vec![0.0f32; batch];
-    let mut pos_bits = vec![0.0f32; batch];
+    let mut tok_bits = vec![0.0f32; lanes];
+    let mut pos_bits = vec![0.0f32; lanes];
     let mut ping = 0usize;
 
     struct Pending {
@@ -1755,16 +1837,93 @@ impl GpuModel {
     }
     let mut pending: Option<Pending> = None;
 
-    while active_mask != 0 {
+    // Helper closure-like block via local macro not needed; use inline logic.
+    let mut done_all = false;
+    while !done_all {
+      if active_mask == 0 {
+        // No active lanes: try to refill or finish.
+        let mut refilled = false;
+        fill_ranges.clear();
+        fill_zero.clear();
+        fill_ids.clear();
+        for lane in 0..lanes {
+          if lane_owner[lane].is_some() {
+            continue;
+          }
+          while next_sched < order.len() {
+            let oi = order[next_sched];
+            next_sched += 1;
+            let prompt = prompts[oi];
+            let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
+            if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
+              continue;
+            }
+            let last_slot = prompt.len() - 1;
+            if last_slot > 0 {
+              let start = fill_ids.len();
+              fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
+              fill_ranges.push((lane, start, last_slot));
+            } else {
+              fill_zero.push(lane);
+            }
+            lane_owner[lane] = Some(oi);
+            cur_tok[lane] = prompt[last_slot];
+            cur_pos[lane] = last_slot;
+            limits[lane] = limit;
+            active_mask |= 1u32 << lane;
+            refilled = true;
+            break;
+          }
+        }
+        if refilled {
+          let total_rows = fill_ids.len();
+          if !fill_ids.is_empty() {
+            gpu.write(&id_buf, &fill_ids);
+          }
+          let mark = if total_rows > 0 {
+            &batched.x
+          } else {
+            batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
+          };
+          let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
+            self.record_packed_prefill(
+              pass,
+              &batched,
+              &id_buf,
+              total_rows,
+              &fill_ranges,
+              &fill_zero,
+            );
+          })?;
+          pending = None;
+          continue;
+        }
+        // No refills possible.
+        if next_sched >= order.len() && lane_owner.iter().all(|o| o.is_none()) {
+          break;
+        }
+        // Some owners may still be present but inactive? shouldn't happen.
+        if lane_owner.iter().all(|o| o.is_none()) {
+          // drain remaining unschedulable prompts (already handled) and exit
+          // consume rest of schedule marking empty outputs
+          while next_sched < order.len() {
+            let _oi = order[next_sched];
+            next_sched += 1;
+          }
+          break;
+        }
+        break;
+      }
+
       let (rec, cur_n, _cur_max_pos, rec_mask, rec_lanes, cur_ping) = if let Some(p) =
         pending.take()
       {
         (p.rec, p.n, p.max_pos, p.active_mask, p.active_lanes, p.ping)
       } else {
-        let mut active_lanes = Vec::with_capacity(batch);
+        let mut active_lanes: Vec<usize> = Vec::with_capacity(lanes);
         let mut max_pos = 0usize;
         let mut n = AHEAD;
-        for lane in 0..batch {
+        for lane in 0..lanes {
           pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
           if ((active_mask >> lane) & 1) != 0 {
             if use_compact {
@@ -1774,15 +1933,30 @@ impl GpuModel {
               tok_bits[lane] = f32::from_bits(cur_tok[lane]);
             }
             max_pos = max_pos.max(cur_pos[lane]);
-            let rem = limits[lane] - out[lane].len();
-            let room = cols - cur_pos[lane];
+            let oi = lane_owner[lane].unwrap();
+            let rem = limits[lane].saturating_sub(out[oi].len());
+            let room = cols.saturating_sub(cur_pos[lane]);
             n = n.min(rem).min(room);
           } else if !use_compact {
             tok_bits[lane] = f32::from_bits(cur_tok[lane]);
           }
         }
         if n == 0 {
-          break;
+          // Mark active lanes with no room as done.
+          for lane in 0..lanes {
+            if ((active_mask >> lane) & 1) != 0 {
+              let oi = lane_owner[lane].unwrap();
+              let rem = limits[lane].saturating_sub(out[oi].len());
+              let room = cols.saturating_sub(cur_pos[lane]);
+              if rem == 0 || room == 0 {
+                active_mask &= !(1u32 << lane);
+                lane_owner[lane] = None;
+              }
+            }
+          }
+          // try refill on next loop
+          pending = None;
+          continue;
         }
         let (rows, step_mask, lane_map) = if use_compact {
           let na = active_lanes.len();
@@ -1790,7 +1964,7 @@ impl GpuModel {
             active_lanes.iter().enumerate().fold(0u32, |m, (ci, &l)| m | ((l as u32) << (4 * ci)));
           (na, (1u32 << na) - 1, Some(lm))
         } else {
-          (batch, active_mask, None)
+          (lanes, active_mask, None)
         };
         gpu.write(&out_bufs[ping], &tok_bits[..rows]);
         gpu.write(&pos_bufs[ping], &pos_bits);
@@ -1811,7 +1985,7 @@ impl GpuModel {
                 &out_bufs[ping],
                 (k + 1) * rows,
               );
-              pass.q35_inc_pos(&pos_bufs[ping], batch, active_mask);
+              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
             }
           });
         (rec, n, max_pos, active_mask, active_lanes, ping)
@@ -1823,7 +1997,7 @@ impl GpuModel {
           rec_lanes.iter().enumerate().fold(0u32, |m, (ci, &l)| m | ((l as u32) << (4 * ci)));
         (na, (1u32 << na) - 1, Some(lm))
       } else {
-        (batch, rec_mask, None)
+        (lanes, rec_mask, None)
       };
 
       let mut next: Option<Pending> = None;
@@ -1832,10 +2006,11 @@ impl GpuModel {
         let mut next_max_pos = 0usize;
         let mut next_n = AHEAD;
         let mut any = false;
-        for lane in 0..batch {
+        for lane in 0..lanes {
           if ((rec_mask >> lane) & 1) != 0 {
+            let oi = lane_owner[lane].unwrap();
             let pos_after = cur_pos[lane] + cur_n;
-            let len_after = out[lane].len() + cur_n;
+            let len_after = out[oi].len() + cur_n;
             next_max_pos = next_max_pos.max(pos_after);
             let rem = limits[lane].saturating_sub(len_after);
             let room = cols.saturating_sub(pos_after);
@@ -1857,7 +2032,6 @@ impl GpuModel {
           &read_buf,
           (next_n + 1) * rows,
           |pass| {
-            // Copy previous batch's last outputs into slot 0 as next inputs.
             pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * rows, &out_bufs[next_ping], 0, rows);
             for k in 0..next_n {
               let max_n = next_max_pos + 1 + k;
@@ -1874,7 +2048,7 @@ impl GpuModel {
                 &out_bufs[next_ping],
                 (k + 1) * rows,
               );
-              pass.q35_inc_pos(&pos_bufs[next_ping], batch, rec_mask);
+              pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
             }
           },
         );
@@ -1895,52 +2069,144 @@ impl GpuModel {
             if ((active_mask >> lane) & 1) == 0 {
               continue;
             }
+            let oi = lane_owner[lane].unwrap();
             let id = got[(k + 1) * rows + ci].to_bits();
-            if is_stop(id) || out[lane].len() >= limits[lane] {
+            if is_stop(id) {
               active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
               stopped_any = true;
               continue;
             }
-            out[lane].push(id);
+            if out[oi].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
+              stopped_any = true;
+              continue;
+            }
+            out[oi].push(id);
             cur_tok[lane] = id;
             cur_pos[lane] += 1;
-            if out[lane].len() >= limits[lane] {
+            if let Some(trim_to) = detect_repeat_loop(&out[oi]) {
+              out[oi].truncate(trim_to);
               active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
+              stopped_any = true;
+              continue;
+            }
+            if out[oi].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
               stopped_any = true;
             }
           }
         } else {
-          for lane in 0..batch {
+          for lane in 0..lanes {
             if ((active_mask >> lane) & 1) == 0 {
               continue;
             }
-            let id = got[(k + 1) * batch + lane].to_bits();
-            if is_stop(id) || out[lane].len() >= limits[lane] {
+            let oi = lane_owner[lane].unwrap();
+            let id = got[(k + 1) * lanes + lane].to_bits();
+            if is_stop(id) {
               active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
               stopped_any = true;
               continue;
             }
-            out[lane].push(id);
+            if out[oi].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
+              stopped_any = true;
+              continue;
+            }
+            out[oi].push(id);
             cur_tok[lane] = id;
             cur_pos[lane] += 1;
-            if out[lane].len() >= limits[lane] {
+            if let Some(trim_to) = detect_repeat_loop(&out[oi]) {
+              out[oi].truncate(trim_to);
               active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
+              stopped_any = true;
+              continue;
+            }
+            if out[oi].len() >= limits[lane] {
+              active_mask &= !(1u32 << lane);
+              lane_owner[lane] = None;
               stopped_any = true;
             }
           }
         }
       }
 
+      // Refill freed lanes.
+      let mut refilled_any = false;
+      if next_sched < order.len() {
+        fill_ranges.clear();
+        fill_zero.clear();
+        fill_ids.clear();
+        for lane in 0..lanes {
+          if lane_owner[lane].is_some() || ((active_mask >> lane) & 1) != 0 {
+            continue;
+          }
+          while next_sched < order.len() {
+            let oi = order[next_sched];
+            next_sched += 1;
+            let prompt = prompts[oi];
+            let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
+            if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
+              continue;
+            }
+            let last_slot = prompt.len() - 1;
+            if last_slot > 0 {
+              let start = fill_ids.len();
+              fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
+              fill_ranges.push((lane, start, last_slot));
+            } else {
+              fill_zero.push(lane);
+            }
+            lane_owner[lane] = Some(oi);
+            cur_tok[lane] = prompt[last_slot];
+            cur_pos[lane] = last_slot;
+            limits[lane] = limit;
+            active_mask |= 1u32 << lane;
+            refilled_any = true;
+            break;
+          }
+        }
+        if refilled_any {
+          let total_rows = fill_ids.len();
+          if !fill_ids.is_empty() {
+            gpu.write(&id_buf, &fill_ids);
+          }
+          let mark = if total_rows > 0 {
+            &batched.x
+          } else {
+            batched.recr.iter().rev().find_map(|r| r.as_ref().map(|(_, s)| s)).unwrap_or(&batched.x)
+          };
+          let _ = gpu.run(&mut pre_groups, mark, &read_pre, 1, |pass| {
+            self.record_packed_prefill(
+              pass,
+              &batched,
+              &id_buf,
+              total_rows,
+              &fill_ranges,
+              &fill_zero,
+            );
+          })?;
+        }
+      }
+
       if let Some(nr) = next {
-        let mut valid = !stopped_any && active_mask == nr.active_mask && active_mask != 0;
+        let mut valid =
+          !stopped_any && !refilled_any && active_mask == nr.active_mask && active_mask != 0;
         if valid {
           let mut max_pos2 = 0usize;
           let mut n2 = AHEAD;
-          for lane in 0..batch {
+          for lane in 0..lanes {
             if ((active_mask >> lane) & 1) != 0 {
+              let oi = lane_owner[lane].unwrap();
               max_pos2 = max_pos2.max(cur_pos[lane]);
-              let rem = limits[lane] - out[lane].len();
-              let room = cols - cur_pos[lane];
+              let rem = limits[lane].saturating_sub(out[oi].len());
+              let room = cols.saturating_sub(cur_pos[lane]);
               n2 = n2.min(rem).min(room);
             }
           }
@@ -1951,18 +2217,23 @@ impl GpuModel {
           pending = Some(nr);
         } else {
           drop(nr);
-          for lane in 0..batch {
+          for lane in 0..lanes {
             tok_bits[lane] = f32::from_bits(cur_tok[lane]);
           }
           ping = 1 - cur_ping;
         }
       } else {
-        for lane in 0..batch {
+        for lane in 0..lanes {
           tok_bits[lane] = f32::from_bits(cur_tok[lane]);
         }
         ping = 1 - cur_ping;
       }
+
+      if active_mask == 0 && next_sched >= order.len() && lane_owner.iter().all(|o| o.is_none()) {
+        done_all = true;
+      }
     }
+
     *self.batch_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(batched);
     Ok(out)
   }
@@ -2675,5 +2946,57 @@ mod tests {
       })
       .unwrap();
     assert_eq!(got_pos2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![11, 20, 31]);
+  }
+
+  #[test]
+  fn repeat_loop_detector_trims_and_ignores_normal_text() {
+    // 4-token span repeated 4 times -> trim 3 trailing duplicates.
+    let mut t: Vec<u32> = vec![1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
+    assert_eq!(detect_repeat_loop(&t), Some(4));
+    // 8-token span repeated 4 times.
+    let span: Vec<u32> = (10..18).collect();
+    t = span.iter().copied().cycle().take(32).collect();
+    assert_eq!(detect_repeat_loop(&t), Some(8));
+    // 3 repeats is not enough.
+    let three: Vec<u32> = vec![5, 6, 7, 8].into_iter().cycle().take(12).collect();
+    assert_eq!(detect_repeat_loop(&three), None);
+    // Short / normal text should not be trimmed.
+    assert_eq!(detect_repeat_loop(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+    let normal: Vec<u32> = (0u32..40).collect();
+    assert_eq!(detect_repeat_loop(&normal), None);
+  }
+
+  #[test]
+  fn generate_batch_stream_refills_and_matches_single_lane() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let Some(path) = std::env::var_os("WAVO_QWEN35_TEST_GGUF") else { return };
+    let g = crate::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
+    let cfg = Config::load(&g).unwrap();
+    let model = GpuModel::load(&gpu, &g, cfg.clone()).unwrap();
+    let max_seq = 64usize;
+    let table = rope_table(cfg.rope_theta, cfg.rope_dim, max_seq);
+
+    // 10 prompts with varying lengths/caps to force continuous refill across 4 lanes.
+    let prompts: Vec<Vec<u32>> = vec![
+      vec![1, 2, 3, 4, 5],
+      vec![1, 2],
+      vec![1, 2, 3, 4, 5, 6, 7, 8],
+      vec![1, 2, 3],
+      vec![1, 2, 3, 4, 5, 6],
+      vec![1, 2, 3, 4],
+      vec![1, 2, 3, 4, 5, 6, 7],
+      vec![1, 2],
+      vec![1, 2, 3, 4, 5],
+      vec![1, 2, 3],
+    ];
+    let caps: Vec<usize> = vec![5, 2, 7, 1, 4, 3, 6, 2, 5, 3];
+    let refs: Vec<&[u32]> = prompts.iter().map(|p| p.as_slice()).collect();
+    let stream = model.generate_batch_stream(&gpu, &refs, &caps, 4, |_| false, &table).unwrap();
+    assert_eq!(stream.len(), prompts.len());
+    for (i, prompt) in prompts.iter().enumerate() {
+      let single =
+        model.generate_batch(&gpu, &[prompt.as_slice()], caps[i], |_| false, &table).unwrap();
+      assert_eq!(stream[i], single[0], "mismatch at prompt {i}");
+    }
   }
 }

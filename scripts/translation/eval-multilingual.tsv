@@ -1,0 +1,25 @@
+id	src_lang	tgt_lang	src	ref
+ru-en-01	ru	en	Я не забыл ключи дома.	I did not forget the keys at home.
+ru-en-02	ru	en	Поезд уходит в 18:45 с третьего пути.	The train leaves at 18:45 from platform three.
+ru-en-03	ru	en	— Ты идёшь? — Нет, я останусь.	— Are you coming? — No, I'll stay.
+ru-en-04	ru	en	Окно на кухне всё ещё открыто.	The kitchen window is still open.
+ru-en-05	ru	en	Пожалуйста, говори чуть медленнее.	Please speak a little slower.
+en-ru-01	en	ru	I don't have your ticket.	У меня нет твоего билета.
+en-ru-02	en	ru	We need 3 tickets for the 8:15 bus.	Нам нужны 3 билета на автобус в 8:15.
+en-ru-03	en	ru	Keep left, then stop.	Держись левее, потом остановись.
+en-ru-04	en	ru	The battery is almost empty.	Батарея почти разряжена.
+en-ru-05	en	ru	Close the door quietly.	Закрой дверь тихо.
+ja-en-01	ja	en	すみません、この席は空いていますか？	Excuse me, is this seat free?
+ja-en-02	ja	en	明日は6時に駅で会いましょう。	Let's meet at the station at 6 tomorrow.
+ja-en-03	ja	en	この電車は次の駅には止まりません。	This train does not stop at the next station.
+ja-en-04	ja	en	窓を開けてもいいですか？	May I open the window?
+ja-en-05	ja	en	部屋に猫が2匹います。	There are two cats in the room.
+es-en-01	es	en	¡No toques eso, por favor!	Don't touch that, please!
+es-en-02	es	en	¿Tienes 2 minutos para hablar?	Do you have 2 minutes to talk?
+es-en-03	es	en	No he visto tu mensaje todavía.	I haven't seen your message yet.
+es-en-04	es	en	El café abre a las 7 de la mañana.	The cafe opens at 7 in the morning.
+es-en-05	es	en	¿Cuándo llega el próximo autobús?	When does the next bus arrive?
+zh-en-01	zh	en	我买了3张票。	I bought 3 tickets.
+zh-en-02	zh	en	你现在有空吗？	Are you free right now?
+zh-en-03	zh	en	请在8点前到门口。	Please arrive at the gate before 8.
+zh-en-04	zh	en	这趟车不开空调。	The air conditioning is not on in this bus.

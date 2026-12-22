@@ -623,6 +623,9 @@ struct Arena {
   max_audio: usize,
   /// Qwen3 LM buffers and prompt/step IDs.
   lm: LmBuffers,
+  /// Single-lane F16 KV buffers kept alongside a batched Q8_0 `lm` so short calls don't drop
+  /// and reallocate the batched arena.
+  single: Option<LmBuffers>,
   ids: Buffer,
   ids_len: usize,
   read: Buffer,
@@ -1168,10 +1171,13 @@ impl Moss {
     }
   }
 
-  /// Lanes that fit `cols` position caches within the backend's KV budget, up to [`MAX_LANES`].
+  /// Lanes that fit `cols` Q8_0 KV caches within the backend's KV budget, up to [`MAX_LANES`].
   fn lanes_for(&self, cols: usize) -> usize {
-    let per_lane =
-      self.cfg.text.layers * self.cfg.text.kv_heads * self.cfg.text.head_dim * cols * 4;
+    let sc_pairs = (self.cfg.text.head_dim / 32).div_ceil(2);
+    let per_lane = self.cfg.text.layers
+      * self.cfg.text.kv_heads
+      * cols
+      * (2 * self.cfg.text.head_dim + 8 * sc_pairs);
     (self.kv_budget() / per_lane.max(1)).clamp(1, MAX_LANES)
   }
 
@@ -1250,28 +1256,50 @@ impl Moss {
     };
 
     let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+    let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
     let a = match guard.take() {
-      Some(a)
+      Some(mut a)
         if a.enc.as_ref().is_none_or(|e| e.enc_chunks >= chunks)
           && a.max_audio >= total_audio
-          && a.lm.rows >= prefill
-          && a.lm.cols >= cols
+          && (a.lm.is_q8() || (a.lm.rows >= prefill && a.lm.cols >= cols))
           && a.ids_len >= ids_len =>
       {
+        if a.lm.is_q8() && !a.single.as_ref().is_some_and(|s| s.rows >= prefill && s.cols >= cols) {
+          let s_rows = fit(prefill, a.single.as_ref().map(|s| s.rows));
+          let s_cols = fit(cols, a.single.as_ref().map(|s| s.cols)).min(self.max_ctx);
+          a.single = None;
+          a.steps_groups.clear();
+          let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, s_cols);
+          a.single = Some(on.lm.buffers(gpu, s_rows, s_cols, &table));
+        }
         guard.insert(a)
       }
       old => {
-        let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
         let enc_chunks =
           fit(chunks, old.as_ref().and_then(|a| a.enc.as_ref()).map(|e| e.enc_chunks));
         let max_audio = fit(total_audio, old.as_ref().map(|a| a.max_audio));
-        let rows = fit(prefill, old.as_ref().map(|a| a.lm.rows));
-        let cols = fit(cols, old.as_ref().map(|a| a.lm.cols)).min(self.max_ctx);
         let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
-        // Keep the lanes a batched call allocated when they still fit `cols`, so single and
-        // batched calls do not reallocate the KV caches back and forth.
-        let lanes = old.as_ref().map_or(1, |a| a.lm.lanes).min(self.lanes_for(cols)).max(1);
-        drop(old);
+        let (lm, single) = match old {
+          Some(mut prev) if prev.lm.is_q8() => {
+            let s_rows = fit(prefill, prev.single.as_ref().map(|s| s.rows));
+            let s_cols = fit(cols, prev.single.as_ref().map(|s| s.cols)).min(self.max_ctx);
+            let single = match prev.single.take() {
+              Some(s) if s.rows >= prefill && s.cols >= cols => s,
+              _ => {
+                let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, s_cols);
+                on.lm.buffers(gpu, s_rows, s_cols, &table)
+              }
+            };
+            (prev.lm, Some(single))
+          }
+          old => {
+            let rows = fit(prefill, old.as_ref().map(|a| a.lm.rows));
+            let cols = fit(cols, old.as_ref().map(|a| a.lm.cols)).min(self.max_ctx);
+            drop(old);
+            let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
+            (on.lm.buffers(gpu, rows, cols, &table), None)
+          }
+        };
 
         let audio_rows = max_audio.next_multiple_of(64);
         let enc = if ane_audio.is_some() {
@@ -1296,12 +1324,12 @@ impl Moss {
             adaptor_out: gpu.buffer(audio_rows * h),
           })
         };
-        let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
         guard.insert(Arena {
           enc,
           adaptor_h: gpu.buffer(audio_rows * h),
           max_audio,
-          lm: on.lm.batch_buffers(gpu, rows, cols, lanes, &table),
+          lm,
+          single,
           ids: gpu.buffer(ids_len),
           ids_len,
           read: gpu.readback(ids_len),
@@ -1309,6 +1337,7 @@ impl Moss {
         })
       }
     };
+    let lm = a.single.as_ref().unwrap_or(&a.lm);
 
     if let Some(emb) = &ane_audio {
       gpu.write(&a.adaptor_h, emb);
@@ -1376,14 +1405,14 @@ impl Moss {
         }
         adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
       }
-      pass.copy_rows(&a.adaptor_h, &a.lm.x, &plan.audio_copies, h);
+      pass.copy_rows(&a.adaptor_h, &lm.x, &plan.audio_copies, h);
       for &(ids_off, row, len) in &plan.text_spans {
-        on.lm.record_embed(pass, &a.lm, (&a.ids, ids_off), len, row);
+        on.lm.record_embed(pass, lm, (&a.ids, ids_off), len, row);
       }
-      on.lm.record_rows(pass, &a.lm, prefill, 0);
+      on.lm.record_rows(pass, lm, prefill, 0);
       for i in 0..n0 {
-        on.lm.record_step(pass, &a.lm, (&a.ids, last_slot + i), start_pos + i);
-        pass.argmax(&a.lm.logits, (&a.ids, last_slot + i + 1), vocab);
+        on.lm.record_step(pass, lm, (&a.ids, last_slot + i), start_pos + i);
+        pass.argmax(&lm.logits, (&a.ids, last_slot + i + 1), vocab);
       }
     })?;
     if push_batch(&mut out, &got[last_slot + 1..]) || out.len() >= budget {
@@ -1396,13 +1425,8 @@ impl Moss {
     let mut rec =
       gpu.record(&mut a.steps_groups, &a.ids, &a.read, last_slot + cur_off + cur_n + 1, |pass| {
         for i in 0..cur_n {
-          on.lm.record_step(
-            pass,
-            &a.lm,
-            (&a.ids, last_slot + cur_off + i),
-            start_pos + cur_off + i,
-          );
-          pass.argmax(&a.lm.logits, (&a.ids, last_slot + cur_off + i + 1), vocab);
+          on.lm.record_step(pass, lm, (&a.ids, last_slot + cur_off + i), start_pos + cur_off + i);
+          pass.argmax(&lm.logits, (&a.ids, last_slot + cur_off + i + 1), vocab);
         }
       });
     loop {
@@ -1420,11 +1444,11 @@ impl Moss {
               for i in 0..next_n {
                 on.lm.record_step(
                   pass,
-                  &a.lm,
+                  lm,
                   (&a.ids, last_slot + next_off + i),
                   start_pos + next_off + i,
                 );
-                pass.argmax(&a.lm.logits, (&a.ids, last_slot + next_off + i + 1), vocab);
+                pass.argmax(&lm.logits, (&a.ids, last_slot + next_off + i + 1), vocab);
               }
             },
           ));
@@ -1476,6 +1500,7 @@ impl Moss {
           && a.lm.rows >= max_prefill
           && a.lm.cols >= cap
           && a.lm.lanes >= lanes
+          && a.lm.is_q8()
           && a.ids_len >= ids_len =>
       {
         guard.insert(a)
@@ -1518,7 +1543,8 @@ impl Moss {
           enc,
           adaptor_h: gpu.buffer(audio_rows * h),
           max_audio,
-          lm: on.lm.batch_buffers(gpu, rows, cols, lanes, &table),
+          lm: on.lm.batch_buffers_q8(gpu, rows, cols, lanes, &table),
+          single: None,
           ids: gpu.buffer(ids_len),
           ids_len,
           read: gpu.readback(ids_len),

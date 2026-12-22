@@ -400,6 +400,9 @@ struct Qwen3Batch {
   qkv_norm_pack_b: Pipeline,
   attend_b: Pipeline,
   combine_b: Pipeline,
+  pack_q8_at: Pipeline,
+  qkv_norm_pack_b_q8: Pipeline,
+  attend_b_q8: Pipeline,
 }
 
 impl Portable {
@@ -1864,7 +1867,7 @@ impl Gpu {
     self.kernels.qwen3_batch.get_or_init(|| {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
-        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {\n  let width = subgroupAdd(1u);\n  let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);\n  let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);\n  if (width >= 256u) { return vec2(r0, r1); }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }\n  workgroupBarrier();\n  var t0: f32;\n  var t1: f32;\n  if (count <= width) {\n    let p0 = red[select(0u, sl, sl < count)];\n    let p1 = red2[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let m0 = select(pad, p0, sl < count);\n    let m1 = select(pad, p1, sl < count);\n    t0 = select(subgroupAdd(m0), subgroupMax(m0), is_max);\n    t1 = select(subgroupAdd(m1), subgroupMax(m1), is_max);\n  } else {\n    t0 = red[0];\n    t1 = red2[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t0 = max(t0, red[i]); t1 = max(t1, red2[i]); } else { t0 += red[i]; t1 += red2[i]; }\n    }\n  }\n  workgroupBarrier();\n  return vec2(t0, t1);\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn max32(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  if (width == 32u) { return subgroupMax(v); }\n  if (width >= 64u) {\n    var t = max(v, subgroupShuffleXor(v, 16u));\n    t = max(t, subgroupShuffleXor(t, 8u));\n    t = max(t, subgroupShuffleXor(t, 4u));\n    t = max(t, subgroupShuffleXor(t, 2u));\n    return max(t, subgroupShuffleXor(t, 1u));\n  }\n  red[lid] = v;\n  workgroupBarrier();\n  let half_off = lid & 32u;\n  let sub = lid & 31u;\n  for (var s = 16u; s > 0u; s >>= 1u) {\n    if (sub < s) {\n      red[half_off + sub] = max(red[half_off + sub], red[half_off + sub + s]);\n    }\n    workgroupBarrier();\n  }\n  let r = red[half_off];\n  workgroupBarrier();\n  return r;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {\n  let width = subgroupAdd(1u);\n  let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);\n  let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);\n  if (width >= 256u) { return vec2(r0, r1); }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }\n  workgroupBarrier();\n  var t0: f32;\n  var t1: f32;\n  if (count <= width) {\n    let p0 = red[select(0u, sl, sl < count)];\n    let p1 = red2[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let m0 = select(pad, p0, sl < count);\n    let m1 = select(pad, p1, sl < count);\n    t0 = select(subgroupAdd(m0), subgroupMax(m0), is_max);\n    t1 = select(subgroupAdd(m1), subgroupMax(m1), is_max);\n  } else {\n    t0 = red[0];\n    t1 = red2[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t0 = max(t0, red[i]); t1 = max(t1, red2[i]); } else { t0 += red[i]; t1 += red2[i]; }\n    }\n  }\n  workgroupBarrier();\n  return vec2(t0, t1);\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("qwen3_batch.wgsl"), rep)
       } else {
         include_str!("qwen3_batch.wgsl").into()
@@ -1875,6 +1878,9 @@ impl Gpu {
         qkv_norm_pack_b: k("qkv_norm_pack_b"),
         attend_b: k("attend_b"),
         combine_b: k("combine_b"),
+        pack_q8_at: k("pack_q8_at"),
+        qkv_norm_pack_b_q8: k("qkv_norm_pack_b_q8"),
+        attend_b_q8: k("attend_b_q8"),
       }
     })
   }
@@ -3311,11 +3317,11 @@ impl<'a> Pass<'a> {
   ) {
     let group = heads / kv_heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    // When `max_n <= 4 * ATTEND_KEYS` and `batch * kv_heads` already fills a 40-CU GPU, run
-    // `ceil(max_n / 256)` online-softmax tiles per workgroup so `parts == 1` (zero `combine_b`
-    // dispatches/barriers and zero wasted empty tiles); keep `tpw = 1` for wide/small-batch runs.
-    let tpw: usize = if max_n > ATTEND_KEYS && max_n <= 4 * ATTEND_KEYS && batch * kv_heads >= 40 {
-      max_n.div_ceil(ATTEND_KEYS)
+    // When `batch * kv_heads` already fills a 40-CU GPU, run `ceil(max_n / 256)` online-softmax
+    // tiles per workgroup up to `8 * ATTEND_KEYS` (2048 keys, covering a full 60 s MOSS window)
+    // so `parts == 1` (zero `combine_b` dispatches/barriers); beyond that use 4 tiles/wg.
+    let tpw: usize = if max_n > ATTEND_KEYS && batch * kv_heads >= 40 {
+      if max_n <= 8 * ATTEND_KEYS { max_n.div_ceil(ATTEND_KEYS) } else { 4 }
     } else {
       1
     };
@@ -3334,6 +3340,128 @@ impl<'a> Pass<'a> {
     self.run(
       &k.attend_b,
       &[q, kv, part, o, pos_buf],
+      &params,
+      [max_n.div_ceil(part_keys), kv_heads, batch],
+    );
+    if max_n > part_keys {
+      assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
+      self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
+    }
+  }
+
+  /// Quantizes `rows` of F32 K and V from `qkv` into `lane`'s per-32-element Q8_0 KV cache
+  /// (`kv` + F16 block `scales`) at positions `pos..pos + rows`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_pack_q8(
+    &mut self,
+    qkv: &Buffer,
+    [src, stride]: [usize; 2],
+    kv: &Buffer,
+    scales: &Buffer,
+    lane: usize,
+    rows: usize,
+    [cols, pos]: [usize; 2],
+    [kv_heads, hd]: [usize; 2],
+  ) {
+    assert!(hd.is_multiple_of(32) && hd <= 128, "q3b_pack_q8 requires hd in {{32, 64, 96, 128}}");
+    let sc_pairs = (hd / 32).div_ceil(2);
+    let params = [
+      rows as u32,
+      kv_heads as u32,
+      hd as u32,
+      cols as u32,
+      pos as u32,
+      src as u32,
+      stride as u32,
+      lane as u32,
+    ];
+    self.run(
+      &self.gpu.qwen3_batch().pack_q8_at,
+      &[qkv, kv, scales],
+      &params,
+      [rows, 2 * kv_heads * sc_pairs, 1],
+    );
+  }
+
+  /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and per-32-element Q8_0 KV pack into
+  /// contiguous `kv` + F16 block `scales`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_qkv_norm_pack_q8(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    rope: &Buffer,
+    kv: &Buffer,
+    scales: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim]: [usize; 4],
+    eps: f32,
+    [cols, stride]: [usize; 2],
+    rope_first: bool,
+    lane_map: u32,
+  ) {
+    assert!(
+      hd.is_multiple_of(32) && hd <= 128,
+      "q3b_qkv_norm_pack_q8 requires hd in {{32, 64, 96, 128}}"
+    );
+    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let params = [
+      heads as u32,
+      kv_heads as u32,
+      hd as u32,
+      eps.to_bits(),
+      cols as u32,
+      stride as u32,
+      lane_map,
+      rope_param,
+    ];
+    self.run(
+      &self.gpu.qwen3_batch().qkv_norm_pack_b_q8,
+      &[qkv, w, rope, kv, pos_buf, scales],
+      &params,
+      [heads + 2 * kv_heads, batch, 1],
+    );
+  }
+
+  /// GQA-paired batched attention over per-32-element Q8_0 KV cache (`kv` + F16 block `scales`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_attend_q8(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    scales: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    max_n: usize,
+    [cols, heads, kv_heads, hd, stride]: [usize; 5],
+    lane_map: u32,
+  ) {
+    assert!(hd.is_multiple_of(32) && hd <= 128, "q3b_attend_q8 requires hd in {{32, 64, 96, 128}}");
+    let group = heads / kv_heads;
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let tpw: usize = if max_n > ATTEND_KEYS && batch * kv_heads >= 40 {
+      if max_n <= 8 * ATTEND_KEYS { max_n.div_ceil(ATTEND_KEYS) } else { 4 }
+    } else {
+      1
+    };
+    let part_keys = tpw * ATTEND_KEYS;
+    let params = [
+      max_n as u32,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      stride as u32,
+      lane_map,
+      (heads as u32) | ((tpw as u32) << 16),
+    ];
+    let k = self.gpu.qwen3_batch();
+    self.run(
+      &k.attend_b_q8,
+      &[q, kv, part, o, pos_buf, scales],
       &params,
       [max_n.div_ceil(part_keys), kv_heads, batch],
     );

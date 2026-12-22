@@ -607,7 +607,9 @@ pub(super) fn transcribe_long(
   let mut index = 0;
   while index < count {
     let batch = moss.batch_limit(windows[index].samples.len(), language, hotwords);
-    let end = (index + batch * 4).min(count);
+    // Process up to `batch * 8` windows per continuous wave (~53 min at 60 s / 8 lanes, ~192 MB
+    // mel RAM peak) so full episodes run in one wave without mid-file 8->1 lane drain tails.
+    let end = (index + batch * 8).min(count);
     let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
     let results = moss.infer_windows(&slices, language, hotwords)?;
     for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
