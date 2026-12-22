@@ -634,3 +634,167 @@ fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     if (lid == 0u) { store_one((r0 + 7u) * c_stride + row, t7 + bv); }
   }
 }
+
+// Like `gemv_b8` but `W` is row-interleaved `[up_0, gate_0, ...]` with `p.n` output pairs and no
+// bias/epilogue: writes `silu(gate) * up` to `c[r][p.n]` for `p.m` rows starting at `p.offset`.
+// Grid: (min(n, 65535), ceil(n / 65535), 1).
+@compute @workgroup_size(64)
+fn gemv_b8_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let row = wg.y * 65535u + wg.x;
+  if (row >= p.n) {
+    return;
+  }
+  let m = min(p.m, 8u);
+  let r0 = p.offset;
+  let nj = p.k / 8u;
+  let a_stride = p.k / 4u;
+  let up_row = 2u * row;
+  let gate_row = up_row + 1u;
+  var u0 = 0.0;
+  var u1 = 0.0;
+  var u2 = 0.0;
+  var u3 = 0.0;
+  var u4 = 0.0;
+  var u5 = 0.0;
+  var u6 = 0.0;
+  var u7 = 0.0;
+  var g0 = 0.0;
+  var g1 = 0.0;
+  var g2 = 0.0;
+  var g3 = 0.0;
+  var g4 = 0.0;
+  var g5 = 0.0;
+  var g6 = 0.0;
+  var g7 = 0.0;
+
+  for (var j = lid; j < nj; j += 64u) {
+    let xu = up_row * p.k + 8u * j;
+    let xg = gate_row * p.k + 8u * j;
+    var wu0: vec4<f32>;
+    var wu1: vec4<f32>;
+    var wg0: vec4<f32>;
+    var wg1: vec4<f32>;
+    switch WTYPE {
+      case 0u: {
+        wu0 = bitcast<vec4<f32>>(vec4(w[xu], w[xu + 1u], w[xu + 2u], w[xu + 3u]));
+        wu1 = bitcast<vec4<f32>>(vec4(w[xu + 4u], w[xu + 5u], w[xu + 6u], w[xu + 7u]));
+        wg0 = bitcast<vec4<f32>>(vec4(w[xg], w[xg + 1u], w[xg + 2u], w[xg + 3u]));
+        wg1 = bitcast<vec4<f32>>(vec4(w[xg + 4u], w[xg + 5u], w[xg + 6u], w[xg + 7u]));
+      }
+      case 1u: {
+        let hu = xu / 2u;
+        let hg = xg / 2u;
+        wu0 = vec4(unpack2x16float(w[hu]), unpack2x16float(w[hu + 1u]));
+        wu1 = vec4(unpack2x16float(w[hu + 2u]), unpack2x16float(w[hu + 3u]));
+        wg0 = vec4(unpack2x16float(w[hg]), unpack2x16float(w[hg + 1u]));
+        wg1 = vec4(unpack2x16float(w[hg + 2u]), unpack2x16float(w[hg + 3u]));
+      }
+      default: {
+        let qu = xu / 4u;
+        let qg = xg / 4u;
+        let su = scale(xu / 32u);
+        let sg = scale(xg / 32u);
+        wu0 = vec4<f32>(unpack4xI8(w[qu])) * su;
+        wu1 = vec4<f32>(unpack4xI8(w[qu + 1u])) * su;
+        wg0 = vec4<f32>(unpack4xI8(w[qg])) * sg;
+        wg1 = vec4<f32>(unpack4xI8(w[qg + 1u])) * sg;
+      }
+    }
+    let aj = 2u * j;
+    let b0 = r0 * a_stride + aj;
+    let a00 = a4[b0];
+    let a01 = a4[b0 + 1u];
+    u0 += dot(wu0, a00) + dot(wu1, a01);
+    g0 += dot(wg0, a00) + dot(wg1, a01);
+    if (m > 1u) {
+      let b1 = (r0 + 1u) * a_stride + aj;
+      let a10 = a4[b1];
+      let a11 = a4[b1 + 1u];
+      u1 += dot(wu0, a10) + dot(wu1, a11);
+      g1 += dot(wg0, a10) + dot(wg1, a11);
+    }
+    if (m > 2u) {
+      let b2 = (r0 + 2u) * a_stride + aj;
+      let a20 = a4[b2];
+      let a21 = a4[b2 + 1u];
+      u2 += dot(wu0, a20) + dot(wu1, a21);
+      g2 += dot(wg0, a20) + dot(wg1, a21);
+    }
+    if (m > 3u) {
+      let b3 = (r0 + 3u) * a_stride + aj;
+      let a30 = a4[b3];
+      let a31 = a4[b3 + 1u];
+      u3 += dot(wu0, a30) + dot(wu1, a31);
+      g3 += dot(wg0, a30) + dot(wg1, a31);
+    }
+    if (m > 4u) {
+      let b4 = (r0 + 4u) * a_stride + aj;
+      let a40 = a4[b4];
+      let a41 = a4[b4 + 1u];
+      u4 += dot(wu0, a40) + dot(wu1, a41);
+      g4 += dot(wg0, a40) + dot(wg1, a41);
+    }
+    if (m > 5u) {
+      let b5 = (r0 + 5u) * a_stride + aj;
+      let a50 = a4[b5];
+      let a51 = a4[b5 + 1u];
+      u5 += dot(wu0, a50) + dot(wu1, a51);
+      g5 += dot(wg0, a50) + dot(wg1, a51);
+    }
+    if (m > 6u) {
+      let b6 = (r0 + 6u) * a_stride + aj;
+      let a60 = a4[b6];
+      let a61 = a4[b6 + 1u];
+      u6 += dot(wu0, a60) + dot(wu1, a61);
+      g6 += dot(wg0, a60) + dot(wg1, a61);
+    }
+    if (m > 7u) {
+      let b7 = (r0 + 7u) * a_stride + aj;
+      let a70 = a4[b7];
+      let a71 = a4[b7 + 1u];
+      u7 += dot(wu0, a70) + dot(wu1, a71);
+      g7 += dot(wg0, a70) + dot(wg1, a71);
+    }
+  }
+
+  let bu = bias[up_row];
+  let bg = bias[gate_row];
+  let t0 = sum64(u0, lid) + bu;
+  let v0 = sum64(g0, lid) + bg;
+  if (lid == 0u) { c[r0 * p.n + row] = (v0 / (1.0 + exp(-v0))) * t0; }
+  if (m > 1u) {
+    let t1 = sum64(u1, lid) + bu;
+    let v1 = sum64(g1, lid) + bg;
+    if (lid == 0u) { c[(r0 + 1u) * p.n + row] = (v1 / (1.0 + exp(-v1))) * t1; }
+  }
+  if (m > 2u) {
+    let t2 = sum64(u2, lid) + bu;
+    let v2 = sum64(g2, lid) + bg;
+    if (lid == 0u) { c[(r0 + 2u) * p.n + row] = (v2 / (1.0 + exp(-v2))) * t2; }
+  }
+  if (m > 3u) {
+    let t3 = sum64(u3, lid) + bu;
+    let v3 = sum64(g3, lid) + bg;
+    if (lid == 0u) { c[(r0 + 3u) * p.n + row] = (v3 / (1.0 + exp(-v3))) * t3; }
+  }
+  if (m > 4u) {
+    let t4 = sum64(u4, lid) + bu;
+    let v4 = sum64(g4, lid) + bg;
+    if (lid == 0u) { c[(r0 + 4u) * p.n + row] = (v4 / (1.0 + exp(-v4))) * t4; }
+  }
+  if (m > 5u) {
+    let t5 = sum64(u5, lid) + bu;
+    let v5 = sum64(g5, lid) + bg;
+    if (lid == 0u) { c[(r0 + 5u) * p.n + row] = (v5 / (1.0 + exp(-v5))) * t5; }
+  }
+  if (m > 6u) {
+    let t6 = sum64(u6, lid) + bu;
+    let v6 = sum64(g6, lid) + bg;
+    if (lid == 0u) { c[(r0 + 6u) * p.n + row] = (v6 / (1.0 + exp(-v6))) * t6; }
+  }
+  if (m > 7u) {
+    let t7 = sum64(u7, lid) + bu;
+    let v7 = sum64(g7, lid) + bg;
+    if (lid == 0u) { c[(r0 + 7u) * p.n + row] = (v7 / (1.0 + exp(-v7))) * t7; }
+  }
+}

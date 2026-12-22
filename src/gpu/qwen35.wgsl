@@ -560,13 +560,13 @@ fn combine_gated(
 // --- Batched single-step decode kernels (B lanes per pass, inactive lanes left untouched) ---
 
 // Copies `count` u32 elements from `cp_src[src_off..]` to `cp_dst[dst_off..]`.
-// a: count, b: src_off, c: dst_off. Grid: (ceil(count / 256), 1, 1).
+// a: count, b: src_off, c: dst_off. Grid: (min(groups, 65535), ceil(groups / 65535), 1).
 @group(0) @binding(0) var<storage, read> cp_src: array<u32>;
 @group(0) @binding(1) var<storage, read_write> cp_dst: array<u32>;
 
 @compute @workgroup_size(256)
 fn copy_u32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let i = wg.x * 256u + lid;
+  let i = (wg.y * 65535u + wg.x) * 256u + lid;
   if (i < p.a) {
     cp_dst[p.c + i] = cp_src[p.b + i];
   }
@@ -887,6 +887,7 @@ fn attend_gated_b(
 
 // Merges `attend_gated_b` parts when `max_n > KEYS` and applies `* sigmoid(gate)`.
 // a: max_n, b: hd, f: stride, g: active_mask. Grid: (heads, batch, 1).
+// `parts = ceil(max_n / KEYS)` must be <= 256 (one workgroup, 256 threads).
 @compute @workgroup_size(256)
 fn combine_gated_b(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -929,27 +930,52 @@ fn combine_gated_b(
   }
 }
 
-// Per-lane argmax over `amb_x[lane * stride .. lane * stride + n]`, writing the lowest-ID max to
-// `amb_out[out_off + lane]`.
-// a: n, b: stride, c: out_off, d: active_mask. Grid: (batch, 1, 1).
-@group(0) @binding(0) var<storage, read> amb_x: array<f32>;
-@group(0) @binding(1) var<storage, read_write> amb_out: array<u32>;
+// Two-stage per-lane argmax: `argmax_b_part` reduces `parts` chunks into a scratch buffer of
+// (value_bits, index) pairs, then `argmax_b_merge` reduces those parts with exact lowest-ID
+// tie-breaking (matching the old single-pass argmax_b).
+
+@group(0) @binding(0) var<storage, read> ambp_x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> ambp_out: array<u32>;
 
 var<workgroup> amb_v: array<f32, 256>;
 var<workgroup> amb_i: array<u32, 256>;
 
+// a: n, b: stride, c: active_mask, d: parts. Grid: (parts, batch, 1).
 @compute @workgroup_size(256)
-fn argmax_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let lane = wg.x;
-  if (((p.d >> lane) & 1u) == 0u) {
+fn argmax_b_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let part = wg.x;
+  let lane = wg.y;
+  let parts = p.d;
+  if (((p.c >> lane) & 1u) == 0u) {
+    if (lid == 0u) {
+      let o = (lane * parts + part) * 2u;
+      ambp_out[o] = bitcast<u32>(-3.0e38);
+      ambp_out[o + 1u] = 0xffffffffu;
+    }
     return;
   }
   let n = p.a;
   let base = lane * p.b;
   var best_v = -3.0e38;
   var best_i = 0xffffffffu;
-  for (var i = lid; i < n; i += 256u) {
-    let v = amb_x[base + i];
+  var i = part * 256u + lid;
+  let step = parts * 256u;
+  for (; i + 3u * step < n; i += 4u * step) {
+    let i0 = i;
+    let v0 = ambp_x[base + i0];
+    let i1 = i + step;
+    let v1 = ambp_x[base + i1];
+    let i2 = i + 2u * step;
+    let v2 = ambp_x[base + i2];
+    let i3 = i + 3u * step;
+    let v3 = ambp_x[base + i3];
+    if (v0 > best_v || (v0 == best_v && i0 < best_i)) { best_v = v0; best_i = i0; }
+    if (v1 > best_v || (v1 == best_v && i1 < best_i)) { best_v = v1; best_i = i1; }
+    if (v2 > best_v || (v2 == best_v && i2 < best_i)) { best_v = v2; best_i = i2; }
+    if (v3 > best_v || (v3 == best_v && i3 < best_i)) { best_v = v3; best_i = i3; }
+  }
+  for (; i < n; i += step) {
+    let v = ambp_x[base + i];
     if (v > best_v || (v == best_v && i < best_i)) {
       best_v = v;
       best_i = i;
@@ -972,7 +998,52 @@ fn argmax_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     workgroupBarrier();
   }
   if (lid == 0u) {
-    amb_out[p.c + lane] = select(0u, amb_i[0], amb_i[0] != 0xffffffffu);
+    let o = (lane * parts + part) * 2u;
+    ambp_out[o] = bitcast<u32>(amb_v[0]);
+    ambp_out[o + 1u] = amb_i[0];
+  }
+}
+
+// a: out_off, b: active_mask, c: parts. Grid: (batch, 1, 1).
+@group(0) @binding(0) var<storage, read> ambm_in: array<u32>;
+@group(0) @binding(1) var<storage, read_write> ambm_out: array<u32>;
+
+@compute @workgroup_size(256)
+fn argmax_b_merge(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = wg.x;
+  let parts = p.c;
+  if (((p.b >> lane) & 1u) == 0u) {
+    return;
+  }
+  var best_v = -3.0e38;
+  var best_i = 0xffffffffu;
+  for (var i = lid; i < parts; i += 256u) {
+    let o = (lane * parts + i) * 2u;
+    let v = bitcast<f32>(ambm_in[o]);
+    let idx = ambm_in[o + 1u];
+    if (v > best_v || (v == best_v && idx < best_i)) {
+      best_v = v;
+      best_i = idx;
+    }
+  }
+  amb_v[lid] = best_v;
+  amb_i[lid] = best_i;
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      let rv = amb_v[lid + h];
+      let ri = amb_i[lid + h];
+      let lv = amb_v[lid];
+      let li = amb_i[lid];
+      if (rv > lv || (rv == lv && ri < li)) {
+        amb_v[lid] = rv;
+        amb_i[lid] = ri;
+      }
+    }
+    workgroupBarrier();
+  }
+  if (lid == 0u) {
+    ambm_out[p.a + lane] = select(0u, amb_i[0], amb_i[0] != 0xffffffffu);
   }
 }
 

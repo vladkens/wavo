@@ -688,17 +688,23 @@ impl Server {
     let (code, confidence) = match ranked.first() {
       Some(top) => (top.code.clone(), top.probability as f64),
       None => {
-        // The text of up to 5 pieces spread over the audio.
-        let ranges = wavo::split(&pcm, 30_000);
+        // Probe up to 5 spread 15 s pieces, stopping early once the text gives a reliable answer.
+        let ranges = wavo::split(&pcm, 15_000);
         let n = ranges.len();
         let mut text = String::new();
+        let mut found = None;
         for i in 0..n.min(5) {
           let r = ranges[if n <= 5 { i } else { i * (n - 1) / 4 }].clone();
           text += &by.model.transcribe(&pcm[r]).map_err(failed)?.text;
           text += " ";
+          if let Some((code, c)) = lid::language(&text, by.model.languages()) {
+            found = Some((code, c));
+            if c >= 0.90 && text.chars().filter(|ch| ch.is_alphabetic()).count() >= 40 {
+              break;
+            }
+          }
         }
 
-        let found = lid::language(&text, by.model.languages());
         found.map_or(("und".into(), 0.0), |(code, c)| (code.to_string(), c))
       }
     };

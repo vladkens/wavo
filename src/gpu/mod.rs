@@ -386,7 +386,8 @@ struct Qwen35 {
   attn_prep_b: Pipeline,
   attend_gated_b: Pipeline,
   combine_gated_b: Pipeline,
-  argmax_b: Pipeline,
+  argmax_b_part: Pipeline,
+  argmax_b_merge: Pipeline,
   inc_pos: Pipeline,
 }
 
@@ -870,6 +871,7 @@ struct Decoder {
   gemv: ByWeight<Pipeline>,
   gemv_wide: ByWeight<Pipeline>,
   gemv_b8: ByWeight<Pipeline>,
+  gemv_b8_swiglu: ByWeight<Pipeline>,
   gemv_wide_rms: ByWeight<Pipeline>,
   gemv_wide_rms_swiglu: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
@@ -1710,7 +1712,6 @@ impl Gpu {
       let device = &self.device;
       let fast = self.fast.gemm.is_some();
       let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
-      let sg_feat = sg_sub && device.features().contains(wgpu::Features::SUBGROUP_BARRIER);
       let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
       let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
       let gemm_owned;
@@ -1722,7 +1723,7 @@ impl Gpu {
         }
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
-      let flash_causal = (sg_feat
+      let flash_causal = (sg_sub
         && self.subgroups[0] >= 8
         && self.subgroups[0].is_multiple_of(8)
         && self.subgroups[1] <= 128
@@ -1735,6 +1736,7 @@ impl Gpu {
         gemv: gemms(device, gemm, "gemv"),
         gemv_wide: gemms(device, gemm, "gemv_wide"),
         gemv_b8: gemms(device, gemm, "gemv_b8"),
+        gemv_b8_swiglu: gemms(device, gemm, "gemv_b8_swiglu"),
         gemv_wide_rms: gemms(device, gemm, "gemv_wide_rms"),
         gemv_wide_rms_swiglu: gemms(device, gemm, "gemv_wide_rms_swiglu"),
         embed: gemms(device, gemm, "embed"),
@@ -1818,7 +1820,8 @@ impl Gpu {
         attn_prep_b: k("attn_prep_b"),
         attend_gated_b: k("attend_gated_b"),
         combine_gated_b: k("combine_gated_b"),
-        argmax_b: k("argmax_b"),
+        argmax_b_part: k("argmax_b_part"),
+        argmax_b_merge: k("argmax_b_merge"),
         inc_pos: k("inc_pos"),
       }
     })
@@ -2068,6 +2071,7 @@ fn fail(failure: &Mutex<Option<String>>, message: String) {
 
 /// Keys per workgroup of `Pass::attend`.
 const ATTEND_KEYS: usize = 256;
+pub(crate) const Q35_ARGMAX_PARTS: usize = 32;
 
 /// Floats of `Pass::attend`'s scratch for up to `n` keys.
 pub fn attend_len(n: usize, heads: usize, head_dim: usize) -> usize {
@@ -2862,6 +2866,23 @@ impl<'a> Pass<'a> {
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
       let params = [take as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
+      self.run(k, &buffers, &params, [gx, gy, 1]);
+    }
+  }
+
+  /// Fused batched GEMV for row-interleaved `[up, gate]` weights (`l.cols == 2 * n_out`): writes
+  /// `c[r][j] = SiLU(gate_j) * up_j` for `m` rows starting at row 0, with no bias/epilogue.
+  pub(crate) fn gemv_batch_swiglu(&mut self, a: &Buffer, l: &Linear, c: &Buffer, m: usize) {
+    assert_eq!(l.dual, 0, "gemv_batch_swiglu does not support dual-bias outputs");
+    assert!(l.cols.is_multiple_of(2), "gemv_batch_swiglu expects interleaved up/gate rows");
+    let n = l.cols / 2;
+    let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let k = self.gpu.decoder().gemv_b8_swiglu.get(l.weight.kind());
+    let gx = n.min(65535);
+    let gy = n.div_ceil(65535);
+    for r0 in (0..m).step_by(8) {
+      let take = 8.min(m - r0);
+      let params = [take as u32, n as u32, l.k as u32, 0, 0, 0, r0 as u32];
       self.run(k, &buffers, &params, [gx, gy, 1]);
     }
   }
@@ -3764,7 +3785,13 @@ impl<'a> Pass<'a> {
       return;
     }
     let params = [count as u32, src_off as u32, dst_off as u32, 0, 0, 0, 0, 0];
-    self.run(&self.gpu.qwen35().copy_u32, &[src, dst], &params, [count.div_ceil(256), 1, 1]);
+    let groups = count.div_ceil(256);
+    self.run(
+      &self.gpu.qwen35().copy_u32,
+      &[src, dst],
+      &params,
+      [groups.min(65535), groups.div_ceil(65535), 1],
+    );
   }
 
   /// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
@@ -3878,6 +3905,7 @@ impl<'a> Pass<'a> {
       [max_n.div_ceil(ATTEND_KEYS), heads, batch],
     );
     if max_n > ATTEND_KEYS {
+      assert!(max_n <= ATTEND_KEYS * 256, "q35 combine_gated_b supports at most 256 parts");
       self.run(&k.combine_gated_b, &[part, q, o], &params, [heads, batch, 1]);
     }
   }
@@ -3887,6 +3915,7 @@ impl<'a> Pass<'a> {
   pub(crate) fn q35_argmax_b(
     &mut self,
     x: &Buffer,
+    scratch: &Buffer,
     out: &Buffer,
     batch: usize,
     n: usize,
@@ -3894,8 +3923,12 @@ impl<'a> Pass<'a> {
     out_off: usize,
     active_mask: u32,
   ) {
-    let params = [n as u32, stride as u32, out_off as u32, active_mask, 0, 0, 0, 0];
-    self.run(&self.gpu.qwen35().argmax_b, &[x, out], &params, [batch, 1, 1]);
+    let parts = Q35_ARGMAX_PARTS;
+    let k = self.gpu.qwen35();
+    let p_part = [n as u32, stride as u32, active_mask, parts as u32, 0, 0, 0, 0];
+    self.run(&k.argmax_b_part, &[x, scratch], &p_part, [parts, batch, 1]);
+    let p_merge = [out_off as u32, active_mask, parts as u32, 0, 0, 0, 0, 0];
+    self.run(&k.argmax_b_merge, &[scratch, out], &p_merge, [batch, 1, 1]);
   }
 
   /// Increments `pos_buf[lane]` by 1 for every active lane (`active_mask` bit `lane`).
@@ -4598,6 +4631,75 @@ mod tests {
             let got = run(gpu, &c, |p, out| p.gemv_batch(&ab, &l, out, m, e));
             assert_close(&got, &want);
           }
+        }
+      }
+    }
+
+    // 2D grid: n > 65535 forces wg.y > 0 in gemv_b8.
+    let (n, k, m) = (65_537usize, 32usize, 2usize);
+    let bias = random(n, 77);
+    for (ty, bytes) in
+      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::Q8_0))
+    {
+      let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let w = t.to_f32().unwrap();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        let a = random(m * k, 78);
+        let ab = up(gpu, &a);
+        let c = random(m * l.width(), 79);
+        let want: Vec<f32> = (0..m * l.width())
+          .map(|idx| {
+            let r = idx / l.width();
+            let j = idx % l.width();
+            let raw = if j < n {
+              bias[j] + (0..k).map(|x| a[r * k + x] * w[j * k + x]).sum::<f32>()
+            } else {
+              0.0
+            };
+            epilogue(Epilogue::Bias, raw, c[idx])
+          })
+          .collect();
+        let got = run(gpu, &c, |p, out| p.gemv_batch(&ab, &l, out, m, Epilogue::Bias));
+        assert_close(&got, &want);
+      }
+    }
+  }
+
+  #[test]
+  fn gemv_batch_swiglu_matches_reference() {
+    let (k, pairs) = (96usize, 100usize);
+    for (ty, bu) in weights(pairs, k) {
+      let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
+      let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
+      let f_g = Gguf::with_tensors(&[("g", &[k, pairs], ty, &bg)]);
+      let wu = f_u.tensor("u", &[k, pairs]).unwrap().to_f32().unwrap();
+      let wg = f_g.tensor("g", &[k, pairs]).unwrap().to_f32().unwrap();
+      for gpu in gpus() {
+        let l = gpu
+          .linear_interleaved(
+            &f_u.tensor("u", &[k, pairs]).unwrap(),
+            &f_g.tensor("g", &[k, pairs]).unwrap(),
+          )
+          .unwrap();
+        let stride = l.cols / 2;
+        for m in [1usize, 3, 8, 11] {
+          let a = random(m * k, 90 + m as u32);
+          let ab = up(gpu, &a);
+          let want: Vec<f32> = (0..m * stride)
+            .map(|idx| {
+              let (r, j) = (idx / stride, idx % stride);
+              if j >= pairs {
+                return 0.0;
+              }
+              let upv = (0..k).map(|x| a[r * k + x] * wu[j * k + x]).sum::<f32>();
+              let gate = (0..k).map(|x| a[r * k + x] * wg[j * k + x]).sum::<f32>();
+              silu(gate) * upv
+            })
+            .collect();
+          let got = run(gpu, &vec![0.0; m * stride], |p, out| p.gemv_batch_swiglu(&ab, &l, out, m));
+          assert_close(&got, &want);
         }
       }
     }

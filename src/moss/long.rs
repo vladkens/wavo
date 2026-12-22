@@ -601,7 +601,8 @@ pub(super) fn transcribe_long(
 
   let mut index = 0;
   while index < count {
-    let end = (index + super::MAX_LANES).min(count);
+    let batch = moss.batch_limit(windows[index].samples.len(), language, hotwords);
+    let end = (index + batch).min(count);
     let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
     let results = moss.infer_windows(&slices, language, hotwords)?;
     for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
@@ -703,40 +704,53 @@ pub(super) fn transcribe_pieces(
   let mut tracker = SpeakerTracker::new(mels);
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
-  for (index, ranges) in split_pieces.iter().enumerate() {
-    let start_ms = (ranges[0].start / 16) as u32;
-    let audio: std::borrow::Cow<'_, [f32]> = match &ranges[..] {
-      [r] => std::borrow::Cow::Borrowed(&pcm[r.clone()]),
-      _ => std::borrow::Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect()),
-    };
-    let (raw, raw_segs, mel_all) = moss.infer_window(&audio, language, hotwords)?;
-    let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
-    let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
-    let global_segs: Vec<Segment> = raw_segs
-      .into_iter()
-      .map(|mut seg| {
-        if let Some(&g_spk) = mapping.get(&seg.speaker) {
-          seg.speaker = g_spk;
+  let mut index = 0;
+  while index < count {
+    let end = (index + super::MAX_LANES).min(count);
+    let audios: Vec<std::borrow::Cow<'_, [f32]>> = split_pieces[index..end]
+      .iter()
+      .map(|ranges| match &ranges[..] {
+        [r] => std::borrow::Cow::Borrowed(&pcm[r.clone()]),
+        _ => {
+          std::borrow::Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect())
         }
-        (seg.start_ms, seg.end_ms) = crate::shift_span(seg.start_ms, seg.end_ms, ranges);
-        seg
       })
       .collect();
-    let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
-    let mut no_prev = None;
-    let piece_transcript = finish_window_transcript(
-      &global_segs,
-      global_segs.is_empty(),
-      &raw,
-      &mut no_prev,
-      lang_owned.clone(),
-      start_ms,
-      end_ms,
-    );
-    if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
-      return Err(Error::Cancelled);
+    let slices: Vec<&[f32]> = audios.iter().map(|a| a.as_ref()).collect();
+    let results = moss.infer_windows(&slices, language, hotwords)?;
+    for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
+      let index = index + offset;
+      let ranges = &split_pieces[index];
+      let start_ms = (ranges[0].start / 16) as u32;
+      let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+      let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
+      let global_segs: Vec<Segment> = raw_segs
+        .into_iter()
+        .map(|mut seg| {
+          if let Some(&g_spk) = mapping.get(&seg.speaker) {
+            seg.speaker = g_spk;
+          }
+          (seg.start_ms, seg.end_ms) = crate::shift_span(seg.start_ms, seg.end_ms, ranges);
+          seg
+        })
+        .collect();
+      let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
+      let mut no_prev = None;
+      let piece_transcript = finish_window_transcript(
+        &global_segs,
+        global_segs.is_empty(),
+        &raw,
+        &mut no_prev,
+        lang_owned.clone(),
+        start_ms,
+        end_ms,
+      );
+      if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
+        return Err(Error::Cancelled);
+      }
+      crate::split::append(&mut out, piece_transcript, true);
     }
-    crate::split::append(&mut out, piece_transcript, true);
+    index = end;
   }
   Ok(out)
 }

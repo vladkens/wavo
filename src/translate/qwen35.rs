@@ -964,6 +964,7 @@ pub(crate) struct GpuBatchBuffers {
   f: Buffer,
   part: Buffer,
   logits: Buffer,
+  argmax_scratch: Buffer,
   zeros: Buffer,
   rope: Buffer,
   recr: Vec<Option<(Buffer, Buffer)>>,
@@ -1324,6 +1325,7 @@ impl GpuModel {
       f: gpu.buffer(r * c.d_ff),
       part: gpu.buffer(part_len),
       logits: gpu.buffer(r * head.width()),
+      argmax_scratch: gpu.buffer(batch * crate::gpu::Q35_ARGMAX_PARTS * 2),
       zeros: gpu.buffer(c.d),
       rope,
       recr,
@@ -1332,28 +1334,33 @@ impl GpuModel {
   }
 
   /// Copies a single-lane prefill's recurrent and KV state into `lane` of `dst`.
-  pub fn record_copy_lane_state(
+  /// Returns a buffer written by this copy (for `Gpu::run` completion marking).
+  pub fn record_copy_lane_state<'b>(
     &self,
     p: &mut Pass,
     src: &GpuBuffers,
-    dst: &GpuBatchBuffers,
+    dst: &'b GpuBatchBuffers,
     lane: usize,
-  ) {
+  ) -> &'b Buffer {
     assert_eq!(src.cols, dst.cols, "single and batch KV cols must match");
     assert!(lane < dst.batch);
     let c = &self.cfg;
     let conv_len = c.conv_dim() * (c.conv_k - 1);
     let ssm_len = c.num_v_heads * c.head_k_dim * c.head_k_dim;
     let kv_len = c.kv_heads * c.hd * src.cols;
+    let mut last: &Buffer = &dst.x;
     for li in 0..self.layers.len() {
       if let (Some((sc, ss)), Some((dc, ds))) = (&src.recr[li], &dst.recr[li]) {
         p.q35_copy_u32(sc, 0, dc, lane * conv_len, conv_len);
         p.q35_copy_u32(ss, 0, ds, lane * ssm_len, ssm_len);
+        last = ds;
       }
       if let (Some(sk), Some(dk)) = (&src.kv[li], &dst.kv[li]) {
         p.q35_copy_u32(sk, 0, dk, lane * kv_len, kv_len);
+        last = dk;
       }
     }
+    last
   }
 
   /// Records one batched decode step for all active lanes (`active_mask` bit `l`), reading input
@@ -1451,14 +1458,22 @@ impl GpuModel {
         }
       }
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, batch, c.d, c.rms_eps);
-      p.gemv_batch(&b.y, &l.up, &b.h, batch, Epilogue::Bias);
-      p.swiglu_rows_layout(&b.h, &b.f, batch, c.d_ff, true);
+      p.gemv_batch_swiglu(&b.y, &l.up, &b.f, batch);
       p.gemv_batch(&b.f, &l.down, &b.x, batch, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, batch, c.d, c.rms_eps);
     let head = self.lm_head.as_ref().unwrap_or(&self.embed);
     p.gemv_batch(&b.y, head, &b.logits, batch, Epilogue::Bias);
-    p.q35_argmax_b(&b.logits, out_ids, batch, c.vocab_size, head.width(), out_off, active_mask);
+    p.q35_argmax_b(
+      &b.logits,
+      &b.argmax_scratch,
+      out_ids,
+      batch,
+      c.vocab_size,
+      head.width(),
+      out_off,
+      active_mask,
+    );
   }
 
   /// Generates up to `max_new` tokens for up to 32 independent prompts in parallel on GPU.
@@ -1485,7 +1500,6 @@ impl GpuModel {
     let single = self.buffers(gpu, max_prompt.max(1), cols, table);
     let batched = self.batch_buffers(gpu, batch, cols, table);
     let id_buf = gpu.buffer(max_prompt.max(batch));
-    let pos_buf = gpu.buffer(batch);
     let read_pre = gpu.readback(batch);
 
     let mut cur_tok = vec![0u32; batch];
@@ -1495,30 +1509,43 @@ impl GpuModel {
     let mut pre_groups = Groups::new();
     let mut out = vec![Vec::new(); batch];
 
-    let conv_zeros = vec![0.0f32; self.cfg.conv_dim() * (self.cfg.conv_k - 1)];
-    let ssm_zeros = vec![0.0f32; self.cfg.num_v_heads * self.cfg.head_k_dim * self.cfg.head_k_dim];
+    let conv_len = self.cfg.conv_dim() * (self.cfg.conv_k - 1);
+    let ssm_len = self.cfg.num_v_heads * self.cfg.head_k_dim * self.cfg.head_k_dim;
+    // The prefill pass always copies lane state into `batched`; mark a buffer it writes.
+    let prefill_mark: &Buffer = {
+      let mut b: &Buffer = &batched.x;
+      for li in 0..self.layers.len() {
+        if let Some((_, ds)) = &batched.recr[li] {
+          b = ds;
+        }
+        if let Some(dk) = &batched.kv[li] {
+          b = dk;
+        }
+      }
+      b
+    };
 
     for (lane, prompt) in prompts.iter().enumerate() {
       if prompt.is_empty() || prompt.len() >= cols {
         continue;
       }
-      if lane > 0 {
-        // Clear recurrent state left over from the previous lane before prefilling this one.
-        for (sc, ss) in single.recr.iter().flatten() {
-          gpu.write(sc, &conv_zeros);
-          gpu.write(ss, &ssm_zeros);
-        }
-      }
       let last_slot = prompt.len() - 1;
       let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
       bits.resize(max_prompt.max(batch), 0.0);
       gpu.write(&id_buf, &bits);
-      let _ = gpu.run(&mut pre_groups, &id_buf, &read_pre, batch, |pass| {
+      let _ = gpu.run(&mut pre_groups, prefill_mark, &read_pre, batch, |pass| {
+        if lane > 0 {
+          // Clear recurrent state left over from the previous lane before prefilling this one.
+          for (sc, ss) in single.recr.iter().flatten() {
+            pass.zero(sc, 0, conv_len);
+            pass.zero(ss, 0, ssm_len);
+          }
+        }
         if last_slot > 0 {
           self.record_embed(pass, &single, (&id_buf, 0), last_slot, 0);
           self.record_rows(pass, &single, last_slot, 0);
         }
-        self.record_copy_lane_state(pass, &single, &batched, lane);
+        let _ = self.record_copy_lane_state(pass, &single, &batched, lane);
       })?;
       cur_tok[lane] = prompt[last_slot];
       cur_pos[lane] = last_slot;
@@ -1529,50 +1556,128 @@ impl GpuModel {
     }
     drop(single);
 
-    const AHEAD: usize = 8;
-    let out_buf = gpu.buffer((AHEAD + 1) * batch);
+    const AHEAD: usize = 4;
+    let out_bufs = [gpu.buffer((AHEAD + 1) * batch), gpu.buffer((AHEAD + 1) * batch)];
+    let pos_bufs = [gpu.buffer(batch), gpu.buffer(batch)];
     let read_buf = gpu.readback((AHEAD + 1) * batch);
-    let mut step_groups = Groups::new();
+    let mut fresh_groups = Groups::new();
+    let mut spec_groups = Groups::new();
     let mut tok_bits = vec![0.0f32; batch];
     let mut pos_bits = vec![0.0f32; batch];
+    let mut ping = 0usize;
+
+    struct Pending {
+      rec: crate::gpu::Recorded,
+      n: usize,
+      max_pos: usize,
+      active_mask: u32,
+      ping: usize,
+    }
+    let mut pending: Option<Pending> = None;
+
     while active_mask != 0 {
-      let mut max_pos = 0usize;
-      let mut n0 = AHEAD;
-      for lane in 0..batch {
-        tok_bits[lane] = f32::from_bits(cur_tok[lane]);
-        pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-        if ((active_mask >> lane) & 1) != 0 {
-          max_pos = max_pos.max(cur_pos[lane]);
-          let rem = limits[lane] - out[lane].len();
-          let room = cols - cur_pos[lane];
-          n0 = n0.min(rem).min(room);
-        }
-      }
-      if n0 == 0 {
-        break;
-      }
-      gpu.write(&out_buf, &tok_bits);
-      gpu.write(&pos_buf, &pos_bits);
-      let got = gpu.run(&mut step_groups, &out_buf, &read_buf, (n0 + 1) * batch, |pass| {
-        for k in 0..n0 {
-          let max_n = max_pos + 1 + k;
-          self.record_step_batched(
-            pass,
-            &batched,
-            &out_buf,
-            k * batch,
-            &pos_buf,
-            max_n,
-            active_mask,
-            &out_buf,
-            (k + 1) * batch,
-          );
-          if k + 1 < n0 {
-            pass.q35_inc_pos(&pos_buf, batch, active_mask);
+      let (rec, cur_n, _cur_max_pos, rec_mask, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.max_pos, p.active_mask, p.ping)
+      } else {
+        let mut max_pos = 0usize;
+        let mut n = AHEAD;
+        for lane in 0..batch {
+          tok_bits[lane] = f32::from_bits(cur_tok[lane]);
+          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          if ((active_mask >> lane) & 1) != 0 {
+            max_pos = max_pos.max(cur_pos[lane]);
+            let rem = limits[lane] - out[lane].len();
+            let room = cols - cur_pos[lane];
+            n = n.min(rem).min(room);
           }
         }
+        if n == 0 {
+          break;
+        }
+        gpu.write(&out_bufs[ping], &tok_bits);
+        gpu.write(&pos_bufs[ping], &pos_bits);
+        let rec =
+          gpu.record(&mut fresh_groups, &out_bufs[ping], &read_buf, (n + 1) * batch, |pass| {
+            for k in 0..n {
+              let max_n = max_pos + 1 + k;
+              self.record_step_batched(
+                pass,
+                &batched,
+                &out_bufs[ping],
+                k * batch,
+                &pos_bufs[ping],
+                max_n,
+                active_mask,
+                &out_bufs[ping],
+                (k + 1) * batch,
+              );
+              pass.q35_inc_pos(&pos_bufs[ping], batch, active_mask);
+            }
+          });
+        (rec, n, max_pos, active_mask, ping)
+      };
+
+      let mut next: Option<Pending> = None;
+      let got = gpu.finish(rec, &read_buf, || {
+        // Speculatively record next batch assuming no lane stops and full budget.
+        let mut next_max_pos = 0usize;
+        let mut next_n = AHEAD;
+        let mut any = false;
+        for lane in 0..batch {
+          if ((rec_mask >> lane) & 1) != 0 {
+            let pos_after = cur_pos[lane] + cur_n;
+            let len_after = out[lane].len() + cur_n;
+            next_max_pos = next_max_pos.max(pos_after);
+            let rem = limits[lane].saturating_sub(len_after);
+            let room = cols.saturating_sub(pos_after);
+            next_n = next_n.min(rem).min(room);
+            pos_bits[lane] = f32::from_bits(pos_after as u32);
+            any = true;
+          } else {
+            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          }
+        }
+        if !any || next_n == 0 {
+          return;
+        }
+        let next_ping = 1 - cur_ping;
+        gpu.write(&pos_bufs[next_ping], &pos_bits);
+        let rec2 = gpu.record(
+          &mut spec_groups,
+          &out_bufs[next_ping],
+          &read_buf,
+          (next_n + 1) * batch,
+          |pass| {
+            // Copy previous batch's last outputs into slot 0 as next inputs.
+            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * batch, &out_bufs[next_ping], 0, batch);
+            for k in 0..next_n {
+              let max_n = next_max_pos + 1 + k;
+              self.record_step_batched(
+                pass,
+                &batched,
+                &out_bufs[next_ping],
+                k * batch,
+                &pos_bufs[next_ping],
+                max_n,
+                rec_mask,
+                &out_bufs[next_ping],
+                (k + 1) * batch,
+              );
+              pass.q35_inc_pos(&pos_bufs[next_ping], batch, rec_mask);
+            }
+          },
+        );
+        next = Some(Pending {
+          rec: rec2,
+          n: next_n,
+          max_pos: next_max_pos,
+          active_mask: rec_mask,
+          ping: next_ping,
+        });
       })?;
-      for k in 0..n0 {
+
+      let mut stopped_any = false;
+      for k in 0..cur_n {
         for lane in 0..batch {
           if ((active_mask >> lane) & 1) == 0 {
             continue;
@@ -1580,6 +1685,7 @@ impl GpuModel {
           let id = got[(k + 1) * batch + lane].to_bits();
           if is_stop(id) || out[lane].len() >= limits[lane] {
             active_mask &= !(1u32 << lane);
+            stopped_any = true;
             continue;
           }
           out[lane].push(id);
@@ -1587,8 +1693,41 @@ impl GpuModel {
           cur_pos[lane] += 1;
           if out[lane].len() >= limits[lane] {
             active_mask &= !(1u32 << lane);
+            stopped_any = true;
           }
         }
+      }
+
+      if let Some(nr) = next {
+        let mut valid = !stopped_any && active_mask == nr.active_mask && active_mask != 0;
+        if valid {
+          let mut max_pos2 = 0usize;
+          let mut n2 = AHEAD;
+          for lane in 0..batch {
+            if ((active_mask >> lane) & 1) != 0 {
+              max_pos2 = max_pos2.max(cur_pos[lane]);
+              let rem = limits[lane] - out[lane].len();
+              let room = cols - cur_pos[lane];
+              n2 = n2.min(rem).min(room);
+            }
+          }
+          valid = n2 == nr.n && max_pos2 == nr.max_pos && n2 > 0;
+        }
+        if valid {
+          ping = nr.ping;
+          pending = Some(nr);
+        } else {
+          drop(nr);
+          for lane in 0..batch {
+            tok_bits[lane] = f32::from_bits(cur_tok[lane]);
+          }
+          ping = 1 - cur_ping;
+        }
+      } else {
+        for lane in 0..batch {
+          tok_bits[lane] = f32::from_bits(cur_tok[lane]);
+        }
+        ping = 1 - cur_ping;
       }
     }
     Ok(out)
@@ -2273,21 +2412,34 @@ mod tests {
     }
     assert_eq!(&got_ao[heads * ahd..2 * heads * ahd], vec![-5.0f32; heads * ahd].as_slice());
 
-    // 4. argmax_b (with padding stride > n and lowest-ID tie breaking)
-    let (n, stride) = (1000usize, 1024usize);
+    // 4. argmax_b (2-stage, padding stride > n, lowest-ID tie break, n > 4096 and
+    //    non-multiple-of-4)
+    let (n, stride) = (5003usize, 5056usize);
     let mut logits = vec![-1.0f32; batch * stride];
     logits[42] = 5.0;
     logits[43] = 5.0; // tie -> must pick 42
+    logits[5002] = -0.5;
     logits[stride + 10] = 9.0; // inactive lane
-    logits[2 * stride + 777] = 3.25;
+    logits[2 * stride + 4999] = 3.25;
     let b_logits = gpu.upload(&logits).unwrap();
     let b_ids = rw(&[99u32, 88u32, 77u32].map(f32::from_bits));
+    let b_scratch = gpu.buffer(batch * crate::gpu::Q35_ARGMAX_PARTS * 2);
     let r_ids = gpu.readback(batch);
     let got_ids = gpu
       .run(&mut g, &b_ids, &r_ids, batch, |p| {
-        p.q35_argmax_b(&b_logits, &b_ids, batch, n, stride, 0, active_mask);
+        p.q35_argmax_b(&b_logits, &b_scratch, &b_ids, batch, n, stride, 0, active_mask);
       })
       .unwrap();
-    assert_eq!(got_ids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![42, 88, 777]);
+    assert_eq!(got_ids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![42, 88, 4999]);
+
+    // 5. inc_pos respects active_mask.
+    let b_pos2 = rw(&[10u32, 20u32, 30u32].map(f32::from_bits));
+    let r_pos2 = gpu.readback(batch);
+    let got_pos2 = gpu
+      .run(&mut g, &b_pos2, &r_pos2, batch, |p| {
+        p.q35_inc_pos(&b_pos2, batch, active_mask);
+      })
+      .unwrap();
+    assert_eq!(got_pos2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![11, 20, 31]);
   }
 }

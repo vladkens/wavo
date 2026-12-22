@@ -390,20 +390,11 @@ mod tests {
     ts.push((name.to_string(), dims.to_vec(), random(n, seed)));
   }
 
-  /// A tiny Qwen3 LM (d 64, 2 heads of 32, one K/V head, 2 layers, vocab 40) with random weights.
-  /// The vocabulary is not a multiple of 32, so the logits row is wider than it.
-  fn tiny(gpu: &Gpu) -> Lm {
-    let cfg = Config {
-      d: 64,
-      heads: 2,
-      kv_heads: 1,
-      hd: 32,
-      layers: 2,
-      d_ff: 64,
-      eps: 1e-6,
-      rope_first: false,
-    };
-    let vocab = 40;
+  /// A tiny Qwen3 LM (d 64, 2 heads of 32, one K/V head, 2 layers) with random weights and the
+  /// given vocabulary (40 is not a multiple of 32, so its logits row is wider than it).
+  fn tiny_with(gpu: &Gpu, rope_first: bool, vocab: usize) -> Lm {
+    let cfg =
+      Config { d: 64, heads: 2, kv_heads: 1, hd: 32, layers: 2, d_ff: 64, eps: 1e-6, rope_first };
     let mut ts = Vec::new();
     add(&mut ts, "dec.token_embd.weight", &[64, vocab], 1);
     add(&mut ts, "dec.output_norm.weight", &[64], 2);
@@ -431,21 +422,28 @@ mod tests {
     Lm::load(gpu, &Gguf::with_tensors(&refs), cfg, vocab).unwrap()
   }
 
-  /// Lanes of different prompt lengths decode to the same tokens in one batched pass as each
-  /// does alone, also after a lane stops (frozen) while the others go on.
-  #[test]
-  fn batch_step_matches_single_sequence() {
-    let gpu = Gpu::new(false, None).unwrap();
-    let lm = tiny(&gpu);
-    let (cols, vocab, steps) = (64, lm.vocab, 6);
-    let table = rope_table(10_000.0, 32, cols);
-    let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
+  fn tiny(gpu: &Gpu) -> Lm {
+    tiny_with(gpu, false, 40)
+  }
+
+  /// Each lane decodes alone (prefill of `prompt[..last]`, then chained `record_step`s) and in
+  /// one `record_batch_step` batch of `prompts.len()` lanes over `cols` positions; every lane's
+  /// first `freeze[lane]` tokens must match. A lane frozen after step `s` keeps decoding at its
+  /// last position, as a stopped lane does.
+  fn check_batch(
+    gpu: &Gpu,
+    lm: &Lm,
+    prompts: &[&[u32]],
+    cols: usize,
+    steps: usize,
+    freeze: &[usize],
+  ) {
+    let table = rope_table(10_000.0, lm.cfg.hd, cols);
     let cap = prompts.iter().map(|p| p.len()).max().unwrap() + steps + 1;
 
-    // Each lane alone: prefill prompt[..last], then `steps` chained steps.
     let mut want: Vec<Vec<u32>> = Vec::new();
     for prompt in prompts {
-      let b = lm.buffers(&gpu, prompt.len().max(1), cols, &table);
+      let b = lm.buffers(gpu, prompt.len().max(1), cols, &table);
       let (ids, read) = (gpu.buffer(cap), gpu.readback(cap));
       let mut bits: Vec<f32> = prompt.iter().map(|&t| f32::from_bits(t)).collect();
       bits.resize(cap, 0.0);
@@ -459,34 +457,32 @@ mod tests {
           }
           for i in 0..steps {
             lm.record_step(p, &b, (&ids, last + i), last + i);
-            p.argmax(&b.logits, (&ids, last + i + 1), vocab);
+            p.argmax(&b.logits, (&ids, last + i + 1), lm.vocab);
           }
         })
         .unwrap();
       want.push(got[last + 1..last + 1 + steps].iter().map(|v| v.to_bits()).collect());
     }
 
-    // The same three lanes together, prefilled via record_rows_at, lane 0 frozen after 2 steps
-    // and lane 1 after 4.
+    let lanes = prompts.len();
     let max_pre = prompts.iter().map(|p| p.len()).max().unwrap_or(1);
-    let bb = lm.batch_buffers(&gpu, max_pre, cols, 3, &table);
-    let (ids, read) = (gpu.buffer(3 * cap), gpu.readback(3 * cap));
-    let mut bits = vec![0.0f32; 3 * cap];
+    let bb = lm.batch_buffers(gpu, max_pre, cols, lanes, &table);
+    let (ids, read) = (gpu.buffer(lanes * cap), gpu.readback(lanes * cap));
+    let mut bits = vec![0.0f32; lanes * cap];
     for (lane, prompt) in prompts.iter().enumerate() {
       for (j, &t) in prompt.iter().enumerate() {
         bits[lane * cap + j] = f32::from_bits(t);
       }
     }
     gpu.write(&ids, &bits);
-    let freeze = [2usize, 4, steps];
-    let mut positions = [0usize; 3];
-    let mut indices = [0usize; 3];
-    for lane in 0..3 {
+    let mut positions = vec![0usize; lanes];
+    let mut indices = vec![0usize; lanes];
+    for lane in 0..lanes {
       positions[lane] = prompts[lane].len() - 1;
       indices[lane] = lane * cap + prompts[lane].len() - 1;
     }
     let got = gpu
-      .run(&mut Vec::new(), &ids, &read, 3 * cap, |p| {
+      .run(&mut Vec::new(), &ids, &read, lanes * cap, |p| {
         for (lane, prompt) in prompts.iter().enumerate() {
           let last = prompt.len() - 1;
           if last > 0 {
@@ -495,11 +491,11 @@ mod tests {
           }
         }
         for s in 0..steps {
-          lm.record_batch_step(p, &bb, 3, (&ids, &indices), &positions);
+          lm.record_batch_step(p, &bb, lanes, (&ids, &indices), &positions);
           for (lane, &index) in indices.iter().enumerate() {
-            p.argmax_at(&bb.logits, lane * lm.logits_width(), (&ids, index + 1), vocab);
+            p.argmax_at(&bb.logits, lane * lm.logits_width(), (&ids, index + 1), lm.vocab);
           }
-          for lane in 0..3 {
+          for lane in 0..lanes {
             if s < freeze[lane] {
               positions[lane] += 1;
               indices[lane] += 1;
@@ -508,7 +504,7 @@ mod tests {
         }
       })
       .unwrap();
-    for lane in 0..3 {
+    for lane in 0..lanes {
       let last = prompts[lane].len() - 1;
       let got_lane: Vec<u32> = (1..=steps).map(|s| got[lane * cap + last + s].to_bits()).collect();
       assert_eq!(
@@ -519,5 +515,79 @@ mod tests {
         &want[lane][..freeze[lane]]
       );
     }
+  }
+
+  /// Lanes of different prompt lengths decode to the same tokens in one batched pass as each
+  /// does alone, also after a lane stops (frozen) while the others go on.
+  #[test]
+  fn batch_step_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
+    check_batch(&gpu, &lm, &prompts, 64, 6, &[2, 4, 6]);
+  }
+
+  /// One lane and four lanes: the batch kernels must hold the single-sequence path for one, and
+  /// the four KV caches stay apart for four.
+  #[test]
+  fn batch_step_one_and_four_lanes_match_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    check_batch(&gpu, &lm, &[&[1, 5, 7, 9]], 64, 5, &[5]);
+    let four: [&[u32]; 4] = [&[1, 5], &[2, 3, 9, 11], &[4, 6, 8], &[7]];
+    check_batch(&gpu, &lm, &four, 64, 6, &[6, 6, 6, 6]);
+  }
+
+  /// A prompt past 256 keys (and a 320-position cache) makes `attend_lane` split attention into
+  /// parts and combine them.
+  #[test]
+  fn batch_step_wide_attention_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    let prompt: Vec<u32> = (0..260).map(|i| (i % 30 + 1) as u32).collect();
+    let short: &[u32] = &[9, 4];
+    check_batch(&gpu, &lm, &[prompt.as_slice(), short], 320, 3, &[3, 3]);
+  }
+
+  /// `rope_first` applies the rotary table before the learned head norms in the batch path too.
+  #[test]
+  fn batch_step_rope_first_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny_with(&gpu, true, 40);
+    let prompts: [&[u32]; 2] = [&[1, 5, 7], &[2, 3, 9, 11]];
+    check_batch(&gpu, &lm, &prompts, 64, 5, &[5, 5]);
+  }
+
+  /// A vocabulary past 4096 takes `argmax_at`'s two-stage path; 4128 leaves a partial part.
+  #[test]
+  fn argmax_at_two_stage_matches_cpu() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let n = 4128;
+    let (out, read) = (gpu.buffer(1), gpu.readback(1));
+    for offset in [0, 64, n] {
+      // A permutation of `0..n` after `offset` zeros: the maximum is unique, so the tie rule
+      // never decides.
+      let mut vals = vec![0.0f32; offset + n];
+      for k in 0..n {
+        vals[offset + k] = ((k * 7919) % n) as f32;
+      }
+      let x = gpu.buffer(vals.len());
+      gpu.write(&x, &vals);
+      let got = gpu
+        .run(&mut Vec::new(), &out, &read, 1, |p| p.argmax_at(&x, offset, (&out, 0), n))
+        .unwrap();
+      let want =
+        (offset..offset + n).max_by(|&a, &b| vals[a].total_cmp(&vals[b])).unwrap() - offset;
+      assert_eq!(got[0].to_bits() as usize, want, "offset {offset}");
+    }
+  }
+
+  /// A full LM with a vocabulary past 4096 decodes its batch step as the single path does.
+  #[test]
+  fn batch_step_wide_vocab_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny_with(&gpu, false, 4128);
+    let prompts: [&[u32]; 2] = [&[1, 5, 7], &[2, 3, 9, 11]];
+    check_batch(&gpu, &lm, &prompts, 64, 4, &[4, 4]);
   }
 }
