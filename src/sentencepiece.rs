@@ -44,7 +44,13 @@ struct Speller {
 
 impl Tokenizer {
   /// The vocabulary `tokenizer.ggml.tokens`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `vocab` has more than `u32::MAX` tokens or its decoded bytes exceed `u32::MAX`
+  /// (4 GiB).
   pub fn new(vocab: &[&str]) -> Self {
+    assert!(u32::try_from(vocab.len()).is_ok(), "vocabulary exceeds u32::MAX tokens");
     let mut bytes = Vec::with_capacity(vocab.iter().map(|p| p.len()).sum());
     let mut ends = Vec::with_capacity(vocab.len());
     for piece in vocab {
@@ -74,8 +80,9 @@ impl Tokenizer {
   }
 
   fn bytes(&self, id: usize) -> &[u8] {
-    let start = if id == 0 { 0 } else { self.ends[id - 1] as usize };
-    &self.bytes[start..self.ends[id] as usize]
+    let end = self.ends[id] as usize;
+    let start = id.checked_sub(1).map_or(0, |prev| self.ends[prev] as usize);
+    &self.bytes[start..end]
   }
 
   /// One piece per id: the vocabulary piece (`▁` kept), and for byte tokens the characters they
