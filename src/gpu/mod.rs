@@ -903,6 +903,13 @@ impl Gpu {
     self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(data));
   }
 
+  /// Writes `data` into `buffer` at element offset `offset`, leaving the rest of the buffer as it
+  /// was.
+  pub fn write_at(&self, buffer: &Buffer, offset: usize, data: &[f32]) {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    self.queue.write_buffer(buffer, (offset * std::mem::size_of::<f32>()) as u64, bytes);
+  }
+
   /// Uploads weights `[.., n_i]` of one type and inner size, stacked along n, with the bias of
   /// the stacked rows, or zeros when `bias` is empty. The GEMM computes 64 outputs at a time, so
   /// the rows are padded with zeros to a multiple of 64. Outputs past the rows are not written
