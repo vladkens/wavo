@@ -5534,6 +5534,38 @@ impl<'a> Pass<'a> {
       }
     }
   }
+
+  /// [`g3_attend`](Self::g3_attend) of one row `lane` of a batch's queries: `q` rows `stride`
+  /// floats apart, over the cache `kv`, at `n` keys, into row `lane` of `o`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_attend_lane(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [lane, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+    window: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let params = [
+      n as u32,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      lane as u32,
+      stride as u32,
+      window as u32,
+    ];
+    let k = self.gpu.gemma3();
+    self.run(&k.attend, &[q, kv, part, o], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
+    if n > ATTEND_KEYS {
+      self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
+    }
+  }
 }
 
 #[cfg(test)]

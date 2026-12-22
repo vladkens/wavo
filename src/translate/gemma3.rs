@@ -14,7 +14,7 @@ use crate::cpu::ops::{head_norm_order, rms_norm as cpu_rms_norm, softmax_row};
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear as GpuLinear, Pass, attend_len};
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
 use crate::transformer::{parallel, rope_table};
 
 /// Layers per sliding-window pattern: `layer % 6 == 5` is global, the rest local.
@@ -640,6 +640,8 @@ pub(crate) struct GpuModel {
 pub(crate) struct GpuBuffers {
   pub cols: usize,
   pub rows: usize,
+  /// Decode lanes whose K/V caches `kv` holds (1 for single-cue runs).
+  pub lanes: usize,
   pub x: Buffer,
   y: Buffer,
   t: Buffer,
@@ -656,8 +658,11 @@ pub(crate) struct GpuBuffers {
   zeros: Buffer,
   rope_global: Buffer,
   rope_local: Buffer,
-  /// Per-layer F16 K/V cache, K then V by position.
-  kv: Vec<Buffer>,
+  /// Per-lane F16 K/V cache, `[lane][layer]`, K then V by position.
+  kv: Vec<Vec<Buffer>>,
+  /// One K and one V row, for packing one lane of a batched step.
+  k_row: Buffer,
+  v_row: Buffer,
 }
 
 impl GpuModel {
@@ -707,6 +712,29 @@ impl GpuModel {
   }
 
   pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize, table: &[f32]) -> GpuBuffers {
+    self.buffers_n(gpu, 1, rows, cols, table)
+  }
+
+  /// Buffers for `lanes` concurrent decode lanes, each with its own K/V cache.
+  pub fn batch_buffers(
+    &self,
+    gpu: &Gpu,
+    lanes: usize,
+    rows: usize,
+    cols: usize,
+    table: &[f32],
+  ) -> GpuBuffers {
+    self.buffers_n(gpu, lanes.max(1), rows, cols, table)
+  }
+
+  fn buffers_n(
+    &self,
+    gpu: &Gpu,
+    lanes: usize,
+    rows: usize,
+    cols: usize,
+    table: &[f32],
+  ) -> GpuBuffers {
     let c = &self.cfg;
     let r = rows.next_multiple_of(64);
     let (d, f, hd) = (c.d, c.d_ff, c.hd);
@@ -717,10 +745,13 @@ impl GpuModel {
     gpu.write(&rope_global, &table[..cols * hd]);
     let rope_local = gpu.buffer(cols * hd);
     gpu.write(&rope_local, &self.rope_local[..cols * hd]);
-    let kv = (0..c.layers).map(|_| gpu.buffer(2 * cols * c.kv_heads * c.pairs())).collect();
+    let cache = || gpu.buffer(2 * cols * c.kv_heads * c.pairs());
+    let kv: Vec<Vec<Buffer>> =
+      (0..lanes).map(|_| (0..c.layers).map(|_| cache()).collect()).collect();
     GpuBuffers {
       cols,
       rows,
+      lanes,
       x: gpu.buffer(r * d),
       y: gpu.buffer(r * d),
       t: gpu.buffer(r * d),
@@ -733,11 +764,13 @@ impl GpuModel {
       act: gpu.buffer(r * f),
       part: gpu.buffer(part_len),
       part_len,
-      logits: gpu.buffer(self.embed.width()),
+      logits: gpu.buffer(lanes * self.embed.width()),
       zeros: gpu.buffer(d),
       rope_global,
       rope_local,
       kv,
+      k_row: gpu.buffer(kv_dim),
+      v_row: gpu.buffer(kv_dim),
     }
   }
 
@@ -754,6 +787,11 @@ impl GpuModel {
   }
 
   pub fn record_rows(&self, p: &mut Pass, b: &GpuBuffers, rows: usize, pos: usize) {
+    self.record_rows_kv(p, b, &b.kv[0], rows, pos);
+  }
+
+  /// [`record_rows`](Self::record_rows) into the given per-layer K/V cache, one lane's.
+  fn record_rows_kv(&self, p: &mut Pass, b: &GpuBuffers, kv: &[Buffer], rows: usize, pos: usize) {
     let c = &self.cfg;
     let (d, f, hd) = (c.d, c.d_ff, c.hd);
     let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
@@ -783,10 +821,10 @@ impl GpuModel {
         c.rms_eps,
         Some((rope, pos)),
       );
-      p.g3_kv_pack(&b.k, &b.v, &b.kv[li], rows, pos, c.kv_heads, hd, b.cols);
+      p.g3_kv_pack(&b.k, &b.v, &kv[li], rows, pos, c.kv_heads, hd, b.cols);
       p.g3_attend(
         &b.q,
-        &b.kv[li],
+        &kv[li],
         (&b.part, b.part_len),
         &b.att,
         [pos + rows, b.cols],
@@ -807,6 +845,18 @@ impl GpuModel {
   }
 
   pub fn record_step(&self, p: &mut Pass, b: &GpuBuffers, token: (&Buffer, usize), pos: usize) {
+    self.record_step_kv(p, b, &b.kv[0], token, pos);
+  }
+
+  /// [`record_step`](Self::record_step) into the given per-layer K/V cache, one lane's.
+  fn record_step_kv(
+    &self,
+    p: &mut Pass,
+    b: &GpuBuffers,
+    kv: &[Buffer],
+    token: (&Buffer, usize),
+    pos: usize,
+  ) {
     let c = &self.cfg;
     let (d, f, hd) = (c.d, c.d_ff, c.hd);
     let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
@@ -829,10 +879,10 @@ impl GpuModel {
         c.rms_eps,
         Some((rope, pos)),
       );
-      p.g3_kv_pack(&b.k, &b.v, &b.kv[li], 1, pos, c.kv_heads, hd, b.cols);
+      p.g3_kv_pack(&b.k, &b.v, &kv[li], 1, pos, c.kv_heads, hd, b.cols);
       p.g3_attend(
         &b.q,
-        &b.kv[li],
+        &kv[li],
         (&b.part, b.part_len),
         &b.att,
         [pos + 1, b.cols],
@@ -852,6 +902,224 @@ impl GpuModel {
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.rms_eps);
     p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }
+
+  /// Records one batched decode step for `lanes` rows: lane `r` reads its token from
+  /// `tokens.0[tokens.1 + r]`, attends over its own cache `b.kv[r]` at `pos[r]`, and writes its
+  /// argmax token to `out.0[out.1 + r]`. Lanes past their stop still run, frozen at their last
+  /// position, and their output is ignored by the caller.
+  fn record_step_batch(
+    &self,
+    p: &mut Pass,
+    b: &GpuBuffers,
+    lanes: usize,
+    tokens: (&Buffer, usize),
+    pos: &[usize],
+    out: (&Buffer, usize),
+  ) {
+    let c = &self.cfg;
+    let (d, f, hd) = (c.d, c.d_ff, c.hd);
+    let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
+    let group = c.group();
+    assert!(lanes <= b.lanes && pos.len() >= lanes, "batch lanes fit the buffers");
+    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), tokens, lanes, 0);
+    p.g3_scale(&b.x, 0, lanes * d, self.scale_d);
+    for (li, l) in self.layers.iter().enumerate() {
+      let rope = if c.is_global(li) { &b.rope_global } else { &b.rope_local };
+      let window = c.window(li);
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, lanes, d, c.rms_eps);
+      p.gemv_batch(&b.y, &l.q, &b.q, lanes, Epilogue::Bias);
+      p.gemv_batch(&b.y, &l.k, &b.k, lanes, Epilogue::Bias);
+      p.gemv_batch(&b.y, &l.v, &b.v, lanes, Epilogue::Bias);
+      for r in 0..lanes {
+        let lane = r * q_dim;
+        let k_lane = r * kv_dim;
+        p.head_norm(
+          &b.q,
+          (&l.q_norm, 0),
+          1,
+          [q_dim, lane, c.heads, hd],
+          c.rms_eps,
+          Some((rope, pos[r])),
+        );
+        p.head_norm(
+          &b.k,
+          (&l.k_norm, 0),
+          1,
+          [kv_dim, k_lane, c.kv_heads, hd],
+          c.rms_eps,
+          Some((rope, pos[r])),
+        );
+        p.copy_rows(&b.k, &b.k_row, &[(r, 0, 1)], kv_dim);
+        p.copy_rows(&b.v, &b.v_row, &[(r, 0, 1)], kv_dim);
+        p.g3_kv_pack(&b.k_row, &b.v_row, &b.kv[r][li], 1, pos[r], c.kv_heads, hd, b.cols);
+        p.g3_attend_lane(
+          &b.q,
+          &b.kv[r][li],
+          &b.part,
+          &b.att,
+          [pos[r] + 1, b.cols],
+          [r, q_dim],
+          [c.heads, hd, group],
+          window,
+        );
+      }
+      p.gemv_batch(&b.att, &l.out, &b.t, lanes, Epilogue::Bias);
+      p.g3_rms_add(&b.x, &b.t, &l.post_attn, lanes, d, 0, c.rms_eps);
+      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, lanes, d, c.rms_eps);
+      p.gemv_batch(&b.y, &l.up, &b.up, lanes, Epilogue::Bias);
+      p.gemv_batch(&b.y, &l.gate, &b.gate, lanes, Epilogue::Bias);
+      p.g3_geglu(&b.up, &b.gate, &b.act, lanes, f);
+      p.gemv_batch(&b.act, &l.down, &b.t, lanes, Epilogue::Bias);
+      p.g3_rms_add(&b.x, &b.t, &l.post_ffw, lanes, d, 0, c.rms_eps);
+    }
+    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.rms_eps);
+    p.gemv_batch(&b.y, &self.embed, &b.logits, lanes, Epilogue::Bias);
+    let (vocab, stride) = (c.vocab_size, self.embed.width());
+    for r in 0..lanes {
+      p.argmax_at(&b.logits, r * stride, (out.0, out.1 + r), vocab);
+    }
+  }
+
+  /// Greedy decode of independent prompts in up to `max_lanes` parallel lanes, each with its own
+  /// F16 K/V cache, returning tokens in caller order.
+  ///
+  /// Prompts are scheduled longest first in groups of at most `max_lanes`; a group prefills each
+  /// lane, then decodes all its lanes in lockstep so every weight matrix is read once per step.
+  /// A lane stops at `is_stop`, its cap or its context, while the group's other lanes continue.
+  /// `table` is the global-layer RoPE table (`[max_pos][hd]`), as for single-cue runs.
+  pub fn generate_batch_stream(
+    &self,
+    gpu: &Gpu,
+    prompts: &[&[u32]],
+    max_new_per_prompt: &[usize],
+    max_lanes: usize,
+    is_stop: impl Fn(u32) -> bool,
+    table: &[f32],
+  ) -> Result<Vec<Vec<u32>>> {
+    assert_eq!(prompts.len(), max_new_per_prompt.len(), "one cap per prompt");
+    let n_prompts = prompts.len();
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_prompts];
+    let max_ctx = self.cfg.max_pos.min(super::MAX_CTX);
+    let limits: Vec<usize> = (0..n_prompts)
+      .map(|i| max_new_per_prompt[i].min(max_ctx.saturating_sub(prompts[i].len())))
+      .collect();
+    let runnable = |i: usize| !prompts[i].is_empty() && limits[i] > 0;
+
+    let order: Vec<usize> = schedule_order(prompts).into_iter().filter(|&i| runnable(i)).collect();
+    if order.is_empty() {
+      return Ok(out);
+    }
+    let max_cols = order.iter().map(|&i| prompts[i].len() + limits[i]).max().unwrap().min(max_ctx);
+    let max_prefill = order.iter().map(|&i| prompts[i].len() - 1).max().unwrap_or(0);
+    let lanes = max_lanes.clamp(1, 8).min(order.len());
+    let rows = max_prefill.max(lanes).max(1);
+    let b = self.batch_buffers(gpu, lanes, rows, max_cols, table);
+
+    const AHEAD: usize = 4;
+    let chain = gpu.buffer((AHEAD + 1) * lanes);
+    let read = gpu.readback((AHEAD + 1) * lanes);
+    let mut groups = Groups::new();
+    let mut tok = vec![0u32; lanes];
+    let mut pos = vec![0usize; lanes];
+    let mut limit = vec![0usize; lanes];
+    let mut owner = vec![None; lanes];
+
+    for group in order.chunks(lanes) {
+      let b_len = group.len();
+      // Prefill every lane's own cache (all but its last token) in one call.
+      let mut pre_ids: Vec<f32> = Vec::new();
+      let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+      for (r, &i) in group.iter().enumerate() {
+        let ids = prompts[i];
+        let last = ids.len() - 1;
+        let start = pre_ids.len();
+        pre_ids.extend(ids[..last].iter().map(|&id| f32::from_bits(id)));
+        ranges.push((r, start, last));
+        owner[r] = Some(i);
+        tok[r] = ids[last];
+        pos[r] = last;
+        limit[r] = limits[i];
+      }
+      let id_buf = gpu.buffer(pre_ids.len().max(1));
+      if !pre_ids.is_empty() {
+        gpu.write(&id_buf, &pre_ids);
+      }
+      let _ = gpu.run(&mut groups, &b.x, &read, 1, |pass| {
+        for &(r, start, n) in &ranges {
+          if n > 0 {
+            self.record_embed(pass, &b, (&id_buf, start), n, 0);
+            self.record_rows_kv(pass, &b, &b.kv[r], n, 0);
+          }
+        }
+      })?;
+
+      let mut done = vec![false; b_len];
+      let mut left = b_len;
+      gpu.write(&chain, &(0..b_len).map(|r| f32::from_bits(tok[r])).collect::<Vec<_>>());
+      while left > 0 {
+        let max_pos = (0..b_len).filter(|&r| !done[r]).map(|r| pos[r]).max().unwrap();
+        let steps = AHEAD.min(max_cols - max_pos);
+        if steps == 0 {
+          break;
+        }
+        let step_pos: Vec<Vec<usize>> = (0..steps)
+          .map(|i| (0..b_len).map(|r| if done[r] { pos[r] } else { pos[r] + i }).collect())
+          .collect();
+        let data = gpu.run(&mut groups, &chain, &read, (steps + 1) * b_len, |pass| {
+          for (i, pos_i) in step_pos.iter().enumerate().take(steps) {
+            self.record_step_batch(
+              pass,
+              &b,
+              b_len,
+              (&chain, i * b_len),
+              pos_i,
+              (&chain, (i + 1) * b_len),
+            );
+          }
+        })?;
+        for r in 0..b_len {
+          if done[r] {
+            continue;
+          }
+          let generated = &mut out[owner[r].unwrap()];
+          for i in 0..steps {
+            let t = data[(i + 1) * b_len + r].to_bits();
+            if !accept_token(generated, t, limit[r], &is_stop) {
+              done[r] = true;
+              left -= 1;
+              break;
+            }
+            pos[r] += 1;
+            tok[r] = t;
+          }
+        }
+        gpu.write(&chain, &(0..b_len).map(|r| f32::from_bits(tok[r])).collect::<Vec<_>>());
+      }
+    }
+    Ok(out)
+  }
+}
+
+/// Appends `token` to `out` unless it stops the lane (`is_stop`, or `out` already at `cap`);
+/// returns whether the lane continues.
+fn accept_token(
+  out: &mut Vec<u32>,
+  token: u32,
+  cap: usize,
+  is_stop: &impl Fn(u32) -> bool,
+) -> bool {
+  if is_stop(token) || out.len() >= cap {
+    return false;
+  }
+  out.push(token);
+  true
+}
+
+/// Indices of `prompts` longest first, ties by index: lanes of one group then run similar lengths.
+fn schedule_order(prompts: &[&[u32]]) -> Vec<usize> {
+  let mut order: Vec<usize> = (0..prompts.len()).collect();
+  order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
+  order
 }
 
 #[cfg(test)]
@@ -983,5 +1251,58 @@ mod tests {
       assert!((gelu_tanh(x) - want).abs() < 1e-5, "x={x}");
     }
     assert!((geglu(2.0, 1.0) - 2.0 * gelu_tanh(1.0)).abs() < 1e-6);
+  }
+
+  #[test]
+  fn schedules_longest_prompts_first() {
+    let p = [vec![1u32], vec![1, 2, 3], vec![1, 2], vec![1, 2, 3]];
+    let refs: Vec<&[u32]> = p.iter().map(Vec::as_slice).collect();
+    assert_eq!(schedule_order(&refs), vec![1, 3, 2, 0]);
+    assert!(schedule_order(&[]).is_empty());
+  }
+
+  #[test]
+  fn chain_accepts_until_stop_or_cap() {
+    let stop = |t: u32| t == 5;
+    let mut out = Vec::new();
+    assert!(accept_token(&mut out, 3, 8, &stop));
+    assert!(accept_token(&mut out, 4, 8, &stop));
+    assert!(!accept_token(&mut out, 5, 8, &stop), "a stop token ends the lane");
+    assert_eq!(out, vec![3, 4]);
+
+    let mut out = Vec::new();
+    for t in [7, 8, 9] {
+      accept_token(&mut out, t, 2, &stop);
+    }
+    assert_eq!(out, vec![7, 8], "the cap ends the lane without an extra token");
+  }
+
+  /// Lanes of one call each reproduce what the same prompt gets alone in one lane (set
+  /// `WAVO_GEMMA3_TEST_GGUF` to a model file to run it).
+  #[test]
+  fn batch_lanes_match_a_single_lane() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let Some(path) = std::env::var_os("WAVO_GEMMA3_TEST_GGUF") else { return };
+    let g = Gguf::open(std::path::Path::new(&path)).unwrap();
+    let cfg = Config::load(&g).unwrap();
+    let model = GpuModel::load(&gpu, &g, cfg.clone()).unwrap();
+    let max_ctx = cfg.max_pos.min(super::super::MAX_CTX);
+    let table = rope_table(cfg.rope_theta, cfg.hd, max_ctx);
+    let prompts: Vec<Vec<u32>> = vec![
+      vec![2, 4, 6, 7, 8, 5],
+      vec![2, 4, 9],
+      vec![2, 4, 6, 7, 8, 9, 10, 11, 5],
+      vec![2, 4, 12],
+    ];
+    let caps = [4usize, 3, 5, 2];
+    let refs: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
+    let stop = |t: u32| t == cfg.eos || t == cfg.end_of_turn;
+    let batch = model.generate_batch_stream(&gpu, &refs, &caps, 4, stop, &table).unwrap();
+    for (i, prompt) in prompts.iter().enumerate() {
+      let one = model
+        .generate_batch_stream(&gpu, &[prompt.as_slice()], &[caps[i]], 1, stop, &table)
+        .unwrap();
+      assert_eq!(batch[i], one[0], "prompt {i} differs between 4 lanes and 1");
+    }
   }
 }
