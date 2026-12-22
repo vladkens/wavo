@@ -49,7 +49,7 @@ pub fn tag_translation(
   if is_empty_output(source, hypothesis) {
     tags.push(ErrorTag::EmptyOutput);
   }
-  if has_prompt_leakage(hypothesis) {
+  if has_prompt_leakage(source, hypothesis) {
     tags.push(ErrorTag::PromptLeakage);
   }
   match number_diff(source, hypothesis) {
@@ -83,7 +83,7 @@ fn is_empty_output(source: &str, hypothesis: &str) -> bool {
   hypothesis.trim().is_empty() && !source.trim().is_empty()
 }
 
-fn has_prompt_leakage(hypothesis: &str) -> bool {
+fn has_prompt_leakage(source: &str, hypothesis: &str) -> bool {
   const MARKERS: &[&str] = &[
     "【Constraints】",
     "【Source Text】",
@@ -93,7 +93,34 @@ fn has_prompt_leakage(hypothesis: &str) -> bool {
     "</think>",
     "Translate the following segment",
   ];
-  MARKERS.iter().any(|m| hypothesis.contains(m))
+  if MARKERS.iter().any(|m| hypothesis.contains(m)) {
+    return true;
+  }
+  if has_speaker_tag(hypothesis) && !has_speaker_tag(source) {
+    return true;
+  }
+  let hyp_lower = hypothesis.to_ascii_lowercase();
+  let src_lower = source.to_ascii_lowercase();
+  hyp_lower.contains("[note:") && !src_lower.contains("[note:")
+}
+
+/// Whether `text` contains a context speaker marker such as `[S01]` or `[S52]`.
+fn has_speaker_tag(text: &str) -> bool {
+  let bytes = text.as_bytes();
+  let mut i = 0;
+  while i + 3 < bytes.len() {
+    if bytes[i] == b'[' && bytes[i + 1] == b'S' {
+      let mut j = i + 2;
+      while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+      }
+      if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
+        return true;
+      }
+    }
+    i += 1;
+  }
+  false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,5 +537,23 @@ mod tests {
     let b = [rng2.next_u64(), rng2.next_u64(), rng2.next_u64()];
     assert_eq!(a, b);
     assert_ne!(a[0], a[1]);
+  }
+
+  #[test]
+  fn prompt_leakage_catches_speaker_tags_and_meta_notes() {
+    let spk = tag_translation("1", "ru->en", "w", "Привет.", "[S52] Hello.\n[S53] Hi.");
+    assert!(spk.tags.contains(&ErrorTag::PromptLeakage));
+
+    let kept = tag_translation("2", "ru->en", "w", "[S01] Привет.", "[S01] Hello.");
+    assert!(!kept.tags.contains(&ErrorTag::PromptLeakage));
+
+    let note = tag_translation(
+      "3",
+      "ru->en",
+      "w",
+      "Здесь.",
+      "Here\n\n[Note: The source text is translated as Here.]",
+    );
+    assert!(note.tags.contains(&ErrorTag::PromptLeakage));
   }
 }

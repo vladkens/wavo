@@ -114,13 +114,20 @@ fn decide_from_lid(
     return None;
   }
   if !script_mismatch(text, &target_norm) {
-    // On multi-word Latin lines where `classify_utterance` abstained below 0.5 confidence (common
-    // for 8-12 word English subtitles), fall back to `lid::should_translate` so real sentences are
-    // not left untranslated while short cognates ("La radio", "police") stay untouched.
-    if res.evidence == "latin-ambiguous"
-      && let Some(src) = lid::should_translate(&lid::strip_markup_and_events(text), &target_norm)
-    {
-      return Some(Some(src.to_string()));
+    // When `classify_utterance` abstained below 0.5 confidence in the target's script:
+    // - An explicit differing `--from` hint (`en -> es`) translates it directly.
+    // - Without a hint targeting English, keep the line untouched so low-confidence whatlang noise
+    //   (e.g. `cym` at 0.002 or `nob` at 0.05 on short colloquial English) never rewrites real
+    //   English dialogue. Other Latin targets still fall back to `lid::should_translate`.
+    if res.evidence == "latin-ambiguous" {
+      if hint.is_some() {
+        return Some(hint);
+      }
+      if target_norm != "en"
+        && let Some(src) = lid::should_translate(&lid::strip_markup_and_events(text), &target_norm)
+      {
+        return Some(Some(src.to_string()));
+      }
     }
     return None;
   }
@@ -1007,5 +1014,19 @@ mod tests {
     assert_eq!(out[3], "I am fine", "repeated span retried and adopted");
     assert_eq!(out[4], "Hello world", "cross-script untranslated copy retried and adopted");
     assert_eq!(out[5], "【Constraints】 still bad", "worse retry is ignored");
+  }
+
+  #[test]
+  fn ambiguous_english_lines_stay_untranslated_for_en_target() {
+    for line in [
+      "Be home for dinner.",
+      "We talked about it?",
+      "It's me. Forgot my keys.",
+      "Let me put it a different way.",
+    ] {
+      assert_eq!(decide_source(line, "en", None, None), None, "{line}");
+      assert_eq!(decide_source(line, "en", None, Some("en")), None, "{line}");
+      assert_eq!(decide_source(line, "en", None, Some("fr")), Some(Some("fr".into())), "{line}");
+    }
   }
 }
