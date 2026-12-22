@@ -302,9 +302,9 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 
 mod tiers;
 use tiers::{
-  AttentionTier, ByWeight, Cohere, Decoder, Fast, FastPipelines, FastTier, GemmWeight, Gemma3,
-  Gemma4, MatrixSize, MetalGemm, Portable, PortableGemm, PortableTile, ProbeSpec, Qwen3Batch,
-  Qwen35, TensorGemm, Zap, compile_fast, compile_pipeline, try_compile,
+  AttentionTier, ByWeight, Decoder, Fast, FastPipelines, FastTier, GemmWeight, MatrixSize,
+  MetalGemm, Portable, PortableGemm, PortableTile, ProbeSpec, TensorGemm, compile_fast,
+  compile_pipeline, try_compile,
 };
 
 /// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
@@ -1288,108 +1288,6 @@ impl Gpu {
     } else {
       Reduction::Portable
     }
-  }
-
-  fn zap(&self) -> &Zap {
-    self.kernels.zap.get_or_init(|| {
-      let device = &self.device;
-      let m = module(device, &shader::zap_source(self.reduction(0)));
-      let k = |entry: &str| pipeline(device, &m, entry, &[]);
-      Zap {
-        im2col2d: k("im2col2d"),
-        dw2d: k("dw2d"),
-        rms_norm: k("rms_norm"),
-        rms_norm_row: k("rms_norm_row"),
-        mix_norm: k("mix_norm"),
-        gate: k("gate"),
-        col_mean: k("col_mean"),
-        conv: k("zap_conv"),
-        scale2: k("scale2"),
-        zero: k("zero"),
-        rope: k("rope_pairs"),
-      }
-    })
-  }
-
-  fn cohere(&self) -> &Cohere {
-    self.kernels.cohere.get_or_init(|| {
-      let m = module(&self.device, &shader::cohere_source(self.reduction(0)));
-      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Cohere {
-        head_norm: k("head_norm"),
-        qkv_norm_pack: k("qkv_norm_pack"),
-        swiglu_rows: k("swiglu_rows"),
-      }
-    })
-  }
-
-  fn qwen35(&self) -> &Qwen35 {
-    self.kernels.qwen35.get_or_init(|| {
-      let m = module(&self.device, &shader::qwen35_source(self.reduction(32)));
-      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Qwen35 {
-        conv_silu: k("conv_silu"),
-        gdn_prep: k("gdn_prep"),
-        gdn_recur: k("gdn_recur"),
-        norm_gated: k("norm_gated"),
-        attn_prep: k("attn_prep"),
-        attend_gated: k("attend_gated"),
-        combine_gated: k("combine_gated"),
-        copy_u32: k("copy_u32"),
-        conv_silu_b: k("conv_silu_b"),
-        gdn_recur_b: k("gdn_recur_b"),
-        attn_prep_b: k("attn_prep_b"),
-        attend_gated_b: k("attend_gated_b"),
-        combine_gated_b: k("combine_gated_b"),
-        argmax_b_part: k("argmax_b_part"),
-        argmax_b_merge: k("argmax_b_merge"),
-        inc_pos: k("inc_pos"),
-      }
-    })
-  }
-
-  fn gemma4(&self) -> &Gemma4 {
-    self.kernels.gemma4.get_or_init(|| {
-      let m = module(&self.device, &shader::gemma4_source(self.reduction(0)));
-      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Gemma4 {
-        gelu_mul: k("g4_gelu_mul"),
-        ple: k("g4_ple"),
-        rms_add_scale: k("g4_rms_add_scale"),
-        pack: k("g4_pack"),
-        attend: k("g4_attend_rows"),
-      }
-    })
-  }
-
-  fn gemma3(&self) -> &Gemma3 {
-    self.kernels.gemma3.get_or_init(|| {
-      let m = module(&self.device, include_str!("gemma3.wgsl"));
-      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Gemma3 {
-        geglu: k("geglu"),
-        rms_add: k("rms_add"),
-        scale: k("scale"),
-        kv_pack: k("kv_pack"),
-        attend: k("attend"),
-        combine: k("combine"),
-      }
-    })
-  }
-
-  fn qwen3_batch(&self) -> &Qwen3Batch {
-    self.kernels.qwen3_batch.get_or_init(|| {
-      let m = module(&self.device, &shader::qwen3_batch_source(self.reduction(0)));
-      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
-      Qwen3Batch {
-        qkv_norm_pack_b: k("qkv_norm_pack_b"),
-        attend_b: k("attend_b"),
-        combine_b: k("combine_b"),
-        pack_q8_at: k("pack_q8_at"),
-        qkv_norm_pack_b_q8: k("qkv_norm_pack_b_q8"),
-        attend_b_q8: k("attend_b_q8"),
-      }
-    })
   }
 
   /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.

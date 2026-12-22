@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
+use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Zap};
 use super::pipelines::GemvCache;
 use super::shader::{self, FastStage, Reduction, WtStaging};
 use super::{Buffer, Linear, Pipeline, WEIGHT_TYPES, module, pipeline};
@@ -158,77 +159,6 @@ pub(super) struct Portable {
   pub(super) qwen3_batch: OnceLock<Qwen3Batch>,
   /// Compiled on first use: only Gemma 4 translation models need them.
   pub(super) gemma4: OnceLock<Gemma4>,
-}
-
-/// `zap.wgsl`.
-pub(super) struct Zap {
-  pub(super) im2col2d: Pipeline,
-  pub(super) dw2d: Pipeline,
-  pub(super) rms_norm: Pipeline,
-  pub(super) rms_norm_row: Pipeline,
-  pub(super) mix_norm: Pipeline,
-  pub(super) gate: Pipeline,
-  pub(super) col_mean: Pipeline,
-  pub(super) conv: Pipeline,
-  pub(super) scale2: Pipeline,
-  pub(super) zero: Pipeline,
-  pub(super) rope: Pipeline,
-}
-
-/// `cohere.wgsl`.
-pub(super) struct Cohere {
-  pub(super) head_norm: Pipeline,
-  pub(super) qkv_norm_pack: Pipeline,
-  pub(super) swiglu_rows: Pipeline,
-}
-
-/// `gemma4.wgsl`.
-pub(super) struct Gemma4 {
-  pub(super) gelu_mul: Pipeline,
-  pub(super) ple: Pipeline,
-  pub(super) rms_add_scale: Pipeline,
-  pub(super) pack: Pipeline,
-  pub(super) attend: Pipeline,
-}
-
-/// `qwen35.wgsl`.
-pub(super) struct Qwen35 {
-  pub(super) conv_silu: Pipeline,
-  pub(super) gdn_prep: Pipeline,
-  pub(super) gdn_recur: Pipeline,
-  pub(super) norm_gated: Pipeline,
-  pub(super) attn_prep: Pipeline,
-  pub(super) attend_gated: Pipeline,
-  pub(super) combine_gated: Pipeline,
-  pub(super) copy_u32: Pipeline,
-  pub(super) conv_silu_b: Pipeline,
-  pub(super) gdn_recur_b: Pipeline,
-  pub(super) attn_prep_b: Pipeline,
-  pub(super) attend_gated_b: Pipeline,
-  pub(super) combine_gated_b: Pipeline,
-  pub(super) argmax_b_part: Pipeline,
-  pub(super) argmax_b_merge: Pipeline,
-  pub(super) inc_pos: Pipeline,
-}
-
-/// `gemma3.wgsl`.
-pub(super) struct Gemma3 {
-  pub(super) geglu: Pipeline,
-  pub(super) rms_add: Pipeline,
-  pub(super) scale: Pipeline,
-  pub(super) kv_pack: Pipeline,
-  pub(super) attend: Pipeline,
-  pub(super) combine: Pipeline,
-}
-
-/// `qwen3_batch.wgsl`.
-pub(super) struct Qwen3Batch {
-  pub(super) qkv_norm_pack_b: Pipeline,
-  pub(super) attend_b: Pipeline,
-  pub(super) combine_b: Pipeline,
-  pub(super) pack_q8_at: Pipeline,
-  pub(super) qkv_norm_pack_b_q8: Pipeline,
-  pub(super) attend_b_q8: Pipeline,
 }
 
 impl Portable {
