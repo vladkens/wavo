@@ -651,6 +651,42 @@ mod classify_tests {
   }
 
   #[test]
+  fn english_subtitle_cues_below_half_confidence() {
+    // whatlang reports English under 0.5 for a cue this short, so `classify_utterance`
+    // abstains: a Latin script's language needs whatlang reliable or at least half sure.
+    for cue in [
+      "And so my fellow Americans\nask not what your country",
+      "can do for you, ask what\nyou can do for your country.",
+    ] {
+      assert_eq!(
+        said(cue, None),
+        LidResult { code: None, confidence: 0.0, evidence: "latin-ambiguous", unknown: true },
+        "{cue}"
+      );
+      // Translation needs less certainty: a multi-word Latin line that isn't the target's
+      // language is still worth translating.
+      assert_eq!(should_translate(cue, "es"), Some("en"), "{cue}");
+    }
+  }
+
+  #[test]
+  fn short_latin_cognates_stay_untranslated() {
+    // Too little signal to name the language, and two words or fewer is not translated
+    // between Latin scripts without a reliable call.
+    for text in ["La radio", "international", "police"] {
+      assert!(said(text, None).unknown, "{text}");
+      assert_eq!(should_translate(text, "es"), None, "{text}");
+    }
+  }
+
+  #[test]
+  fn spanish_cue_to_spanish_target() {
+    let text = "El tren sale del andén 12 a las seis y media de la tarde.";
+    assert_eq!(should_translate(text, "es"), None);
+    assert_eq!(said(text, None).code, Some("es"));
+  }
+
+  #[test]
   fn mixed_scripts_go_by_the_dominant_script() {
     assert_eq!(said("こんにちは hello", None).code, Some("ja"));
     assert_eq!(said("hello こんにちは", None).code, Some("ja"));

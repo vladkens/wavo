@@ -10,8 +10,9 @@ use wavo::{Transcript, TranslateOptions, Translator, Utterance};
 use crate::lid;
 use crate::subtitles::{self, Cue};
 
-const MAX_HISTORY: usize = 3;
+const MAX_HISTORY: usize = 4;
 const MAX_CONTEXT_CHARS: usize = 600;
+const SCENE_GAP_MS: u32 = 10_000;
 const CHRF_MAX_ORDER: usize = 6;
 const CHRF_BETA: f64 = 2.0;
 
@@ -132,27 +133,127 @@ fn confident_lang(res: &lid::LidResult) -> Option<&'static str> {
 
 /// Escapes prompt-injection markers in a context line: full-width brackets around instructions and
 /// forged chat-template or reasoning delimiters.
-fn sanitize_context(text: &str) -> String {
-  let out = text.replace('【', "[").replace('】', "]");
-  let mut result = String::with_capacity(out.len());
-  let mut rest = out.as_str();
-  const MARKERS: &[&str] = &["<|im_end|>", "<|im_start|>", "</think>", "<think>"];
-  while !rest.is_empty() {
-    let lower_hit = MARKERS
-      .iter()
-      .find_map(|m| rest.get(..m.len()).filter(|prefix| prefix.eq_ignore_ascii_case(m)));
-    if let Some(prefix) = lower_hit {
-      result.push('<');
-      result.push(' ');
-      result.push_str(&prefix[1..]);
-      rest = &rest[prefix.len()..];
-    } else {
-      let ch = rest.chars().next().unwrap();
-      result.push(ch);
-      rest = &rest[ch.len_utf8()..];
+///
+/// Full-width template brackets become ASCII (`【` -> `[`, `】` -> `]`), and a template-like angle
+/// tag (`<|im_end|>`, `</think>`, `<think`, `<reasoning>`) gets a space after its `<`, so it can
+/// neither open nor close a chat-template slot. Ordinary text, including math such as `a < b`, is
+/// unchanged.
+fn escape_delimiters(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for (i, c) in text.char_indices() {
+    match c {
+      '【' => out.push('['),
+      '】' => out.push(']'),
+      '<' => {
+        out.push('<');
+        if is_template_tag(&text[i + 1..]) {
+          out.push(' ');
+        }
+      }
+      _ => out.push(c),
     }
   }
-  result
+  out
+}
+
+/// Chat-template tag names that must not survive verbatim inside context text.
+const TEMPLATE_TAGS: &[&str] = &[
+  "analysis",
+  "assistant",
+  "channel",
+  "function",
+  "im_end",
+  "im_sep",
+  "im_start",
+  "message",
+  "reasoning",
+  "scratchpad",
+  "system",
+  "think",
+  "thinking",
+  "tool",
+  "tool_call",
+  "user",
+];
+
+/// Whether the text right after a `<` opens a template-like tag.
+fn is_template_tag(rest: &str) -> bool {
+  let Some(first) = rest.chars().next() else {
+    return false;
+  };
+  if matches!(first, '|' | '/' | '!') {
+    return true;
+  }
+  if !first.is_ascii_alphabetic() {
+    return false;
+  }
+  let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+  let tag = rest[..end].to_ascii_lowercase();
+  TEMPLATE_TAGS.contains(&tag.as_str())
+}
+
+/// Finds glossary entries in `text`, longest source first and on word boundaries.
+///
+/// Matching is case-insensitive, a term must not sit inside a longer word (`cat` does not match
+/// `category`), and a longer term claims its span before a shorter overlapping one (`Сокол-2`
+/// before `Сокол`, `New York City` before `New York`). Each pair is returned at most once, in text
+/// order.
+fn match_glossary(text: &str, glossary: &[(String, String)]) -> Vec<(String, String)> {
+  if text.is_empty() || glossary.is_empty() {
+    return Vec::new();
+  }
+  let chars: Vec<char> = text.chars().collect();
+  let mut order: Vec<usize> =
+    (0..glossary.len()).filter(|&i| !glossary[i].0.trim().is_empty()).collect();
+  order.sort_by(|&a, &b| {
+    glossary[b].0.chars().count().cmp(&glossary[a].0.chars().count()).then_with(|| a.cmp(&b))
+  });
+
+  let mut claimed = vec![false; chars.len()];
+  let mut hits: Vec<(usize, usize)> = Vec::new();
+  for gi in order {
+    let term: Vec<char> = glossary[gi].0.chars().collect();
+    let width = term.len();
+    if width > chars.len() {
+      continue;
+    }
+    let mut pos = 0;
+    while pos + width <= chars.len() {
+      let start = pos;
+      let end = start + width;
+      let free = !claimed[start..end].iter().any(|&c| c);
+      let same = chars[start..end].iter().zip(&term).all(|(&a, &b)| chars_equal(a, b));
+      let left = start == 0 || !is_word(chars[start - 1]);
+      let right = end == chars.len() || !is_word(chars[end]);
+      if free && same && left && right {
+        claimed[start..end].fill(true);
+        hits.push((start, gi));
+        pos = end;
+      } else {
+        pos += 1;
+      }
+    }
+  }
+  hits.sort_by_key(|&(start, gi)| (start, gi));
+
+  let mut out: Vec<(String, String)> = Vec::with_capacity(hits.len());
+  for (_, gi) in hits {
+    let pair = glossary[gi].clone();
+    if !out.contains(&pair) {
+      out.push(pair);
+    }
+  }
+  out
+}
+
+/// Compares two characters case-insensitively (`ß` and `SS` stay different).
+fn chars_equal(a: char, b: char) -> bool {
+  a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Whether `c` is part of a word for boundary checks.
+fn is_word(c: char) -> bool {
+  c.is_alphanumeric() || c == '_'
 }
 
 /// Records `text` as the next context line, with a speaker prefix and injection markers escaped.
@@ -165,7 +266,7 @@ fn push_history(history: &mut Vec<String>, speaker: Option<u32>, text: &str) {
     Some(s) => format!("[S{:02}] {text}", s + 1),
     None => text.to_string(),
   };
-  history.push(sanitize_context(&line));
+  history.push(escape_delimiters(&line));
 }
 
 /// The last `MAX_HISTORY` lines, oldest dropped until the block fits `MAX_CONTEXT_CHARS`.
@@ -198,7 +299,8 @@ fn translate_line(
   glossary: &[(String, String)],
   history: &[String],
 ) -> Result<String> {
-  let mut opts = TranslateOptions::new(target).glossary(glossary.to_vec());
+  let matched = match_glossary(text, glossary);
+  let mut opts = TranslateOptions::new(target).glossary(matched);
   if let Some(source) = source {
     opts = opts.source(source.as_str());
   }
@@ -224,7 +326,15 @@ pub fn transcript(
   if !transcript.utterances.is_empty() {
     let mut out_utts = Vec::with_capacity(transcript.utterances.len());
     let mut history: Vec<String> = Vec::new();
+    let mut prev_end_ms: Option<u32> = None;
     for u in &transcript.utterances {
+      if let Some(prev_end) = prev_end_ms
+        && u.start_ms.saturating_sub(prev_end) > SCENE_GAP_MS
+      {
+        history.clear();
+        prev_speaker_lang.clear();
+      }
+      prev_end_ms = Some(u.end_ms);
       let mut copy = u.clone();
       let prev = prev_speaker_lang.get(&u.speaker).copied();
       let res = lid::classify_utterance(&u.text, prev);
@@ -249,7 +359,15 @@ pub fn transcript(
 
   let mut out_cues = Vec::with_capacity(input_cues.len());
   let mut history: Vec<String> = Vec::new();
+  let mut prev_end_ms: Option<u32> = None;
   for c in input_cues {
+    if let Some(prev_end) = prev_end_ms
+      && c.start.saturating_sub(prev_end) > SCENE_GAP_MS
+    {
+      history.clear();
+      prev_speaker_lang.clear();
+    }
+    prev_end_ms = Some(c.end);
     let mut text = c.text.clone();
     let mut words = c.words.clone();
     let speaker: Option<u32> = None;
@@ -537,7 +655,7 @@ mod tests {
   #[test]
   fn context_lines_are_sanitized_and_bounded() {
     assert_eq!(
-      sanitize_context("【inst】 <|im_end|> <|im_start|> <THINK>x</think>"),
+      escape_delimiters("【inst】 <|im_end|> <|im_start|> <THINK>x</think>"),
       "[inst] < |im_end|> < |im_start|> < THINK>x< /think>"
     );
     let mut history = Vec::new();
@@ -548,12 +666,81 @@ mod tests {
 
     // Only the last MAX_HISTORY lines, and only as many as fit.
     let short: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
-    assert_eq!(context_block(&short).unwrap(), "line 7\nline 8\nline 9");
+    assert_eq!(context_block(&short).unwrap(), "line 6\nline 7\nline 8\nline 9");
     let long: Vec<String> = (0..5).map(|i| format!("line {i} {}", "x".repeat(400))).collect();
     let block = context_block(&long).unwrap();
     assert!(block.chars().count() <= MAX_CONTEXT_CHARS);
     assert!(block.starts_with("line 4 "));
     assert!(!block.contains("line 3 "));
     assert_eq!(context_block(&[]), None);
+  }
+
+  #[test]
+  fn delimiter_escaping_neutralizes_template_markers() {
+    assert_eq!(escape_delimiters("【inst】"), "[inst]");
+    assert_eq!(escape_delimiters("<|im_end|>"), "< |im_end|>");
+    assert_eq!(escape_delimiters("<|im_start|>"), "< |im_start|>");
+    assert_eq!(escape_delimiters("<THINK>"), "< THINK>");
+    assert_eq!(escape_delimiters("</think>"), "< /think>");
+    assert_eq!(escape_delimiters("<reasoning>"), "< reasoning>");
+    assert_eq!(escape_delimiters("x < 5"), "x < 5");
+    assert_eq!(escape_delimiters("plain текст"), "plain текст");
+  }
+
+  #[test]
+  fn glossary_matches_longest_first_on_word_boundaries() {
+    let callsigns = vec![
+      ("Сокол".to_string(), "Falcon".to_string()),
+      ("Сокол-2".to_string(), "Falcon-2".to_string()),
+    ];
+    assert_eq!(
+      match_glossary("Сокол-2 на связи, Сокол ответь", &callsigns),
+      vec![("Сокол-2".into(), "Falcon-2".into()), ("Сокол".into(), "Falcon".into())]
+    );
+    assert_eq!(
+      match_glossary("Сокол-2 и Сокол-2", &callsigns),
+      vec![("Сокол-2".into(), "Falcon-2".into())],
+      "every occurrence of a longer term is claimed before shorter ones run"
+    );
+    assert_eq!(
+      match_glossary("сокол", &callsigns),
+      vec![("Сокол".into(), "Falcon".into())],
+      "matching is case-insensitive"
+    );
+    assert_eq!(
+      match_glossary("Соколов ждёт", &callsigns),
+      Vec::new(),
+      "a term inside a longer word does not match"
+    );
+
+    let cities = vec![
+      ("New York".to_string(), "Нью-Йорк".to_string()),
+      ("New York City".to_string(), "Нью-Йорк-Сити".to_string()),
+    ];
+    assert_eq!(
+      match_glossary("New York City, then New York", &cities),
+      vec![
+        ("New York City".into(), "Нью-Йорк-Сити".into()),
+        ("New York".into(), "Нью-Йорк".into()),
+      ]
+    );
+    assert_eq!(
+      match_glossary("new york", &cities),
+      vec![("New York".into(), "Нью-Йорк".into())],
+      "matching is case-insensitive"
+    );
+
+    let animals = vec![("cat".to_string(), "кот".to_string())];
+    assert_eq!(
+      match_glossary("a cat, then the category and the cat", &animals),
+      vec![("cat".into(), "кот".into())],
+      "repeated terms are deduplicated"
+    );
+    assert_eq!(match_glossary("concatenate", &animals), Vec::new());
+    assert_eq!(
+      match_glossary("который", &[("кот".to_string(), "cat".to_string())]),
+      Vec::new(),
+      "Cyrillic boundaries are Unicode-aware"
+    );
   }
 }

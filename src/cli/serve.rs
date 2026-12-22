@@ -517,12 +517,14 @@ impl Server {
   }
 
   /// The downloaded models with wavo's static capability metadata, the ones given on the command
-  /// line first. Loads no models.
+  /// line first, and the translation pipeline's model when it is available. Loads no models.
   fn models(&self) -> Reply {
     let default = self.models.first().map(|m| m.info.name);
+    let available = Hub::new().resolve(&self.translate_model).is_ok();
+    let translate = available.then_some(translate_name(self.translator.name));
     Reply {
       content_type: JSON,
-      body: wavo_models_json(&self.downloaded(), default),
+      body: wavo_models_json(&self.downloaded(), default, translate),
       note: String::new(),
     }
   }
@@ -1121,8 +1123,14 @@ fn openai_models_json(found: &[&ModelInfo]) -> String {
 }
 
 /// Serializes `found` into wavo's native `GET /models` JSON with static `ModelInfo` capabilities,
-/// marking `default` as the first CLI-served model.
-fn wavo_models_json(found: &[&ModelInfo], default: Option<&str>) -> String {
+/// marking `default` as the first CLI-served model. `translate` names the translation model of the
+/// pipeline, `None` when it is unavailable. Speech models keep `"translation": false`: they don't
+/// translate natively, the pipeline does.
+fn wavo_models_json(
+  found: &[&ModelInfo],
+  default: Option<&str>,
+  translate: Option<&str>,
+) -> String {
   let model = |m: &&ModelInfo| {
     let (id, family) = (quote(m.name), quote(m.family));
     let langs: Vec<String> = m.langs.iter().map(|l| quote(l)).collect();
@@ -1141,7 +1149,22 @@ fn wavo_models_json(found: &[&ModelInfo], default: Option<&str>) -> String {
     )
   };
   let models: Vec<String> = found.iter().map(model).collect();
-  format!("{{\"models\": [{}]}}\n", models.join(", "))
+  let pipeline = match translate {
+    Some(name) => format!("true, \"translate_model\": {}", quote(name)),
+    None => "false, \"translate_model\": null".to_string(),
+  };
+  format!("{{\"models\": [{}], \"translate_pipeline\": {pipeline}}}\n", models.join(", "))
+}
+
+/// The translation model's name in `GET /models`: a custom model file by its file name, never the
+/// server's path to it.
+fn translate_name(name: &str) -> &str {
+  let path = Path::new(name);
+  let ext = path.extension().and_then(|e| e.to_str());
+  match ext.is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    true => path.file_name().and_then(|n| n.to_str()).unwrap_or(name),
+    false => name,
+  }
 }
 
 /// Whether `wavo::Model::takes_language` is true for `m`: models with language tokens or prompt
@@ -1479,11 +1502,14 @@ mod tests {
       assert_eq!(keys, ["created", "id", "object", "owned_by"]);
     }
 
-    // GET /models exposes wavo's static ModelInfo capabilities.
-    let body = wavo_models_json(&list, Some("parakeet-ultra"));
+    // GET /models exposes wavo's static ModelInfo capabilities and the translation pipeline.
+    let body = wavo_models_json(&list, Some("parakeet-ultra"), Some("index-translate-2b"));
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     let models = json["models"].as_array().unwrap();
     let entry = |id: &str| models.iter().find(|m| m["id"] == id).unwrap();
+    assert!(json["translate_pipeline"].is_boolean());
+    assert_eq!(json["translate_pipeline"], true);
+    assert_eq!(json["translate_model"], "index-translate-2b");
 
     let parakeet = entry("parakeet-ultra");
     assert_eq!(parakeet["family"], "Parakeet");
@@ -1551,6 +1577,26 @@ mod tests {
     assert_eq!(moss["hotwords"], true);
     assert_eq!(moss["speakers"], true);
     assert_eq!(moss["translation"], false);
+
+    // Native speech translation stays false on every speech model: the pipeline translates.
+    for model in models {
+      assert_eq!(model["translation"], false, "{}", model["id"]);
+    }
+
+    // Without an available translation model the pipeline is off and names no model.
+    let off = wavo_models_json(&list, Some("parakeet-ultra"), None);
+    let off: serde_json::Value = serde_json::from_str(&off).unwrap();
+    assert_eq!(off["translate_pipeline"], false);
+    assert_eq!(off["translate_model"], serde_json::Value::Null);
+  }
+
+  /// A custom model path is reported by its file name, so clients never see the server's paths.
+  #[test]
+  fn translation_name_hides_paths() {
+    assert_eq!(translate_name("index-translate-2b"), "index-translate-2b");
+    assert_eq!(translate_name("/home/me/models/mt-Q8_0.gguf"), "mt-Q8_0.gguf");
+    assert_eq!(translate_name("models/mt.gguf"), "mt.gguf");
+    assert_eq!(translate_name("owner/repo"), "owner/repo");
   }
 
   #[test]

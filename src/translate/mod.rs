@@ -14,6 +14,7 @@ pub(crate) mod qwen35;
 pub(crate) mod sampler;
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::Device;
 use crate::ane::{Backend as DeviceBackend, Target};
@@ -865,10 +866,21 @@ enum OnCpu {
   Qwen35(qwen35::CpuModel),
 }
 
+/// Prefix KV reuse state, kept behind a mutex so `Translator` stays `Sync`: the buffers and the
+/// cache hold the KV of the last committed prompt, which only one call may use at a time.
+struct PrefixState {
+  session: prefix::SessionPrefix,
+  /// The GPU buffers of the last `Dense` run, whose KV cache holds `session`'s prefix.
+  gpu_dense: Option<GpuBuffers>,
+  /// The CPU cache of the last `Dense` run, holding `session`'s prefix.
+  cpu_dense: Option<crate::qwen3::cpu::Cache>,
+}
+
 pub(crate) struct Engine {
   pub cfg: Config,
   tok: HunyuanTokenizer,
   rope: Vec<f32>,
+  prefix: Mutex<PrefixState>,
   backend: DeviceBackend<OnGpu, OnCpu>,
 }
 
@@ -909,11 +921,47 @@ impl Engine {
       );
       (tok.join().unwrap(), backend)
     });
-    Ok(Self { cfg, tok: tok_res?, rope, backend: backend? })
+    // The KV cache is F16 on both the GPU and the CPU, so `element_bytes` is 2.
+    let budget = prefix::KvBudget {
+      layers: cfg.layers,
+      max_tokens: max_ctx,
+      kv_heads: cfg.kv_heads,
+      head_dim: cfg.head_dim,
+      element_bytes: 2,
+    };
+    let prefix = Mutex::new(PrefixState {
+      session: prefix::SessionPrefix::new(budget),
+      gpu_dense: None,
+      cpu_dense: None,
+    });
+    Ok(Self { cfg, tok: tok_res?, rope, prefix, backend: backend? })
   }
 
   pub fn device(&self) -> &Device {
     self.backend.device()
+  }
+
+  fn prefix_state(&self) -> MutexGuard<'_, PrefixState> {
+    self.prefix.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
+  /// Drops the reusable KV prefix and its buffers: the next translation starts from token 0.
+  pub(crate) fn clear_prefix_cache(&self) {
+    let mut state = self.prefix_state();
+    state.session.clear();
+    state.gpu_dense = None;
+    state.cpu_dense = None;
+  }
+
+  /// The identity of the KV prefix a translation may share with the previous one. An empty
+  /// `client_scope` disables reuse (see [`prefix::SessionPrefix::plan`]).
+  pub(crate) fn prefix_key(
+    &self,
+    source_lang: Option<&str>,
+    target_lang: &str,
+    client_scope: &str,
+  ) -> prefix::PrefixKey {
+    prefix_key_for(&self.cfg, self.device(), source_lang, target_lang, client_scope)
   }
 
   pub fn translate(
@@ -932,6 +980,16 @@ impl Engine {
   }
 
   pub fn translate_prompt(&self, prompt: &str, max_new: usize) -> Result<String> {
+    self.translate_prompt_with_prefix(None, prompt, max_new)
+  }
+
+  /// [`Engine::translate_prompt`], reusing the KV prefix `key` identifies across calls.
+  pub(crate) fn translate_prompt_with_prefix(
+    &self,
+    key: Option<&prefix::PrefixKey>,
+    prompt: &str,
+    max_new: usize,
+  ) -> Result<String> {
     let mut ids = Vec::with_capacity(prompt.len() + 16);
     match self.cfg.arch {
       Arch::HunyuanDense => {
@@ -968,28 +1026,56 @@ impl Engine {
       bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
     }
     let limit = max_new.min(cols - ids.len());
+    // `Qwen35` mixes Gated DeltaNet recurrence into its state: its cache is not an append-only
+    // KV prefix, so a reused prefix would carry the wrong recurrent state. It always runs from
+    // token 0 with fresh state, and its state is never stored.
+    let key = if self.cfg.arch == Arch::Qwen35 { None } else { key };
     let out_ids = match &self.backend {
-      DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit)?,
-      DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit),
+      DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit, key)?,
+      DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit, key),
       DeviceBackend::Ane(..) => bail!("translator does not run on ANE"),
     };
     Ok(self.tok.decode(&out_ids).trim().to_string())
   }
 
-  fn run_cpu(&self, on: &OnCpu, prompt: &[u32], max_new: usize) -> Vec<u32> {
+  fn run_cpu(
+    &self,
+    on: &OnCpu,
+    prompt: &[u32],
+    max_new: usize,
+    key: Option<&prefix::PrefixKey>,
+  ) -> Vec<u32> {
     match on {
+      // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
       OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, &self.rope),
       OnCpu::Dense(lm) => {
-        let mut cache = lm.cache(prompt.len() + max_new);
+        let prefill = prompt.len();
+        let last_slot = prefill - 1;
+        // Without a key the run is independent: leave the session's cache untouched.
+        let mut state = key.map(|_| self.prefix_state());
+        let plan = match (state.as_ref(), key) {
+          (Some(s), Some(k)) => s.session.plan(k, prompt),
+          _ => prefix::PrefixReusePlan::default(),
+        };
+        // The final position is always computed fresh, since its logits depend on its token.
+        let mut reuse = plan.reuse_tokens.min(last_slot);
+        // `Cache::ensure` grows it, so only the reused positions must already be stored.
+        let cached = state.as_mut().and_then(|s| s.cpu_dense.take());
+        let mut cache = match cached {
+          Some(c) if reuse == 0 || c.cols() >= reuse => c,
+          _ => {
+            reuse = 0;
+            lm.cache(prefill + max_new)
+          }
+        };
         let mut scratch = lm.scratch();
         let mut out = Vec::new();
-        let prefill = prompt.len();
-        if prefill > 1 {
-          let x = lm.embed(&prompt[..prefill - 1]);
-          lm.rows(&mut cache, x, 0, &self.rope, false);
+        if prefill - 1 > reuse {
+          let x = lm.embed(&prompt[reuse..last_slot]);
+          lm.rows(&mut cache, x, reuse, &self.rope, false);
         }
         let mut next =
-          lm.step_argmax(&mut cache, &mut scratch, prompt[prefill - 1], prefill - 1, &self.rope);
+          lm.step_argmax(&mut cache, &mut scratch, prompt[last_slot], last_slot, &self.rope);
         for step in 0..max_new {
           if self.cfg.is_stop(next) {
             break;
@@ -1000,12 +1086,25 @@ impl Engine {
           }
           next = lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, &self.rope);
         }
+        if let Some(s) = state.as_mut() {
+          if let Some(k) = key {
+            s.session.commit(k.clone(), prompt);
+          }
+          s.cpu_dense = Some(cache);
+        }
         out
       }
     }
   }
 
-  fn run_gpu(&self, gpu: &Gpu, on: &OnGpu, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
+  fn run_gpu(
+    &self,
+    gpu: &Gpu,
+    on: &OnGpu,
+    prompt: &[u32],
+    max_new: usize,
+    key: Option<&prefix::PrefixKey>,
+  ) -> Result<Vec<u32>> {
     let prefill = prompt.len();
     let cols = (prefill + max_new).min(self.cfg.max_pos.min(MAX_CTX));
     let limit = max_new.min(cols.saturating_sub(prefill));
@@ -1094,18 +1193,54 @@ impl Engine {
 
     match on {
       OnGpu::Dense(lm) => {
-        let bufs: GpuBuffers = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
-        decode(
+        // Without a key the run is independent: leave the session's buffers untouched.
+        let mut state = key.map(|_| self.prefix_state());
+        let plan = match (state.as_ref(), key) {
+          (Some(s), Some(k)) => s.session.plan(k, prompt),
+          _ => prefix::PrefixReusePlan::default(),
+        };
+        // The final position is always computed fresh, since its logits depend on its token.
+        let mut reuse = plan.reuse_tokens.min(last_slot);
+        // `Buffers` are reusable only while they still cover this call: `x`, `y`, `qkv`, ... are
+        // sized from the `rows` given at creation and the KV cache from `cols`, so reusing a
+        // smaller one would write out of bounds. Dropping it also drops its KV, so no prefix is
+        // reused then: the run starts at token 0.
+        let cached = state.as_mut().and_then(|s| s.gpu_dense.take());
+        let bufs: GpuBuffers = match cached {
+          Some(b) if b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit => b,
+          _ => {
+            reuse = 0;
+            lm.buffers(gpu, prefill.max(1), cols, &self.rope)
+          }
+        };
+        let prefill_rows = last_slot - reuse;
+        let out = decode(
           &|pass| {
-            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
-            lm.record_rows(pass, &bufs, last_slot, 0);
+            if prefill_rows > 0 {
+              lm.record_embed(pass, &bufs, (&id_buf, reuse), prefill_rows, 0);
+              lm.record_rows(pass, &bufs, prefill_rows, reuse);
+            }
           },
           &|pass, slot| {
             lm.record_step(pass, &bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           },
-        )
+        );
+        if let Some(s) = state.as_mut() {
+          match &out {
+            Ok(_) => {
+              if let Some(k) = key {
+                s.session.commit(k.clone(), prompt);
+              }
+              // A failed run may leave partial rows in the cache, so keep it only on success.
+              s.gpu_dense = Some(bufs);
+            }
+            Err(_) => s.session.clear(),
+          }
+        }
+        out
       }
+      // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
       OnGpu::Qwen35(lm) => {
         let bufs = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
         decode(
@@ -1120,6 +1255,43 @@ impl Engine {
         )
       }
     }
+  }
+}
+
+/// The prompt template a model family uses, part of a [`prefix::PrefixKey`].
+fn template_id(arch: Arch) -> &'static str {
+  match arch {
+    Arch::HunyuanDense => "hunyuan-dense-chat",
+    Arch::Qwen3 => "qwen3-chat",
+    Arch::Qwen35 => "qwen35-inst-trans",
+  }
+}
+
+/// The model's identity in a [`prefix::PrefixKey`]: the family and the geometry that shapes its
+/// KV, so a differently sized model never shares a prefix.
+fn model_id(cfg: &Config) -> String {
+  format!(
+    "wavo-translate/{:?}/{}L/{}H/{}KV/{}D/{}V",
+    cfg.arch, cfg.layers, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.vocab_size
+  )
+}
+
+fn prefix_key_for(
+  cfg: &Config,
+  device: &Device,
+  source_lang: Option<&str>,
+  target_lang: &str,
+  client_scope: &str,
+) -> prefix::PrefixKey {
+  prefix::PrefixKey {
+    model_id: model_id(cfg),
+    adapter_digest: None, // `Engine` holds no adapter.
+    template_id: template_id(cfg.arch).into(),
+    source_lang: source_lang.map(str::to_owned),
+    target_lang: target_lang.to_owned(),
+    backend: format!("{:?}", device.api),
+    precision: "f16".into(), // The KV cache is F16 on the GPU and the CPU.
+    client_scope: client_scope.to_owned(),
   }
 }
 
@@ -1153,6 +1325,73 @@ mod tests {
     assert!(inst.contains("【Context】") && inst.contains("Резидентура→Rezidentura"));
     let plain = format_inst_trans("Привет.", Some("ru"), "en", None, &[]);
     assert!(!plain.contains("【Constraints】"));
+  }
+
+  fn test_config(arch: Arch, layers: usize, kv_heads: usize) -> Config {
+    Config {
+      arch,
+      layers,
+      hidden: 64,
+      ffn: 128,
+      heads: 4,
+      kv_heads,
+      head_dim: 16,
+      rope_dim: 16,
+      max_pos: 2048,
+      vocab_size: 1024,
+      rms_eps: 1e-6,
+      rope_theta: 10_000.0,
+      bos: None,
+      eos: 0,
+      user: 1,
+      assistant: 2,
+      eot: None,
+      end_of_sentence: None,
+      think_start: None,
+      think_end: None,
+      special_from: 0,
+      qwen35: None,
+    }
+  }
+
+  fn test_device(api: crate::gpu::Api) -> Device {
+    Device {
+      name: "test adapter".into(),
+      api,
+      kind: crate::gpu::DeviceKind::Cpu,
+      driver: String::new(),
+      kernels: crate::gpu::Kernels::Portable,
+    }
+  }
+
+  #[test]
+  fn prefix_key_fills_every_shared_field() {
+    let cfg = test_config(Arch::Qwen3, 28, 8);
+    let cpu = test_device(crate::gpu::Api::Cpu);
+    let key = prefix_key_for(&cfg, &cpu, Some("ru"), "en", "client-a");
+
+    assert_eq!(key.source_lang.as_deref(), Some("ru"));
+    assert_eq!(key.target_lang, "en");
+    assert_eq!(key.client_scope, "client-a");
+    assert_eq!(key.adapter_digest, None);
+    assert_eq!(key.precision, "f16");
+    assert_eq!(key.backend, "Cpu");
+    assert_eq!(key.template_id, "qwen3-chat");
+    assert_eq!(key.model_id, model_id(&cfg));
+    assert!(key.model_id.contains("Qwen3"));
+    assert!(key.model_id.contains("28L"));
+
+    // Same model and device give the same identity; each shared dimension changes it.
+    assert_eq!(key, prefix_key_for(&cfg, &cpu, Some("ru"), "en", "client-a"));
+    assert_ne!(key, prefix_key_for(&cfg, &cpu, Some("ru"), "en", "client-b"));
+    assert_ne!(key, prefix_key_for(&cfg, &cpu, Some("ru"), "de", "client-a"));
+    assert_ne!(key, prefix_key_for(&cfg, &cpu, None, "en", "client-a"));
+    let vulkan = test_device(crate::gpu::Api::Vulkan);
+    assert_ne!(key, prefix_key_for(&cfg, &vulkan, Some("ru"), "en", "client-a"));
+    let wider = test_config(Arch::Qwen3, 36, 8);
+    assert_ne!(key, prefix_key_for(&wider, &cpu, Some("ru"), "en", "client-a"));
+    let other = test_config(Arch::HunyuanDense, 28, 8);
+    assert_ne!(key, prefix_key_for(&other, &cpu, Some("ru"), "en", "client-a"));
   }
 
   #[test]

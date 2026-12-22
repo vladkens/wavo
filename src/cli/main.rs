@@ -148,10 +148,20 @@ Options:
   --device auto|N|NAME         the GPU to run on, as in wavo run";
 
 const EVAL_TRANSLATION_HELP: &str = "\
-Usage: wavo eval-translation [PREDICTIONS] [--fixture PATH]
+Usage: wavo eval-translation [PREDICTIONS] [OPTIONS]
 
 Validates scripts/translation/eval-v1.tsv (or --fixture PATH), or scores a
-prediction TSV (columns id, ru, en) with pure-Rust corpus chrF.";
+prediction TSV (columns id, ru, en) with pure-Rust corpus chrF.
+
+Options:
+  --fixture PATH               the reference TSV (the smoke fixture)
+  --metrics                    also print chrF, chrF++, macro chrF, BLEU and
+                               readability for ru→en, en→ru and combined
+  --smooth-bleu                floor zero-match BLEU orders in --metrics
+  --srt FILE                   print readability and CPS of FILE's cues, alone
+                               or with a prediction TSV
+  --tags                       print each error tag's count for ru→en and
+                               en→ru (labels only, never dialogue text)";
 
 const SERVE_HELP: &str = "\
 Usage: wavo serve [MODEL...] [OPTIONS]
@@ -635,35 +645,213 @@ fn translate_cmd(args: &[&str]) -> Result<()> {
   Ok(())
 }
 
-fn eval_translation_cmd(args: &[&str]) -> Result<()> {
-  const DEFAULT_FIXTURE: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/translation/eval-v1.tsv");
-  let mut fixture = PathBuf::from(DEFAULT_FIXTURE);
-  let mut predictions = None;
+/// A `id\tru\ten` TSV: id -> (ru, en).
+type TsvRows = std::collections::HashMap<String, (String, String)>;
+
+/// The options of `wavo eval-translation`.
+#[derive(Debug, Default, PartialEq)]
+struct EvalArgs {
+  fixture: Option<PathBuf>,
+  predictions: Option<PathBuf>,
+  metrics: bool,
+  smooth_bleu: bool,
+  srt: Option<PathBuf>,
+  tags: bool,
+}
+
+/// `wavo eval-translation`'s arguments: one optional prediction TSV and its options.
+fn parse_eval_args(args: &[&str]) -> Result<EvalArgs> {
+  const USAGE: &str = "usage: wavo eval-translation [PREDICTIONS] [--fixture PATH] [--metrics] \
+                       [--smooth-bleu] [--srt FILE] [--tags]";
+  let mut parsed = EvalArgs::default();
   let mut args = args.iter();
   while let Some(&arg) = args.next() {
     match arg {
-      "--fixture" => fixture = PathBuf::from(args.next().context("--fixture takes a path")?),
-      _ if arg.starts_with('-') => {
-        bail!("unknown option {arg}\nusage: wavo eval-translation [PREDICTIONS] [--fixture PATH]")
+      "--fixture" => {
+        parsed.fixture = Some(PathBuf::from(args.next().context("--fixture takes a path")?));
       }
-      _ if predictions.is_none() => predictions = Some(PathBuf::from(arg)),
-      _ => bail!("usage: wavo eval-translation [PREDICTIONS] [--fixture PATH]"),
+      "--srt" => parsed.srt = Some(PathBuf::from(args.next().context("--srt takes a path")?)),
+      "--metrics" => parsed.metrics = true,
+      "--smooth-bleu" => parsed.smooth_bleu = true,
+      "--tags" => parsed.tags = true,
+      _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
+      _ if parsed.predictions.is_none() => parsed.predictions = Some(PathBuf::from(arg)),
+      _ => bail!(USAGE),
     }
   }
-  match predictions {
-    None => {
+  ensure!(
+    parsed.predictions.is_some() || (!parsed.metrics && !parsed.tags),
+    "--metrics and --tags need a prediction TSV\n{USAGE}"
+  );
+  Ok(parsed)
+}
+
+fn eval_translation_cmd(args: &[&str]) -> Result<()> {
+  const DEFAULT_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/translation/eval-v1.tsv");
+  let parsed = parse_eval_args(args)?;
+  let fixture = parsed.fixture.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FIXTURE));
+  match &parsed.predictions {
+    // --srt alone needs no fixture.
+    None if parsed.srt.is_none() => {
       let n = translate::check_fixture(&fixture)?;
       out!("{}: {n} examples valid", fixture.display())?;
     }
-    Some(pred) => {
-      let s = translate::score_chrf(&fixture, &pred)?;
+    None => {}
+    // The classic output, as before the extra flags.
+    Some(pred) if !parsed.metrics && !parsed.tags => {
+      let s = translate::score_chrf(&fixture, pred)?;
       out!("ru→en chrF: {:.2}", s.ru_en)?;
       out!("en→ru chrF: {:.2}", s.en_ru)?;
       out!("combined chrF: {:.2}", s.combined)?;
     }
+    Some(pred) => {
+      let fixtures = read_tsv(&fixture)?;
+      let predictions = read_tsv(pred)?;
+      let rows = matched_rows(&fixtures, &predictions)?;
+      if parsed.metrics {
+        let ru_en: Vec<(&str, &str)> = rows.iter().map(|r| (r.en_ref, r.en_pred)).collect();
+        let en_ru: Vec<(&str, &str)> = rows.iter().map(|r| (r.ru_ref, r.ru_pred)).collect();
+        let combined: Vec<(&str, &str)> = ru_en.iter().chain(&en_ru).copied().collect();
+        for (label, pairs) in [("ru→en", &ru_en), ("en→ru", &en_ru), ("combined", &combined)] {
+          let report = eval_cli::evaluate_pairs(pairs, parsed.smooth_bleu);
+          out!("{}", eval_cli::format_report(label, &report))?;
+        }
+      }
+      if parsed.tags {
+        let ru_en: Vec<(&str, &str)> = rows.iter().map(|r| (r.ru_ref, r.en_pred)).collect();
+        let en_ru: Vec<(&str, &str)> = rows.iter().map(|r| (r.en_ref, r.ru_pred)).collect();
+        out!("ru→en tags")?;
+        out!("{}", tag_summary("ru-en", &ru_en))?;
+        out!("en→ru tags")?;
+        out!("{}", tag_summary("en-ru", &en_ru))?;
+      }
+    }
+  }
+  if let Some(path) = &parsed.srt {
+    let srt =
+      std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    out!("{}", readability_summary(&eval_cli::readability_from_srt(&[], &srt)))?;
   }
   Ok(())
+}
+
+/// A `id\tru\ten` TSV as `translate.rs` reads it, id -> (ru, en).
+fn read_tsv(path: &Path) -> Result<TsvRows> {
+  let text =
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+  let mut lines = text.lines();
+  let header = lines.next().context("empty TSV file")?;
+  ensure!(header.trim_end_matches('\r') == "id\tru\ten", "expected columns id, ru, en");
+  let mut rows = TsvRows::new();
+  for (idx, line) in lines.enumerate() {
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() {
+      continue;
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    ensure!(cols.len() == 3, "line {}: expected three tab-separated fields", idx + 2);
+    let id = cols[0];
+    ensure!(!id.is_empty(), "line {}: missing id", idx + 2);
+    ensure!(!rows.contains_key(id), "line {}: duplicate id {id:?}", idx + 2);
+    rows.insert(id.to_string(), (cols[1].to_string(), cols[2].to_string()));
+  }
+  ensure!(!rows.is_empty(), "fixture has no examples");
+  Ok(rows)
+}
+
+/// One matched row: the fixture's references and the prediction's hypotheses.
+struct EvalRow<'a> {
+  ru_ref: &'a str,
+  en_ref: &'a str,
+  ru_pred: &'a str,
+  en_pred: &'a str,
+}
+
+/// The rows of `fixture` and `predictions` by id, sorted: both must name the same ids.
+fn matched_rows<'a>(fixture: &'a TsvRows, predictions: &'a TsvRows) -> Result<Vec<EvalRow<'a>>> {
+  let mut missing: Vec<&str> =
+    fixture.keys().filter(|k| !predictions.contains_key(*k)).map(String::as_str).collect();
+  let mut unexpected: Vec<&str> =
+    predictions.keys().filter(|k| !fixture.contains_key(*k)).map(String::as_str).collect();
+  missing.sort_unstable();
+  unexpected.sort_unstable();
+  ensure!(
+    missing.is_empty() && unexpected.is_empty(),
+    "prediction IDs differ: missing={missing:?}, unexpected={unexpected:?}"
+  );
+  let mut ids: Vec<&str> = fixture.keys().map(String::as_str).collect();
+  ids.sort_unstable();
+  Ok(
+    ids
+      .into_iter()
+      .map(|id| {
+        let (ru_ref, en_ref) = &fixture[id];
+        let (ru_pred, en_pred) = &predictions[id];
+        EvalRow {
+          ru_ref: ru_ref.as_str(),
+          en_ref: en_ref.as_str(),
+          ru_pred: ru_pred.as_str(),
+          en_pred: en_pred.as_str(),
+        }
+      })
+      .collect(),
+  )
+}
+
+/// Every error tag, in the order the summary lists them.
+const ERROR_TAGS: [review_tags::ErrorTag; 7] = [
+  review_tags::ErrorTag::EmptyOutput,
+  review_tags::ErrorTag::DroppedNumber,
+  review_tags::ErrorTag::AddedNumber,
+  review_tags::ErrorTag::UntranslatedCopy,
+  review_tags::ErrorTag::RepeatedSpan,
+  review_tags::ErrorTag::PromptLeakage,
+  review_tags::ErrorTag::NegationMismatch,
+];
+
+/// One `Label: N` line per tag over `(source, hypothesis)` pairs, in `ERROR_TAGS` order.
+///
+/// The tags carry identifiers and counts only, never dialogue text.
+fn tag_summary(direction: &str, pairs: &[(&str, &str)]) -> String {
+  let tagged: Vec<_> = pairs
+    .iter()
+    .enumerate()
+    .map(|(i, &(source, hypothesis))| {
+      review_tags::tag_translation(&i.to_string(), direction, "", source, hypothesis)
+    })
+    .collect();
+  ERROR_TAGS
+    .iter()
+    .map(|tag| format!("{tag:?}: {}", tagged.iter().filter(|row| row.tags.contains(tag)).count()))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// The readability lines of `r`: cue counts, CPS percentiles and shares, no text.
+fn readability_summary(r: &metrics::ReadabilityReport) -> String {
+  format!(
+    concat!(
+      "cues: {}\n",
+      "missing timing: {}\n",
+      "length ratio: {:.2}\n",
+      "cps p50: {:.2}\n",
+      "cps p95: {:.2}\n",
+      "over 17 cps: {:.2}\n",
+      "over 20 cps: {:.2}\n",
+      "over 42 cols: {:.2}\n",
+      "over 2 lines: {:.2}",
+    ),
+    r.total_cues,
+    r.missing_timing,
+    r.length_ratio,
+    r.cps_p50,
+    r.cps_p95,
+    r.over_17_cps,
+    r.over_20_cps,
+    r.over_42_cols,
+    r.over_2_lines,
+  )
 }
 
 fn run(args: &[&str]) -> Result<()> {
@@ -1360,5 +1548,79 @@ mod tests {
     for arg in ["whisper-tiny.en", "parakeet-tdt-0.6b-v3", "model.gguf", "wav", "talk"] {
       assert!(!audio_like(arg), "{arg}");
     }
+  }
+
+  #[test]
+  fn eval_flags_parse() {
+    let flags = ["pred.tsv", "--fixture", "ref.tsv", "--metrics", "--smooth-bleu"];
+    let args = parse_eval_args(&flags).unwrap();
+    assert_eq!(
+      args,
+      EvalArgs {
+        fixture: Some(PathBuf::from("ref.tsv")),
+        predictions: Some(PathBuf::from("pred.tsv")),
+        metrics: true,
+        smooth_bleu: true,
+        srt: None,
+        tags: false,
+      }
+    );
+
+    // --srt runs alone; --tags needs a prediction TSV.
+    let args = parse_eval_args(&["--srt", "out.srt"]).unwrap();
+    assert_eq!(args.srt, Some(PathBuf::from("out.srt")));
+    assert_eq!(args.predictions, None);
+    assert!(!args.metrics && !args.tags);
+
+    let args = parse_eval_args(&["--tags", "pred.tsv"]).unwrap();
+    assert!(args.tags);
+    assert_eq!(args.predictions, Some(PathBuf::from("pred.tsv")));
+
+    let err = |args: &[&str]| parse_eval_args(args).unwrap_err().to_string();
+    assert_eq!(err(&["--fixture"]), "--fixture takes a path");
+    assert_eq!(err(&["--srt"]), "--srt takes a path");
+    assert!(err(&["--metrics"]).starts_with("--metrics and --tags need a prediction TSV"));
+    assert!(err(&["--tags"]).starts_with("--metrics and --tags need a prediction TSV"));
+    assert!(err(&["a.tsv", "b.tsv"]).starts_with("usage: wavo eval-translation"));
+    assert!(err(&["--jsn"]).starts_with("unknown option --jsn"));
+  }
+
+  #[test]
+  fn eval_tsv_validates_rows() {
+    let path = std::env::temp_dir().join(format!("wavo-eval-{}.tsv", std::process::id()));
+    std::fs::write(&path, "id\tru\ten\n1\tПривет\tHello\n\n2\tМир\tWorld\n").unwrap();
+    let rows = read_tsv(&path).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows["2"], ("Мир".to_string(), "World".to_string()));
+
+    for (text, message) in [
+      ("1\tПривет\tHello\n", "expected columns id, ru, en"),
+      ("id\tru\ten\n1\tПривет\n", "line 2: expected three tab-separated fields"),
+      ("id\tru\ten\n", "fixture has no examples"),
+      ("id\tru\ten\n1\ta\tb\n1\tc\td\n", "line 3: duplicate id \"1\""),
+    ] {
+      std::fs::write(&path, text).unwrap();
+      assert_eq!(read_tsv(&path).unwrap_err().to_string(), message);
+    }
+    std::fs::remove_file(&path).unwrap();
+  }
+
+  #[test]
+  fn tag_summary_is_counts_only() {
+    const SECRET: &str = "CONFIDENTIAL_MARKER_991";
+    let source = format!("{SECRET} позвони в 12:30");
+    let pairs = [(source.as_str(), ""), ("Позвони в 12:30", "Call me."), ("Hello there", "Привет")];
+    let text = tag_summary("ru-en", &pairs);
+    assert_eq!(text.lines().count(), ERROR_TAGS.len());
+    assert!(text.contains("EmptyOutput: 1"), "{text}");
+    assert!(text.contains("DroppedNumber: 2"), "{text}");
+    assert!(text.contains("AddedNumber: 0"), "{text}");
+    assert!(!text.contains(SECRET) && !text.contains("позвони") && !text.contains("Call me"));
+    assert_eq!(text, tag_summary("ru-en", &pairs));
+
+    // The direction decides what counts as an untranslated copy.
+    let copy = [("Hello world", "Hello world")];
+    assert!(tag_summary("en-ru", &copy).contains("UntranslatedCopy: 1"));
+    assert!(tag_summary("en-en", &copy).contains("UntranslatedCopy: 0"));
   }
 }
