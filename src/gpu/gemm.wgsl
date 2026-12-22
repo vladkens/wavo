@@ -482,3 +482,113 @@ fn embed(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   c[p.n + id.y * p.k + i] = v + a[p.offset + i] + bias[i];
 }
+
+// Batched gemv_wide: reads each weight row W[row] once and multiplies by up to 8 rows of `a`
+// (`p.m` in 1..=8, starting at row `p.offset`). Supports any `p.n` via 2D grid.
+// Grid: (min(n, 65535), ceil(n / 65535), 1).
+@compute @workgroup_size(64)
+fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let row = wg.y * 65535u + wg.x;
+  if (row >= p.n) {
+    return;
+  }
+  let m = min(p.m, 8u);
+  let r0 = p.offset;
+  let nj = p.k / 8u;
+  let a_stride = p.k / 4u;
+  let c_stride = p.n + p.dual;
+  var s0 = 0.0;
+  var s1 = 0.0;
+  var s2 = 0.0;
+  var s3 = 0.0;
+  var s4 = 0.0;
+  var s5 = 0.0;
+  var s6 = 0.0;
+  var s7 = 0.0;
+
+  for (var j = lid; j < nj; j += 64u) {
+    let x = row * p.k + 8u * j;
+    var w0: vec4<f32>;
+    var w1: vec4<f32>;
+    switch WTYPE {
+      case 0u: {
+        w0 = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]));
+        w1 = bitcast<vec4<f32>>(vec4(w[x + 4u], w[x + 5u], w[x + 6u], w[x + 7u]));
+      }
+      case 1u: {
+        let h = x / 2u;
+        w0 = vec4(unpack2x16float(w[h]), unpack2x16float(w[h + 1u]));
+        w1 = vec4(unpack2x16float(w[h + 2u]), unpack2x16float(w[h + 3u]));
+      }
+      default: {
+        let q = x / 4u;
+        let sc = scale(x / 32u);
+        w0 = vec4<f32>(unpack4xI8(w[q])) * sc;
+        w1 = vec4<f32>(unpack4xI8(w[q + 1u])) * sc;
+      }
+    }
+    let aj = 2u * j;
+    let b0 = r0 * a_stride + aj;
+    s0 += dot(w0, a4[b0]) + dot(w1, a4[b0 + 1u]);
+    if (m > 1u) {
+      let b1 = (r0 + 1u) * a_stride + aj;
+      s1 += dot(w0, a4[b1]) + dot(w1, a4[b1 + 1u]);
+    }
+    if (m > 2u) {
+      let b2 = (r0 + 2u) * a_stride + aj;
+      s2 += dot(w0, a4[b2]) + dot(w1, a4[b2 + 1u]);
+    }
+    if (m > 3u) {
+      let b3 = (r0 + 3u) * a_stride + aj;
+      s3 += dot(w0, a4[b3]) + dot(w1, a4[b3 + 1u]);
+    }
+    if (m > 4u) {
+      let b4 = (r0 + 4u) * a_stride + aj;
+      s4 += dot(w0, a4[b4]) + dot(w1, a4[b4 + 1u]);
+    }
+    if (m > 5u) {
+      let b5 = (r0 + 5u) * a_stride + aj;
+      s5 += dot(w0, a4[b5]) + dot(w1, a4[b5 + 1u]);
+    }
+    if (m > 6u) {
+      let b6 = (r0 + 6u) * a_stride + aj;
+      s6 += dot(w0, a4[b6]) + dot(w1, a4[b6 + 1u]);
+    }
+    if (m > 7u) {
+      let b7 = (r0 + 7u) * a_stride + aj;
+      s7 += dot(w0, a4[b7]) + dot(w1, a4[b7 + 1u]);
+    }
+  }
+
+  let bv = bias[row];
+  let t0 = sum64(s0, lid);
+  if (lid == 0u) { store_one(r0 * c_stride + row, t0 + bv); }
+  if (m > 1u) {
+    let t1 = sum64(s1, lid);
+    if (lid == 0u) { store_one((r0 + 1u) * c_stride + row, t1 + bv); }
+  }
+  if (m > 2u) {
+    let t2 = sum64(s2, lid);
+    if (lid == 0u) { store_one((r0 + 2u) * c_stride + row, t2 + bv); }
+  }
+  if (m > 3u) {
+    let t3 = sum64(s3, lid);
+    if (lid == 0u) { store_one((r0 + 3u) * c_stride + row, t3 + bv); }
+  }
+  if (m > 4u) {
+    let t4 = sum64(s4, lid);
+    if (lid == 0u) { store_one((r0 + 4u) * c_stride + row, t4 + bv); }
+  }
+  if (m > 5u) {
+    let t5 = sum64(s5, lid);
+    if (lid == 0u) { store_one((r0 + 5u) * c_stride + row, t5 + bv); }
+  }
+  if (m > 6u) {
+    let t6 = sum64(s6, lid);
+    if (lid == 0u) { store_one((r0 + 6u) * c_stride + row, t6 + bv); }
+  }
+  if (m > 7u) {
+    let t7 = sum64(s7, lid);
+    if (lid == 0u) { store_one((r0 + 7u) * c_stride + row, t7 + bv); }
+  }
+}

@@ -187,7 +187,67 @@ impl Translator {
       bail!("translation target language must not be empty");
     }
     let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
-    let prompt = match self.0.cfg.arch {
+    let prompt = self.format_prompt_for(text, options, target);
+    self.0.translate_prompt(&prompt, max_new)
+  }
+
+  /// Translates `texts` into `target` (an ISO 639-1 code such as `"en"`, `"ru"`, or `"es"`)
+  /// using default options, batching independent prompts on the GPU when the loaded model
+  /// supports it. Output order matches `texts`; empty or whitespace-only entries yield empty
+  /// strings.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::Error::Model`] if `target` is empty or any prompt exceeds the context
+  /// limit, or a GPU error if GPU execution fails.
+  pub fn translate_batch(&self, texts: &[&str], target: &str) -> Result<Vec<String>> {
+    self.translate_batch_with(texts, &TranslateOptions::new(target))
+  }
+
+  /// Translates `texts` using shared `options`, batching independent prompts on the GPU when the
+  /// loaded model supports it. Output order matches `texts`; empty or whitespace-only entries
+  /// yield empty strings.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::Error::Model`] if `options.target` is empty or any prompt exceeds the
+  /// context limit, or a GPU error if GPU execution fails.
+  pub fn translate_batch_with(
+    &self,
+    texts: &[&str],
+    options: &TranslateOptions,
+  ) -> Result<Vec<String>> {
+    if texts.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut out = vec![String::new(); texts.len()];
+    let mut slots = Vec::with_capacity(texts.len());
+    let mut prompts = Vec::with_capacity(texts.len());
+    let target = options.target.trim();
+    for (i, text) in texts.iter().enumerate() {
+      if text.trim().is_empty() {
+        continue;
+      }
+      if target.is_empty() {
+        bail!("translation target language must not be empty");
+      }
+      slots.push(i);
+      prompts.push(self.format_prompt_for(text, options, target));
+    }
+    if prompts.is_empty() {
+      return Ok(out);
+    }
+    let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
+    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let translated = self.0.translate_batch_prompts(&refs, max_new)?;
+    for (slot, text) in slots.into_iter().zip(translated) {
+      out[slot] = text;
+    }
+    Ok(out)
+  }
+
+  fn format_prompt_for(&self, text: &str, options: &TranslateOptions, target: &str) -> String {
+    match self.0.cfg.arch {
       Arch::Qwen35 => format_inst_trans(
         text,
         options.source.as_deref(),
@@ -202,8 +262,7 @@ impl Translator {
         options.context.as_deref(),
         &options.glossary,
       ),
-    };
-    self.0.translate_prompt(&prompt, max_new)
+    }
   }
 }
 
@@ -983,13 +1042,7 @@ impl Engine {
     self.translate_prompt_with_prefix(None, prompt, max_new)
   }
 
-  /// [`Engine::translate_prompt`], reusing the KV prefix `key` identifies across calls.
-  pub(crate) fn translate_prompt_with_prefix(
-    &self,
-    key: Option<&prefix::PrefixKey>,
-    prompt: &str,
-    max_new: usize,
-  ) -> Result<String> {
+  fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
     let mut ids = Vec::with_capacity(prompt.len() + 16);
     match self.cfg.arch {
       Arch::HunyuanDense => {
@@ -1021,6 +1074,17 @@ impl Engine {
         ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
       }
     }
+    ids
+  }
+
+  /// [`Engine::translate_prompt`], reusing the KV prefix `key` identifies across calls.
+  pub(crate) fn translate_prompt_with_prefix(
+    &self,
+    key: Option<&prefix::PrefixKey>,
+    prompt: &str,
+    max_new: usize,
+  ) -> Result<String> {
+    let ids = self.encode_prompt(prompt);
     let cols = self.cfg.max_pos.min(MAX_CTX);
     if ids.len() + 1 >= cols {
       bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
@@ -1036,6 +1100,33 @@ impl Engine {
       DeviceBackend::Ane(..) => bail!("translator does not run on ANE"),
     };
     Ok(self.tok.decode(&out_ids).trim().to_string())
+  }
+
+  /// Translates independent prompts together on GPU when running `Qwen35`; falls back to
+  /// sequential [`Self::translate_prompt`] on dense models and CPU.
+  pub(crate) fn translate_batch_prompts(
+    &self,
+    prompts: &[&str],
+    max_new: usize,
+  ) -> Result<Vec<String>> {
+    if prompts.is_empty() {
+      return Ok(Vec::new());
+    }
+    if let DeviceBackend::Gpu(g) = &self.backend
+      && let OnGpu::Qwen35(lm) = &g.1
+    {
+      let cols = self.cfg.max_pos.min(MAX_CTX);
+      let encoded: Vec<Vec<u32>> = prompts.iter().map(|p| self.encode_prompt(p)).collect();
+      for ids in &encoded {
+        if ids.len() + 1 >= cols {
+          bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+        }
+      }
+      let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
+      let outs = lm.generate_batch(&g.0, &refs, max_new, |id| self.cfg.is_stop(id), &self.rope)?;
+      return Ok(outs.into_iter().map(|ids| self.tok.decode(&ids).trim().to_string()).collect());
+    }
+    prompts.iter().map(|p| self.translate_prompt(p, max_new)).collect()
   }
 
   fn run_cpu(
@@ -1541,6 +1632,84 @@ mod tests {
     ] {
       let en = gpu.translate(txt, src, "en", None, 128).unwrap();
       println!("[americans {src}->en] {en}");
+    }
+  }
+
+  #[cfg(feature = "hub")]
+  #[test]
+  #[ignore = "requires Index-Translate-2B.Q8_0.gguf in the Hugging Face cache"]
+  fn index_translate_2b_batch_bench() {
+    use std::time::Instant;
+
+    let Some(path) = crate::hub::Hub::new().find("index-translate-2b") else {
+      panic!("index-translate-2b not in HF cache");
+    };
+    let g = Gguf::open(&path).unwrap();
+    let gpu = Engine::load(&g, Target::Gpu(None)).unwrap();
+    let fixture = std::fs::read_to_string(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/scripts/translation/eval-v1.tsv"
+    ))
+    .unwrap();
+    let mut prompts = Vec::new();
+    for line in fixture.lines().skip(1) {
+      let mut cols = line.split('\t');
+      let (_id, ru_ref, en_ref) =
+        (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
+      prompts.push(format_inst_trans(ru_ref, Some("ru"), "en", None, &[]));
+      prompts.push(format_inst_trans(en_ref, Some("en"), "ru", None, &[]));
+    }
+    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let vram_used = || -> Option<u64> {
+      let cards = std::fs::read_dir("/sys/class/drm").ok()?;
+      for card in cards.flatten() {
+        let name = card.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || name.contains('-') {
+          continue;
+        }
+        let dev = card.path().join("device");
+        let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+        if vendor.trim() == "0x1002"
+          && let Ok(raw) = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+          && let Ok(b) = raw.trim().parse::<u64>()
+        {
+          return Some(b);
+        }
+      }
+      None
+    };
+    let vram_before = vram_used();
+
+    // Baseline: B=1 sequential (with AHEAD=8 pipelining).
+    let t0 = Instant::now();
+    let mut base = Vec::with_capacity(refs.len());
+    for p in &refs {
+      base.push(gpu.translate_prompt(p, 128).unwrap());
+    }
+    let base_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("B=1 (AHEAD=8): total={base_ms:.1} ms ({:.1} ms/line)", base_ms / refs.len() as f64);
+
+    for bs in [2usize, 4, 8, 12, 24] {
+      let mut got = Vec::with_capacity(refs.len());
+      let t = Instant::now();
+      for chunk in refs.chunks(bs) {
+        got.extend(gpu.translate_batch_prompts(chunk, 128).unwrap());
+      }
+      let dt = t.elapsed().as_secs_f64() * 1000.0;
+      let vram = vram_used().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+      let base_v = vram_before.unwrap_or(0) as f64 / (1024.0 * 1024.0);
+      println!(
+        "B={bs}: total={dt:.1} ms ({:.1} ms/line, {:.2}x vs B=1) vram={vram:.1} MiB (+{:.1} MiB)",
+        dt / refs.len() as f64,
+        base_ms / dt,
+        vram - base_v
+      );
+      for (i, (a, b)) in base.iter().zip(&got).enumerate() {
+        if a != b {
+          println!("  DIFF idx={i}:\n    B=1: {a}\n    B={bs}: {b}");
+        }
+      }
+      assert_eq!(got, base, "batch size {bs} diverged from B=1");
     }
   }
 

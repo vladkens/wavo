@@ -380,6 +380,14 @@ struct Qwen35 {
   attn_prep: Pipeline,
   attend_gated: Pipeline,
   combine_gated: Pipeline,
+  copy_u32: Pipeline,
+  conv_silu_b: Pipeline,
+  gdn_recur_b: Pipeline,
+  attn_prep_b: Pipeline,
+  attend_gated_b: Pipeline,
+  combine_gated_b: Pipeline,
+  argmax_b: Pipeline,
+  inc_pos: Pipeline,
 }
 
 impl Portable {
@@ -861,6 +869,7 @@ struct Decoder {
   layer_norm: Option<Pipeline>,
   gemv: ByWeight<Pipeline>,
   gemv_wide: ByWeight<Pipeline>,
+  gemv_b8: ByWeight<Pipeline>,
   gemv_wide_rms: ByWeight<Pipeline>,
   gemv_wide_rms_swiglu: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
@@ -1725,6 +1734,7 @@ impl Gpu {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
         gemv_wide: gemms(device, gemm, "gemv_wide"),
+        gemv_b8: gemms(device, gemm, "gemv_b8"),
         gemv_wide_rms: gemms(device, gemm, "gemv_wide_rms"),
         gemv_wide_rms_swiglu: gemms(device, gemm, "gemv_wide_rms_swiglu"),
         embed: gemms(device, gemm, "embed"),
@@ -1804,6 +1814,14 @@ impl Gpu {
         attn_prep: k("attn_prep"),
         attend_gated: k("attend_gated"),
         combine_gated: k("combine_gated"),
+        copy_u32: k("copy_u32"),
+        conv_silu_b: k("conv_silu_b"),
+        gdn_recur_b: k("gdn_recur_b"),
+        attn_prep_b: k("attn_prep_b"),
+        attend_gated_b: k("attend_gated_b"),
+        combine_gated_b: k("combine_gated_b"),
+        argmax_b: k("argmax_b"),
+        inc_pos: k("inc_pos"),
       }
     })
   }
@@ -2827,6 +2845,28 @@ impl<'a> Pass<'a> {
     }
   }
 
+  /// `c[r][..]` = `epilogue(a[r]·Wᵀ + b)` for `m` rows, reading each weight row once per up to 8
+  /// rows without the GEMM's 64-row tile padding or f16 activation rounding.
+  pub(crate) fn gemv_batch(
+    &mut self,
+    a: &Buffer,
+    l: &Linear,
+    c: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+  ) {
+    let [mode, alpha] = epilogue.params();
+    let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let k = self.gpu.decoder().gemv_b8.get(l.weight.kind());
+    let gx = l.cols.min(65535);
+    let gy = l.cols.div_ceil(65535);
+    for r0 in (0..m).step_by(8) {
+      let take = 8.min(m - r0);
+      let params = [take as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
+      self.run(k, &buffers, &params, [gx, gy, 1]);
+    }
+  }
+
   /// Fused `RMSNorm(x, n, eps) · Wᵀ` into `c[offset..]` for one row `x` and a biasless `Linear`
   /// (two rows per 64-thread workgroup). With `swiglu`, `l` is row-interleaved `[up_0, gate_0,
   /// ...]` and `c[offset + i] = SiLU(gate_i) · up_i`.
@@ -3651,6 +3691,159 @@ impl<'a> Pass<'a> {
       }
     }
   }
+
+  /// Copies `count` 32-bit elements from `src[src_off..]` to `dst[dst_off..]`.
+  pub(crate) fn q35_copy_u32(
+    &mut self,
+    src: &Buffer,
+    src_off: usize,
+    dst: &Buffer,
+    dst_off: usize,
+    count: usize,
+  ) {
+    if count == 0 {
+      return;
+    }
+    let params = [count as u32, src_off as u32, dst_off as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.qwen35().copy_u32, &[src, dst], &params, [count.div_ceil(256), 1, 1]);
+  }
+
+  /// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu_b(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+    active_mask: u32,
+  ) {
+    let params = [conv_dim as u32, conv_k as u32, in_stride as u32, active_mask, 0, 0, 0, 0];
+    self.run(
+      &self.gpu.qwen35().conv_silu_b,
+      &[input, weight, state, out],
+      &params,
+      [conv_dim.div_ceil(256), batch, 1],
+    );
+  }
+
+  /// Batched single-row Gated DeltaNet recurrence over `batch` lanes.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur_b(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
+    active_mask: u32,
+  ) {
+    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let params = [
+      conv_dim as u32,
+      num_k_heads as u32,
+      head_dim as u32,
+      num_v_heads as u32,
+      ba_stride as u32,
+      scale,
+      active_mask,
+      0,
+    ];
+    self.run(
+      &self.gpu.qwen35().gdn_recur_b,
+      &[qkv, ba, state, out],
+      &params,
+      [head_dim, num_v_heads, batch],
+    );
+  }
+
+  /// Batched single-row full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV pack.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep_b(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim, cols, stride]: [usize; 6],
+    eps: f32,
+    active_mask: u32,
+  ) {
+    let params = [
+      heads as u32,
+      kv_heads as u32,
+      hd as u32,
+      rope_dim as u32,
+      eps.to_bits(),
+      cols as u32,
+      stride as u32,
+      active_mask,
+    ];
+    self.run(
+      &self.gpu.qwen35().attn_prep_b,
+      &[qkv, head_norms, rope, cache, pos_buf],
+      &params,
+      [heads + 2 * kv_heads, batch, 1],
+    );
+  }
+
+  /// Batched causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated_b(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [max_n, cols, stride]: [usize; 3],
+    [heads, hd, group]: [usize; 3],
+    active_mask: u32,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let params =
+      [max_n as u32, hd as u32, scale, cols as u32, group as u32, stride as u32, active_mask, 0];
+    let k = self.gpu.qwen35();
+    self.run(
+      &k.attend_gated_b,
+      &[q, kv, part, o, pos_buf],
+      &params,
+      [max_n.div_ceil(ATTEND_KEYS), heads, batch],
+    );
+    if max_n > ATTEND_KEYS {
+      self.run(&k.combine_gated_b, &[part, q, o], &params, [heads, batch, 1]);
+    }
+  }
+
+  /// Per-lane argmax over `x[lane * stride .. lane * stride + n]` into `out[out_off + lane]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_argmax_b(
+    &mut self,
+    x: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    n: usize,
+    stride: usize,
+    out_off: usize,
+    active_mask: u32,
+  ) {
+    let params = [n as u32, stride as u32, out_off as u32, active_mask, 0, 0, 0, 0];
+    self.run(&self.gpu.qwen35().argmax_b, &[x, out], &params, [batch, 1, 1]);
+  }
+
+  /// Increments `pos_buf[lane]` by 1 for every active lane (`active_mask` bit `lane`).
+  pub(crate) fn q35_inc_pos(&mut self, pos_buf: &Buffer, batch: usize, active_mask: u32) {
+    let params = [batch as u32, active_mask, 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.qwen35().inc_pos, &[pos_buf], &params, [1, 1, 1]);
+  }
 }
 
 #[cfg(test)]
@@ -4309,6 +4502,43 @@ mod tests {
           let init = vec![0.5; 3 * k];
           let got = run(gpu, &init, |p, out| p.embed_rows(&l, &pb, (out, 1), (&ids, 1), 2, k));
           assert_close(&got, &want);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn gemv_batch_matches_gemv() {
+    let k = 96;
+    let n = 100;
+    let cols = 128;
+    let bias = random(n, 21);
+    for (ty, bytes) in weights(n, k) {
+      let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let w = t.to_f32().unwrap();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        for m in [1usize, 3, 8, 11] {
+          let a = random(m * k, 30 + m as u32);
+          let ab = up(gpu, &a);
+          let c = random(m * cols, 40 + m as u32);
+          for e in [Epilogue::Bias, Epilogue::Residual(1.0)] {
+            let want: Vec<f32> = (0..m * cols)
+              .map(|idx| {
+                let r = idx / cols;
+                let j = idx % cols;
+                let raw = if j < n {
+                  bias[j] + (0..k).map(|x| a[r * k + x] * w[j * k + x]).sum::<f32>()
+                } else {
+                  0.0
+                };
+                epilogue(e, raw, c[idx])
+              })
+              .collect();
+            let got = run(gpu, &c, |p, out| p.gemv_batch(&ab, &l, out, m, e));
+            assert_close(&got, &want);
+          }
         }
       }
     }

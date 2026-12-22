@@ -12,7 +12,7 @@ use crate::cpu::ops::{rms_norm as cpu_rms_norm, softmax_row, swiglu as cpu_swigl
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear as GpuLinear, Pass, attend_len};
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
 use crate::transformer::parallel;
 use crate::whisper::tokenizer::{Tokenizer, is_letter};
 
@@ -946,6 +946,30 @@ pub(crate) struct GpuBuffers {
   kv: Vec<Option<Buffer>>,
 }
 
+/// Buffers for batched single-step decode across `batch` independent cues (`1..=32`).
+///
+/// Each lane keeps its own recurrent `(conv_state, ssm_state)` and F16 KV slice packed flat at
+/// `lane * slice_len`, so all linear projections run as one `gemm(..., rows = batch, ...)` that
+/// reads the quantized weights once per decode step.
+pub(crate) struct GpuBatchBuffers {
+  pub batch: usize,
+  pub cols: usize,
+  x: Buffer,
+  y: Buffer,
+  qkvz: Buffer,
+  qkv_conv: Buffer,
+  ba: Buffer,
+  att: Buffer,
+  h: Buffer,
+  f: Buffer,
+  part: Buffer,
+  logits: Buffer,
+  zeros: Buffer,
+  rope: Buffer,
+  recr: Vec<Option<(Buffer, Buffer)>>,
+  kv: Vec<Option<Buffer>>,
+}
+
 impl GpuModel {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config) -> Result<Self> {
     let (d, f) = (cfg.d, cfg.d_ff);
@@ -1251,6 +1275,322 @@ impl GpuModel {
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, c.d, c.rms_eps);
     let head = self.lm_head.as_ref().unwrap_or(&self.embed);
     p.gemv(&b.y, head, &b.logits, Epilogue::Bias, 0);
+  }
+
+  /// Allocates flat per-lane state buffers for batched single-step decode across `batch` lanes.
+  pub fn batch_buffers(
+    &self,
+    gpu: &Gpu,
+    batch: usize,
+    cols: usize,
+    table: &[f32],
+  ) -> GpuBatchBuffers {
+    assert!((1..=32).contains(&batch), "qwen35 batch size must be in 1..=32");
+    let c = &self.cfg;
+    let r = batch.next_multiple_of(64);
+    let part_len = batch * attend_len(cols, c.heads, c.hd);
+    let rope = gpu.buffer(cols * c.rope_dim);
+    gpu.write(&rope, &table[..cols * c.rope_dim]);
+    let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+    let qkv_stride = self.qkvz_stride.max(self.attn_qkv_stride);
+    let att_dim = c.val_dim().max(c.attn_q_dim());
+    let recr = c
+      .recurrent
+      .iter()
+      .map(|&is_r| {
+        is_r.then(|| {
+          (
+            gpu.buffer(batch * c.conv_dim() * (c.conv_k - 1)),
+            gpu.buffer(batch * c.num_v_heads * c.head_k_dim * c.head_k_dim),
+          )
+        })
+      })
+      .collect();
+    let kv = c
+      .recurrent
+      .iter()
+      .map(|&is_r| (!is_r).then(|| gpu.buffer(batch * cols * c.kv_heads * c.hd)))
+      .collect();
+    GpuBatchBuffers {
+      batch,
+      cols,
+      x: gpu.buffer(r * c.d),
+      y: gpu.buffer(r * c.d),
+      qkvz: gpu.buffer(r * qkv_stride),
+      qkv_conv: gpu.buffer(r * c.conv_dim()),
+      ba: gpu.buffer(r * self.ba_stride),
+      att: gpu.buffer(r * att_dim),
+      h: gpu.buffer(r * 2 * c.d_ff),
+      f: gpu.buffer(r * c.d_ff),
+      part: gpu.buffer(part_len),
+      logits: gpu.buffer(r * head.width()),
+      zeros: gpu.buffer(c.d),
+      rope,
+      recr,
+      kv,
+    }
+  }
+
+  /// Copies a single-lane prefill's recurrent and KV state into `lane` of `dst`.
+  pub fn record_copy_lane_state(
+    &self,
+    p: &mut Pass,
+    src: &GpuBuffers,
+    dst: &GpuBatchBuffers,
+    lane: usize,
+  ) {
+    assert_eq!(src.cols, dst.cols, "single and batch KV cols must match");
+    assert!(lane < dst.batch);
+    let c = &self.cfg;
+    let conv_len = c.conv_dim() * (c.conv_k - 1);
+    let ssm_len = c.num_v_heads * c.head_k_dim * c.head_k_dim;
+    let kv_len = c.kv_heads * c.hd * src.cols;
+    for li in 0..self.layers.len() {
+      if let (Some((sc, ss)), Some((dc, ds))) = (&src.recr[li], &dst.recr[li]) {
+        p.q35_copy_u32(sc, 0, dc, lane * conv_len, conv_len);
+        p.q35_copy_u32(ss, 0, ds, lane * ssm_len, ssm_len);
+      }
+      if let (Some(sk), Some(dk)) = (&src.kv[li], &dst.kv[li]) {
+        p.q35_copy_u32(sk, 0, dk, lane * kv_len, kv_len);
+      }
+    }
+  }
+
+  /// Records one batched decode step for all active lanes (`active_mask` bit `l`), reading input
+  /// token IDs from `token_ids[token_off..token_off + b.batch]`, per-lane positions from
+  /// `pos_buf[0..b.batch]`, and writing each active lane's argmax token ID into
+  /// `out_ids[out_off + l]`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn record_step_batched(
+    &self,
+    p: &mut Pass,
+    b: &GpuBatchBuffers,
+    token_ids: &Buffer,
+    token_off: usize,
+    pos_buf: &Buffer,
+    max_n: usize,
+    active_mask: u32,
+    out_ids: &Buffer,
+    out_off: usize,
+  ) {
+    let c = &self.cfg;
+    let batch = b.batch;
+    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (token_ids, token_off), batch, 0);
+    for (li, l) in self.layers.iter().enumerate() {
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, batch, c.d, c.rms_eps);
+      match &l.kind {
+        GpuLayerKind::Recurrent(r) => {
+          let (conv_state, ssm_state) = b.recr[li].as_ref().unwrap();
+          p.gemv_batch(&b.y, &r.qkvz, &b.qkvz, batch, Epilogue::Bias);
+          p.gemv_batch(&b.y, &r.ba, &b.ba, batch, Epilogue::Bias);
+          p.q35_conv_silu_b(
+            &b.qkvz,
+            &r.conv_w,
+            conv_state,
+            &b.qkv_conv,
+            batch,
+            c.conv_dim(),
+            c.conv_k,
+            self.qkvz_stride,
+            active_mask,
+          );
+          p.q35_gdn_prep(
+            &b.qkv_conv,
+            &b.ba,
+            &r.dt_a,
+            batch,
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            c.rms_eps,
+          );
+          p.q35_gdn_recur_b(
+            &b.qkv_conv,
+            &b.ba,
+            ssm_state,
+            &b.att,
+            batch,
+            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.ba_stride],
+            active_mask,
+          );
+          p.q35_norm_gated(
+            &b.att,
+            &b.qkvz,
+            &r.ssm_norm,
+            batch,
+            [c.num_v_heads, c.head_k_dim, self.qkvz_stride, c.conv_dim()],
+            c.rms_eps,
+          );
+          p.gemv_batch(&b.att, &r.ssm_out, &b.x, batch, Epilogue::Residual(1.0));
+        }
+        GpuLayerKind::FullAttn(a) => {
+          let cache = b.kv[li].as_ref().unwrap();
+          p.gemv_batch(&b.y, &a.qkv, &b.qkvz, batch, Epilogue::Bias);
+          p.q35_attn_prep_b(
+            &b.qkvz,
+            &a.heads,
+            &b.rope,
+            cache,
+            pos_buf,
+            batch,
+            [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, self.attn_qkv_stride],
+            c.rms_eps,
+            active_mask,
+          );
+          let group = c.heads / c.kv_heads;
+          p.q35_attend_gated_b(
+            &b.qkvz,
+            cache,
+            &b.part,
+            &b.att,
+            pos_buf,
+            batch,
+            [max_n, b.cols, self.attn_qkv_stride],
+            [c.heads, c.hd, group],
+            active_mask,
+          );
+          p.gemv_batch(&b.att, &a.out, &b.x, batch, Epilogue::Residual(1.0));
+        }
+      }
+      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, batch, c.d, c.rms_eps);
+      p.gemv_batch(&b.y, &l.up, &b.h, batch, Epilogue::Bias);
+      p.swiglu_rows_layout(&b.h, &b.f, batch, c.d_ff, true);
+      p.gemv_batch(&b.f, &l.down, &b.x, batch, Epilogue::Residual(1.0));
+    }
+    p.rms_norm(&b.x, &self.norm, &b.y, None, batch, c.d, c.rms_eps);
+    let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+    p.gemv_batch(&b.y, head, &b.logits, batch, Epilogue::Bias);
+    p.q35_argmax_b(&b.logits, out_ids, batch, c.vocab_size, head.width(), out_off, active_mask);
+  }
+
+  /// Generates up to `max_new` tokens for up to 32 independent prompts in parallel on GPU.
+  ///
+  /// Each lane prefills its own prompt without left-padding, copies its state into the flat batch
+  /// buffers, and then decodes step-by-step in lockstep with independent per-lane EOS stopping.
+  pub fn generate_batch(
+    &self,
+    gpu: &Gpu,
+    prompts: &[&[u32]],
+    max_new: usize,
+    is_stop: impl Fn(u32) -> bool,
+    table: &[f32],
+  ) -> Result<Vec<Vec<u32>>> {
+    let batch = prompts.len();
+    if batch == 0 || max_new == 0 {
+      return Ok(vec![Vec::new(); batch]);
+    }
+    let max_prompt = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
+    if max_prompt == 0 {
+      return Ok(vec![Vec::new(); batch]);
+    }
+    let cols = (max_prompt + max_new).min(table.len() / self.cfg.rope_dim);
+    let single = self.buffers(gpu, max_prompt.max(1), cols, table);
+    let batched = self.batch_buffers(gpu, batch, cols, table);
+    let id_buf = gpu.buffer(max_prompt.max(batch));
+    let pos_buf = gpu.buffer(batch);
+    let read_pre = gpu.readback(batch);
+
+    let mut cur_tok = vec![0u32; batch];
+    let mut cur_pos = vec![0usize; batch];
+    let mut limits = vec![0usize; batch];
+    let mut active_mask: u32 = 0;
+    let mut pre_groups = Groups::new();
+    let mut out = vec![Vec::new(); batch];
+
+    let conv_zeros = vec![0.0f32; self.cfg.conv_dim() * (self.cfg.conv_k - 1)];
+    let ssm_zeros = vec![0.0f32; self.cfg.num_v_heads * self.cfg.head_k_dim * self.cfg.head_k_dim];
+
+    for (lane, prompt) in prompts.iter().enumerate() {
+      if prompt.is_empty() || prompt.len() >= cols {
+        continue;
+      }
+      if lane > 0 {
+        // Clear recurrent state left over from the previous lane before prefilling this one.
+        for (sc, ss) in single.recr.iter().flatten() {
+          gpu.write(sc, &conv_zeros);
+          gpu.write(ss, &ssm_zeros);
+        }
+      }
+      let last_slot = prompt.len() - 1;
+      let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
+      bits.resize(max_prompt.max(batch), 0.0);
+      gpu.write(&id_buf, &bits);
+      let _ = gpu.run(&mut pre_groups, &id_buf, &read_pre, batch, |pass| {
+        if last_slot > 0 {
+          self.record_embed(pass, &single, (&id_buf, 0), last_slot, 0);
+          self.record_rows(pass, &single, last_slot, 0);
+        }
+        self.record_copy_lane_state(pass, &single, &batched, lane);
+      })?;
+      cur_tok[lane] = prompt[last_slot];
+      cur_pos[lane] = last_slot;
+      limits[lane] = max_new.min(cols - prompt.len());
+      if limits[lane] > 0 {
+        active_mask |= 1u32 << lane;
+      }
+    }
+
+    const AHEAD: usize = 8;
+    let out_buf = gpu.buffer((AHEAD + 1) * batch);
+    let read_buf = gpu.readback((AHEAD + 1) * batch);
+    let mut step_groups = Groups::new();
+    let mut tok_bits = vec![0.0f32; batch];
+    let mut pos_bits = vec![0.0f32; batch];
+    while active_mask != 0 {
+      let mut max_pos = 0usize;
+      let mut n0 = AHEAD;
+      for lane in 0..batch {
+        tok_bits[lane] = f32::from_bits(cur_tok[lane]);
+        pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+        if ((active_mask >> lane) & 1) != 0 {
+          max_pos = max_pos.max(cur_pos[lane]);
+          let rem = limits[lane] - out[lane].len();
+          let room = cols - cur_pos[lane];
+          n0 = n0.min(rem).min(room);
+        }
+      }
+      if n0 == 0 {
+        break;
+      }
+      gpu.write(&out_buf, &tok_bits);
+      gpu.write(&pos_buf, &pos_bits);
+      let got = gpu.run(&mut step_groups, &out_buf, &read_buf, (n0 + 1) * batch, |pass| {
+        for k in 0..n0 {
+          let max_n = max_pos + 1 + k;
+          self.record_step_batched(
+            pass,
+            &batched,
+            &out_buf,
+            k * batch,
+            &pos_buf,
+            max_n,
+            active_mask,
+            &out_buf,
+            (k + 1) * batch,
+          );
+          if k + 1 < n0 {
+            pass.q35_inc_pos(&pos_buf, batch, active_mask);
+          }
+        }
+      })?;
+      for k in 0..n0 {
+        for lane in 0..batch {
+          if ((active_mask >> lane) & 1) == 0 {
+            continue;
+          }
+          let id = got[(k + 1) * batch + lane].to_bits();
+          if is_stop(id) || out[lane].len() >= limits[lane] {
+            active_mask &= !(1u32 << lane);
+            continue;
+          }
+          out[lane].push(id);
+          cur_tok[lane] = id;
+          cur_pos[lane] += 1;
+          if out[lane].len() >= limits[lane] {
+            active_mask &= !(1u32 << lane);
+          }
+        }
+      }
+    }
+    Ok(out)
   }
 }
 
@@ -1713,5 +2053,240 @@ mod tests {
       .unwrap();
 
     assert!(max_diff(&cpu_att, &gpu_att) < 1e-3, "combine diff {}", max_diff(&cpu_att, &gpu_att));
+  }
+
+  #[test]
+  fn batched_kernels_match_single_lane_gpu() {
+    let gpu = Gpu::new(true, None).unwrap();
+    let rw = |data: &[f32]| -> Buffer {
+      let b = gpu.buffer(data.len());
+      gpu.write(&b, data);
+      b
+    };
+    let batch = 3usize;
+    let active_mask: u32 = 0b101; // lane 1 inactive: state and outputs must stay untouched
+
+    // 1. conv_silu_b (k = 4)
+    let (conv_dim, conv_k, in_stride) = (32usize, 4usize, 48usize);
+    let st_len = conv_dim * (conv_k - 1);
+    let conv_in = det(batch * in_stride, 101);
+    let conv_w = det(conv_dim * conv_k, 102);
+    let conv_st0 = det(batch * st_len, 103);
+    let mut ref_out = vec![0.0f32; batch * conv_dim];
+    let mut ref_st = conv_st0.clone();
+    let b_in = gpu.upload(&conv_in).unwrap();
+    let b_w = gpu.upload(&conv_w).unwrap();
+    let b_st_bat = rw(&conv_st0);
+    let b_out_bat = rw(&vec![-7.0f32; batch * conv_dim]);
+    let r_out_bat = gpu.readback(batch * conv_dim);
+    let r_st_bat = gpu.readback(batch * st_len);
+    let mut g = Groups::new();
+    let got_out = gpu
+      .run(&mut g, &b_out_bat, &r_out_bat, batch * conv_dim, |p| {
+        p.q35_conv_silu_b(
+          &b_in,
+          &b_w,
+          &b_st_bat,
+          &b_out_bat,
+          batch,
+          conv_dim,
+          conv_k,
+          in_stride,
+          active_mask,
+        );
+      })
+      .unwrap();
+    let got_st = gpu.run(&mut g, &b_st_bat, &r_st_bat, batch * st_len, |_| {}).unwrap();
+    for lane in [0usize, 2] {
+      let li = gpu.upload(&conv_in[lane * in_stride..(lane + 1) * in_stride]).unwrap();
+      let ls = rw(&conv_st0[lane * st_len..(lane + 1) * st_len]);
+      let lo = gpu.buffer(conv_dim);
+      let ro = gpu.readback(conv_dim);
+      let rs = gpu.readback(st_len);
+      let o = gpu
+        .run(&mut g, &lo, &ro, conv_dim, |p| {
+          p.q35_conv_silu(&li, &b_w, &ls, &lo, 1, conv_dim, conv_k, in_stride);
+        })
+        .unwrap();
+      let s = gpu.run(&mut g, &ls, &rs, st_len, |_| {}).unwrap();
+      ref_out[lane * conv_dim..(lane + 1) * conv_dim].copy_from_slice(&o);
+      ref_st[lane * st_len..(lane + 1) * st_len].copy_from_slice(&s);
+      assert!(max_diff(&got_out[lane * conv_dim..(lane + 1) * conv_dim], &o) < 1e-6);
+      assert!(max_diff(&got_st[lane * st_len..(lane + 1) * st_len], &s) < 1e-6);
+    }
+    assert_eq!(&got_out[conv_dim..2 * conv_dim], vec![-7.0f32; conv_dim].as_slice());
+    assert_eq!(&got_st[st_len..2 * st_len], &conv_st0[st_len..2 * st_len]);
+    let _ = (ref_out, ref_st);
+
+    // 2. gdn_recur_b (hd = 128)
+    let (kh, hd, vh, ba_stride) = (2usize, 128usize, 4usize, 8usize);
+    let cdim = (2 * kh + vh) * hd;
+    let ssm_len = vh * hd * hd;
+    let qkv = det(batch * cdim, 201);
+    let mut ba = det(batch * ba_stride, 202);
+    for lane in 0..batch {
+      for h in 0..vh {
+        ba[lane * ba_stride + h] = -0.1 * (h as f32 + 1.0);
+        ba[lane * ba_stride + vh + h] = 0.25;
+      }
+    }
+    let ssm0 = det(batch * ssm_len, 203);
+    let b_qkv = gpu.upload(&qkv).unwrap();
+    let b_ba = gpu.upload(&ba).unwrap();
+    let b_ssm = rw(&ssm0);
+    let b_o = rw(&vec![-9.0f32; batch * vh * hd]);
+    let r_o = gpu.readback(batch * vh * hd);
+    let r_s = gpu.readback(batch * ssm_len);
+    let got_o = gpu
+      .run(&mut g, &b_o, &r_o, batch * vh * hd, |p| {
+        p.q35_gdn_recur_b(
+          &b_qkv,
+          &b_ba,
+          &b_ssm,
+          &b_o,
+          batch,
+          [cdim, kh, hd, vh, ba_stride],
+          active_mask,
+        );
+      })
+      .unwrap();
+    let got_s = gpu.run(&mut g, &b_ssm, &r_s, batch * ssm_len, |_| {}).unwrap();
+    for lane in [0usize, 2] {
+      let lq = gpu.upload(&qkv[lane * cdim..(lane + 1) * cdim]).unwrap();
+      let lb = gpu.upload(&ba[lane * ba_stride..(lane + 1) * ba_stride]).unwrap();
+      let ls = rw(&ssm0[lane * ssm_len..(lane + 1) * ssm_len]);
+      let lo = gpu.buffer(vh * hd);
+      let ro = gpu.readback(vh * hd);
+      let rs = gpu.readback(ssm_len);
+      let o = gpu
+        .run(&mut g, &lo, &ro, vh * hd, |p| {
+          p.q35_gdn_recur(&lq, &lb, &ls, &lo, 1, [cdim, kh, hd, vh, ba_stride]);
+        })
+        .unwrap();
+      let s = gpu.run(&mut g, &ls, &rs, ssm_len, |_| {}).unwrap();
+      assert!(max_diff(&got_o[lane * vh * hd..(lane + 1) * vh * hd], &o) < 1e-6);
+      assert!(max_diff(&got_s[lane * ssm_len..(lane + 1) * ssm_len], &s) < 1e-6);
+    }
+    assert_eq!(&got_o[vh * hd..2 * vh * hd], vec![-9.0f32; vh * hd].as_slice());
+    assert_eq!(&got_s[ssm_len..2 * ssm_len], &ssm0[ssm_len..2 * ssm_len]);
+
+    // 3. attn_prep_b + attend_gated_b + combine_gated_b (lane 0 <= 256 keys, lane 2 > 256 keys)
+    let (heads, kv_heads, ahd, rope_dim, cols, eps) =
+      (4usize, 2usize, 64usize, 16usize, 320usize, 1e-6f32);
+    let group = heads / kv_heads;
+    let astride = heads * 2 * ahd + 2 * kv_heads * ahd;
+    let kv_len = kv_heads * ahd * cols;
+    let positions = [30usize, 12, 310];
+    let max_n = positions[2] + 1;
+    let rope = rope_table(10_000.0, rope_dim, cols);
+    let w_heads = det(2 * ahd, 301);
+    let qkv_step = det(batch * astride, 302);
+    let mut pre_rows: Vec<Vec<f32>> = Vec::new();
+    for (lane, &pos) in positions.iter().enumerate() {
+      pre_rows.push(det(pos * astride, 310 + lane as u32));
+    }
+    let b_rope = gpu.upload(&rope).unwrap();
+    let b_wh = gpu.upload(&w_heads).unwrap();
+    let b_kv_bat = gpu.buffer(batch * kv_len);
+    let b_qkv_bat = gpu.upload(&qkv_step).unwrap();
+    let b_pos = gpu.upload(&positions.map(|x| f32::from_bits(x as u32))).unwrap();
+    let b_part_bat = gpu.buffer(batch * attend_len(cols, heads, ahd));
+    let b_ao_bat = rw(&vec![-5.0f32; batch * heads * ahd]);
+    let r_ao_bat = gpu.readback(batch * heads * ahd);
+
+    // Prefill each lane's single KV cache and copy into the flat batch KV buffer.
+    let mut single_out: Vec<Vec<f32>> = vec![Vec::new(); batch];
+    for (lane, &pos) in positions.iter().enumerate() {
+      let b_pre = gpu.upload(&pre_rows[lane]).unwrap();
+      let b_kv_s = gpu.buffer(kv_len);
+      let b_q_s = gpu.upload(&qkv_step[lane * astride..(lane + 1) * astride]).unwrap();
+      let b_p_s = gpu.buffer(attend_len(cols, heads, ahd));
+      let b_o_s = gpu.buffer(heads * ahd);
+      let r_o_s = gpu.readback(heads * ahd);
+      let _ = gpu
+        .run(&mut g, &b_kv_s, &r_o_s, 1, |p| {
+          p.q35_attn_prep(
+            &b_pre,
+            &b_wh,
+            &b_rope,
+            &b_kv_s,
+            pos,
+            [heads, kv_heads, ahd, rope_dim, cols, 0, astride],
+            eps,
+          );
+          p.q35_copy_u32(&b_kv_s, 0, &b_kv_bat, lane * kv_len, kv_len);
+        })
+        .unwrap();
+      single_out[lane] = gpu
+        .run(&mut g, &b_o_s, &r_o_s, heads * ahd, |p| {
+          p.q35_attn_prep(
+            &b_q_s,
+            &b_wh,
+            &b_rope,
+            &b_kv_s,
+            1,
+            [heads, kv_heads, ahd, rope_dim, cols, pos, astride],
+            eps,
+          );
+          p.q35_attend_gated(
+            &b_q_s,
+            &b_kv_s,
+            (&b_p_s, attend_len(cols, heads, ahd)),
+            &b_o_s,
+            [pos + 1, cols],
+            [1, astride],
+            [heads, ahd, group],
+          );
+        })
+        .unwrap();
+    }
+    let got_ao = gpu
+      .run(&mut g, &b_ao_bat, &r_ao_bat, batch * heads * ahd, |p| {
+        p.q35_attn_prep_b(
+          &b_qkv_bat,
+          &b_wh,
+          &b_rope,
+          &b_kv_bat,
+          &b_pos,
+          batch,
+          [heads, kv_heads, ahd, rope_dim, cols, astride],
+          eps,
+          active_mask,
+        );
+        p.q35_attend_gated_b(
+          &b_qkv_bat,
+          &b_kv_bat,
+          &b_part_bat,
+          &b_ao_bat,
+          &b_pos,
+          batch,
+          [max_n, cols, astride],
+          [heads, ahd, group],
+          active_mask,
+        );
+      })
+      .unwrap();
+    for lane in [0usize, 2] {
+      let diff = max_diff(&got_ao[lane * heads * ahd..(lane + 1) * heads * ahd], &single_out[lane]);
+      assert!(diff < 1e-5, "attn lane {lane} diff {diff}");
+    }
+    assert_eq!(&got_ao[heads * ahd..2 * heads * ahd], vec![-5.0f32; heads * ahd].as_slice());
+
+    // 4. argmax_b (with padding stride > n and lowest-ID tie breaking)
+    let (n, stride) = (1000usize, 1024usize);
+    let mut logits = vec![-1.0f32; batch * stride];
+    logits[42] = 5.0;
+    logits[43] = 5.0; // tie -> must pick 42
+    logits[stride + 10] = 9.0; // inactive lane
+    logits[2 * stride + 777] = 3.25;
+    let b_logits = gpu.upload(&logits).unwrap();
+    let b_ids = rw(&[99u32, 88u32, 77u32].map(f32::from_bits));
+    let r_ids = gpu.readback(batch);
+    let got_ids = gpu
+      .run(&mut g, &b_ids, &r_ids, batch, |p| {
+        p.q35_argmax_b(&b_logits, &b_ids, batch, n, stride, 0, active_mask);
+      })
+      .unwrap();
+    assert_eq!(got_ids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![42, 88, 777]);
   }
 }

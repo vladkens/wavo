@@ -553,3 +553,437 @@ fn combine_gated(
     cb_o[out_base + lid] = (o * inv) * sigmoid(cb_q[gate_base + lid]);
   }
 }
+
+// --- Batched single-step decode kernels (B lanes per pass, inactive lanes left untouched) ---
+
+// Copies `count` u32 elements from `cp_src[src_off..]` to `cp_dst[dst_off..]`.
+// a: count, b: src_off, c: dst_off. Grid: (ceil(count / 256), 1, 1).
+@group(0) @binding(0) var<storage, read> cp_src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> cp_dst: array<u32>;
+
+@compute @workgroup_size(256)
+fn copy_u32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let i = wg.x * 256u + lid;
+  if (i < p.a) {
+    cp_dst[p.c + i] = cp_src[p.b + i];
+  }
+}
+
+// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
+// a: conv_dim, b: conv_k, c: in_stride, d: active_mask. Grid: (ceil(conv_dim / 256), batch, 1).
+@compute @workgroup_size(256)
+fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = wg.y;
+  if (((p.d >> lane) & 1u) == 0u) {
+    return;
+  }
+  let c = wg.x * 256u + lid;
+  let conv_dim = p.a;
+  if (c >= conv_dim) {
+    return;
+  }
+  let k = p.b;
+  let st_len = k - 1u;
+  let in_base = lane * p.c + c;
+  let out_base = lane * conv_dim + c;
+  let state_lane = lane * conv_dim * st_len;
+  let wb = c * k;
+  let x = cs_in[in_base];
+  if (k == 4u) {
+    let sb = state_lane + c * 3u;
+    let s0 = cs_state[sb];
+    let s1 = cs_state[sb + 1u];
+    let s2 = cs_state[sb + 2u];
+    let y = s0 * cs_w[wb] + s1 * cs_w[wb + 1u] + s2 * cs_w[wb + 2u] + x * cs_w[wb + 3u];
+    cs_out[out_base] = silu(y);
+    cs_state[sb] = s1;
+    cs_state[sb + 1u] = s2;
+    cs_state[sb + 2u] = x;
+    return;
+  }
+  let sb = state_lane + c * st_len;
+  var y = x * cs_w[wb + st_len];
+  for (var i = 0u; i < st_len; i++) {
+    y += cs_state[sb + i] * cs_w[wb + i];
+  }
+  cs_out[out_base] = silu(y);
+  for (var i = 0u; i + 1u < st_len; i++) {
+    cs_state[sb + i] = cs_state[sb + i + 1u];
+  }
+  if (st_len > 0u) {
+    cs_state[sb + st_len - 1u] = x;
+  }
+}
+
+// Batched single-row Gated DeltaNet recurrence over `batch` lanes.
+// a: conv_dim, b: num_k_heads, c: head_dim, d: num_v_heads, e: ba_stride, f: scale bits,
+// g: active_mask. Grid: (head_dim, num_v_heads, batch).
+@compute @workgroup_size(64)
+fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = wg.z;
+  if (((p.g >> lane) & 1u) == 0u) {
+    return;
+  }
+  let conv_dim = p.a;
+  let num_k_heads = p.b;
+  let hd = p.c;
+  let num_v_heads = p.d;
+  let ba_stride = p.e;
+  let scale = bitcast<f32>(p.f);
+  let j = wg.x;
+  let hv = wg.y;
+  let hk = hv % num_k_heads;
+  let key_dim = num_k_heads * hd;
+  let state_base = ((lane * num_v_heads + hv) * hd + j) * hd;
+  let row_qkv = lane * conv_dim;
+  let q_base = row_qkv + hk * hd;
+  let k_base = row_qkv + key_dim + hk * hd;
+  let v_val = gr_qkv[row_qkv + 2u * key_dim + hv * hd + j];
+  let dec = exp(gr_ba[lane * ba_stride + hv]);
+  let beta = gr_ba[lane * ba_stride + num_v_heads + hv];
+
+  if (hd == 128u) {
+    var m0 = gr_state[state_base + lid] * dec;
+    var m1 = gr_state[state_base + lid + 64u] * dec;
+    let k0 = gr_qkv[k_base + lid];
+    let k1 = gr_qkv[k_base + lid + 64u];
+    let pred = total(m0 * k0 + m1 * k1, lid);
+    let delta = (v_val - pred) * beta;
+    m0 += delta * k0;
+    m1 += delta * k1;
+    let q0 = gr_qkv[q_base + lid];
+    let q1 = gr_qkv[q_base + lid + 64u];
+    let out_val = total(m0 * q0 + m1 * q1, lid) * scale;
+    gr_state[state_base + lid] = m0;
+    gr_state[state_base + lid + 64u] = m1;
+    if (lid == 0u) {
+      gr_out[(lane * num_v_heads + hv) * 128u + j] = out_val;
+    }
+    return;
+  }
+
+  var pred_part = 0.0;
+  for (var i = lid; i < hd; i += 64u) {
+    let mv = gr_state[state_base + i] * dec;
+    gr_state[state_base + i] = mv;
+    pred_part += mv * gr_qkv[k_base + i];
+  }
+  let pred = total(pred_part, lid);
+  let delta = (v_val - pred) * beta;
+  var out_part = 0.0;
+  for (var i = lid; i < hd; i += 64u) {
+    let mv = gr_state[state_base + i] + delta * gr_qkv[k_base + i];
+    gr_state[state_base + i] = mv;
+    out_part += mv * gr_qkv[q_base + i];
+  }
+  let out_val = total(out_part, lid) * scale;
+  if (lid == 0u) {
+    gr_out[(lane * num_v_heads + hv) * hd + j] = out_val;
+  }
+}
+
+@group(0) @binding(4) var<storage, read> ab_pos: array<u32>;
+
+// Batched single-row full-attention prep over `batch` lanes using per-lane `ab_pos[lane]`.
+// a: heads, b: kv_heads, c: hd (<= 256), d: rope_dim, e: eps bits, f: cols, g: stride,
+// h: active_mask. Grid: (heads + 2 * kv_heads, batch, 1).
+@compute @workgroup_size(64)
+fn attn_prep_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = wg.y;
+  if (((p.h >> lane) & 1u) == 0u) {
+    return;
+  }
+  let heads = p.a;
+  let kvh = p.b;
+  let hd = p.c;
+  let rope_dim = p.d;
+  let half_rot = rope_dim / 2u;
+  let cols = p.f;
+  let p_pos = ab_pos[lane];
+  let row_base = lane * p.g;
+  let q_total = heads * 2u * hd;
+  let kv_len = kvh * hd;
+  let pairs = hd / 2u;
+  let kv_pairs = kvh * pairs;
+  let kv_lane = lane * kvh * hd * cols;
+  let h = wg.x;
+
+  if (h >= heads + kvh) {
+    let vh = h - heads - kvh;
+    let src = row_base + q_total + kv_len + vh * hd;
+    let dst = kv_lane + kv_pairs * cols + p_pos * kv_pairs + vh * pairs;
+    for (var i = lid; i < pairs; i += 64u) {
+      let v0 = to_half(ap_qkv[src + 2u * i]);
+      let v1 = to_half(ap_qkv[src + 2u * i + 1u]);
+      ap_kv[dst + i] = pack2x16float(vec2(v0, v1));
+    }
+    return;
+  }
+
+  let is_k = h >= heads;
+  let idx = select(h, h - heads, is_k);
+  let at = row_base + select(idx * 2u * hd, q_total + idx * hd, is_k);
+  let w_off = select(0u, hd, is_k);
+  var s = 0.0;
+  for (var i = lid; i < hd; i += 64u) {
+    let v = ap_qkv[at + i];
+    s += v * v;
+  }
+  let inv = inverseSqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.e));
+  let t = p_pos * rope_dim;
+  for (var i = lid; i < half_rot; i += 64u) {
+    let x0 = ap_qkv[at + i] * inv * ap_w[w_off + i];
+    let x1 = ap_qkv[at + half_rot + i] * inv * ap_w[w_off + half_rot + i];
+    let cs = ap_rope[t + i];
+    let sn = ap_rope[t + half_rot + i];
+    let r0 = x0 * cs - x1 * sn;
+    let r1 = x1 * cs + x0 * sn;
+    if (is_k) {
+      ap_tmp[i] = r0;
+      ap_tmp[half_rot + i] = r1;
+    } else {
+      ap_qkv[at + i] = r0;
+      ap_qkv[at + half_rot + i] = r1;
+    }
+  }
+  for (var i = rope_dim + lid; i < hd; i += 64u) {
+    let val = ap_qkv[at + i] * inv * ap_w[w_off + i];
+    if (is_k) {
+      ap_tmp[i] = val;
+    } else {
+      ap_qkv[at + i] = val;
+    }
+  }
+  if (is_k) {
+    workgroupBarrier();
+    let dst_base = kv_lane + idx * pairs * cols + p_pos;
+    for (var i = lid; i < pairs; i += 64u) {
+      let v0 = to_half(ap_tmp[2u * i]);
+      let v1 = to_half(ap_tmp[2u * i + 1u]);
+      ap_kv[dst_base + i * cols] = pack2x16float(vec2(v0, v1));
+    }
+  }
+}
+
+// Batched causal GQA attention over `batch` lanes using per-lane `ab_pos[lane]`.
+// a: max_n, b: hd, c: scale bits, d: cols, e: group, f: stride, g: active_mask.
+// Grid: (ceil(max_n / 256), heads, batch).
+@compute @workgroup_size(256)
+fn attend_gated_b(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(num_workgroups) num_workgroups: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
+) {
+  let lane = wg.z;
+  if (((p.g >> lane) & 1u) == 0u) {
+    return;
+  }
+  let hd = p.b;
+  let pairs = hd / 2u;
+  let scale = bitcast<f32>(p.c);
+  let cols = p.d;
+  let group = max(p.e, 1u);
+  let h = wg.y;
+  let kv = h / group;
+  let kvh = num_workgroups.y / group;
+  let kv_lane = lane * kvh * hd * cols;
+  let k0 = kv_lane + kv * pairs * cols;
+  let v_stride = kvh * pairs;
+  let v0 = kv_lane + v_stride * cols + kv * pairs;
+  let q_base = lane * p.f + h * 2u * hd;
+
+  let j0 = wg.x * KEYS;
+  let keys = ab_pos[lane] + 1u;
+  let parts = (p.a + KEYS - 1u) / KEYS;
+  let part = ((lane * num_workgroups.y + h) * parts + wg.x) * (hd + 2u);
+  if (keys <= j0) {
+    if (parts > 1u && lid == 0u) {
+      at_part[part + hd] = -3.0e38;
+      at_part[part + hd + 1u] = 0.0;
+    }
+    return;
+  }
+  if (lid < hd) {
+    att_q[lid] = at_q[q_base + lid];
+  }
+  workgroupBarrier();
+
+  let n = min(keys - j0, KEYS);
+  var x = -3.0e38;
+  if (lid < n) {
+    var acc = 0.0;
+    let kp = k0 + j0 + lid;
+    var i = 0u;
+    for (; i + 7u < pairs; i += 8u) {
+      let kv0 = unpack2x16float(at_kv[kp + i * cols]);
+      let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * cols]);
+      let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * cols]);
+      let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * cols]);
+      let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * cols]);
+      let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * cols]);
+      let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * cols]);
+      let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * cols]);
+      acc += att_q[2u * i] * kv0.x + att_q[2u * i + 1u] * kv0.y;
+      acc += att_q[2u * i + 2u] * kv1.x + att_q[2u * i + 3u] * kv1.y;
+      acc += att_q[2u * i + 4u] * kv2.x + att_q[2u * i + 5u] * kv2.y;
+      acc += att_q[2u * i + 6u] * kv3.x + att_q[2u * i + 7u] * kv3.y;
+      acc += att_q[2u * i + 8u] * kv4.x + att_q[2u * i + 9u] * kv4.y;
+      acc += att_q[2u * i + 10u] * kv5.x + att_q[2u * i + 11u] * kv5.y;
+      acc += att_q[2u * i + 12u] * kv6.x + att_q[2u * i + 13u] * kv6.y;
+      acc += att_q[2u * i + 14u] * kv7.x + att_q[2u * i + 15u] * kv7.y;
+    }
+    for (; i < pairs; i++) {
+      let k = unpack2x16float(at_kv[kp + i * cols]);
+      acc += att_q[2u * i] * k.x + att_q[2u * i + 1u] * k.y;
+    }
+    x = acc * scale;
+  }
+  let m = reduce256(x, lid, true);
+  var e = 0.0;
+  if (lid < n) {
+    e = exp(x - m);
+  }
+  att_s[lid] = e;
+  let l = reduce256(e, lid, false);
+
+  let groups = 256u / pairs;
+  let c = lid % pairs;
+  let g = lid / pairs;
+  var o = vec2(0.0);
+  if (g < groups) {
+    let vp = v0 + j0 * v_stride + c;
+    var j = g;
+    let step = groups;
+    for (; j + 3u * step < n; j += 4u * step) {
+      let w0 = unpack2x16float(at_kv[vp + j * v_stride]);
+      let w1 = unpack2x16float(at_kv[vp + (j + step) * v_stride]);
+      let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * v_stride]);
+      let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * v_stride]);
+      o += att_s[j] * w0 + att_s[j + step] * w1 + att_s[j + 2u * step] * w2 + att_s[j + 3u * step] * w3;
+    }
+    for (; j < n; j += step) {
+      o += att_s[j] * unpack2x16float(at_kv[vp + j * v_stride]);
+    }
+  }
+  att_rv[lid] = o;
+  workgroupBarrier();
+
+  if (lid < pairs) {
+    var t = vec2(0.0);
+    for (var k = 0u; k < groups; k++) {
+      t += att_rv[k * pairs + lid];
+    }
+    if (parts == 1u) {
+      let gate_base = q_base + hd + 2u * lid;
+      let at = (lane * num_workgroups.y + h) * hd + 2u * lid;
+      at_o[at] = (t.x / l) * sigmoid(at_q[gate_base]);
+      at_o[at + 1u] = (t.y / l) * sigmoid(at_q[gate_base + 1u]);
+    } else {
+      at_part[part + 2u * lid] = t.x;
+      at_part[part + 2u * lid + 1u] = t.y;
+    }
+  }
+  if (lid == 0u) {
+    at_part[part + hd] = m;
+    at_part[part + hd + 1u] = l;
+  }
+}
+
+// Merges `attend_gated_b` parts when `max_n > KEYS` and applies `* sigmoid(gate)`.
+// a: max_n, b: hd, f: stride, g: active_mask. Grid: (heads, batch, 1).
+@compute @workgroup_size(256)
+fn combine_gated_b(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(num_workgroups) num_workgroups: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
+) {
+  let lane = wg.y;
+  if (((p.g >> lane) & 1u) == 0u) {
+    return;
+  }
+  let hd = p.b;
+  let parts = (p.a + KEYS - 1u) / KEYS;
+  let h = wg.x;
+  let head = lane * num_workgroups.x + h;
+  let base = head * parts * (hd + 2u);
+  let p_stride = hd + 2u;
+  let gate_base = lane * p.f + h * 2u * hd + hd;
+  let out_base = (lane * num_workgroups.x + h) * hd;
+
+  var mc = -3.0e38;
+  var lc = 0.0;
+  if (lid < parts) {
+    let at = base + lid * p_stride + hd;
+    mc = cb_part[at];
+    lc = cb_part[at + 1u];
+  }
+  let m = reduce256(mc, lid, true);
+  let w = select(0.0, exp(mc - m), lid < parts);
+  cb_w[lid] = w;
+  let inv = 1.0 / reduce256(w * lc, lid, false);
+  if (lid < hd) {
+    var o = 0.0;
+    for (var c = 0u; c < parts; c++) {
+      o += cb_w[c] * cb_part[base + c * p_stride + lid];
+    }
+    cb_o[out_base + lid] = (o * inv) * sigmoid(cb_q[gate_base + lid]);
+  }
+}
+
+// Per-lane argmax over `amb_x[lane * stride .. lane * stride + n]`, writing the lowest-ID max to
+// `amb_out[out_off + lane]`.
+// a: n, b: stride, c: out_off, d: active_mask. Grid: (batch, 1, 1).
+@group(0) @binding(0) var<storage, read> amb_x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> amb_out: array<u32>;
+
+var<workgroup> amb_v: array<f32, 256>;
+var<workgroup> amb_i: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn argmax_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = wg.x;
+  if (((p.d >> lane) & 1u) == 0u) {
+    return;
+  }
+  let n = p.a;
+  let base = lane * p.b;
+  var best_v = -3.0e38;
+  var best_i = 0xffffffffu;
+  for (var i = lid; i < n; i += 256u) {
+    let v = amb_x[base + i];
+    if (v > best_v || (v == best_v && i < best_i)) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  amb_v[lid] = best_v;
+  amb_i[lid] = best_i;
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h >>= 1u) {
+    if (lid < h) {
+      let rv = amb_v[lid + h];
+      let ri = amb_i[lid + h];
+      let lv = amb_v[lid];
+      let li = amb_i[lid];
+      if (rv > lv || (rv == lv && ri < li)) {
+        amb_v[lid] = rv;
+        amb_i[lid] = ri;
+      }
+    }
+    workgroupBarrier();
+  }
+  if (lid == 0u) {
+    amb_out[p.c + lane] = select(0u, amb_i[0], amb_i[0] != 0xffffffffu);
+  }
+}
+
+// Increments `ip_pos[lane]` by 1 for each active lane in `p.b` (`active_mask`).
+// a: batch, b: active_mask. Grid: (1, 1, 1).
+@group(0) @binding(0) var<storage, read_write> ip_pos: array<u32>;
+
+@compute @workgroup_size(32)
+fn inc_pos(@builtin(local_invocation_index) lid: u32) {
+  if (lid < p.a && ((p.b >> lid) & 1u) != 0u) {
+    ip_pos[lid] += 1u;
+  }
+}

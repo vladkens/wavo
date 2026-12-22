@@ -226,11 +226,18 @@ no other model of that repository; HF_TOKEN opens private and gated ones.
 ";
 
 const BENCH_HELP: &str = "\
-Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]
+Usage: wavo bench MODEL [AUDIO] [OPTIONS]
 
-Loads MODEL, transcribes AUDIO once and then N more times (10), and prints the
-load, the first call, and the median and fastest of the others in milliseconds.
---backend and --device as in wavo run.";
+Loads MODEL, runs AUDIO (or built-in lines for translation models) once and
+then N more times (10), and prints the load, the first call, and the median
+and fastest of the others in milliseconds.
+
+Options:
+  -n N                         number of warm calls (10)
+  --batch B|auto               batch size for translation models, or auto to
+                               sweep 1..16 and print the fastest batch size
+  --backend auto|gpu|ane|cpu   where the model runs, as in wavo run
+  --device auto|N|NAME         the GPU to run on, as in wavo run";
 
 /// The help of `topic`: a command, or `models`; `None` for the overview.
 fn help(topic: Option<&str>) -> Result<String> {
@@ -343,7 +350,13 @@ fn cli(args: &[&str]) -> Result<()> {
     ["pull", names @ ..] if !names.is_empty() => pull(names)?,
     ["list" | "ls"] => list()?,
     ["rm", name] => rm(name)?,
-    ["bench", model, audio, opts @ ..] => bench(model, audio, opts)?,
+    ["bench", model, opts @ ..] if !opts.is_empty() => {
+      if opts[0].starts_with('-') {
+        bench(model, None, opts)?;
+      } else {
+        bench(model, Some(opts[0]), &opts[1..])?;
+      }
+    }
     ["serve", args @ ..] => serve::serve(args)?,
     ["devices"] => devices()?,
     ["debug"] => debug::print()?,
@@ -1327,17 +1340,78 @@ fn rm(arg: &str) -> Result<()> {
   Ok(())
 }
 
-const BENCH: &str = "usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]";
+const BENCH: &str =
+  "usage: wavo bench MODEL AUDIO [-n N] [--batch B|auto] [--backend B] [--device D]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchBatch {
+  One,
+  Fixed(usize),
+  Auto,
+}
+
+fn parse_bench_batch(raw: Option<&&str>) -> Result<BenchBatch> {
+  match raw.copied() {
+    Some("auto") => Ok(BenchBatch::Auto),
+    Some(s) => match s.parse::<usize>() {
+      Ok(n) if n > 0 => Ok(BenchBatch::Fixed(n)),
+      _ => bail!("--batch takes a whole number of at least 1, or auto"),
+    },
+    None => bail!("--batch takes a whole number of at least 1, or auto"),
+  }
+}
+
+/// AMD sysfs VRAM used bytes per card name (`card0`, `card1`, ...).
+fn amd_vram_cards() -> Vec<(String, u64)> {
+  let Ok(cards) = std::fs::read_dir("/sys/class/drm") else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for card in cards.flatten() {
+    let name = card.file_name().to_string_lossy().into_owned();
+    if !name.starts_with("card") || name.contains('-') {
+      continue;
+    }
+    let dev = card.path().join("device");
+    let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+    if vendor.trim() == "0x1002"
+      && let Ok(raw) = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+      && let Ok(bytes) = raw.trim().parse::<u64>()
+    {
+      out.push((name, bytes));
+    }
+  }
+  out.sort_by(|a, b| a.0.cmp(&b.0));
+  out
+}
+
+fn amd_vram_card(name: &str) -> Option<u64> {
+  let path = format!("/sys/class/drm/{name}/device/mem_info_vram_used");
+  std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+/// 24 built-in RU lines from the smoke fixture for repeatable translation batch sweeps.
+fn bench_translation_lines() -> Vec<&'static str> {
+  const TSV: &str = include_str!("../../scripts/translation/eval-v1.tsv");
+  let base: Vec<&'static str> =
+    TSV.lines().skip(1).filter_map(|line| line.split('\t').nth(1)).collect();
+  let mut out = Vec::with_capacity(base.len() * 2);
+  out.extend_from_slice(&base);
+  out.extend_from_slice(&base);
+  out
+}
 
 /// Load time, first call and warm median/min over `-n` calls (10), in milliseconds.
-fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
-  let (mut n, mut on, mut gpu, mut opts) = (10, Backend::Auto, None, opts.iter());
+fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
+  let (mut n, mut batch, mut on, mut gpu, mut opts) =
+    (10, BenchBatch::One, Backend::Auto, None, opts.iter());
   while let Some(&opt) = opts.next() {
     match opt {
       "-n" => {
         let calls = opts.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0);
         n = calls.context("-n takes a whole number of calls, at least 1")?;
       }
+      "--batch" => batch = parse_bench_batch(opts.next())?,
       "--backend" => on = backend(opts.next())?,
       "--device" => gpu = Some(device(opts.next())?),
       _ => bail!(BENCH),
@@ -1346,8 +1420,99 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
 
   let on = target(on, gpu)?;
   wavo::cli_user_initiated_qos();
-  let (pcm, path) = (audio::read(audio)?, model_path(model, Download::Never, on)?);
+  let path = model_path(model, Download::Never, on)?;
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+
+  if models::translation(&path) {
+    ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or CPU, not --backend ane");
+    let before = amd_vram_cards();
+    let t = Instant::now();
+    let tr = load_translator(&path, on)?;
+    let load = ms(t);
+    let after = amd_vram_cards();
+    let vram_track = before
+      .iter()
+      .filter_map(|(name, b0)| {
+        let b1 = after.iter().find(|(n, _)| n == name)?.1;
+        Some((name.clone(), *b0, b1.saturating_sub(*b0)))
+      })
+      .max_by_key(|(_, _, delta)| *delta)
+      .filter(|(_, _, delta)| *delta > 0);
+    eprintln!("device: {}", tr.device());
+    let lines = bench_translation_lines();
+    let opts = wavo::TranslateOptions::new("en").source("ru");
+    let run_pass = |bs: usize| -> Result<f64> {
+      let t = Instant::now();
+      for chunk in lines.chunks(bs) {
+        let _ = tr.translate_batch_with(chunk, &opts)?;
+      }
+      Ok(ms(t))
+    };
+    match batch {
+      BenchBatch::Auto => {
+        let candidates = [1usize, 2, 4, 8, 12, 16];
+        let mut results = Vec::with_capacity(candidates.len());
+        out!("load {load:.1} ms ({} lines)", lines.len())?;
+        out!("{:>5}  {:>10}  {:>8}  {:>8}  vram", "batch", "total", "ms/line", "speedup")?;
+        let mut base_ms = 0.0f64;
+        for bs in candidates {
+          let total = run_pass(bs)?;
+          if bs == 1 {
+            base_ms = total;
+          }
+          let per_line = total / lines.len() as f64;
+          let speedup = base_ms / total;
+          let vram = match &vram_track {
+            Some((name, b0, _)) => match amd_vram_card(name) {
+              Some(now) => format!("+{:.1} MiB", now.saturating_sub(*b0) as f64 / 1048576.0),
+              None => "n/a".into(),
+            },
+            None => "n/a".into(),
+          };
+          out!("{bs:>5}  {total:>7.1} ms  {per_line:>8.1}  {speedup:>7.2}x  {vram}")?;
+          results.push((bs, total, speedup));
+        }
+        if let Some(&(best, _, speed)) = results.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+          out!("recommended: --batch {best} ({speed:.2}x vs batch 1)")?;
+        }
+      }
+      BenchBatch::Fixed(bs) => {
+        let first = run_pass(bs)?;
+        let mut warm = (0..n).map(|_| run_pass(bs)).collect::<Result<Vec<_>>>()?;
+        warm.sort_by(f64::total_cmp);
+        let median = (warm[(n - 1) / 2] + warm[n / 2]) / 2.0;
+        out!(
+          "batch {bs} ({} lines): load {load:.1} ms, first {first:.1} ms, \
+           warm median {median:.1} ms ({:.1} ms/line), min {:.1} ms",
+          lines.len(),
+          median / lines.len() as f64,
+          warm[0]
+        )?;
+      }
+      BenchBatch::One => {
+        let mut calls = (0..=n).map(|_| {
+          let t = Instant::now();
+          tr.translate("Здравствуйте, мир.", "en").map(|_| ms(t))
+        });
+        let first = calls.next().unwrap()?;
+        let mut warm = calls.collect::<Result<Vec<_>, _>>()?;
+        warm.sort_by(f64::total_cmp);
+        let median = (warm[(n - 1) / 2] + warm[n / 2]) / 2.0;
+        out!(
+          "load {load:.1} ms, first {first:.1} ms, warm median {median:.1} ms, min {:.1} ms",
+          warm[0]
+        )?;
+      }
+    }
+    return Ok(());
+  }
+
+  ensure!(
+    !matches!(batch, BenchBatch::Auto | BenchBatch::Fixed(2..)),
+    "--batch > 1 and --batch auto are supported for translation models only"
+  );
+  let audio = audio.context(BENCH)?;
+  let pcm = audio::read(audio)?;
   let t = Instant::now();
   // The call: `diarize` for a diarization model, `speech` for a voice activity detector.
   let pcm = &pcm;
@@ -1365,12 +1530,6 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
       let device = vad.device().to_string();
       // The longest segment costs nothing next to the detector itself.
       (Box::new(move || vad.speech(pcm, 30_000).map(drop)), device)
-    }
-    path if models::translation(path) => {
-      ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or CPU, not --backend ane");
-      let tr = load_translator(path, on)?;
-      let device = tr.device().to_string();
-      (Box::new(move || tr.translate("Здравствуйте, мир.", "en").map(drop)), device)
     }
     _ => {
       let m = load(&path, on)?;
