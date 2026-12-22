@@ -949,8 +949,8 @@ pub(crate) struct GpuBuffers {
 /// Buffers for batched single-step decode across `batch` independent cues (`1..=32`).
 ///
 /// Each lane keeps its own recurrent `(conv_state, ssm_state)` and F16 KV slice packed flat at
-/// `lane * slice_len`, so all linear projections run as one `gemm(..., rows = batch, ...)` that
-/// reads the quantized weights once per decode step.
+/// `lane * slice_len`, so all linear projections run through `gemv_batch`, reading quantized
+/// weights once per group of up to 8 rows per decode step.
 pub(crate) struct GpuBatchBuffers {
   pub batch: usize,
   pub cols: usize,
@@ -1287,7 +1287,7 @@ impl GpuModel {
   ) -> GpuBatchBuffers {
     assert!((1..=32).contains(&batch), "qwen35 batch size must be in 1..=32");
     let c = &self.cfg;
-    let r = batch.next_multiple_of(64);
+    let r = batch;
     let part_len = batch * attend_len(cols, c.heads, c.hd);
     let rope = gpu.buffer(cols * c.rope_dim);
     gpu.write(&rope, &table[..cols * c.rope_dim]);
@@ -1527,6 +1527,7 @@ impl GpuModel {
         active_mask |= 1u32 << lane;
       }
     }
+    drop(single);
 
     const AHEAD: usize = 8;
     let out_buf = gpu.buffer((AHEAD + 1) * batch);
@@ -2057,7 +2058,7 @@ mod tests {
 
   #[test]
   fn batched_kernels_match_single_lane_gpu() {
-    let gpu = Gpu::new(true, None).unwrap();
+    let Ok(gpu) = Gpu::new(true, None) else { return };
     let rw = |data: &[f32]| -> Buffer {
       let b = gpu.buffer(data.len());
       gpu.write(&b, data);

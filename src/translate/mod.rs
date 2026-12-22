@@ -1104,6 +1104,10 @@ impl Engine {
 
   /// Translates independent prompts together on GPU when running `Qwen35`; falls back to
   /// sequential [`Self::translate_prompt`] on dense models and CPU.
+  ///
+  /// Single-item slices bypass the batched kernels so they get fused single-lane decode. Larger
+  /// `Qwen35` batches are length-sorted and chunked to at most 8 prompts to match `gemv_batch`'s
+  /// 8-row pass without exceeding `generate_batch`'s lane limit, then restored to caller order.
   pub(crate) fn translate_batch_prompts(
     &self,
     prompts: &[&str],
@@ -1111,6 +1115,9 @@ impl Engine {
   ) -> Result<Vec<String>> {
     if prompts.is_empty() {
       return Ok(Vec::new());
+    }
+    if prompts.len() == 1 {
+      return Ok(vec![self.translate_prompt(prompts[0], max_new)?]);
     }
     if let DeviceBackend::Gpu(g) = &self.backend
       && let OnGpu::Qwen35(lm) = &g.1
@@ -1122,9 +1129,25 @@ impl Engine {
           bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
         }
       }
-      let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
-      let outs = lm.generate_batch(&g.0, &refs, max_new, |id| self.cfg.is_stop(id), &self.rope)?;
-      return Ok(outs.into_iter().map(|ids| self.tok.decode(&ids).trim().to_string()).collect());
+      let mut order: Vec<usize> = (0..encoded.len()).collect();
+      order.sort_by_key(|&i| encoded[i].len());
+      let mut out = vec![String::new(); encoded.len()];
+      for chunk in order.chunks(8) {
+        if chunk.len() == 1 {
+          let i = chunk[0];
+          let limit = max_new.min(cols - encoded[i].len());
+          let ids = self.run_gpu(&g.0, &g.1, &encoded[i], limit, None)?;
+          out[i] = self.tok.decode(&ids).trim().to_string();
+          continue;
+        }
+        let refs: Vec<&[u32]> = chunk.iter().map(|&i| encoded[i].as_slice()).collect();
+        let outs =
+          lm.generate_batch(&g.0, &refs, max_new, |id| self.cfg.is_stop(id), &self.rope)?;
+        for (&i, ids) in chunk.iter().zip(outs) {
+          out[i] = self.tok.decode(&ids).trim().to_string();
+        }
+      }
+      return Ok(out);
     }
     prompts.iter().map(|p| self.translate_prompt(p, max_new)).collect()
   }

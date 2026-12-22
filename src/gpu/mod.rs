@@ -1709,9 +1709,9 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.gemm.is_some();
-      let sg_feat =
-        device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
-      let sg = (fast || sg_feat) && self.subgroups[0] >= 32;
+      let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
+      let sg_feat = sg_sub && device.features().contains(wgpu::Features::SUBGROUP_BARRIER);
+      let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
       let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
       let gemm_owned;
       let gemm = match (sg, &self.kernels.gemm_module) {
@@ -1749,7 +1749,7 @@ impl Gpu {
   fn zap(&self) -> &Zap {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
-      let sg = device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg = device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn total64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("zap.wgsl"), rep)
@@ -1776,8 +1776,7 @@ impl Gpu {
 
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
-      let sg =
-        self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("cohere.wgsl"), rep)
@@ -1796,8 +1795,7 @@ impl Gpu {
 
   fn qwen35(&self) -> &Qwen35 {
     self.kernels.qwen35.get_or_init(|| {
-      let sg =
-        self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("qwen35.wgsl"), rep)
@@ -2855,6 +2853,7 @@ impl<'a> Pass<'a> {
     m: usize,
     epilogue: Epilogue,
   ) {
+    assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let k = self.gpu.decoder().gemv_b8.get(l.weight.kind());

@@ -350,11 +350,13 @@ fn cli(args: &[&str]) -> Result<()> {
     ["pull", names @ ..] if !names.is_empty() => pull(names)?,
     ["list" | "ls"] => list()?,
     ["rm", name] => rm(name)?,
-    ["bench", model, opts @ ..] if !opts.is_empty() => {
-      if opts[0].starts_with('-') {
-        bench(model, None, opts)?;
+    ["bench", model, opts @ ..] => {
+      if let Some(first) = opts.first()
+        && !first.starts_with('-')
+      {
+        bench(model, Some(first), &opts[1..])?;
       } else {
-        bench(model, Some(opts[0]), &opts[1..])?;
+        bench(model, None, opts)?;
       }
     }
     ["serve", args @ ..] => serve::serve(args)?,
@@ -1341,7 +1343,7 @@ fn rm(arg: &str) -> Result<()> {
 }
 
 const BENCH: &str =
-  "usage: wavo bench MODEL AUDIO [-n N] [--batch B|auto] [--backend B] [--device D]";
+  "usage: wavo bench MODEL [AUDIO] [-n N] [--batch B|auto] [--backend B] [--device D]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchBatch {
@@ -1390,14 +1392,25 @@ fn amd_vram_card(name: &str) -> Option<u64> {
   std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 
-/// 24 built-in RU lines from the smoke fixture for repeatable translation batch sweeps.
+/// 24 built-in RU lines (12 repeated twice) for repeatable, package-safe translation benchmarks.
 fn bench_translation_lines() -> Vec<&'static str> {
-  const TSV: &str = include_str!("../../scripts/translation/eval-v1.tsv");
-  let base: Vec<&'static str> =
-    TSV.lines().skip(1).filter_map(|line| line.split('\t').nth(1)).collect();
-  let mut out = Vec::with_capacity(base.len() * 2);
-  out.extend_from_slice(&base);
-  out.extend_from_slice(&base);
+  const BASE: [&str; 12] = [
+    "Здравствуйте.",
+    "Встреча начнётся в девять утра.",
+    "Я не отправлял это письмо.",
+    "Анна встретит Майкла у северного входа.",
+    "Поезд отправляется с платформы 12 в 18:45.",
+    "Завтра в Москве ожидается сильный дождь.",
+    "Вы уже проверили, закрыта ли задняя дверь?",
+    "Если документы придут до полудня, мы подпишем договор сегодня.",
+    "Сначала я думал, что автобус идёт прямо до музея, но водитель сказал пересесть на площади.",
+    "Мы прожили в этом доме почти двадцать лет, прежде чем переехали ближе к работе.",
+    "Кажется, ключи остались в синей сумке, хотя я помню, что положил их на стол.",
+    "Когда поезд остановился за городом, проводник попросил пассажиров оставаться на местах и ждать дальнейших объявлений.",
+  ];
+  let mut out = Vec::with_capacity(BASE.len() * 2);
+  out.extend_from_slice(&BASE);
+  out.extend_from_slice(&BASE);
   out
 }
 
@@ -1419,6 +1432,11 @@ fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
   }
 
   let on = target(on, gpu)?;
+  let known_translation = Hub::new().lookup(model).ok().is_some_and(hub::ModelInfo::translation)
+    || models::translation(Path::new(model));
+  if audio.is_none() && !known_translation {
+    bail!(BENCH);
+  }
   wavo::cli_user_initiated_qos();
   let path = model_path(model, Download::Never, on)?;
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -1450,9 +1468,11 @@ fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
     };
     match batch {
       BenchBatch::Auto => {
+        // Warm up lazy shader compilation and GPU clocks before the B=1 baseline.
+        let _ = tr.translate_with(lines[0], &opts)?;
         let candidates = [1usize, 2, 4, 8, 12, 16];
         let mut results = Vec::with_capacity(candidates.len());
-        out!("load {load:.1} ms ({} lines)", lines.len())?;
+        out!("load {load:.1} ms ({} lines, post-call vram)", lines.len())?;
         out!("{:>5}  {:>10}  {:>8}  {:>8}  vram", "batch", "total", "ms/line", "speedup")?;
         let mut base_ms = 0.0f64;
         for bs in candidates {

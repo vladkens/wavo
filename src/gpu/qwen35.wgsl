@@ -548,7 +548,10 @@ fn combine_gated(
   if (lid < hd) {
     var o = 0.0;
     for (var c = 0u; c < parts; c++) {
-      o += cb_w[c] * cb_part[base + c * p_stride + lid];
+      let wc = cb_w[c];
+      if (wc > 0.0) {
+        o += wc * cb_part[base + c * p_stride + lid];
+      }
     }
     cb_o[out_base + lid] = (o * inv) * sigmoid(cb_q[gate_base + lid]);
   }
@@ -796,19 +799,12 @@ fn attend_gated_b(
   let keys = ab_pos[lane] + 1u;
   let parts = (p.a + KEYS - 1u) / KEYS;
   let part = ((lane * num_workgroups.y + h) * parts + wg.x) * (hd + 2u);
-  if (keys <= j0) {
-    if (parts > 1u && lid == 0u) {
-      at_part[part + hd] = -3.0e38;
-      at_part[part + hd + 1u] = 0.0;
-    }
-    return;
-  }
   if (lid < hd) {
     att_q[lid] = at_q[q_base + lid];
   }
   workgroupBarrier();
 
-  let n = min(keys - j0, KEYS);
+  let n = select(0u, min(keys - j0, KEYS), keys > j0);
   var x = -3.0e38;
   if (lid < n) {
     var acc = 0.0;
@@ -924,7 +920,10 @@ fn combine_gated_b(
   if (lid < hd) {
     var o = 0.0;
     for (var c = 0u; c < parts; c++) {
-      o += cb_w[c] * cb_part[base + c * p_stride + lid];
+      let wc = cb_w[c];
+      if (wc > 0.0) {
+        o += wc * cb_part[base + c * p_stride + lid];
+      }
     }
     cb_o[out_base + lid] = (o * inv) * sigmoid(cb_q[gate_base + lid]);
   }
