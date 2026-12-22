@@ -348,6 +348,61 @@ fn retry_options(opts: &TranslateOptions) -> TranslateOptions {
   retry
 }
 
+/// Whether `c` belongs to a non-Latin writing system that should not leak into Latin-script target
+/// subtitles when it came from the source dialogue.
+fn non_latin_script(c: char) -> Option<&'static str> {
+  match c {
+    '\u{0400}'..='\u{04ff}' | '\u{0500}'..='\u{052f}' => Some("cyr"),
+    '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}' => Some("kana"),
+    '\u{3400}'..='\u{4dbf}'
+    | '\u{4e00}'..='\u{9fff}'
+    | '\u{f900}'..='\u{faff}'
+    | '\u{20000}'..='\u{2ffff}' => Some("han"),
+    '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' => Some("hangul"),
+    '\u{0590}'..='\u{05ff}' => Some("he"),
+    '\u{0600}'..='\u{06ff}' | '\u{0750}'..='\u{077f}' => Some("ar"),
+    '\u{0e00}'..='\u{0e7f}' => Some("th"),
+    '\u{0900}'..='\u{097f}' => Some("hi"),
+    _ => None,
+  }
+}
+
+/// Counts stray non-Latin characters in `hypothesis` that match a non-Latin script present in
+/// `source`, excluding characters explicitly requested by glossary target entries. Always `0` for
+/// non-Latin targets (where Latin brand names and acronyms legitimately stay untranslated).
+fn leaked_script_chars(
+  source: &str,
+  hypothesis: &str,
+  target_lang: &str,
+  glossary: &[(String, String)],
+) -> usize {
+  if target_script(&normalize_code(target_lang)) != "lat" {
+    return 0;
+  }
+  let mut src_scripts: Vec<&'static str> = Vec::new();
+  for ch in source.chars() {
+    if let Some(s) = non_latin_script(ch)
+      && !src_scripts.contains(&s)
+    {
+      src_scripts.push(s);
+    }
+  }
+  if src_scripts.is_empty() {
+    return 0;
+  }
+  let allowed: Vec<char> = glossary
+    .iter()
+    .flat_map(|(_, dst)| dst.chars())
+    .filter(|&c| non_latin_script(c).is_some())
+    .collect();
+  hypothesis
+    .chars()
+    .filter(|&c| {
+      non_latin_script(c).is_some_and(|s| src_scripts.contains(&s) && !allowed.contains(&c))
+    })
+    .count()
+}
+
 fn hard_failures(
   source: &str,
   hypothesis: &str,
@@ -372,8 +427,10 @@ fn needs_retry(
   hypothesis: &str,
   source_lang: Option<&str>,
   target_lang: &str,
+  glossary: &[(String, String)],
 ) -> bool {
   !hard_failures(source, hypothesis, source_lang, target_lang).is_empty()
+    || leaked_script_chars(source, hypothesis, target_lang, glossary) > 0
 }
 
 fn should_adopt_retry(
@@ -382,13 +439,19 @@ fn should_adopt_retry(
   retry: &str,
   source_lang: Option<&str>,
   target_lang: &str,
+  glossary: &[(String, String)],
 ) -> bool {
   if retry.trim().is_empty() {
     return false;
   }
-  let old = hard_failures(source, original, source_lang, target_lang);
-  let new = hard_failures(source, retry, source_lang, target_lang);
-  new.is_empty() || new.len() < old.len()
+  let old_hard = hard_failures(source, original, source_lang, target_lang).len();
+  let new_hard = hard_failures(source, retry, source_lang, target_lang).len();
+  let old_leak = leaked_script_chars(source, original, target_lang, glossary);
+  let new_leak = leaked_script_chars(source, retry, target_lang, glossary);
+  if new_hard == 0 && new_leak == 0 {
+    return true;
+  }
+  new_hard < old_hard || (new_hard == old_hard && new_leak < old_leak)
 }
 
 fn dedup_translate<F>(items: &[(&str, &TranslateOptions)], translate: &mut F) -> Result<Vec<String>>
@@ -436,7 +499,7 @@ where
     .zip(out.iter())
     .enumerate()
     .filter_map(|(i, ((text, opts), hyp))| {
-      needs_retry(text, hyp, opts.source.as_deref(), &opts.target).then_some(i)
+      needs_retry(text, hyp, opts.source.as_deref(), &opts.target, &opts.glossary).then_some(i)
     })
     .collect();
   if flagged.is_empty() {
@@ -451,7 +514,14 @@ where
   for (pos, &i) in flagged.iter().enumerate() {
     let retry_hyp = &retried[pos];
     let (src, opts) = items[i];
-    if should_adopt_retry(src, &out[i], retry_hyp, opts.source.as_deref(), &opts.target) {
+    if should_adopt_retry(
+      src,
+      &out[i],
+      retry_hyp,
+      opts.source.as_deref(),
+      &opts.target,
+      &opts.glossary,
+    ) {
       out[i] = retry_hyp.clone();
     }
   }
@@ -929,12 +999,23 @@ mod tests {
       calls.push(
         batch.iter().map(|(t, o)| (t.to_string(), o.source.clone(), o.context.clone())).collect(),
       );
-      Ok(batch.iter().map(|(t, _)| format!("EN:{t}")).collect())
+      Ok(
+        batch
+          .iter()
+          .map(|(t, _)| match *t {
+            "Привет" => "Hi",
+            "Пока" => "Bye",
+            "Спасибо" => "Thanks",
+            other => other,
+          })
+          .map(str::to_string)
+          .collect(),
+      )
     };
     let out = translate_pending_with(&items, &mut translate).unwrap();
     assert_eq!(calls.len(), 1, "only one backend call");
     assert_eq!(calls[0].len(), 3, "deduped to 3 unique items");
-    assert_eq!(out, vec!["EN:Привет", "EN:Пока", "EN:Привет", "EN:Спасибо"]);
+    assert_eq!(out, vec!["Hi", "Bye", "Hi", "Thanks"]);
   }
 
   #[test]
@@ -1028,5 +1109,26 @@ mod tests {
       assert_eq!(decide_source(line, "en", None, Some("en")), None, "{line}");
       assert_eq!(decide_source(line, "en", None, Some("fr")), Some(Some("fr".into())), "{line}");
     }
+  }
+
+  #[test]
+  fn partial_foreign_script_leak_retries_and_respects_glossary() {
+    let src = "ВМС модернизировала вин класса Акул.";
+    let leaked = "The Navy modernized the Aкул-class submarines.";
+    let clean = "The Navy modernized the Akula-class submarines.";
+    let less = "The Navy modernized the Aк-class submarines.";
+    assert_eq!(leaked_script_chars(src, leaked, "en", &[]), 3);
+    assert!(needs_retry(src, leaked, Some("ru"), "en", &[]));
+    assert!(should_adopt_retry(src, leaked, clean, Some("ru"), "en", &[]));
+    assert!(should_adopt_retry(src, leaked, less, Some("ru"), "en", &[]));
+    assert!(!should_adopt_retry(src, leaked, leaked, Some("ru"), "en", &[]));
+
+    // Explicit glossary target preserving source script is never flagged.
+    let glossary = vec![("Акул".to_string(), "Aкул".to_string())];
+    assert_eq!(leaked_script_chars(src, leaked, "en", &glossary), 0);
+    assert!(!needs_retry(src, leaked, Some("ru"), "en", &glossary));
+
+    // Latin names in non-Latin targets stay untouched.
+    assert!(!needs_retry("P3 Quattro", "Изучите P3 Quattro.", Some("en"), "ru", &[]));
   }
 }
