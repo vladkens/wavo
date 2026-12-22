@@ -1060,6 +1060,7 @@ fn reply_translate(
   target: &str,
   glossary: &[(String, String)],
 ) -> Res<Reply> {
+  let t_asr = Instant::now();
   let transcript = if o.language.is_some() && !m.model.takes_language() {
     let mut o = o.clone();
     o.language = None;
@@ -1071,6 +1072,7 @@ fn reply_translate(
     wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
     e => fail(500, format!("transcribing: {e}")),
   })?;
+  let asr_ms = t_asr.elapsed().as_millis();
   let ms = (pcm.len() / 16) as u32;
   let mut t_in = t.clone();
   if t_in.utterances.is_empty() && diarize {
@@ -1085,9 +1087,13 @@ fn reply_translate(
   } else {
     subtitles::cues(&t.tokens, &starts, ms, m.timed)
   };
+  let cue_count =
+    if !t_in.utterances.is_empty() { t_in.utterances.len() } else { input_cues.len() };
+  let t_tr = Instant::now();
   let translated =
     translate::transcript(&t_in, &input_cues, translator, target, o.language.as_deref(), glossary)
       .map_err(|e| fail(500, format!("translating: {e:#}")))?;
+  let tr_ms = t_tr.elapsed().as_millis();
 
   let mut t_out = t.clone();
   t_out.text = translated.text.clone();
@@ -1113,7 +1119,11 @@ fn reply_translate(
       (JSON, output::verbose_json_task(&t_out, &translated.cues, target, ms, "translate") + "\n")
     }
   };
-  let note = format!("{} -> {target}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
+  let note = format!(
+    "{} -> {target}, {:.1} s of audio ({cue_count} cues: asr {asr_ms} ms, translate {tr_ms} ms)",
+    m.info.name,
+    ms as f64 / 1000.0
+  );
   Ok(Reply { content_type, body, note })
 }
 

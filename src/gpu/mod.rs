@@ -2641,11 +2641,16 @@ impl<'a> Pass<'a> {
   }
 
   /// Records an encoder's layers, `layer(pass, item)` for each item, each returning the buffer it
-  /// wrote last; on the portable path each layer is its own submission (see `flush`).
+  /// wrote last; discrete GPUs flush every 8 layers (Apple M8 stays one submission), and other
+  /// adapters flush every layer to stay well under driver timeouts.
   pub fn layers<'b, T>(&mut self, items: &[T], mut layer: impl FnMut(&mut Self, &T) -> &'b Buffer) {
-    for item in items {
+    let every = if self.gpu.info.kind == DeviceKind::DiscreteGpu { 8 } else { 1 };
+    let last = items.len().saturating_sub(1);
+    for (i, item) in items.iter().enumerate() {
       let out = layer(self, item);
-      self.flush(out);
+      if (i + 1) % every == 0 || i == last {
+        self.flush(out);
+      }
     }
   }
 

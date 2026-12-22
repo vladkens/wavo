@@ -48,9 +48,15 @@ struct WindowPlan {
   cut_right_ms: Option<u32>,
 }
 
-/// Plans overlapping windows around the quiet cuts produced by [`crate::split`].
+/// Plans overlapping windows around the quiet cuts produced by [`crate::split`], keeping every
+/// padded window within `window_ms` so encoder chunk counts stay aligned (4 at 120 s, 2 at 60 s,
+/// 1 at 30 s).
 fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
-  let base = crate::split(pcm, window_ms);
+  if pcm.len() <= window_ms as usize * 16 {
+    return vec![WindowPlan { samples: 0..pcm.len(), cut_left_ms: None, cut_right_ms: None }];
+  }
+  let overlap_ms = OVERLAP_MS.min(window_ms / 4);
+  let base = crate::split(pcm, window_ms.saturating_sub(overlap_ms).max(1_000));
   if base.len() <= 1 {
     return base
       .into_iter()
@@ -58,7 +64,6 @@ fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
       .collect();
   }
 
-  let overlap_ms = OVERLAP_MS.min(window_ms / 4);
   let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
   let last = base.len() - 1;
   base

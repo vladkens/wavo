@@ -290,15 +290,15 @@ fn context_block(history: &[String]) -> Option<String> {
   Some(block.chars().take(MAX_CONTEXT_CHARS).collect())
 }
 
-/// Translates `text` with the glossary, optional source language, and bounded prior context.
-fn translate_line(
-  translator: &Translator,
+/// Builds translation options with matched glossary entries, optional source language, and
+/// bounded prior context.
+fn build_options(
   text: &str,
   target: &str,
   source: Option<String>,
   glossary: &[(String, String)],
   history: &[String],
-) -> Result<String> {
+) -> TranslateOptions {
   let matched = match_glossary(text, glossary);
   let mut opts = TranslateOptions::new(target).glossary(matched);
   if let Some(source) = source {
@@ -307,13 +307,14 @@ fn translate_line(
   if let Some(context) = context_block(history) {
     opts = opts.context(context);
   }
-  Ok(translator.translate_with(text, &opts)?)
+  opts
 }
 
 /// Translates only non-target utterances or cues in `transcript`, preserving speaker IDs, start/end
 /// timestamps, acoustic events (kept on `transcript.events`), and untimed fallback entries without
 /// inventing translated word timestamps. Each utterance's language comes from
-/// `lid::classify_utterance`, with the speaker's last confident language as context.
+/// `lid::classify_utterance`, with the speaker's last confident language as context. Prior dialogue
+/// context uses source text so all non-target cues can be batched together on the GPU.
 pub fn transcript(
   transcript: &Transcript,
   input_cues: &[Cue],
@@ -324,10 +325,11 @@ pub fn transcript(
 ) -> Result<Translated> {
   let mut prev_speaker_lang: HashMap<Option<u32>, &'static str> = HashMap::new();
   if !transcript.utterances.is_empty() {
-    let mut out_utts = Vec::with_capacity(transcript.utterances.len());
+    let mut out_utts: Vec<Utterance> = transcript.utterances.to_vec();
+    let mut pending: Vec<(usize, TranslateOptions)> = Vec::new();
     let mut history: Vec<String> = Vec::new();
     let mut prev_end_ms: Option<u32> = None;
-    for u in &transcript.utterances {
+    for (i, u) in transcript.utterances.iter().enumerate() {
       if let Some(prev_end) = prev_end_ms
         && u.start_ms.saturating_sub(prev_end) > SCENE_GAP_MS
       {
@@ -335,17 +337,23 @@ pub fn transcript(
         prev_speaker_lang.clear();
       }
       prev_end_ms = Some(u.end_ms);
-      let mut copy = u.clone();
       let prev = prev_speaker_lang.get(&u.speaker).copied();
       let res = lid::classify_utterance(&u.text, prev);
       if let Some(code) = confident_lang(&res) {
         prev_speaker_lang.insert(u.speaker, code);
       }
       if let Some(source) = decide_from_lid(&res, &u.text, target, source_hint) {
-        copy.text = translate_line(translator, &u.text, target, source, glossary, &history)?;
+        pending.push((i, build_options(&u.text, target, source, glossary, &history)));
       }
-      push_history(&mut history, copy.speaker, &copy.text);
-      out_utts.push(copy);
+      push_history(&mut history, u.speaker, &u.text);
+    }
+    if !pending.is_empty() {
+      let batch: Vec<(&str, &TranslateOptions)> =
+        pending.iter().map(|(i, opts)| (transcript.utterances[*i].text.as_str(), opts)).collect();
+      let translated = translator.translate_batch_options(&batch)?;
+      for ((i, _), text) in pending.into_iter().zip(translated) {
+        out_utts[i].text = text;
+      }
     }
     let text = out_utts
       .iter()
@@ -357,10 +365,20 @@ pub fn transcript(
     return Ok(Translated { text, utterances: out_utts, cues });
   }
 
-  let mut out_cues = Vec::with_capacity(input_cues.len());
+  let mut out_cues: Vec<Cue> = input_cues
+    .iter()
+    .map(|c| Cue {
+      start: c.start,
+      end: c.end,
+      text: c.text.clone(),
+      tokens: c.tokens.clone(),
+      words: c.words.clone(),
+    })
+    .collect();
+  let mut pending: Vec<(usize, TranslateOptions)> = Vec::new();
   let mut history: Vec<String> = Vec::new();
   let mut prev_end_ms: Option<u32> = None;
-  for c in input_cues {
+  for (i, c) in input_cues.iter().enumerate() {
     if let Some(prev_end) = prev_end_ms
       && c.start.saturating_sub(prev_end) > SCENE_GAP_MS
     {
@@ -368,8 +386,6 @@ pub fn transcript(
       prev_speaker_lang.clear();
     }
     prev_end_ms = Some(c.end);
-    let mut text = c.text.clone();
-    let mut words = c.words.clone();
     let speaker: Option<u32> = None;
     let prev = prev_speaker_lang.get(&speaker).copied();
     let res = lid::classify_utterance(&c.text, prev);
@@ -377,12 +393,19 @@ pub fn transcript(
       prev_speaker_lang.insert(speaker, code);
     }
     if let Some(source) = decide_from_lid(&res, &c.text, target, source_hint) {
-      text = translate_line(translator, &c.text, target, source, glossary, &history)?;
-      // Never invent word timestamps for translated text.
-      words.clear();
+      pending.push((i, build_options(&c.text, target, source, glossary, &history)));
     }
-    push_history(&mut history, None, &text);
-    out_cues.push(Cue { start: c.start, end: c.end, text, tokens: c.tokens.clone(), words });
+    push_history(&mut history, None, &c.text);
+  }
+  if !pending.is_empty() {
+    let batch: Vec<(&str, &TranslateOptions)> =
+      pending.iter().map(|(i, opts)| (input_cues[*i].text.as_str(), opts)).collect();
+    let translated = translator.translate_batch_options(&batch)?;
+    for ((i, _), text) in pending.into_iter().zip(translated) {
+      out_cues[i].text = text;
+      // Never invent word timestamps for translated text.
+      out_cues[i].words.clear();
+    }
   }
   let text =
     out_cues.iter().map(|c| c.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");

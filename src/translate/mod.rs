@@ -246,6 +246,49 @@ impl Translator {
     Ok(out)
   }
 
+  /// Translates `(text, options)` items together, batching independent prompts on the GPU when the
+  /// loaded model supports it (length-sorted inside the engine). Output order matches `items`;
+  /// empty or whitespace-only entries yield empty strings.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::Error::Model`] if any non-empty item has an empty `options.target` or
+  /// exceeds the context limit, or a GPU error if GPU execution fails.
+  pub fn translate_batch_options(
+    &self,
+    items: &[(&str, &TranslateOptions)],
+  ) -> Result<Vec<String>> {
+    if items.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut out = vec![String::new(); items.len()];
+    let mut slots = Vec::with_capacity(items.len());
+    let mut prompts = Vec::with_capacity(items.len());
+    let mut max_new = 0usize;
+    for (i, (text, options)) in items.iter().enumerate() {
+      if text.trim().is_empty() {
+        continue;
+      }
+      let target = options.target.trim();
+      if target.is_empty() {
+        bail!("translation target language must not be empty");
+      }
+      let item_max = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
+      max_new = max_new.max(item_max);
+      slots.push(i);
+      prompts.push(self.format_prompt_for(text, options, target));
+    }
+    if prompts.is_empty() {
+      return Ok(out);
+    }
+    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let translated = self.0.translate_batch_prompts(&refs, max_new)?;
+    for (slot, text) in slots.into_iter().zip(translated) {
+      out[slot] = text;
+    }
+    Ok(out)
+  }
+
   fn format_prompt_for(&self, text: &str, options: &TranslateOptions, target: &str) -> String {
     match self.0.cfg.arch {
       Arch::Qwen35 => format_inst_trans(

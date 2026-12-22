@@ -358,8 +358,7 @@ impl Lm {
       }
       p.gemv_batch(&b.att, &l.out, &b.x, lanes, Epilogue::Residual(1.0));
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, lanes, d, c.eps);
-      p.gemv_batch(&b.y, &l.up, &b.h, lanes, Epilogue::Bias);
-      p.swiglu_rows_layout(&b.h, &b.f, lanes, c.d_ff, true);
+      p.gemv_batch_swiglu(&b.y, &l.up, &b.f, lanes);
       p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.eps);

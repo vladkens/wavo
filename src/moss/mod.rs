@@ -108,8 +108,8 @@ const AHEAD: usize = 8;
 const MAX_GPU_CTX: usize = 16_384;
 /// Minimum tokens reserved for generation after the prompt.
 const MIN_GEN_RESERVE: usize = 128;
-/// Windows decoded together at most: the batch the LM buffers are sized for.
-const MAX_LANES: usize = 4;
+/// Windows decoded together at most: matches `gemv_b8`'s 8-row pass.
+const MAX_LANES: usize = 8;
 /// Bytes of KV cache batched window decoding may use: leaves room for the weights and the
 /// encoder on an 8 GiB card, so the batch shrinks to what fits.
 const BATCH_KV_BUDGET: usize = 2 << 30;
@@ -989,7 +989,7 @@ impl Moss {
     for mel in mels_per_chunk {
       mel_all.extend_from_slice(&mel);
     }
-    let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
+    let budget = self.window_budget(pcm.len(), plan.prompt_len);
     let clip_ms = (pcm.len() as u64).div_ceil(16) as u32;
     let max_duration_ms = clip_ms.saturating_add(10_000);
     let guard = DecodeGuard::new(&self.tok, self.cfg.eos_token_id, budget, Some(max_duration_ms));
@@ -1021,9 +1021,9 @@ impl Moss {
   }
 
   /// [`infer_window`](Self::infer_window) of an already prepared window.
-  fn infer_prepared(
-    &self,
-    mut prep: Prepared<'_>,
+  fn infer_prepared<'a>(
+    &'a self,
+    mut prep: Prepared<'a>,
   ) -> Result<(String, Vec<parse::Segment>, Vec<f32>)> {
     let ids = match &self.backend {
       Backend::Gpu(b) => self.on_gpu(
@@ -1045,6 +1045,19 @@ impl Moss {
       )?,
       Backend::Ane(_) => unreachable!("MOSS's Qwen3 LM runs on the GPU"),
     };
+    let max_budget =
+      (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - prep.plan.prompt_len);
+    if ids.len() >= prep.budget
+      && prep.budget < max_budget
+      && ids.last().copied() != Some(self.cfg.eos_token_id)
+    {
+      // Rare hyper-dense window filled its scaled budget without EOS: retry at full budget.
+      prep.budget = max_budget;
+      prep.cols = (prep.plan.prompt_len + max_budget).next_multiple_of(256).min(self.max_ctx);
+      prep.guard =
+        DecodeGuard::new(&self.tok, self.cfg.eos_token_id, max_budget, Some(prep.max_duration_ms));
+      return self.infer_prepared(prep);
+    }
     Ok(self.finish_window(prep, &ids))
   }
 
@@ -1160,6 +1173,15 @@ impl Moss {
       .collect()
   }
 
+  /// Token budget scaled to window duration (28 tok/s + 256 headroom, clamped to `[512, max]`),
+  /// so shorter windows allocate compact KV caches and fit larger concurrent batches.
+  fn window_budget(&self, samples: usize, prompt_len: usize) -> usize {
+    let clip_s = samples as f64 / 16_000.0;
+    let est = (clip_s * 28.0 + 256.0).ceil() as usize;
+    let max = self.cfg.default_max_new_tokens as usize;
+    est.clamp(512, max).min(self.max_ctx - prompt_len)
+  }
+
   /// Windows [`infer_windows`](Self::infer_windows) can decode together for a window of `samples`
   /// samples, at least 1: the lanes its expected context columns fit in [`BATCH_KV_BUDGET`].
   pub(crate) fn batch_limit(
@@ -1177,7 +1199,7 @@ impl Moss {
     if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx {
       return 1;
     }
-    let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
+    let budget = self.window_budget(samples, plan.prompt_len);
     let cols = (plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
     self.lanes_for(cols)
   }
@@ -1443,7 +1465,10 @@ impl Moss {
           fit(total_chunks, old.as_ref().and_then(|a| a.enc.as_ref()).map(|e| e.enc_chunks));
         let max_audio = fit(max_audio, old.as_ref().map(|a| a.max_audio));
         let rows = fit(max_prefill, old.as_ref().map(|a| a.lm.rows));
-        let cols = fit(cap, old.as_ref().map(|a| a.lm.cols)).min(self.max_ctx);
+        // Shrink `cols` after a much wider prior request so high-water latching doesn't starve
+        // concurrent batch size on later shorter windows.
+        let prev_cols = old.as_ref().map(|a| a.lm.cols).filter(|&pc| pc <= cap.saturating_mul(2));
+        let cols = fit(cap, prev_cols).min(self.max_ctx);
         let lanes =
           fit(lanes, old.as_ref().map(|a| a.lm.lanes)).min(self.lanes_for(cols)).max(lanes);
         let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
@@ -1599,14 +1624,48 @@ impl Moss {
         if let (Some(enc), Some(encoder), Some(pos_buf), Some(adaptor)) =
           (&a.enc, &on.encoder, &on.pos_buf, &on.adaptor)
         {
+          let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
+          let chunks = w.chunk_toks.len();
           let mut dst_row = 0usize;
-          for (ci, &toks) in w.chunk_toks.iter().enumerate() {
-            pass.copy_rows(&enc.enc_mels, &enc.enc_mel, &[(ci * mel_frames, 0, mel_frames)], mels);
-            pass.copy_rows(pos_buf, &enc.enc_t.x, &[(0, 0, src)], d);
-            encoder.record(pass, &enc.enc_mel, &enc.enc_t, mels, src);
-            let enc_frames = toks * merge;
-            pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &[(0, dst_row, enc_frames)], d);
-            dst_row += enc_frames;
+          if batch_max > 1 && chunks > 1 {
+            let mut ci = 0;
+            while ci < chunks {
+              let batch = (chunks - ci).min(batch_max);
+              for b in 0..batch {
+                pass.copy_rows(
+                  &enc.enc_mels,
+                  &enc.enc_mel,
+                  &[((ci + b) * mel_frames, 0, mel_frames)],
+                  mels,
+                );
+                pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+                encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
+                pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, b * src, src)], d);
+              }
+              encoder.blocks.record_batched(pass, &enc.enc_t, src, batch);
+              let mut copies = Vec::with_capacity(batch);
+              for (b, &toks) in w.chunk_toks[ci..ci + batch].iter().enumerate() {
+                let enc_frames = toks * merge;
+                copies.push((b * src, dst_row, enc_frames));
+                dst_row += enc_frames;
+              }
+              pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+              ci += batch;
+            }
+          } else {
+            for (ci, &toks) in w.chunk_toks.iter().enumerate() {
+              pass.copy_rows(
+                &enc.enc_mels,
+                &enc.enc_mel,
+                &[(ci * mel_frames, 0, mel_frames)],
+                mels,
+              );
+              pass.copy_rows(pos_buf, &enc.enc_t.x, &[(0, 0, src)], d);
+              encoder.record(pass, &enc.enc_mel, &enc.enc_t, mels, src);
+              let enc_frames = toks * merge;
+              pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &[(0, dst_row, enc_frames)], d);
+              dst_row += enc_frames;
+            }
           }
           adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
         }
