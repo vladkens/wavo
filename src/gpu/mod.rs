@@ -903,11 +903,22 @@ impl Gpu {
     self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(data));
   }
 
-  /// Writes `data` into `buffer` at element offset `offset`, leaving the rest of the buffer as it
-  /// was.
+  /// Writes `data` into `buffer` starting at `offset` `f32` elements (byte offset `offset * 4`,
+  /// always 4-byte aligned for wgpu), leaving the rest of the buffer untouched.
+  ///
+  /// Expects `offset * 4 + size_of_val(data) <= buffer.size()`.
   pub fn write_at(&self, buffer: &Buffer, offset: usize, data: &[f32]) {
+    let byte_offset = (offset as u64)
+      .checked_mul(std::mem::size_of::<f32>() as u64)
+      .expect("write_at offset overflow");
     let bytes: &[u8] = bytemuck::cast_slice(data);
-    self.queue.write_buffer(buffer, (offset * std::mem::size_of::<f32>()) as u64, bytes);
+    debug_assert!(
+      byte_offset.checked_add(bytes.len() as u64).is_some_and(|end| end <= buffer.size()),
+      "write_at out of bounds: byte_offset={byte_offset} + {} > {}",
+      bytes.len(),
+      buffer.size()
+    );
+    self.queue.write_buffer(buffer, byte_offset, bytes);
   }
 
   /// Uploads weights `[.., n_i]` of one type and inner size, stacked along n, with the bias of

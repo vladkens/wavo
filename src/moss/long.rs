@@ -161,21 +161,21 @@ fn window_mel_profiles(
   (profiles, speech_mean)
 }
 
-/// One window's compact mel profiles for speaker stitching, stored after its mel frames are
-/// dropped.
-pub(crate) struct WindowProfiles {
+/// One window's compact mel profiles (per-local-speaker and overall speech mean) for cross-window
+/// speaker stitching, computed before its mel frames are dropped.
+pub(super) struct WindowProfiles {
   local: HashMap<SpeakerId, MelProfile>,
   speech: MelProfile,
 }
 
 impl WindowProfiles {
-  /// Profiles of a window with no speech.
+  /// Empty profiles for a silent or speech-free window with `mels` mel bins.
   pub(super) fn empty(mels: usize) -> Self {
     Self { local: HashMap::new(), speech: MelProfile::new(mels) }
   }
 
-  /// Per-local-speaker profiles and the overall speech mean of `segments`, from a window's mel
-  /// frames.
+  /// Computes per-local-speaker profiles and the overall speech mean of `segments` from a
+  /// window's chunk-stacked log-mel frames (`mel_frames_per_chunk` frames of `mels` bins each).
   pub(super) fn compute(
     segments: &[Segment],
     mel_all: &[f32],
@@ -676,8 +676,9 @@ pub(super) fn transcribe_long(
   let mut index = 0;
   while index < count {
     let batch = moss.batch_limit(windows[index].samples.len(), language, hotwords);
-    // Process up to `batch * 8` windows per continuous wave (~53 min at 60 s / 8 lanes, ~192 MB
-    // mel RAM peak) so full episodes run in one wave without mid-file 8->1 lane drain tails.
+    // Process up to `batch * 8` windows per continuous wave (~53 min at 60 s / 8 lanes; mel frames
+    // are computed lazily per active lane) so full episodes run in one wave without mid-file 8->1
+    // lane drain tails.
     let end = (index + batch * 8).min(count);
     let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
     let results = moss.infer_windows(&slices, language, hotwords)?;
