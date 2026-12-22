@@ -4,7 +4,7 @@
 use std::f32::consts::TAU;
 use std::fs::File;
 use std::io::Cursor;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -113,6 +113,13 @@ struct DecodedMulti {
   sample_rate: usize,
 }
 
+/// Whether channel selection retains the comparison `Mix` PCM alongside the selected track.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixTrack {
+  Keep,
+  Drop,
+}
+
 enum CenterLookup {
   Index(usize),
   NoFrontCenter,
@@ -146,8 +153,8 @@ pub fn read(path: &str) -> Result<Vec<f32>> {
 /// `max_secs` seconds (fewer above 48 kHz): a small compressed file can decode to more samples
 /// than fit in memory.
 /// Fails with [`Unsupported`] for a format it doesn't decode.
-#[allow(dead_code)]
-pub fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Result<Vec<f32>> {
+#[cfg(test)]
+fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Result<Vec<f32>> {
   pcm(Box::new(Cursor::new(bytes)), ext, Some(max_secs))
 }
 
@@ -156,9 +163,11 @@ pub fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Resul
 pub fn read_with_mode(path: &str, mode: ChannelMode) -> Result<SelectedAudio> {
   let file = File::open(path).with_context(|| format!("reading {path}"))?;
   let ext = Path::new(path).extension().and_then(|e| e.to_str());
-  pcm_with_mode(Box::new(file), ext, None, mode, true).map_err(|e| match e.is::<Unsupported>() {
-    true => anyhow!("{path}: {e}"),
-    false => e.context(format!("reading {path}")),
+  pcm_with_mode(Box::new(file), ext, None, mode, MixTrack::Keep).map_err(|e| {
+    match e.is::<Unsupported>() {
+      true => anyhow!("{path}: {e}"),
+      false => e.context(format!("reading {path}")),
+    }
   })
 }
 
@@ -170,20 +179,19 @@ pub fn decode_bytes_with_mode(
   max_secs: usize,
   mode: ChannelMode,
 ) -> Result<SelectedAudio> {
-  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, true)
+  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, MixTrack::Keep)
 }
 
-/// [`decode_bytes_with_mode`] keeping the comparison `Mix` PCM only when `keep_mix`: the
-/// server uses `pcm` alone.
-#[allow(dead_code)]
-pub fn decode_bytes_with_mode_keep(
+/// Decodes `bytes` to 16 kHz mono using `mode`, without retaining a separate comparison `Mix`
+/// track: the server uses the selected PCM alone.
+pub fn decode_bytes_channel(
   bytes: Vec<u8>,
   ext: Option<&str>,
   max_secs: usize,
   mode: ChannelMode,
-  keep_mix: bool,
-) -> Result<SelectedAudio> {
-  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, keep_mix)
+) -> Result<Vec<f32>> {
+  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, MixTrack::Drop)
+    .map(|selected| selected.pcm)
 }
 
 /// Wraps caller-prepared 16 kHz mono samples without modifying any sample value.
@@ -217,7 +225,7 @@ fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> R
       }
       Step::Samples(samples) => pcm.extend_from_slice(samples),
     }
-    Ok(())
+    ControlFlow::Continue(())
   })
   .map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
@@ -235,19 +243,19 @@ fn pcm_with_mode(
   ext: Option<&str>,
   max: Option<usize>,
   mode: ChannelMode,
-  keep_mix: bool,
+  mix_track: MixTrack,
 ) -> Result<SelectedAudio> {
   let decoded = decode_multi(source, ext, max).map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
   let mut selected =
-    select_with_mix(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode, keep_mix)?;
+    select_with_mix(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode, mix_track)?;
   if decoded.sample_rate != RATE {
     let same_mix = selected.selection.selected_source == SelectedSource::Mix;
     selected.pcm = resample_to_16k(selected.pcm, decoded.sample_rate)?;
     selected.mix_pcm = match selected.mix_pcm {
-      Some(_) if same_mix && keep_mix => Some(selected.pcm.clone()),
+      Some(_) if same_mix => Some(selected.pcm.clone()),
       Some(mix) => Some(resample_to_16k(mix, decoded.sample_rate)?),
       None => None,
     };
@@ -281,7 +289,7 @@ fn decode_into(
   source: Box<dyn MediaSource + '_>,
   ext: Option<&str>,
   max_secs: Option<usize>,
-  out: &mut impl FnMut(Step) -> Result<()>,
+  out: &mut impl FnMut(Step) -> ControlFlow<()>,
 ) -> Result<()> {
   let mut hint = Hint::new();
   if let Some(ext) = ext {
@@ -299,11 +307,16 @@ fn decode_into(
   // Reserve from the header's frame count, scaled to 16 kHz and clamped to the longest audio
   // taken: a forged count can never make a huge allocation.
   let cap = max_secs.unwrap_or(DEFAULT_SECS).saturating_mul(RATE);
-  let expected = frames.map(|n| {
-    let scaled = (n as u128 * RATE as u128).div_ceil(rate as u128);
-    scaled.min(cap as u128) as usize
-  });
-  out(Step::Reserve { frames: expected.unwrap_or(0), exact: expected.is_some() })?;
+  let (expected, exact) = match frames {
+    Some(n) => {
+      let scaled = (n as u128 * RATE as u128).div_ceil(rate as u128);
+      (scaled.min(cap as u128) as usize, scaled <= cap as u128)
+    }
+    None => (0, false),
+  };
+  if out(Step::Reserve { frames: expected, exact }).is_break() {
+    return Ok(());
+  }
 
   let mut resampler = (rate != RATE).then(|| Resample::new(rate)).transpose()?;
   let (mut mono, mut frame) = (Vec::new(), Vec::new());
@@ -329,52 +342,72 @@ fn decode_into(
     append_downmixed(&mut mono, &frame, channels);
     match &mut resampler {
       None => {
-        total += mono.len();
-        if let Some(max) = max_secs.filter(|&max| total > max * RATE) {
+        total = total.saturating_add(mono.len());
+        if let Some(max) = max_secs.filter(|&max| total > max.saturating_mul(RATE)) {
           return Err(too_long(max));
         }
-        out(Step::Samples(&mono))?;
+        if out(Step::Samples(&mono)).is_break() {
+          return Ok(());
+        }
       }
       Some(rs) => {
-        rs.push(&mono, &mut |samples| out(Step::Samples(samples)))?;
-        if let Some(max) = max_secs.filter(|&max| rs.input() > max * rate.min(48_000)) {
+        let next_total = rs.input().saturating_add(mono.len());
+        if let Some(max) = max_secs.filter(|&max| next_total > max.saturating_mul(rate.min(48_000)))
+        {
           return Err(too_long(max));
+        }
+        if rs.push(&mono, &mut |samples| out(Step::Samples(samples)))?.is_break() {
+          return Ok(());
         }
       }
     }
   }
   if let Some(mut rs) = resampler {
-    rs.finish(&mut |samples| out(Step::Samples(samples)))?;
+    let _ = rs.finish(&mut |samples| out(Step::Samples(samples)))?;
   }
   Ok(())
 }
 
 /// Decodes `source`, which need not be seekable, to 16 kHz mono samples of up to `max_secs`
 /// seconds, handing each decoded chunk to `out`: a request's upload streams straight into it.
+/// Returning `ControlFlow::Break(())` stops decoding early.
 pub fn decode_stream(
   source: Box<dyn MediaSource + '_>,
   ext: Option<&str>,
   max_secs: usize,
-  out: &mut impl FnMut(&[f32]) -> Result<()>,
+  out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Result<()> {
   let seekable = source.is_seekable();
   decode_into(source, ext, Some(max_secs), &mut |step| match step {
     Step::Samples(samples) => out(samples),
-    Step::Reserve { .. } => Ok(()),
+    Step::Reserve { .. } => ControlFlow::Continue(()),
   })
-  .map_err(|e| seek_hint(e, seekable))
+  .map_err(|e| map_stream_error(e, seekable))
 }
 
-/// Explains a container that needs seeking when the source can't seek, as a request's upload.
-fn seek_hint(e: anyhow::Error, seekable: bool) -> anyhow::Error {
-  let text = format!("{e:#}").to_ascii_lowercase();
-  if seekable || !text.contains("seek") {
-    return e;
+/// Maps Symphonia errors from a streaming decode: a non-seekable container (including an MP4
+/// whose `moov` atom sits after `mdat`) gets a seek hint; other unsupported formats become
+/// [`Unsupported`].
+fn map_stream_error(e: anyhow::Error, seekable: bool) -> anyhow::Error {
+  if !seekable {
+    let missing_moov = matches!(
+      e.downcast_ref::<Error>(),
+      Some(Error::Unsupported(msg)) if msg.contains("missing moov")
+    );
+    let needs_seek = missing_moov
+      || matches!(e.downcast_ref::<Error>(), Some(Error::SeekError(_)))
+      || format!("{e:#}").to_ascii_lowercase().contains("seek");
+    if needs_seek {
+      return e.context(
+        "the audio's container needs seeking to read it from a request: send wav, flac, ogg, mp3 \
+         or a faststart mp4 (its index at the start), or convert it to one",
+      );
+    }
   }
-  e.context(
-    "the audio's container needs seeking to read it from a request: send wav, flac, ogg, mp3 or a \
-     faststart mp4 (its index at the start), or convert it to one",
-  )
+  match e.downcast_ref() {
+    Some(Error::Unsupported(_)) => Unsupported.into(),
+    _ => e,
+  }
 }
 
 /// The longest audio decoded when the caller names no limit, for a reserve hint.
@@ -385,6 +418,7 @@ struct Resample {
   inner: Fft<f32>,
   pending_in: Vec<f32>,
   pending_out: Vec<f32>,
+  scratch: Vec<f32>,
   /// The startup delay still to drop from the output.
   delay: usize,
   emitted: usize,
@@ -399,6 +433,7 @@ impl Resample {
       inner,
       pending_in: Vec::new(),
       pending_out: Vec::new(),
+      scratch: Vec::new(),
       delay,
       emitted: 0,
       total_in: 0,
@@ -411,26 +446,38 @@ impl Resample {
   }
 
   /// Resamples `samples`, handing on all but the last chunk (the end may not need it).
-  fn push(&mut self, samples: &[f32], out: &mut impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+  fn push(
+    &mut self,
+    samples: &[f32],
+    out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+  ) -> Result<ControlFlow<()>> {
     self.pending_in.extend_from_slice(samples);
-    self.total_in += samples.len();
+    self.total_in = self.total_in.saturating_add(samples.len());
     while self.pending_in.len() >= self.inner.input_frames_next() {
-      self.process(None, None, out)?;
+      if self.process(None, None, out)?.is_break() {
+        return Ok(ControlFlow::Break(()));
+      }
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
   }
 
   /// Resamples the end, then zeros until the expected output is complete.
-  fn finish(&mut self, out: &mut impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+  fn finish(&mut self, out: &mut impl FnMut(&[f32]) -> ControlFlow<()>) -> Result<ControlFlow<()>> {
+    let expected = (self.inner.resample_ratio() * self.total_in as f64).ceil() as usize;
     if !self.pending_in.is_empty() {
       let left = self.pending_in.len();
-      self.process(Some(left), None, out)?;
+      if self.process(Some(left), Some(expected), out)?.is_break() {
+        return Ok(ControlFlow::Break(()));
+      }
+    } else if self.flush(Some(expected), out).is_break() {
+      return Ok(ControlFlow::Break(()));
     }
-    let expected = (self.inner.resample_ratio() * self.total_in as f64).ceil() as usize;
     while self.emitted < expected {
-      self.process(Some(0), Some(expected), out)?;
+      if self.process(Some(0), Some(expected), out)?.is_break() {
+        return Ok(ControlFlow::Break(()));
+      }
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
   }
 
   /// One resampler call: `partial` valid input frames (zeros past them), and with `target` the
@@ -439,14 +486,14 @@ impl Resample {
     &mut self,
     partial: Option<usize>,
     target: Option<usize>,
-    out: &mut impl FnMut(&[f32]) -> Result<()>,
-  ) -> Result<()> {
+    out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+  ) -> Result<ControlFlow<()>> {
     let frames = self.inner.input_frames_next();
     let len = partial.unwrap_or(frames).min(self.pending_in.len());
     let input = InterleavedSlice::new(&self.pending_in[..len], 1, len)?;
     let out_frames = self.inner.output_frames_next();
-    let mut output = vec![0.0f32; out_frames];
-    let mut adapter = InterleavedSlice::new_mut(&mut output, 1, out_frames)?;
+    self.scratch.resize(out_frames, 0.0);
+    let mut adapter = InterleavedSlice::new_mut(&mut self.scratch, 1, out_frames)?;
     let indexing = Indexing {
       input_offset: 0,
       output_offset: 0,
@@ -454,22 +501,30 @@ impl Resample {
       active_channels_mask: None,
     };
     let (_, n) = self.inner.process_into_buffer(&input, &mut adapter, Some(&indexing))?;
-    output.truncate(n);
     self.pending_in.drain(..len);
 
     // Drop the resampler's startup delay, then hold back a chunk until the end sets the length.
-    let drop = self.delay.min(output.len());
+    let drop = self.delay.min(n);
     self.delay -= drop;
-    self.pending_out.extend_from_slice(&output[drop..]);
+    self.pending_out.extend_from_slice(&self.scratch[drop..n]);
+    Ok(self.flush(target, out))
+  }
+
+  fn flush(
+    &mut self,
+    target: Option<usize>,
+    out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+  ) -> ControlFlow<()> {
     let keep = if target.is_some() { 0 } else { self.inner.output_frames_next() };
     let room = target.map_or(usize::MAX, |target| target.saturating_sub(self.emitted));
     let n = self.pending_out.len().saturating_sub(keep).min(room);
     if n > 0 {
-      out(&self.pending_out[..n])?;
+      let flow = out(&self.pending_out[..n]);
       self.emitted += n;
       self.pending_out.drain(..n);
+      return flow;
     }
-    Ok(())
+    ControlFlow::Continue(())
   }
 }
 
@@ -633,18 +688,20 @@ pub fn select_channels(
   sample_rate: usize,
   mode: ChannelMode,
 ) -> Result<SelectedAudio> {
-  select_with_mix(interleaved, channels, sample_rate, mode, mode == ChannelMode::AutoCenter)
+  let mix_track = if mode == ChannelMode::AutoCenter { MixTrack::Keep } else { MixTrack::Drop };
+  select_with_mix(interleaved, channels, sample_rate, mode, mix_track)
 }
 
-/// [`select_channels`], keeping `mix_pcm` only when `keep_mix`: callers that use `pcm` alone
-/// don't pay for a second copy of the track.
+/// [`select_channels`], keeping `mix_pcm` only when `mix_track == MixTrack::Keep`: callers that
+/// use `pcm` alone don't pay for a second copy of the track.
 fn select_with_mix(
   interleaved: &[f32],
   channels: &Channels,
   sample_rate: usize,
   mode: ChannelMode,
-  keep_mix: bool,
+  mix_track: MixTrack,
 ) -> Result<SelectedAudio> {
+  let keep_mix = mix_track == MixTrack::Keep;
   if sample_rate == 0 {
     bail!("sample rate must be positive");
   }
@@ -716,9 +773,10 @@ fn select_with_mix(
   let center_idx = match locate_front_center(channels) {
     CenterLookup::Index(idx) if idx < channel_count => idx,
     CenterLookup::NoFrontCenter => {
+      let mix_pcm = keep_mix.then(|| mix.clone());
       return Ok(SelectedAudio {
-        pcm: mix.clone(),
-        mix_pcm: keep_mix.then_some(mix),
+        pcm: mix,
+        mix_pcm,
         selection: ChannelSelection {
           mode,
           selected_source: SelectedSource::Mix,
@@ -733,9 +791,10 @@ fn select_with_mix(
       });
     }
     _ => {
+      let mix_pcm = keep_mix.then(|| mix.clone());
       return Ok(SelectedAudio {
-        pcm: mix.clone(),
-        mix_pcm: keep_mix.then_some(mix),
+        pcm: mix,
+        mix_pcm,
         selection: ChannelSelection {
           mode,
           selected_source: SelectedSource::Mix,
@@ -753,7 +812,7 @@ fn select_with_mix(
 
   let center = extract_channel(interleaved, channel_count, center_idx);
   if mode == ChannelMode::AutoCenter {
-    return auto_center(&center, &mix, channels, sample_rate, keep_mix);
+    return auto_center(&center, &mix, channels, sample_rate, mix_track);
   }
 
   if rms(&center) < SILENCE_FLOOR && rms(&mix) >= SILENCE_FLOOR {
@@ -852,7 +911,7 @@ pub fn select_auto_center(
   channels: &Channels,
   sample_rate: usize,
 ) -> Result<SelectedAudio> {
-  auto_center(center, mix, channels, sample_rate, true)
+  auto_center(center, mix, channels, sample_rate, MixTrack::Keep)
 }
 
 fn auto_center(
@@ -860,8 +919,9 @@ fn auto_center(
   mix: &[f32],
   channels: &Channels,
   sample_rate: usize,
-  keep_mix: bool,
+  mix_track: MixTrack,
 ) -> Result<SelectedAudio> {
+  let keep_mix = mix_track == MixTrack::Keep;
   if sample_rate == 0 {
     bail!("sample rate must be positive");
   }
@@ -1493,5 +1553,77 @@ mod tests {
     .unwrap();
     assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
     assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+  }
+
+  #[test]
+  fn streaming_resampler_matches_process_all() {
+    for rate in [8000, 11025, 22050, 44100, 48000, 96000] {
+      for len in [0, 1, 100, 1023, 1024, 1025, 5000] {
+        let input: Vec<f32> =
+          (0..len).map(|i| (TAU * 440.0 * i as f32 / rate as f32).sin()).collect();
+        let expected = resample_to_16k(input.clone(), rate).unwrap();
+
+        for chunk in [17, 512, 1024, 4096] {
+          let mut rs = Resample::new(rate).unwrap();
+          let mut got = Vec::new();
+          for part in input.chunks(chunk) {
+            let flow = rs
+              .push(part, &mut |s| {
+                got.extend_from_slice(s);
+                ControlFlow::Continue(())
+              })
+              .unwrap();
+            assert!(flow.is_continue());
+          }
+          let flow = rs
+            .finish(&mut |s| {
+              got.extend_from_slice(s);
+              ControlFlow::Continue(())
+            })
+            .unwrap();
+          assert!(flow.is_continue());
+          assert_eq!(got.len(), expected.len(), "rate={rate} len={len} chunk={chunk}");
+          for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert!(
+              (a - b).abs() < 1e-6,
+              "rate={rate} len={len} chunk={chunk} sample {i}: {a} vs {b}"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn decode_stream_stops_early_and_maps_errors() {
+    let mut wav = Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut wav, spec(1, 44100, hound::SampleFormat::Int)).unwrap();
+    for i in 0..44100 {
+      let s = ((TAU * 440.0 * i as f32 / 44100.0).sin() * 16000.0) as i16;
+      w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+    let wav = wav.into_inner();
+
+    let mut received = 0usize;
+    decode_stream(Box::new(Cursor::new(wav)), Some("wav"), 60, &mut |s| {
+      received += s.len();
+      if received >= 1000 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .unwrap();
+    assert!((1000..16000).contains(&received), "stopped early at {received}");
+
+    // Unsupported container maps to Unsupported (HTTP 415), not a generic decode error.
+    let junk = b"\x1a\x45\xdf\xa3 then junk".repeat(100);
+    let err = decode_stream(Box::new(Cursor::new(junk)), Some("webm"), 60, &mut |_| {
+      ControlFlow::Continue(())
+    })
+    .unwrap_err();
+    assert!(err.is::<Unsupported>(), "{err:#}");
+
+    // Non-seekable missing-moov error gets the faststart seek hint rather than Unsupported.
+    let moov_err = map_stream_error(Error::Unsupported("isomp4: missing moov atom").into(), false);
+    assert!(!moov_err.is::<Unsupported>(), "{moov_err:#}");
+    assert!(format!("{moov_err:#}").contains("faststart mp4"), "{moov_err:#}");
   }
 }

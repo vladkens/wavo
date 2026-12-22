@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,8 +28,6 @@ use symphonia::core::io::MediaSource;
 use wavo::Backend;
 use wavo::hub::{self, Hub, ModelInfo};
 
-#[cfg(test)]
-use crate::http::Part;
 use crate::http::{self, Fail, Head, Res, fail};
 use crate::output::{self, quote};
 use crate::{Download, audio, lid, models, split, subtitles, translate};
@@ -552,19 +551,7 @@ impl Server {
     let query_channel = http::query(&head.query, "channel").filter(|v| !v.is_empty());
     let channel = parse_channel(query_channel)?;
     let mut fields = Vec::new();
-    let (mut pcm, mut ext) = (Vec::new(), None);
-    let audio =
-      http::multipart_stream(r, w, head, MAX_BODY, "file", &mut fields, |filename, reader| {
-        ext = filename
-          .map(Path::new)
-          .and_then(Path::extension)
-          .and_then(|e| e.to_str())
-          .map(String::from);
-        stream_audio(reader, ext.as_deref(), false, channel, &mut pcm)
-      })?;
-    if audio.is_none() {
-      return Err(fail(400, "send the audio in the form field file"));
-    }
+    let pcm = stream_form_audio(r, w, head, "file", false, channel, &mut fields)?;
 
     let field = |name| form_field(&fields, name);
     let form_channel = field("channel")?;
@@ -682,26 +669,7 @@ impl Server {
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
     let raw = query("encode").as_deref() == Some("false");
     let mut fields = Vec::new();
-    let (mut pcm, mut ext) = (Vec::new(), None);
-    let audio = http::multipart_stream(
-      r,
-      w,
-      head,
-      MAX_BODY,
-      "audio_file",
-      &mut fields,
-      |filename, reader| {
-        ext = filename
-          .map(Path::new)
-          .and_then(Path::extension)
-          .and_then(|e| e.to_str())
-          .map(String::from);
-        stream_audio(reader, ext.as_deref(), raw, channel, &mut pcm)
-      },
-    )?;
-    if audio.is_none() {
-      return Err(fail(400, "send the audio in the form field audio_file"));
-    }
+    let pcm = stream_form_audio(r, w, head, "audio_file", raw, channel, &mut fields)?;
     options.vad = self.vad(use_vad)?;
     let turns = match speakers {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
@@ -901,75 +869,18 @@ impl Server {
       return Ok(detected(&by, top));
     }
 
-    let mut pcm = Vec::new();
-    let mut ext = None;
     if by.info.family == "Whisper" {
-      let audio = http::multipart_stream(
-        r,
-        w,
-        head,
-        MAX_BODY,
-        "audio_file",
-        &mut fields,
-        |filename, reader| {
-          ext = extension(filename);
-          stream_audio(reader, ext.as_deref(), raw, audio::ChannelMode::Mix, &mut pcm)
-        },
-      )?;
-      if audio.is_none() {
-        return Err(fail(400, "send the audio in the form field audio_file"));
-      }
+      let pcm =
+        stream_form_audio(r, w, head, "audio_file", raw, audio::ChannelMode::Mix, &mut fields)?;
       let ranked = by.model.detect_language(&pcm).map_err(failed)?;
       let top = ranked.first().map(|t| (t.code.as_str(), t.probability as f64));
       return Ok(detected(&by, top));
     }
 
     // A model that doesn't name its language: probe the text of 15 s windows, up to 5, stopping
-    // once it is sure. Only the window being probed is kept; once done, drain raw bytes without
-    // decoding the rest of the upload.
-    const PROBE_SAMPLES: usize = 15 * 16_000;
-    let (mut window, mut text, mut found) = (Vec::new(), String::new(), None);
-    let (mut probes, mut probe_fail) = (0, None);
-    let probe_chunk = |chunk: &[f32],
-                       text: &mut String,
-                       found: &mut Option<(String, f64)>,
-                       probes: &mut usize,
-                       probe_fail: &mut Option<http::Fail>|
-     -> bool {
-      match by.model.transcribe(chunk) {
-        Ok(t) => *text += &t.text,
-        Err(e) => {
-          *probe_fail = Some(failed(e));
-          return true;
-        }
-      }
-      text.push(' ');
-      *probes += 1;
-      if let Some((code, c)) = lid::language(text, by.model.languages()) {
-        *found = Some((code.to_string(), c));
-        if c >= 0.90 && text.chars().filter(|ch| ch.is_alphabetic()).count() >= 40 {
-          return true;
-        }
-      }
-      *probes >= 5
-    };
-    let mut probe = |samples: &[f32]| -> Res<bool> {
-      window.extend_from_slice(samples);
-      while window.len() >= PROBE_SAMPLES && probes < 5 {
-        let done = probe_chunk(
-          &window[..PROBE_SAMPLES],
-          &mut text,
-          &mut found,
-          &mut probes,
-          &mut probe_fail,
-        );
-        window.drain(..PROBE_SAMPLES);
-        if done {
-          return Ok(false);
-        }
-      }
-      Ok(probes < 5)
-    };
+    // once it is sure. Only the window being probed is kept; once done, `multipart_stream` drains
+    // the rest of the upload without decoding it.
+    let mut detector = Detector::new(&by);
     let audio = http::multipart_stream(
       r,
       w,
@@ -978,21 +889,15 @@ impl Server {
       "audio_file",
       &mut fields,
       |filename, reader| {
-        ext = extension(filename);
-        stream_audio_into(reader, ext.as_deref(), raw, audio::ChannelMode::Mix, &mut probe)
+        stream_audio_into(reader, extension(filename), raw, audio::ChannelMode::Mix, &mut |s| {
+          detector.push(s)
+        })
       },
     )?;
     if audio.is_none() {
       return Err(fail(400, "send the audio in the form field audio_file"));
     }
-    if probes == 0 && !window.is_empty() && probe_fail.is_none() {
-      probe_chunk(&window, &mut text, &mut found, &mut probes, &mut probe_fail);
-    }
-    if let Some(e) = probe_fail {
-      return Err(e);
-    }
-    let top = found.as_ref().map(|(code, c)| (code.as_str(), *c));
-    Ok(detected(&by, top))
+    detector.finish()
   }
 
   /// Picks and validates the model for `name`, optional `language`, and `diarize`.
@@ -1187,8 +1092,74 @@ fn parse_channel(value: Option<&str>) -> Res<audio::ChannelMode> {
 }
 
 /// The extension of a form file's name, a hint at its format.
-fn extension(filename: Option<&str>) -> Option<String> {
-  filename.map(Path::new).and_then(Path::extension).and_then(|e| e.to_str()).map(String::from)
+fn extension(filename: Option<&str>) -> Option<&str> {
+  filename.map(Path::new).and_then(Path::extension).and_then(|e| e.to_str())
+}
+
+/// Streaming language detector for models without native `detect_language`: probes up to 5
+/// consecutive 15 s windows, stopping early once language identification is confident.
+struct Detector<'a> {
+  model: &'a Loaded,
+  window: Vec<f32>,
+  text: String,
+  found: Option<(String, f64)>,
+  probes: usize,
+  failure: Option<Fail>,
+}
+
+impl<'a> Detector<'a> {
+  const PROBE_SAMPLES: usize = 15 * 16_000;
+  const MAX_PROBES: usize = 5;
+
+  fn new(model: &'a Loaded) -> Self {
+    Self { model, window: Vec::new(), text: String::new(), found: None, probes: 0, failure: None }
+  }
+
+  fn push(&mut self, samples: &[f32]) -> ControlFlow<()> {
+    if self.failure.is_some() || self.probes >= Self::MAX_PROBES {
+      return ControlFlow::Break(());
+    }
+    self.window.extend_from_slice(samples);
+    while self.window.len() >= Self::PROBE_SAMPLES && self.probes < Self::MAX_PROBES {
+      if self.probe_window(Self::PROBE_SAMPLES).is_break() {
+        return ControlFlow::Break(());
+      }
+    }
+    if self.probes >= Self::MAX_PROBES { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+  }
+
+  fn probe_window(&mut self, len: usize) -> ControlFlow<()> {
+    let result = self.model.model.transcribe(&self.window[..len]);
+    self.window.drain(..len);
+    match result {
+      Ok(t) => self.text.push_str(&t.text),
+      Err(e) => {
+        self.failure = Some(fail(500, format!("detecting the language: {e}")));
+        return ControlFlow::Break(());
+      }
+    }
+    self.text.push(' ');
+    self.probes += 1;
+    if let Some((code, c)) = lid::language(&self.text, self.model.model.languages()) {
+      self.found = Some((code.to_string(), c));
+      if c >= 0.90 && self.text.chars().filter(|ch| ch.is_alphabetic()).count() >= 40 {
+        return ControlFlow::Break(());
+      }
+    }
+    if self.probes >= Self::MAX_PROBES { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+  }
+
+  fn finish(mut self) -> Res<Reply> {
+    if self.probes == 0 && !self.window.is_empty() && self.failure.is_none() {
+      let len = self.window.len();
+      let _ = self.probe_window(len);
+    }
+    if let Some(e) = self.failure {
+      return Err(e);
+    }
+    let top = self.found.as_ref().map(|(code, c)| (code.as_str(), *c));
+    Ok(detected(self.model, top))
+  }
 }
 
 /// The reply of `POST /detect-language` for the top language `top`, if any.
@@ -1274,6 +1245,26 @@ fn pcm16(bytes: &[u8], carry: &mut Option<u8>, out: &mut Vec<f32>) {
   }
 }
 
+/// Streams the multipart form's audio field `field` into 16 kHz mono PCM, collecting small fields.
+fn stream_form_audio<R: BufRead + Send + Sync>(
+  r: &mut R,
+  w: &mut impl Write,
+  head: &Head,
+  field: &str,
+  raw: bool,
+  channel: audio::ChannelMode,
+  fields: &mut Vec<(String, Vec<u8>)>,
+) -> Res<Vec<f32>> {
+  let mut pcm = Vec::new();
+  let found = http::multipart_stream(r, w, head, MAX_BODY, field, fields, |filename, reader| {
+    stream_audio(reader, extension(filename), raw, channel, &mut pcm)
+  })?;
+  if found.is_none() {
+    return Err(fail(400, format!("send the audio in the form field {field}")));
+  }
+  Ok(pcm)
+}
+
 /// Reads a request's audio part into `pcm`, streaming it: `raw` 16 kHz mono 16-bit PCM, or a
 /// file `ext` names the format of.
 fn stream_audio<R: BufRead + Send + Sync>(
@@ -1285,21 +1276,21 @@ fn stream_audio<R: BufRead + Send + Sync>(
 ) -> Res<()> {
   stream_audio_into(reader, ext, raw, channel, &mut |samples| {
     pcm.extend_from_slice(samples);
-    Ok(true)
+    ControlFlow::Continue(())
   })
 }
 
 /// Reads a request's audio part, handing 16 kHz mono chunks to `out` as they decode. Returning
-/// `Ok(false)` stops decoding and drains the remaining raw bytes without processing them.
+/// `ControlFlow::Break(())` stops decoding early; `multipart_stream` drains the remaining bytes.
 fn stream_audio_into<R: BufRead + Send + Sync>(
   reader: &mut http::FileReader<'_, '_, R>,
   ext: Option<&str>,
   raw: bool,
   channel: audio::ChannelMode,
-  out: &mut impl FnMut(&[f32]) -> Res<bool>,
+  out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Res<()> {
   if raw {
-    let (mut carry, mut total, mut buf, mut samples) = (None, 0, [0u8; 8192], Vec::new());
+    let (mut carry, mut total, mut buf, mut samples) = (None, 0usize, [0u8; 8192], Vec::new());
     loop {
       let n = reader.read(&mut buf).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
       if n == 0 {
@@ -1307,12 +1298,11 @@ fn stream_audio_into<R: BufRead + Send + Sync>(
       }
       samples.clear();
       pcm16(&buf[..n], &mut carry, &mut samples);
-      total += samples.len();
+      total = total.saturating_add(samples.len());
       if total > MAX_AUDIO * 16_000 {
         return Err(fail(400, format!("the audio is over {} hours", MAX_AUDIO / 3600)));
       }
-      if !out(&samples)? {
-        let _ = io::copy(reader, &mut io::sink());
+      if out(&samples).is_break() {
         return Ok(());
       }
     }
@@ -1322,36 +1312,13 @@ fn stream_audio_into<R: BufRead + Send + Sync>(
     // Channel selection needs the whole interleaved track: hold the upload, not a temp file.
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
-    let selected = audio::decode_bytes_with_mode_keep(bytes, ext, MAX_AUDIO, channel, false)
-      .map_err(decode_error)?;
-    let _ = out(&selected.pcm)?;
+    let pcm = audio::decode_bytes_channel(bytes, ext, MAX_AUDIO, channel).map_err(decode_error)?;
+    let _ = out(&pcm);
     return Ok(());
   }
 
-  let mut stopped: Option<Res<()>> = None;
-  let result = {
-    let source = StreamSource { reader };
-    audio::decode_stream(Box::new(source), ext, MAX_AUDIO, &mut |samples| match out(samples) {
-      Ok(true) => Ok(()),
-      Ok(false) => {
-        stopped = Some(Ok(()));
-        Err(anyhow::anyhow!("the audio consumer stopped"))
-      }
-      Err(f) => {
-        stopped = Some(Err(f));
-        Err(anyhow::anyhow!("the audio consumer stopped"))
-      }
-    })
-  };
-  match (result, stopped) {
-    (Ok(()), _) => Ok(()),
-    (Err(_), Some(Ok(()))) => {
-      let _ = io::copy(reader, &mut io::sink());
-      Ok(())
-    }
-    (Err(_), Some(Err(f))) => Err(f),
-    (Err(e), None) => Err(decode_error(e)),
-  }
+  let source = StreamSource { reader };
+  audio::decode_stream(Box::new(source), ext, MAX_AUDIO, out).map_err(decode_error)
 }
 
 /// Parses an optional boolean field (`"true"` or `"false"`); empty counts as omitted.
@@ -1896,23 +1863,6 @@ fn status() -> Reply {
   Reply { content_type: JSON, body, note: String::new() }
 }
 
-/// The text of the form field `name`, trimmed; 400 when it is over `MAX_FIELD` bytes.
-#[cfg(test)]
-fn field(body: &[u8], parts: &[Part], name: &str) -> Res<Option<String>> {
-  text(body, parts, name, MAX_FIELD)
-}
-
-/// The text of the form field `name`, trimmed; 400 when it is over `max` bytes.
-#[cfg(test)]
-fn text(body: &[u8], parts: &[Part], name: &str, max: usize) -> Res<Option<String>> {
-  let Some(part) = parts.iter().find(|p| p.name == name) else { return Ok(None) };
-  if part.data.len() > max {
-    return Err(fail(400, format!("the form field {name} is over {max} bytes")));
-  }
-
-  Ok(Some(String::from_utf8_lossy(&body[part.data.clone()]).trim().to_string()))
-}
-
 /// Whether the `Authorization` header holds `key` as a Bearer token; without a key, any request
 /// is. The comparison takes as long wherever the first difference is.
 fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
@@ -1982,13 +1932,13 @@ mod tests {
   #[test]
   fn form_fields() {
     let body = format!("whisper-1{}", "x".repeat(257));
-    let parts = |len: usize| [Part { name: "model".into(), filename: None, data: 0..len }];
-    assert_eq!(field(body.as_bytes(), &parts(9), "model"), Ok(Some("whisper-1".into())));
-    assert_eq!(field(body.as_bytes(), &parts(9), "language"), Ok(None));
-    assert!(field(body.as_bytes(), &parts(256), "model").is_ok());
+    let fields = |len: usize| [("model".into(), body.as_bytes()[..len].to_vec())];
+    assert_eq!(form_field(&fields(9), "model"), Ok(Some("whisper-1".into())));
+    assert_eq!(form_field(&fields(9), "language"), Ok(None));
+    assert!(form_field(&fields(256), "model").is_ok());
     let e = fail(400, "the form field model is over 256 bytes");
-    assert_eq!(field(body.as_bytes(), &parts(257), "model"), Err(e));
-    assert!(text(body.as_bytes(), &parts(266), "model", MAX_HOTWORDS).is_ok());
+    assert_eq!(form_field(&fields(257), "model"), Err(e));
+    assert!(form_text(&fields(266), "model", MAX_HOTWORDS).is_ok());
   }
 
   /// Bazarr's `encode=false` audio: 16 kHz mono 16-bit little-endian PCM, without a header.
