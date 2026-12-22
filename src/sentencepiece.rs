@@ -15,7 +15,7 @@ pub struct Tokenizer {
   /// Token bytes, concatenated: the piece's UTF-8, or the one byte of a byte token. Token i is
   /// `bytes[ends[i - 1]..ends[i]]`.
   bytes: Vec<u8>,
-  ends: Vec<usize>,
+  ends: Vec<u32>,
   /// Per token, whether text is spelled with it: SentencePiece's normal and user-defined pieces,
   /// not unknown, control or byte ones. Empty when the model never encodes.
   spells: Vec<bool>,
@@ -44,16 +44,24 @@ struct Speller {
 
 impl Tokenizer {
   /// The vocabulary `tokenizer.ggml.tokens`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `vocab` has more than `u32::MAX` tokens or its decoded bytes exceed `u32::MAX`
+  /// (4 GiB).
   pub fn new(vocab: &[&str]) -> Self {
-    let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+    assert!(u32::try_from(vocab.len()).is_ok(), "vocabulary exceeds u32::MAX tokens");
+    let mut bytes = Vec::with_capacity(vocab.iter().map(|p| p.len()).sum());
+    let mut ends = Vec::with_capacity(vocab.len());
     for piece in vocab {
       let hex = piece.strip_prefix("<0x").and_then(|h| h.strip_suffix('>'));
       match hex.filter(|h| h.len() == 2).and_then(|h| u8::from_str_radix(h, 16).ok()) {
         Some(b) => bytes.push(b),
         None => bytes.extend_from_slice(piece.as_bytes()),
       }
-      ends.push(bytes.len());
+      ends.push(u32::try_from(bytes.len()).expect("vocabulary exceeds 4 GiB"));
     }
+    bytes.shrink_to_fit();
 
     Self { bytes, ends, spells: Vec::new(), scores: Vec::new(), speller: OnceLock::new() }
   }
@@ -72,7 +80,9 @@ impl Tokenizer {
   }
 
   fn bytes(&self, id: usize) -> &[u8] {
-    &self.bytes[if id == 0 { 0 } else { self.ends[id - 1] }..self.ends[id]]
+    let end = self.ends[id] as usize;
+    let start = id.checked_sub(1).map_or(0, |prev| self.ends[prev] as usize);
+    &self.bytes[start..end]
   }
 
   /// One piece per id: the vocabulary piece (`▁` kept), and for byte tokens the characters they

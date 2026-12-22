@@ -12,7 +12,7 @@ use crate::gguf::Gguf;
 pub struct Tokenizer {
   /// Token bytes, concatenated; token i is `bytes[ends[i - 1]..ends[i]]`.
   bytes: Vec<u8>,
-  ends: Vec<usize>,
+  ends: Vec<u32>,
 }
 
 /// GPT-2's `bytes_to_unicode`: the byte each character up to U+01FF stands for. Printable bytes
@@ -36,21 +36,27 @@ impl Tokenizer {
 
   /// Builds a byte-level vocabulary directly from raw GPT-2 piece strings.
   pub fn from_tokens(tokens: &[&str]) -> Result<Self> {
+    if tokens.is_empty() {
+      bail!("empty vocabulary");
+    }
     let byte = byte_chars();
-    let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+    let mut bytes = Vec::with_capacity(tokens.iter().map(|t| t.len()).sum());
+    let mut ends = Vec::with_capacity(tokens.len());
+    let mut utf8 = [0u8; 4];
     for piece in tokens {
       for c in piece.chars() {
         // Other characters (special tokens) pass through as UTF-8, as the reference decodes them.
         match byte.get(c as usize).copied().flatten() {
           Some(b) => bytes.push(b),
-          None => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+          None => bytes.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes()),
         }
       }
-      ends.push(bytes.len());
+      let Ok(end) = u32::try_from(bytes.len()) else {
+        bail!("vocabulary exceeds 4 GiB");
+      };
+      ends.push(end);
     }
-    if ends.is_empty() {
-      bail!("empty vocabulary");
-    }
+    bytes.shrink_to_fit();
     Ok(Self { bytes, ends })
   }
 
@@ -59,7 +65,9 @@ impl Tokenizer {
   }
 
   pub fn bytes(&self, id: usize) -> &[u8] {
-    &self.bytes[if id == 0 { 0 } else { self.ends[id - 1] }..self.ends[id]]
+    let end = self.ends[id] as usize;
+    let start = id.checked_sub(1).map_or(0, |prev| self.ends[prev] as usize);
+    &self.bytes[start..end]
   }
 
   /// The id of the piece spelled `s`, searched from the end, where the special tokens are: a
@@ -69,11 +77,35 @@ impl Tokenizer {
   }
 }
 
+/// Sentinel in `Merges::bytes` for a byte absent from a partial vocabulary.
+const NO_TOKEN: u32 = u32::MAX;
+
+/// Packed `(left, right)` token id pair for compact sorted merge lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PairKey(u64);
+
+impl PairKey {
+  fn new(a: u32, b: u32) -> Self {
+    Self((u64::from(a) << 32) | u64::from(b))
+  }
+}
+
+/// One BPE merge rule: `pair` merges into `merged` at `rank` (lower merges first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MergeRule {
+  pair: PairKey,
+  rank: u32,
+  merged: u32,
+}
+
+const _: () = assert!(size_of::<MergeRule>() == 16);
+
 /// The merges of `tokenizer.ggml.merges`, to encode text as the reference's tokenizer does.
 pub struct Merges {
-  /// Per pair of adjacent tokens, the rank of their merge and the token it makes.
-  pairs: HashMap<(u32, u32), (u32, u32)>,
-  /// The token of each byte.
+  /// Sorted merge rules (unique by `pair`, keeping lowest `rank`): 16 bytes each, no hash-table
+  /// slack.
+  pairs: Vec<MergeRule>,
+  /// The token of each byte, or `NO_TOKEN` when absent in a partial vocabulary.
   bytes: [u32; 256],
 }
 
@@ -99,27 +131,50 @@ impl Merges {
   }
 
   fn from_raw_inner(tokens: &[&str], merges: &[&str], require_all_bytes: bool) -> Result<Self> {
-    let ids: HashMap<&str, u32> = tokens.iter().enumerate().map(|(i, &t)| (t, i as u32)).collect();
-    let mut bytes = [u32::MAX; 256];
-    for (c, b) in byte_chars().iter().enumerate() {
-      let c = char::from_u32(c as u32).unwrap().to_string();
-      if let (Some(b), Some(&id)) = (b, ids.get(c.as_str())) {
-        bytes[*b as usize] = id;
+    if u32::try_from(tokens.len()).is_err() {
+      bail!("vocabulary exceeds u32::MAX tokens");
+    }
+    if u32::try_from(merges.len()).is_err() {
+      bail!("merges exceed u32::MAX entries");
+    }
+    let mut ids = HashMap::with_capacity(tokens.len());
+    for (&t, id) in tokens.iter().zip(0u32..) {
+      ids.insert(t, id);
+    }
+    let mut bytes = [NO_TOKEN; 256];
+    let mut utf8 = [0u8; 4];
+    for (c, b) in (0u32..).zip(byte_chars()) {
+      let Some(b) = b else { continue };
+      let s = char::from_u32(c).unwrap().encode_utf8(&mut utf8);
+      if let Some(&id) = ids.get(&*s) {
+        bytes[b as usize] = id;
       }
     }
-    if require_all_bytes && bytes.contains(&u32::MAX) {
+    if require_all_bytes && bytes.contains(&NO_TOKEN) {
       bail!("a byte has no token");
     }
-    let mut pairs = HashMap::with_capacity(merges.len());
-    for (rank, m) in merges.iter().enumerate() {
+    let mut pairs = Vec::with_capacity(merges.len());
+    let mut joined = String::new();
+    for (m, rank) in merges.iter().zip(0u32..) {
       let Some((a, b)) = m.split_once(' ') else { bail!("merge {m:?} is not a pair") };
-      let id = |s: &str| ids.get(s).copied();
-      let (Some(a), Some(b), Some(ab)) = (id(a), id(b), id(&format!("{a}{b}"))) else {
+      joined.clear();
+      joined.push_str(a);
+      joined.push_str(b);
+      let (Some(&a), Some(&b), Some(&merged)) = (ids.get(a), ids.get(b), ids.get(joined.as_str()))
+      else {
         bail!("merge {m:?} of tokens not in the vocabulary");
       };
-      pairs.entry((a, b)).or_insert((rank as u32, ab));
+      pairs.push(MergeRule { pair: PairKey::new(a, b), rank, merged });
     }
+    pairs.sort_unstable_by_key(|r| (r.pair, r.rank));
+    pairs.dedup_by_key(|r| r.pair);
+    pairs.shrink_to_fit();
     Ok(Self { pairs, bytes })
+  }
+
+  fn lookup(&self, a: u32, b: u32) -> Option<MergeRule> {
+    let i = self.pairs.binary_search_by_key(&PairKey::new(a, b), |r| r.pair).ok()?;
+    Some(self.pairs[i])
   }
 
   /// The tokens of `text`: each piece of `pieces(text)` from its bytes, merging the pair of the
@@ -135,29 +190,27 @@ impl Merges {
   /// Appends the BPE tokens of one already pre-tokenized piece (its UTF-8 bytes merged greedily
   /// by lowest merge rank) onto `out`.
   pub fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
-    let mut ids: Vec<u32> = piece
-      .bytes()
-      .filter_map(|b| Some(self.bytes[b as usize]).filter(|&id| id != u32::MAX))
-      .collect();
+    let start = out.len();
+    out.extend(
+      piece.bytes().filter_map(|b| Some(self.bytes[b as usize]).filter(|&id| id != NO_TOKEN)),
+    );
     loop {
-      let best =
-        (ids.windows(2).filter_map(|w| self.pairs.get(&(w[0], w[1])))).min_by_key(|m| m.0).copied();
-      let Some((rank, merged)) = best else { break };
-      let mut next = Vec::with_capacity(ids.len());
-      let mut i = 0;
-      while i < ids.len() {
-        let pair = ids.get(i + 1).and_then(|&b| self.pairs.get(&(ids[i], b)));
-        if pair.is_some_and(|m| m.0 == rank) {
-          next.push(merged);
-          i += 2;
+      let ids = &mut out[start..];
+      let best = ids.windows(2).filter_map(|w| self.lookup(w[0], w[1])).min_by_key(|r| r.rank);
+      let Some(best) = best else { break };
+      let (mut read, mut write) = (0, 0);
+      while read < ids.len() {
+        if ids.get(read + 1).is_some_and(|&b| PairKey::new(ids[read], b) == best.pair) {
+          ids[write] = best.merged;
+          read += 2;
         } else {
-          next.push(ids[i]);
-          i += 1;
+          ids[write] = ids[read];
+          read += 1;
         }
+        write += 1;
       }
-      ids = next;
+      out.truncate(start + write);
     }
-    out.extend(ids);
   }
 }
 
@@ -398,7 +451,7 @@ mod tests {
     let mut t = Tokenizer { bytes: Vec::new(), ends: Vec::new() };
     for r in raw {
       t.bytes.extend_from_slice(r);
-      t.ends.push(t.bytes.len());
+      t.ends.push(t.bytes.len() as u32);
     }
     let bytes = |id| t.bytes(id);
     assert_eq!(pieces(bytes, &[0, 1, 2]), ["", "日", " a"]);
@@ -424,5 +477,23 @@ mod tests {
     for (text, want) in cases {
       assert_eq!(pieces_of(text), want, "{text:?}");
     }
+  }
+
+  #[test]
+  fn sorted_merges_keep_lowest_rank_on_duplicate() {
+    let tokens = ["a", "b", "c", "ab", "bc", "aa"];
+    // Duplicate "a b" rule: rank 0 must beat rank 2 so "a b" merges before "b c" (rank 1).
+    let merges = ["a b", "b c", "a b", "a a"];
+    let m = Merges::from_raw_partial(&tokens, &merges).unwrap();
+    assert_eq!(m.lookup(0, 1), Some(MergeRule { pair: PairKey::new(0, 1), rank: 0, merged: 3 }));
+    assert_eq!(m.lookup(1, 2), Some(MergeRule { pair: PairKey::new(1, 2), rank: 1, merged: 4 }));
+    assert_eq!(m.lookup(0, 2), None);
+    assert_eq!(m.pairs.len(), 3);
+    assert_eq!(m.encode("abc"), [3, 2]);
+    // In-place merge handles repeated pairs and preserves prefix already in `out`.
+    let mut out = vec![99];
+    m.encode_piece("aaa", &mut out);
+    m.encode_piece("aaaa", &mut out);
+    assert_eq!(out, [99, 5, 0, 5, 5]);
   }
 }
