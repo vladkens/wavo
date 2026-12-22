@@ -987,6 +987,8 @@ pub(crate) struct GpuModel {
   rope_freqs: Vec<f32>,
   /// Reusable KV caches, activations, bind groups and PLE scratch, grown on demand.
   cache: std::sync::Mutex<Option<GpuCache>>,
+  /// Reusable per-lane KV caches and buffers for the batched decode, grown on demand.
+  batch: std::sync::Mutex<Option<BatchCache>>,
 }
 
 /// The state one translation keeps between its prompt and its decode steps, and across calls
@@ -1027,6 +1029,37 @@ pub(crate) struct GpuBuffers {
   v_cache: Vec<Option<Buffer>>,
   rope_swa: Buffer,
   rope_full: Buffer,
+}
+
+/// Per-lane KV caches and small buffers for a batched decode, grown on demand and kept across
+/// calls: each lane attends its own F16-packed cache, so one weight read serves every lane.
+struct BatchCache {
+  lanes: usize,
+  rows: usize,
+  cols: usize,
+  /// Activation buffers shared by the lanes; their single-cue KV caches are dropped.
+  bufs: GpuBuffers,
+  /// `[lane][layer]` F16-packed K/V, `None` for a layer that reads another's.
+  k: Vec<Vec<Option<Buffer>>>,
+  v: Vec<Vec<Option<Buffer>>>,
+  /// One lane's rows for the per-lane attention: q, k, v and its attention output.
+  q1: Buffer,
+  k1: Buffer,
+  v1: Buffer,
+  att1: Buffer,
+  /// Every lane's logits, `[lane][embed.width()]`.
+  logits: Buffer,
+  /// The lanes' current token ids (as u32 bits), the argmax results and their readback.
+  ids: Buffer,
+  out_ids: Buffer,
+  read: Buffer,
+  /// CPU scratch: the PLE rows of the batch, `lanes * layers * ple_dim`.
+  ple: Vec<f32>,
+  /// The tokens prefilled into lane 0's KV cache at positions `0..len`, still valid there: a
+  /// later call sharing them skips even lane 0's prefix prefill.
+  prefix_tokens: Vec<u32>,
+  pre_groups: Groups,
+  step_groups: Groups,
 }
 
 impl GpuModel {
@@ -1096,6 +1129,7 @@ impl GpuModel {
       ple_norm,
       rope_freqs,
       cache: std::sync::Mutex::new(None),
+      batch: std::sync::Mutex::new(None),
     })
   }
 
@@ -1299,6 +1333,445 @@ impl GpuModel {
     // Greedy decode argmaxes the logits, and the softcap is strictly monotonic: skip it.
     p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }
+
+  /// [`Self::mm`] for a batch of up to 8 rows: the batched GEMV reads each weight once for the
+  /// whole batch, where the GEMM pads it to its 64-row tile. One row stays the plain GEMV, which
+  /// also handles the shorter stored rows `gemv_batch` does not.
+  fn mm_batch(p: &mut Pass, a: &Buffer, l: &GpuLinear, c: &Buffer, rows: usize, e: Epilogue) {
+    if rows == 1 {
+      p.gemv(a, l, c, e, 0);
+    } else {
+      p.gemv_batch(a, l, c, rows, e);
+    }
+  }
+
+  /// [`Self::record_ple`] for a batch, whose projection runs as the batched GEMV.
+  fn record_ple_batch(&self, p: &mut Pass, b: &GpuBuffers, rows: usize) {
+    let c = &self.cfg;
+    let total = c.layers * c.ple_dim;
+    Self::mm_batch(p, &b.x, &self.ple_model_proj, &b.ple_ctx, rows, Epilogue::Bias);
+    let eps = c.rms_eps * c.d as f32;
+    p.rms_norm(&b.ple_ctx, &self.ple_norm, &b.ple, None, rows * c.layers, c.ple_dim, eps);
+    p.g4_ple(
+      &b.ple,
+      &b.ple_tok,
+      &b.ple_ctx,
+      rows * total,
+      ((c.ple_dim as f32).sqrt(), std::f32::consts::FRAC_1_SQRT_2),
+    );
+  }
+
+  /// Records one batched decode step: one token per lane, `lanes` rows, each lane attending its
+  /// own KV cache at its own position `pos[r]`. The winning token of each lane lands in
+  /// `bc.out_ids[r]` (no softcap: greedy argmax is monotonic under it).
+  fn record_step_batch(
+    &self,
+    p: &mut Pass,
+    b: &GpuBuffers,
+    bc: &BatchCache,
+    lanes: usize,
+    pos: &[usize],
+  ) {
+    let c = &self.cfg;
+    let d = c.d;
+    let total = c.layers * c.ple_dim;
+
+    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (&bc.ids, 0), lanes, 0);
+    p.scale2(&b.x, &b.scratch, lanes * d, (d as f32).sqrt(), 0.0);
+    self.record_ple_batch(p, b, lanes);
+
+    for li in 0..c.layers {
+      let l = &self.layers[li];
+      let hd = l.hd;
+      let q_dim = c.heads * hd;
+      let kv = c.kv_heads * hd;
+      let own = !c.is_shared(li);
+      let rope = if l.sliding { &b.rope_swa } else { &b.rope_full };
+
+      p.rms_norm(&b.x, &l.attn_norm, &b.y, None, lanes, d, c.rms_eps);
+      Self::mm_batch(p, &b.y, &l.q, &b.q, lanes, Epilogue::Bias);
+      if own {
+        Self::mm_batch(p, &b.y, l.k.as_ref().unwrap(), &b.k, lanes, Epilogue::Bias);
+        Self::mm_batch(p, &b.y, l.v.as_ref().unwrap(), &b.v, lanes, Epilogue::Bias);
+      }
+      // Each lane has its own position, so its norm, RoPE, KV row and attention run alone;
+      // only `hd`-wide rows move, against `b_len` times fewer weight reads.
+      for r in 0..lanes {
+        let at = pos[r];
+        p.copy_rows(&b.q, &bc.q1, &[(r, 0, 1)], q_dim);
+        p.head_norm(
+          &bc.q1,
+          (&l.q_norm, 0),
+          1,
+          [q_dim, 0, c.heads, hd],
+          c.rms_eps,
+          Some((rope, at)),
+        );
+        if own {
+          p.copy_rows(&b.k, &bc.k1, &[(r, 0, 1)], kv);
+          p.copy_rows(&b.v, &bc.v1, &[(r, 0, 1)], kv);
+          p.head_norm(
+            &bc.k1,
+            (l.k_norm.as_ref().unwrap(), 0),
+            1,
+            [kv, 0, c.kv_heads, hd],
+            c.rms_eps,
+            Some((rope, at)),
+          );
+          p.head_norm(&bc.v1, (&b.ones, 0), 1, [kv, 0, c.kv_heads, hd], c.rms_eps, None);
+          p.g4_pack(&bc.k1, bc.k[r][li].as_ref().unwrap(), kv, 1, at);
+          p.g4_pack(&bc.v1, bc.v[r][li].as_ref().unwrap(), kv, 1, at);
+        }
+        let src = c.kv_source(li);
+        let window = if l.sliding { c.sliding_window } else { 0 };
+        p.g4_attend(
+          &bc.q1,
+          bc.k[r][src].as_ref().unwrap(),
+          bc.v[r][src].as_ref().unwrap(),
+          &bc.att1,
+          [c.heads, c.kv_heads, hd],
+          bc.cols,
+          at,
+          window,
+          1,
+        );
+        p.copy_rows(&bc.att1, &b.att, &[(0, r, 1)], q_dim);
+      }
+      Self::mm_batch(p, &b.att, &l.o, &b.out, lanes, Epilogue::Bias);
+      p.g4_rms_add_scale(&b.out, &l.post_attn_norm, &b.x, &b.scratch, lanes, d, c.rms_eps, 1.0);
+
+      let ffn = c.ffn[li];
+      p.rms_norm(&b.scratch, &l.ffn_norm, &b.y, None, lanes, d, c.rms_eps);
+      Self::mm_batch(p, &b.y, &l.gate, &b.h, lanes, Epilogue::Bias);
+      Self::mm_batch(p, &b.y, &l.up, &b.f, lanes, Epilogue::Bias);
+      p.g4_gelu_mul(&b.h, &b.f, &b.act, (lanes, ffn), (ffn, 0));
+      Self::mm_batch(p, &b.act, &l.down, &b.out, lanes, Epilogue::Bias);
+      p.g4_rms_add_scale(&b.out, &l.post_ffw_norm, &b.scratch, &b.y, lanes, d, c.rms_eps, 1.0);
+
+      Self::mm_batch(p, &b.y, &l.inp_gate, &b.ple_gate, lanes, Epilogue::Bias);
+      p.g4_gelu_mul(
+        &b.ple_gate,
+        &b.ple_ctx,
+        &b.ple_act,
+        (lanes, c.ple_dim),
+        (total, li * c.ple_dim),
+      );
+      Self::mm_batch(p, &b.ple_act, &l.proj, &b.out, lanes, Epilogue::Bias);
+      p.g4_rms_add_scale(&b.out, &l.post_norm, &b.y, &b.x, lanes, d, c.rms_eps, l.out_scale);
+    }
+
+    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.rms_eps);
+    Self::mm_batch(p, &b.y, &self.embed, &bc.logits, lanes, Epilogue::Bias);
+    let width = self.embed.width();
+    for r in 0..lanes {
+      p.argmax_at(&bc.logits, r * width, (&bc.out_ids, r), c.vocab);
+    }
+  }
+
+  fn batch_cache(
+    &self,
+    gpu: &Gpu,
+    lanes: usize,
+    rows: usize,
+    cols: usize,
+  ) -> std::sync::MutexGuard<'_, Option<BatchCache>> {
+    let mut guard = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+    let fits = guard.as_ref().is_some_and(|b| b.lanes >= lanes && b.rows >= rows && b.cols >= cols);
+    if !fits {
+      *guard = Some(self.alloc_batch(gpu, lanes, rows, cols));
+    }
+    guard
+  }
+
+  fn alloc_batch(&self, gpu: &Gpu, lanes: usize, rows: usize, cols: usize) -> BatchCache {
+    let c = &self.cfg;
+    let mut bufs = self.alloc_buffers(gpu, rows, cols);
+    // Each lane keeps its own KV cache; the shared one is not used by the batch.
+    bufs.k_cache = vec![None; c.layers];
+    bufs.v_cache = vec![None; c.layers];
+    let mut k = Vec::with_capacity(lanes);
+    let mut v = Vec::with_capacity(lanes);
+    for _ in 0..lanes {
+      let mut kl = Vec::with_capacity(c.layers);
+      let mut vl = Vec::with_capacity(c.layers);
+      for i in 0..c.layers {
+        if c.is_shared(i) {
+          kl.push(None);
+          vl.push(None);
+        } else {
+          let n = cols * c.kv_heads * c.hd(i) / 2;
+          kl.push(Some(gpu.buffer(n)));
+          vl.push(Some(gpu.buffer(n)));
+        }
+      }
+      k.push(kl);
+      v.push(vl);
+    }
+    let q_max = c.heads * c.hd_full;
+    let kv_max = c.kv_heads * c.hd_full;
+    BatchCache {
+      lanes,
+      rows,
+      cols,
+      bufs,
+      k,
+      v,
+      q1: gpu.buffer(q_max),
+      k1: gpu.buffer(kv_max),
+      v1: gpu.buffer(kv_max),
+      att1: gpu.buffer(q_max),
+      logits: gpu.buffer(lanes * self.embed.width()),
+      ids: gpu.buffer(rows),
+      out_ids: gpu.buffer(lanes),
+      read: gpu.readback(lanes),
+      ple: Vec::new(),
+      prefix_tokens: Vec::new(),
+      pre_groups: Groups::new(),
+      step_groups: Groups::new(),
+    }
+  }
+
+  /// Generates tokens for independent prompts, up to `max_lanes` of them per GPU pass: one read
+  /// of the weights serves every lane of a batch. Each lane keeps its own F16 KV cache and stops
+  /// on `is_stop`, at its cap, or at the end of its columns; a stopped lane keeps its last
+  /// position, so its writes stay in bounds and only running lanes append. Results come back in
+  /// caller order.
+  pub fn generate_batch_stream(
+    &self,
+    gpu: &Gpu,
+    prompts: &[&[u32]],
+    max_new_per_prompt: &[usize],
+    max_lanes: usize,
+    is_stop: impl Fn(u32) -> bool,
+  ) -> Result<Vec<Vec<u32>>> {
+    assert_eq!(prompts.len(), max_new_per_prompt.len());
+    let c = &self.cfg;
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); prompts.len()];
+    if prompts.is_empty()
+      || prompts.iter().all(|p| p.is_empty())
+      || max_new_per_prompt.iter().all(|&m| m == 0)
+    {
+      return Ok(out);
+    }
+
+    let need = prompts
+      .iter()
+      .zip(max_new_per_prompt)
+      .map(|(p, &m)| p.len().saturating_add(m))
+      .max()
+      .unwrap_or(0)
+      .min(c.max_pos)
+      .max(1);
+    let cols = need.next_multiple_of(64).min(c.max_pos).max(1);
+    for p in prompts {
+      if p.len() > cols {
+        bail!("gemma4 prompt ({} tokens) exceeds context limit ({cols})", p.len());
+      }
+    }
+    let lanes = prompts.len().min(max_lanes.clamp(1, 8)).max(1);
+    let max_prompt = prompts.iter().map(|p| p.len()).max().unwrap_or(1);
+    let rows = max_prompt.saturating_sub(1).max(lanes).max(1);
+    let keys: Vec<usize> = prompts
+      .iter()
+      .zip(max_new_per_prompt)
+      .map(|(p, &m)| p.len() + m.min(cols.saturating_sub(p.len())))
+      .collect();
+    let groups = plan_batches(&keys, lanes);
+
+    let mut batch_guard = self.batch_cache(gpu, lanes, rows, cols);
+    let bc = batch_guard.as_mut().unwrap();
+
+    for group in groups {
+      let mut runs: Vec<LaneRun> = group
+        .iter()
+        .filter_map(|&item| {
+          let run = LaneRun::new(item, prompts[item], max_new_per_prompt[item], cols);
+          (!run.done).then_some(run)
+        })
+        .collect();
+      if runs.is_empty() {
+        continue;
+      }
+      let b_len = runs.len();
+
+      // Prefill every lane's prompt before its last token into its own KV cache. Every cue's
+      // prompt opens with the same system message, so the prefix all lanes share runs once into
+      // lane 0 and the other lanes copy its K/V rows instead of recomputing them.
+      let mut pre_groups = std::mem::take(&mut bc.pre_groups);
+      let mut scratch = std::mem::take(&mut bc.ple);
+      let group_prompts: Vec<&[u32]> = runs.iter().map(|run| prompts[run.item]).collect();
+      let prefix = common_prefix_len(&group_prompts);
+      let shared = &group_prompts[0][..prefix];
+      // Lane 0's cache still holds these positions from an earlier call: skip its prefill too.
+      let reuse = prefix > 0 && bc.prefix_tokens.starts_with(shared);
+      if prefix > 0 && !reuse {
+        let bits: Vec<f32> = shared.iter().map(|&t| f32::from_bits(t)).collect();
+        gpu.write(&bc.ids, &bits);
+        let mut lb = bc.bufs.clone();
+        lb.cols = bc.cols;
+        lb.k_cache = bc.k[0].clone();
+        lb.v_cache = bc.v[0].clone();
+        self.fill_ple_tok(gpu, &lb, shared, &mut scratch);
+        gpu.run(&mut pre_groups, &lb.x, &bc.read, 1, |pass| {
+          self.record_rows(pass, &lb, (&bc.ids, 0), prefix, 0);
+        })?;
+      }
+      // Each lane's suffix starts at `prefix`, so nothing below it is written again: the cached
+      // prefix stays valid up to it, and only that much may be reused next time.
+      bc.prefix_tokens.clear();
+      bc.prefix_tokens.extend_from_slice(shared);
+      if prefix > 0 && b_len > 1 {
+        // One row range per layer and lane: lane 0's cache into each other lane's, distinct
+        // buffers, so a plain buffer copy.
+        gpu.run(&mut pre_groups, &bc.bufs.x, &bc.read, 1, |pass| {
+          for r in 1..b_len {
+            for li in 0..c.layers {
+              if c.is_shared(li) {
+                continue;
+              }
+              let width = c.kv_heads * c.hd(li) / 2;
+              let rows = &[(0, 0, prefix)];
+              let (ks, vs) = (bc.k[0][li].as_ref().unwrap(), bc.v[0][li].as_ref().unwrap());
+              pass.copy_rows(ks, bc.k[r][li].as_ref().unwrap(), rows, width);
+              pass.copy_rows(vs, bc.v[r][li].as_ref().unwrap(), rows, width);
+            }
+          }
+        })?;
+      }
+      for (r, run) in runs.iter().enumerate() {
+        let prompt = prompts[run.item];
+        let last = prompt.len() - 1;
+        let rows = last - prefix;
+        if rows == 0 {
+          continue;
+        }
+        let bits: Vec<f32> = prompt[..last].iter().map(|&t| f32::from_bits(t)).collect();
+        gpu.write(&bc.ids, &bits);
+        let mut lb = bc.bufs.clone();
+        lb.cols = bc.cols;
+        lb.k_cache = bc.k[r].clone();
+        lb.v_cache = bc.v[r].clone();
+        self.fill_ple_tok(gpu, &lb, &prompt[prefix..last], &mut scratch);
+        gpu.run(&mut pre_groups, &lb.x, &bc.read, 1, |pass| {
+          self.record_rows(pass, &lb, (&bc.ids, prefix), rows, prefix);
+        })?;
+      }
+      bc.pre_groups = pre_groups;
+      bc.ple = scratch;
+
+      // Decode the lane together, step by step, until each has stopped.
+      let mut step_groups = std::mem::take(&mut bc.step_groups);
+      let mut ple = std::mem::take(&mut bc.ple);
+      {
+        let bc = &*bc;
+        let total = c.layers * c.ple_dim;
+        // Reused each step: the lanes' token ids and positions.
+        let mut bits = vec![0f32; b_len];
+        let mut pos = vec![0usize; b_len];
+        while runs.iter().any(|r| !r.done) {
+          ple.resize(b_len * total, 0.0);
+          for (r, run) in runs.iter().enumerate() {
+            bits[r] = f32::from_bits(run.cur);
+            pos[r] = run.pos;
+            self.ple_tok.row_into(run.cur as usize, &mut ple[r * total..(r + 1) * total]);
+          }
+          gpu.write(&bc.ids, &bits);
+          gpu.write(&bc.bufs.ple_tok, &ple[..b_len * total]);
+          let got = gpu.run(&mut step_groups, &bc.out_ids, &bc.read, b_len, |pass| {
+            self.record_step_batch(pass, &bc.bufs, bc, b_len, &pos);
+          })?;
+          for (r, run) in runs.iter_mut().enumerate() {
+            if !run.done {
+              run.advance(got[r].to_bits(), &is_stop, cols);
+            }
+          }
+        }
+      }
+      bc.step_groups = step_groups;
+      bc.ple = ple;
+      for run in runs {
+        out[run.item] = run.out;
+      }
+    }
+    Ok(out)
+  }
+}
+
+// ============================================================================
+// Batched decode bookkeeping
+// ============================================================================
+
+/// Schedules items longest-first (ties by index) into groups of at most `lanes`: a group's lanes
+/// then finish close together, so few steps run with most lanes stopped. Returns item indices.
+fn plan_batches(keys: &[usize], lanes: usize) -> Vec<Vec<usize>> {
+  let mut order: Vec<usize> = (0..keys.len()).collect();
+  order.sort_by(|&a, &b| keys[b].cmp(&keys[a]).then(a.cmp(&b)));
+  order.chunks(lanes.max(1)).map(|g| g.to_vec()).collect()
+}
+
+/// The longest prefix every prompt shares, leaving each prompt at least its last token (the
+/// decode step's input).
+fn common_prefix_len(prompts: &[&[u32]]) -> usize {
+  let Some(&first) = prompts.first() else { return 0 };
+  let mut n = first.len();
+  let mut last = first.len().saturating_sub(1);
+  for p in &prompts[1..] {
+    n = n.min(p.iter().zip(first.iter().take(n)).take_while(|(a, b)| a == b).count());
+    last = last.min(p.len().saturating_sub(1));
+  }
+  n.min(last)
+}
+
+/// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
+/// what it has emitted. A stopped lane keeps `pos` and `cur`, so re-running it writes the same
+/// KV row again and only running lanes advance.
+#[derive(Clone, Debug)]
+struct LaneRun {
+  /// The caller's index of this prompt.
+  item: usize,
+  /// The token whose row the next step computes.
+  cur: u32,
+  /// Its position in the lane's KV cache.
+  pos: usize,
+  /// Tokens still allowed (the prompt's cap, bounded by the columns left).
+  limit: usize,
+  out: Vec<u32>,
+  done: bool,
+}
+
+impl LaneRun {
+  fn new(item: usize, prompt: &[u32], max_new: usize, cols: usize) -> Self {
+    let limit = max_new.min(cols.saturating_sub(prompt.len()));
+    Self {
+      item,
+      cur: prompt.last().copied().unwrap_or(0),
+      pos: prompt.len().saturating_sub(1),
+      limit,
+      out: Vec::new(),
+      done: prompt.is_empty() || limit == 0,
+    }
+  }
+
+  /// Takes the token the model produced at this lane's position: stops on `is_stop` or at the
+  /// end of the columns without emitting it, and at `limit` after emitting. Returns whether the
+  /// lane keeps running.
+  fn advance(&mut self, next: u32, is_stop: &impl Fn(u32) -> bool, cols: usize) -> bool {
+    if self.done {
+      return false;
+    }
+    if is_stop(next) || self.pos + 1 >= cols {
+      self.done = true;
+      return false;
+    }
+    self.out.push(next);
+    if self.out.len() >= self.limit {
+      self.done = true;
+      return false;
+    }
+    self.cur = next;
+    self.pos += 1;
+    true
+  }
 }
 
 // ============================================================================
@@ -1334,6 +1807,59 @@ mod tests {
       turn_start: 3,
       turn_end: 4,
     }
+  }
+
+  #[test]
+  fn common_prefix_len_stops_at_the_shortest_last_token() {
+    let (a, b, c, d): (&[u32], &[u32], &[u32], &[u32]) =
+      (&[1, 2, 3], &[1, 2, 9], &[1, 2, 3, 4], &[5]);
+    assert_eq!(common_prefix_len(&[]), 0);
+    assert_eq!(common_prefix_len(&[a]), 2); // one prompt keeps its last token
+    assert_eq!(common_prefix_len(&[d]), 0); // a one-token prompt shares nothing
+    assert_eq!(common_prefix_len(&[a, a]), 2); // identical prompts
+    assert_eq!(common_prefix_len(&[a, b]), 2); // they differ at token 2
+    assert_eq!(common_prefix_len(&[a, c]), 2); // differing lengths clamp to the shortest
+    assert_eq!(common_prefix_len(&[a, c, b]), 2); // all of them
+    assert_eq!(common_prefix_len(&[&[1, 2][..], &[1, 2, 3][..]]), 1);
+    assert_eq!(common_prefix_len(&[&[][..], a]), 0); // an empty prompt
+  }
+
+  #[test]
+  fn batch_plan_and_lane_stops_restore_caller_order() {
+    // Longest first, ties by index, at most `lanes` per group.
+    assert_eq!(plan_batches(&[9, 8, 5, 3, 2, 1], 3), vec![vec![0, 1, 2], vec![3, 4, 5]]);
+    assert_eq!(plan_batches(&[2, 2, 1], 8), vec![vec![0, 1, 2]]);
+    assert_eq!(plan_batches(&[], 4), Vec::<Vec<usize>>::new());
+
+    // Three lanes in an order unlike the caller's: one stops on a token, one at its cap, one at
+    // its cap later.
+    let mut runs =
+      vec![LaneRun::new(2, &[7], 4, 32), LaneRun::new(0, &[7], 1, 32), LaneRun::new(1, &[7], 9, 4)];
+    assert!(runs.iter().all(|r| r.pos == 0 && !r.done));
+    assert_eq!(runs[2].limit, 3); // the columns leave three slots
+    let alive: Vec<bool> = runs.iter_mut().map(|r| r.advance(5, &|t| t == 99, 32)).collect();
+    assert_eq!(alive, vec![true, false, true]);
+    assert_eq!(runs[1].out, vec![5]); // the cap stops it after one token
+    assert!(!runs[0].advance(99, &|t| t == 99, 32));
+    assert!(runs[2].advance(6, &|t| t == 99, 32));
+    assert_eq!(runs[0].out, vec![5]); // the stop token is not emitted
+    assert_eq!(runs[0].pos, 1); // advanced once, then frozen
+    assert!(!runs[2].advance(7, &|t| t == 99, 32));
+    assert_eq!(runs[2].out, vec![5, 6, 7]);
+    assert_eq!(runs[2].pos, 2);
+
+    // A lane at its last column stops without writing past it.
+    let mut edge = LaneRun::new(3, &[7], 99, 2);
+    edge.limit = 99;
+    assert!(edge.advance(8, &|t| t == 99, 2));
+    assert!(!edge.advance(9, &|t| t == 99, 2));
+    assert_eq!(edge.out, vec![8]);
+
+    let out: Vec<Vec<u32>> = runs.into_iter().fold(vec![Vec::<u32>::new(); 3], |mut o, r| {
+      o[r.item] = r.out;
+      o
+    });
+    assert_eq!(out, vec![vec![5], vec![5, 6, 7], vec![5]]);
   }
 
   #[test]

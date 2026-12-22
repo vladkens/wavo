@@ -1609,8 +1609,27 @@ impl Engine {
           )?;
           return Ok(outs.iter().map(|ids| self.tok.decode(ids).trim().to_string()).collect());
         }
-        // Gemma 4 decodes one prompt at a time for now.
-        OnGpu::Gemma4(_) => {}
+        OnGpu::Gemma4(lm) => {
+          let cols = self.cfg.max_pos.min(MAX_CTX);
+          let items: Vec<(usize, Vec<u32>, usize)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap))
+            .collect();
+          for (_, ids, _) in &items {
+            if ids.len() + 1 >= cols {
+              bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+            }
+          }
+          let lanes = dense_batch_lanes(&self.cfg, items.len());
+          let refs: Vec<&[u32]> = items.iter().map(|(_, ids, _)| ids.as_slice()).collect();
+          let caps: Vec<usize> = items.iter().map(|(_, _, cap)| *cap).collect();
+          let outs =
+            lm.generate_batch_stream(&g.0, &refs, &caps, lanes, |id| self.cfg.is_stop(id))?;
+          return Ok(
+            outs.into_iter().map(|ids| self.tok.decode(&ids).trim().to_string()).collect(),
+          );
+        }
       }
     }
     prompts.iter().map(|(p, cap)| self.translate_prompt(p, *cap)).collect()
