@@ -50,8 +50,11 @@ fn lm_layer_name(i: usize, n: &str) -> String {
 }
 
 pub(crate) const ARCH: &str = "moss_transcribe_diarize";
-/// Default window for [`crate::Model::transcribe_long`] (2 min: 4 encoder chunks, ~1.6 GiB VRAM).
+/// Maximum single-window length for [`crate::Model::max_audio_ms`] (2 min: 4 encoder chunks).
 pub(crate) const WINDOW_MS: u32 = 120_000;
+/// Default multi-window length on GPU when audio exceeds [`WINDOW_MS`]: halves per-lane KV so
+/// 6–8 windows decode together (~33–40% faster on long episodes/movies and safer on modest VRAM).
+pub(crate) const GPU_LONG_WINDOW_MS: u32 = 60_000;
 /// Peak amplitude below which a recording is treated as digital silence (~-80 dBFS).
 const SILENCE_PEAK: f32 = 1e-4;
 /// Maximum consecutive identical `(speaker, text)` segments kept before breaking a decode loop.
@@ -108,6 +111,17 @@ const AHEAD: usize = 8;
 const MAX_GPU_CTX: usize = 16_384;
 /// Minimum tokens reserved for generation after the prompt.
 const MIN_GEN_RESERVE: usize = 128;
+/// Windows decoded together at most: matches `gemv_b8`'s 8-row pass.
+const MAX_LANES: usize = 8;
+/// Bytes of KV cache batched window decoding may use when adapter VRAM is unknown.
+const BATCH_KV_BUDGET: usize = 2 << 30;
+/// Upper bound on batched KV cache when OS reports >= 8 GiB dedicated VRAM (fits 7–8 60 s windows
+/// together while leaving headroom for weights, encoder and co-resident translation models).
+const MAX_DISCRETE_KV_BUDGET: usize = 2560 << 20;
+/// Lower bound on batched KV cache for small dedicated GPUs so at least 1–2 windows still run.
+const MIN_KV_BUDGET: usize = 512 << 20;
+/// Headroom reserved out of reported dedicated VRAM for weights, encoder, desktop and translator.
+const VRAM_RESERVE: u64 = 2560 << 20;
 
 /// Whisper audio encoder dimensions from `mtd.audio.*`.
 #[allow(dead_code)]
@@ -712,6 +726,23 @@ pub struct Moss {
   ane: Option<crate::ane::Model>,
 }
 
+/// One window's inference result: its raw text, parsed segments and the mel frames it ran on.
+type WindowOutput = (String, Vec<parse::Segment>, Vec<f32>);
+
+/// One window ready to decode: its mel frames, audio chunk lengths, prompt plan and caps.
+struct Prepared<'a> {
+  mel_all: Vec<f32>,
+  chunk_toks: Vec<usize>,
+  plan: Plan,
+  budget: usize,
+  cols: usize,
+  clip_ms: u32,
+  max_duration_ms: u32,
+  guard: DecodeGuard<'a>,
+  /// Tokens generated after the prompt.
+  out: Vec<u32>,
+}
+
 impl Moss {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let cfg = Config::load(g)?;
@@ -738,6 +769,7 @@ impl Moss {
       layers: cfg.text.layers,
       d_ff: cfg.text.ffn,
       eps: cfg.text.rms_eps,
+      rope_first: false,
     };
     let load_tok = || {
       let tokens = g.array::<&str>("tokenizer.tokens")?;
@@ -900,28 +932,23 @@ impl Moss {
     Cow::Owned(encode_suffix(merges, self.audio_end, self.im_end, self.im_start, &prompt))
   }
 
-  /// Runs inference on one window, returning `(raw_text, parsed_segments, mel_all)`.
-  pub(crate) fn infer_window(
-    &self,
+  /// Prepares one window: its mel frames, audio chunk lengths, prompt plan, context columns and
+  /// decode guard; `None` for audio shorter than a hop or silent.
+  fn prepare<'a>(
+    &'a self,
     pcm: &[f32],
     language: Option<&str>,
     hotwords: &[String],
-  ) -> Result<(String, Vec<parse::Segment>, Vec<f32>)> {
+  ) -> Result<Option<Prepared<'a>>> {
     if pcm.len() < HOP || is_silent(pcm) {
-      return Ok((String::new(), Vec::new(), Vec::new()));
+      return Ok(None);
     }
     let chunk_samples = self.cfg.frontend.n_samples;
     let mel_frames = self.cfg.frontend.nb_max_frames;
     let mels = self.cfg.audio.mel_bins;
-    let merge = self.cfg.adaptor.merge_size;
-    let samples_per_tok = self.cfg.frontend.hop * 2 * merge;
-    let max_src = self.cfg.audio.max_src_pos;
 
     let chunks_pcm: Vec<&[f32]> = pcm.chunks(chunk_samples).collect();
-    let chunk_toks: Vec<usize> = chunks_pcm
-      .iter()
-      .map(|chunk| ((chunk.len() - 1) / samples_per_tok + 1).min(max_src / merge))
-      .collect();
+    let chunk_toks = self.chunk_toks(pcm.len());
     let total_audio: usize = chunk_toks.iter().sum();
     let suffix = self.prompt_suffix(language, hotwords);
     let plan = build_plan(&self.cfg, &self.prefix, &suffix, total_audio);
@@ -971,27 +998,223 @@ impl Moss {
     for mel in mels_per_chunk {
       mel_all.extend_from_slice(&mel);
     }
-    let budget = (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - plan.prompt_len);
+    let budget = self.window_budget(pcm.len(), plan.prompt_len);
     let clip_ms = (pcm.len() as u64).div_ceil(16) as u32;
-    let max_duration_ms = Some(clip_ms.saturating_add(10_000));
-    let mut guard = DecodeGuard::new(&self.tok, self.cfg.eos_token_id, budget, max_duration_ms);
+    let max_duration_ms = clip_ms.saturating_add(10_000);
+    let guard = DecodeGuard::new(&self.tok, self.cfg.eos_token_id, budget, Some(max_duration_ms));
+    let cols = (plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
+    Ok(Some(Prepared {
+      mel_all,
+      chunk_toks,
+      plan,
+      budget,
+      cols,
+      clip_ms,
+      max_duration_ms,
+      guard,
+      out: Vec::new(),
+    }))
+  }
+
+  /// Runs inference on one window, returning `(raw_text, parsed_segments, mel_all)`.
+  pub(crate) fn infer_window(
+    &self,
+    pcm: &[f32],
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> Result<(String, Vec<parse::Segment>, Vec<f32>)> {
+    let Some(prep) = self.prepare(pcm, language, hotwords)? else {
+      return Ok((String::new(), Vec::new(), Vec::new()));
+    };
+    self.infer_prepared(prep)
+  }
+
+  /// [`infer_window`](Self::infer_window) of an already prepared window.
+  fn infer_prepared<'a>(
+    &'a self,
+    mut prep: Prepared<'a>,
+  ) -> Result<(String, Vec<parse::Segment>, Vec<f32>)> {
     let ids = match &self.backend {
-      Backend::Gpu(b) => {
-        self.on_gpu(&b.0, &b.1, &mel_all, &chunk_toks, &plan, budget, &mut guard)?
-      }
-      Backend::Cpu(on) => on.run(&self.cfg, &mel_all, &chunk_toks, &plan, budget, &mut guard)?,
+      Backend::Gpu(b) => self.on_gpu(
+        &b.0,
+        &b.1,
+        &prep.mel_all,
+        &prep.chunk_toks,
+        &prep.plan,
+        prep.budget,
+        &mut prep.guard,
+      )?,
+      Backend::Cpu(on) => on.run(
+        &self.cfg,
+        &prep.mel_all,
+        &prep.chunk_toks,
+        &prep.plan,
+        prep.budget,
+        &mut prep.guard,
+      )?,
       Backend::Ane(_) => unreachable!("MOSS's Qwen3 LM runs on the GPU"),
     };
+    let max_budget =
+      (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - prep.plan.prompt_len);
+    if ids.len() >= prep.budget
+      && prep.budget < max_budget
+      && ids.last().copied() != Some(self.cfg.eos_token_id)
+    {
+      // Rare hyper-dense window filled its scaled budget without EOS: retry at full budget.
+      prep.budget = max_budget;
+      prep.cols = (prep.plan.prompt_len + max_budget).next_multiple_of(256).min(self.max_ctx);
+      prep.guard =
+        DecodeGuard::new(&self.tok, self.cfg.eos_token_id, max_budget, Some(prep.max_duration_ms));
+      return self.infer_prepared(prep);
+    }
+    Ok(self.finish_window(prep, &ids))
+  }
+
+  /// The window's text and segments from its decoded tokens, with the mel frames it ran on.
+  fn finish_window(
+    &self,
+    prep: Prepared<'_>,
+    ids: &[u32],
+  ) -> (String, Vec<parse::Segment>, Vec<f32>) {
     let tok_ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
     let pieces =
       tokenizer::pieces(|id| if id < self.tok.len() { self.tok.bytes(id) } else { &[] }, &tok_ids);
     let raw = pieces.concat();
-    let mut segments = parse_window_output(&raw, max_duration_ms);
+    let mut segments = parse_window_output(&raw, Some(prep.max_duration_ms));
     for seg in &mut segments {
-      seg.start_ms = seg.start_ms.min(clip_ms);
-      seg.end_ms = seg.end_ms.min(clip_ms).max(seg.start_ms);
+      seg.start_ms = seg.start_ms.min(prep.clip_ms);
+      seg.end_ms = seg.end_ms.min(prep.clip_ms).max(seg.start_ms);
     }
-    Ok((raw, segments, mel_all))
+    (raw, segments, prep.mel_all)
+  }
+
+  /// Runs inference on up to four windows together, in order, returning each window's
+  /// `(raw_text, parsed_segments, mel_all)` as [`infer_window`](Self::infer_window) does. Only
+  /// the GPU backend batches, and only the LM decode: the encoder already runs its chunks in
+  /// one pass, and each window keeps its own KV cache, positions and stopping point.
+  pub(crate) fn infer_windows(
+    &self,
+    windows: &[&[f32]],
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> Result<Vec<WindowOutput>> {
+    let mut out = Vec::with_capacity(windows.len());
+    let gpu = match &self.backend {
+      Backend::Gpu(b) if self.ane.is_none() => Some((&b.0, &b.1)),
+      _ => None,
+    };
+    let Some((gpu, on)) = gpu else {
+      for w in windows {
+        out.push(self.infer_window(w, language, hotwords)?);
+      }
+      return Ok(out);
+    };
+    // Group consecutive non-silent windows into waves of up to `MAX_WAVE` so `on_gpu_group`
+    // sizes capacity from the whole wave (never stranding a singleton window when `cols` steps
+    // up by one 256-token bucket) and refills slots continuously as lanes finish.
+    const MAX_WAVE: usize = 32;
+    let mut i = 0;
+    while i < windows.len() {
+      let mut group: Vec<Prepared<'_>> = Vec::new();
+      let mut j = i;
+      let mut silent = false;
+      while j < windows.len() && group.len() < MAX_WAVE {
+        let Some(prep) = self.prepare(windows[j], language, hotwords)? else {
+          silent = true;
+          break;
+        };
+        group.push(prep);
+        j += 1;
+      }
+      if group.is_empty() {
+        // windows[i] is silent: it has no output of its own.
+        out.push((String::new(), Vec::new(), Vec::new()));
+        i += 1;
+        continue;
+      }
+      if group.len() == 1 {
+        // One window at a time keeps the single-window path exact.
+        let prep = group.pop().unwrap();
+        out.push(self.infer_prepared(prep)?);
+      } else {
+        self.on_gpu_group(gpu, on, &mut group)?;
+        for mut prep in group {
+          let ids = std::mem::take(&mut prep.out);
+          out.push(self.finish_window(prep, &ids));
+        }
+      }
+      if silent {
+        // Emit the silent window that ended the group now, keeping the output order.
+        out.push((String::new(), Vec::new(), Vec::new()));
+        i = j + 1;
+      } else {
+        i = j;
+      }
+    }
+    Ok(out)
+  }
+
+  /// Whether this model runs batched GPU window decoding (GPU without ANE).
+  pub(crate) fn gpu_batched(&self) -> bool {
+    matches!(self.backend, Backend::Gpu(_)) && self.ane.is_none()
+  }
+
+  /// KV-cache budget for batched decoding on the active backend, sized from reported dedicated
+  /// VRAM when available so 4–6 GiB cards stay well within VRAM and 8+ GiB cards fill 8 lanes.
+  fn kv_budget(&self) -> usize {
+    match &self.backend {
+      Backend::Gpu(b) => kv_budget_for_vram(b.0.vram_bytes()),
+      _ => BATCH_KV_BUDGET,
+    }
+  }
+
+  /// Lanes that fit `cols` position caches within the backend's KV budget, up to [`MAX_LANES`].
+  fn lanes_for(&self, cols: usize) -> usize {
+    let per_lane =
+      self.cfg.text.layers * self.cfg.text.kv_heads * self.cfg.text.head_dim * cols * 4;
+    (self.kv_budget() / per_lane.max(1)).clamp(1, MAX_LANES)
+  }
+
+  /// Merged audio tokens per 30 s encoder chunk of `samples` samples.
+  fn chunk_toks(&self, samples: usize) -> Vec<usize> {
+    let chunk_samples = self.cfg.frontend.n_samples;
+    let samples_per_tok = self.cfg.frontend.hop * 2 * self.cfg.adaptor.merge_size;
+    let max_tok = self.cfg.audio.max_src_pos / self.cfg.adaptor.merge_size;
+    (0..samples.div_ceil(chunk_samples))
+      .map(|i| ((samples - i * chunk_samples).min(chunk_samples) - 1) / samples_per_tok + 1)
+      .map(|toks| toks.min(max_tok))
+      .collect()
+  }
+
+  /// Token budget scaled to window duration (28 tok/s + 256 headroom, clamped to `[512, max]`),
+  /// so shorter windows allocate compact KV caches and fit larger concurrent batches.
+  fn window_budget(&self, samples: usize, prompt_len: usize) -> usize {
+    let clip_s = samples as f64 / 16_000.0;
+    let est = (clip_s * 28.0 + 256.0).ceil() as usize;
+    let max = self.cfg.default_max_new_tokens as usize;
+    est.clamp(512, max).min(self.max_ctx - prompt_len)
+  }
+
+  /// Windows [`infer_windows`](Self::infer_windows) can decode together for a window of `samples`
+  /// samples, at least 1: the lanes its expected context columns fit in [`BATCH_KV_BUDGET`].
+  pub(crate) fn batch_limit(
+    &self,
+    samples: usize,
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> usize {
+    if samples < HOP {
+      return 1;
+    }
+    let audio: usize = self.chunk_toks(samples).iter().sum();
+    let suffix = self.prompt_suffix(language, hotwords);
+    let plan = build_plan(&self.cfg, &self.prefix, &suffix, audio);
+    if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx {
+      return 1;
+    }
+    let budget = self.window_budget(samples, plan.prompt_len);
+    let cols = (plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
+    self.lanes_for(cols)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1045,6 +1268,9 @@ impl Moss {
         let rows = fit(prefill, old.as_ref().map(|a| a.lm.rows));
         let cols = fit(cols, old.as_ref().map(|a| a.lm.cols)).min(self.max_ctx);
         let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
+        // Keep the lanes a batched call allocated when they still fit `cols`, so single and
+        // batched calls do not reallocate the KV caches back and forth.
+        let lanes = old.as_ref().map_or(1, |a| a.lm.lanes).min(self.lanes_for(cols)).max(1);
         drop(old);
 
         let audio_rows = max_audio.next_multiple_of(64);
@@ -1075,7 +1301,7 @@ impl Moss {
           enc,
           adaptor_h: gpu.buffer(audio_rows * h),
           max_audio,
-          lm: on.lm.buffers(gpu, rows, cols, &table),
+          lm: on.lm.batch_buffers(gpu, rows, cols, lanes, &table),
           ids: gpu.buffer(ids_len),
           ids_len,
           read: gpu.readback(ids_len),
@@ -1216,6 +1442,654 @@ impl Moss {
     }
     Ok(out)
   }
+
+  /// Decodes `items` continuously across up to [`MAX_LANES`] GPU slots (`self.lanes_for(cap)`):
+  /// each lane keeps its own KV cache and stopping guard, and whenever a lane finishes while more
+  /// windows remain in `items`, the next queued window is prefilled into that exact free slot so
+  /// all slots stay busy across the wave. The stitcher still runs on the results in order in
+  /// [`long`].
+  fn on_gpu_group(&self, gpu: &Gpu, on: &OnGpu, items: &mut [Prepared<'_>]) -> Result<()> {
+    // Schedule longest prompts first (LPT) so long windows enter slots immediately and shorter
+    // windows fill tails, while writing outputs back into `items[wi]` in chronological order.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| items[b].plan.prompt_len.cmp(&items[a].plan.prompt_len).then(a.cmp(&b)));
+
+    let cap = items.iter().map(|w| w.cols).max().unwrap();
+    let lanes = items.len().min(self.lanes_for(cap));
+    let init = &order[..lanes];
+    let ids_len = lanes * cap;
+    let max_prefill = items.iter().map(|w| w.plan.prompt_len - 1).max().unwrap();
+    let init_chunks: usize = init.iter().map(|&wi| items[wi].chunk_toks.len()).sum();
+    let max_single_chunks: usize = items.iter().map(|w| w.chunk_toks.len()).max().unwrap();
+    let total_chunks = init_chunks.max(max_single_chunks);
+    let max_audio = items.iter().map(|w| w.chunk_toks.iter().sum::<usize>()).max().unwrap();
+    let (mels, d, h) = (self.cfg.audio.mel_bins, self.cfg.audio.d_model, self.cfg.text.hidden);
+    let (src, mel_frames, merge) =
+      (self.cfg.audio.max_src_pos, self.cfg.frontend.nb_max_frames, self.cfg.adaptor.merge_size);
+    let hd = d / self.cfg.audio.heads;
+
+    let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+    let a = match guard.take() {
+      Some(a)
+        if a.enc.as_ref().is_none_or(|e| e.enc_chunks >= total_chunks)
+          && a.max_audio >= max_audio
+          && a.lm.rows >= max_prefill
+          && a.lm.cols >= cap
+          && a.lm.lanes >= lanes
+          && a.ids_len >= ids_len =>
+      {
+        guard.insert(a)
+      }
+      old => {
+        let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
+        let enc_chunks =
+          fit(total_chunks, old.as_ref().and_then(|a| a.enc.as_ref()).map(|e| e.enc_chunks));
+        let max_audio = fit(max_audio, old.as_ref().map(|a| a.max_audio));
+        let rows = fit(max_prefill, old.as_ref().map(|a| a.lm.rows));
+        // Shrink `cols` after a much wider prior request so high-water latching doesn't starve
+        // concurrent batch size on later shorter windows.
+        let prev_cols = old.as_ref().map(|a| a.lm.cols).filter(|&pc| pc <= cap.saturating_mul(2));
+        let cols = fit(cap, prev_cols).min(self.max_ctx);
+        let lanes =
+          fit(lanes, old.as_ref().map(|a| a.lm.lanes)).min(self.lanes_for(cols)).max(lanes);
+        let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
+        drop(old);
+
+        let audio_rows = max_audio.next_multiple_of(64);
+        let batch_max = if gpu.supports_batched_attention(hd) { enc_chunks.min(4) } else { 1 };
+        let enc_rows = (batch_max * src).next_multiple_of(64);
+        let enc_t = transformer::Buffers {
+          x: gpu.buffer(enc_rows * d),
+          y: gpu.buffer(enc_rows * d),
+          qkv: gpu.buffer((enc_rows * 3 * d).max(2 * src * (3 * mels).next_multiple_of(32))),
+          h: gpu.buffer((batch_max * src * self.cfg.audio.ffn).max(2 * src * d)),
+          s: gpu.buffer(gpu.scores_len(src, self.cfg.audio.heads, hd, false)),
+        };
+        let enc = Some(EncArena {
+          enc_mel: gpu.buffer(mel_frames * mels),
+          enc_t,
+          enc_mels: gpu.buffer(enc_chunks * mel_frames * mels),
+          enc_chunks,
+          adaptor_in: gpu.buffer((audio_rows * merge) * d),
+          adaptor_out: gpu.buffer(audio_rows * h),
+        });
+        let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
+        guard.insert(Arena {
+          enc,
+          adaptor_h: gpu.buffer(audio_rows * h),
+          max_audio,
+          lm: on.lm.batch_buffers(gpu, rows, cols, lanes, &table),
+          ids: gpu.buffer(ids_len),
+          ids_len,
+          read: gpu.readback(ids_len),
+          steps_groups: Vec::new(),
+        })
+      }
+    };
+
+    // Each initial lane's prompt, lane-major, with room for its generated tokens after it.
+    let mut bits = vec![0.0f32; ids_len];
+    for (lane, &wi) in init.iter().enumerate() {
+      for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
+        bits[lane * cap + j] = f32::from_bits(id);
+      }
+    }
+    gpu.write(&a.ids, &bits);
+
+    // Encoder, adaptor and prompt prefill of each initial lane into its own cache. With batched
+    // attention, the encoder chunks of the lanes that fit one pass of the weights batch into it,
+    // then each lane's adaptor and prompt prefill follow in order; a lane with more chunks runs
+    // alone, batching within itself.
+    let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
+    let small: Vec<bool> = init.iter().map(|&wi| items[wi].chunk_toks.len() <= batch_max).collect();
+    let grouped = batch_max > 1 && lanes > 1 && small.iter().any(|&s| s);
+    let mut mel_base = Vec::with_capacity(lanes);
+    if grouped {
+      let mut base = 0usize;
+      for &wi in init {
+        mel_base.push(base);
+        base += items[wi].chunk_toks.len();
+      }
+      let mut mels_all = Vec::new();
+      for &wi in init {
+        mels_all.extend_from_slice(&items[wi].mel_all);
+      }
+      if let Some(enc) = &a.enc {
+        gpu.write(&enc.enc_mels, &mels_all);
+      }
+    }
+
+    let mut first_groups = Vec::new();
+    if grouped {
+      gpu.run(&mut first_groups, &a.ids, &a.read, 1, |pass| {
+        // A lane's prompt prefill from the adaptor's rows in `a.adaptor_h`.
+        let lm_prefill = |pass: &mut Pass, lane: usize| {
+          let w = &items[init[lane]];
+          pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+          for &(ids_off, row, len) in &w.plan.text_spans {
+            on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+          }
+          on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+        };
+        let (Some(enc), Some(encoder), Some(pos_buf), Some(adaptor)) =
+          (&a.enc, &on.encoder, &on.pos_buf, &on.adaptor)
+        else {
+          for (lane, &is_small) in small.iter().enumerate().take(lanes) {
+            if is_small {
+              lm_prefill(pass, lane);
+            }
+          }
+          return;
+        };
+        let mut lane = 0;
+        while lane < lanes {
+          if !small[lane] {
+            lane += 1;
+            continue;
+          }
+          // Whole lanes whose chunks fit this pass.
+          let mut take = 0;
+          let mut total = 0;
+          while lane + take < lanes
+            && small[lane + take]
+            && total + items[init[lane + take]].chunk_toks.len() <= batch_max
+          {
+            total += items[init[lane + take]].chunk_toks.len();
+            take += 1;
+          }
+          let mut row = 0;
+          for l in lane..lane + take {
+            for ci in 0..items[init[l]].chunk_toks.len() {
+              pass.copy_rows(
+                &enc.enc_mels,
+                &enc.enc_mel,
+                &[((mel_base[l] + ci) * mel_frames, 0, mel_frames)],
+                mels,
+              );
+              pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+              encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
+              pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
+              row += 1;
+            }
+          }
+          encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
+          let mut y = 0;
+          for (l, &wi) in init.iter().enumerate().skip(lane).take(take) {
+            let item = &items[wi];
+            let mut copies = Vec::with_capacity(item.chunk_toks.len());
+            let mut dst = 0;
+            for &toks in &item.chunk_toks {
+              let enc_frames = toks * merge;
+              copies.push((y * src, dst, enc_frames));
+              dst += enc_frames;
+              y += 1;
+            }
+            pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+            let total_audio: usize = item.chunk_toks.iter().sum();
+            adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
+            lm_prefill(pass, l);
+          }
+          lane += take;
+        }
+      })?;
+    }
+    let prefill_one = |groups: &mut Groups,
+                       w: &Prepared<'_>,
+                       lane: usize,
+                       id_src: &Buffer,
+                       id_base: usize|
+     -> Result<()> {
+      let total_audio: usize = w.chunk_toks.iter().sum();
+      let prefill = w.plan.prompt_len - 1;
+      if let Some(enc) = &a.enc {
+        gpu.write(&enc.enc_mels, &w.mel_all);
+      }
+      gpu.run(groups, &a.ids, &a.read, 1, |pass| {
+        if let (Some(enc), Some(encoder), Some(pos_buf), Some(adaptor)) =
+          (&a.enc, &on.encoder, &on.pos_buf, &on.adaptor)
+        {
+          let chunks = w.chunk_toks.len();
+          let mut dst_row = 0usize;
+          if batch_max > 1 && chunks > 1 {
+            let mut ci = 0;
+            while ci < chunks {
+              let batch = (chunks - ci).min(batch_max);
+              for b in 0..batch {
+                pass.copy_rows(
+                  &enc.enc_mels,
+                  &enc.enc_mel,
+                  &[((ci + b) * mel_frames, 0, mel_frames)],
+                  mels,
+                );
+                pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+                encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
+                pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, b * src, src)], d);
+              }
+              encoder.blocks.record_batched(pass, &enc.enc_t, src, batch);
+              let mut copies = Vec::with_capacity(batch);
+              for (b, &toks) in w.chunk_toks[ci..ci + batch].iter().enumerate() {
+                let enc_frames = toks * merge;
+                copies.push((b * src, dst_row, enc_frames));
+                dst_row += enc_frames;
+              }
+              pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+              ci += batch;
+            }
+          } else {
+            for (ci, &toks) in w.chunk_toks.iter().enumerate() {
+              pass.copy_rows(
+                &enc.enc_mels,
+                &enc.enc_mel,
+                &[(ci * mel_frames, 0, mel_frames)],
+                mels,
+              );
+              pass.copy_rows(pos_buf, &enc.enc_t.x, &[(0, 0, src)], d);
+              encoder.record(pass, &enc.enc_mel, &enc.enc_t, mels, src);
+              let enc_frames = toks * merge;
+              pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &[(0, dst_row, enc_frames)], d);
+              dst_row += enc_frames;
+            }
+          }
+          adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
+        }
+        pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+        for &(ids_off, row, len) in &w.plan.text_spans {
+          on.lm.record_embed(pass, &a.lm, (id_src, id_base + ids_off), len, row);
+        }
+        on.lm.record_rows_at(pass, &a.lm, prefill, 0, lane);
+      })?;
+      Ok(())
+    };
+
+    for (lane, &wi) in init.iter().enumerate() {
+      if grouped && small[lane] {
+        continue;
+      }
+      prefill_one(&mut first_groups, &items[wi], lane, &a.ids, lane * cap)?;
+    }
+
+    // Steps for all active slots using contiguous `qwen3_batch.wgsl` kernels (GQA-paired
+    // attention, fused Q/K norm + RoPE + pack, 2-stage batched argmax, compact readback),
+    // live-lane compaction (finished lanes consume zero projection/attention work), per-ping
+    // bind-group caches, and continuous slot refill as queued windows become ready.
+    let vocab = on.lm.vocab;
+    let width = on.lm.logits_width();
+    let mut slot_item: Vec<Option<usize>> = init.iter().map(|&wi| Some(wi)).collect();
+    let mut next_order = lanes;
+    let slot_ids = (items.len() > lanes).then(|| gpu.buffer(cap));
+    let mut cur_tok: Vec<u32> =
+      init.iter().map(|&wi| *items[wi].plan.text_ids.last().unwrap()).collect();
+    let mut cur_pos: Vec<usize> = init.iter().map(|&wi| items[wi].plan.prompt_len - 1).collect();
+    let mut active_mask: u32 = 0;
+    for (lane, &wi) in init.iter().enumerate() {
+      if items[wi].budget > 0 {
+        active_mask |= 1u32 << lane;
+      } else {
+        slot_item[lane] = None;
+      }
+    }
+    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
+    let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
+    let read_fast = gpu.readback((AHEAD + 1) * lanes);
+    let mut fresh_groups = [Groups::new(), Groups::new()];
+    let mut spec_groups = [Groups::new(), Groups::new()];
+    let mut refill_groups = Groups::new();
+    let mut tok_bits = vec![0.0f32; lanes];
+    let mut pos_bits = vec![0.0f32; lanes];
+    let mut ping = 0usize;
+
+    let batch_len =
+      |items: &[Prepared<'_>], slots: &[Option<usize>], mask: u32, after: usize| -> usize {
+        if mask == 0 {
+          return 0;
+        }
+        AHEAD.min(
+          slots
+            .iter()
+            .enumerate()
+            .filter_map(|(l, &opt)| ((mask >> l) & 1 != 0).then_some(opt?))
+            .map(|wi| items[wi].budget.saturating_sub(items[wi].out.len() + after))
+            .min()
+            .unwrap_or(0),
+        )
+      };
+
+    struct Pending {
+      rec: crate::gpu::Recorded,
+      n: usize,
+      max_pos: usize,
+      active_mask: u32,
+      active_lanes: Vec<usize>,
+      ping: usize,
+    }
+    let mut pending: Option<Pending> = None;
+
+    while active_mask != 0 {
+      let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
+      } else {
+        let n = batch_len(items, &slot_item, active_mask, 0);
+        if n == 0 {
+          break;
+        }
+        let mut active_lanes = Vec::with_capacity(lanes);
+        let mut max_pos = 0usize;
+        for lane in 0..lanes {
+          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          if ((active_mask >> lane) & 1) != 0 {
+            tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
+            active_lanes.push(lane);
+            max_pos = max_pos.max(cur_pos[lane]);
+          }
+        }
+        let na = active_lanes.len();
+        let compact_mask = (1u32 << na) - 1;
+        gpu.write(&out_bufs[ping], &tok_bits[..na]);
+        gpu.write(&pos_bufs[ping], &pos_bits);
+        let rec =
+          gpu.record(&mut fresh_groups[ping], &out_bufs[ping], &read_fast, (n + 1) * na, |pass| {
+            for k in 0..n {
+              on.lm.record_batch_step_fast(
+                pass,
+                &a.lm,
+                &active_lanes,
+                (&out_bufs[ping], k * na),
+                &pos_bufs[ping],
+                max_pos + k,
+              );
+              pass.q35_argmax_b(
+                &a.lm.logits,
+                &a.lm.arg_scratch,
+                &out_bufs[ping],
+                na,
+                vocab,
+                width,
+                (k + 1) * na,
+                compact_mask,
+              );
+              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
+            }
+          });
+        (rec, n, active_mask, active_lanes, ping)
+      };
+
+      let na = rec_lanes.len();
+      let compact_mask = (1u32 << na) - 1;
+      let mut next: Option<Pending> = None;
+      let got = gpu.finish(rec, &read_fast, || {
+        let next_n = batch_len(items, &slot_item, rec_mask, cur_n);
+        if next_n == 0 {
+          return;
+        }
+        let mut next_max_pos = 0usize;
+        for lane in 0..lanes {
+          if ((rec_mask >> lane) & 1) != 0 {
+            let pos_after = cur_pos[lane] + cur_n;
+            next_max_pos = next_max_pos.max(pos_after);
+            pos_bits[lane] = f32::from_bits(pos_after as u32);
+          } else {
+            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+          }
+        }
+        if next_max_pos + next_n >= a.lm.cols {
+          return;
+        }
+        let next_ping = 1 - cur_ping;
+        gpu.write(&pos_bufs[next_ping], &pos_bits);
+        let rec2 = gpu.record(
+          &mut spec_groups[next_ping],
+          &out_bufs[next_ping],
+          &read_fast,
+          (next_n + 1) * na,
+          |pass| {
+            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[next_ping], 0, na);
+            for k in 0..next_n {
+              on.lm.record_batch_step_fast(
+                pass,
+                &a.lm,
+                &rec_lanes,
+                (&out_bufs[next_ping], k * na),
+                &pos_bufs[next_ping],
+                next_max_pos + k,
+              );
+              pass.q35_argmax_b(
+                &a.lm.logits,
+                &a.lm.arg_scratch,
+                &out_bufs[next_ping],
+                na,
+                vocab,
+                width,
+                (k + 1) * na,
+                compact_mask,
+              );
+              pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
+            }
+          },
+        );
+        next = Some(Pending {
+          rec: rec2,
+          n: next_n,
+          max_pos: next_max_pos,
+          active_mask: rec_mask,
+          active_lanes: rec_lanes.clone(),
+          ping: next_ping,
+        });
+      })?;
+
+      let mut stopped = false;
+      for (ci, &lane) in rec_lanes.iter().enumerate() {
+        let Some(wi) = slot_item[lane] else { continue };
+        let item = &mut items[wi];
+        for s in 0..cur_n {
+          let token = got[(s + 1) * na + ci].to_bits();
+          if item.guard.push(&mut item.out, token) {
+            active_mask &= !(1u32 << lane);
+            slot_item[lane] = None;
+            stopped = true;
+            break;
+          }
+          cur_tok[lane] = token;
+          cur_pos[lane] += 1;
+        }
+      }
+
+      // Refill all free slots immediately; when multiple slots open in the same round, batch
+      // their encoder chunks (up to `batch_max`) and LM prefills into a single GPU pass.
+      let mut refilled = false;
+      if let Some(sids) = &slot_ids {
+        let mut to_refill: Vec<(usize, usize)> = Vec::new();
+        for (lane, slot) in slot_item.iter().enumerate() {
+          if slot.is_some() {
+            continue;
+          }
+          while next_order < order.len() {
+            let wi = order[next_order];
+            next_order += 1;
+            if items[wi].budget == 0 {
+              continue;
+            }
+            to_refill.push((lane, wi));
+            break;
+          }
+        }
+        if to_refill.len() == 1 {
+          let (lane, wi) = to_refill[0];
+          let w = &items[wi];
+          let mut rbits = vec![0.0f32; cap];
+          for (j, &id) in w.plan.text_ids.iter().enumerate() {
+            rbits[j] = f32::from_bits(id);
+          }
+          gpu.write(sids, &rbits);
+          prefill_one(&mut refill_groups, w, lane, sids, 0)?;
+          slot_item[lane] = Some(wi);
+          cur_tok[lane] = *w.plan.text_ids.last().unwrap();
+          cur_pos[lane] = w.plan.prompt_len - 1;
+          active_mask |= 1u32 << lane;
+          refilled = true;
+        } else if to_refill.len() > 1 {
+          // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during
+          // decode) and batch encoder chunks up to `batch_max` into one pass.
+          let mut r_bits = vec![0.0f32; ids_len];
+          for &(lane, wi) in &to_refill {
+            for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
+              r_bits[lane * cap + j] = f32::from_bits(id);
+            }
+          }
+          gpu.write(&a.ids, &r_bits);
+          let max_enc = a.enc.as_ref().map_or(0, |e| e.enc_chunks);
+          let mut idx = 0;
+          while idx < to_refill.len() {
+            let mut end = idx;
+            let mut chunks_sum = 0usize;
+            while end < to_refill.len() {
+              let c = items[to_refill[end].1].chunk_toks.len();
+              if end > idx && chunks_sum + c > max_enc {
+                break;
+              }
+              chunks_sum += c;
+              end += 1;
+              if c > batch_max {
+                break;
+              }
+            }
+            let slice = &to_refill[idx..end];
+            if slice.len() == 1 || batch_max <= 1 || items[slice[0].1].chunk_toks.len() > batch_max
+            {
+              for &(lane, wi) in slice {
+                prefill_one(&mut refill_groups, &items[wi], lane, &a.ids, lane * cap)?;
+              }
+            } else {
+              let mut mel_offs = Vec::with_capacity(slice.len());
+              let mut mels_batch = Vec::new();
+              let mut base = 0usize;
+              for &(_, wi) in slice {
+                mel_offs.push(base);
+                base += items[wi].chunk_toks.len();
+                mels_batch.extend_from_slice(&items[wi].mel_all);
+              }
+              if let Some(enc) = &a.enc {
+                gpu.write(&enc.enc_mels, &mels_batch);
+              }
+              gpu.run(&mut refill_groups, &a.ids, &a.read, 1, |pass| {
+                let (Some(enc), Some(encoder), Some(pos_buf), Some(adaptor)) =
+                  (&a.enc, &on.encoder, &on.pos_buf, &on.adaptor)
+                else {
+                  for &(lane, wi) in slice {
+                    let w = &items[wi];
+                    pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                    for &(ids_off, row, len) in &w.plan.text_spans {
+                      on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                    }
+                    on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                  }
+                  return;
+                };
+                let mut pos_i = 0;
+                while pos_i < slice.len() {
+                  let mut take = 0;
+                  let mut total = 0;
+                  while pos_i + take < slice.len()
+                    && total + items[slice[pos_i + take].1].chunk_toks.len() <= batch_max
+                  {
+                    total += items[slice[pos_i + take].1].chunk_toks.len();
+                    take += 1;
+                  }
+                  let mut row = 0;
+                  for k in pos_i..pos_i + take {
+                    let (_, wi) = slice[k];
+                    for ci in 0..items[wi].chunk_toks.len() {
+                      pass.copy_rows(
+                        &enc.enc_mels,
+                        &enc.enc_mel,
+                        &[((mel_offs[k] + ci) * mel_frames, 0, mel_frames)],
+                        mels,
+                      );
+                      pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+                      encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
+                      pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
+                      row += 1;
+                    }
+                  }
+                  encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
+                  let mut y = 0;
+                  for &(lane, wi) in &slice[pos_i..pos_i + take] {
+                    let w = &items[wi];
+                    let mut copies = Vec::with_capacity(w.chunk_toks.len());
+                    let mut dst = 0;
+                    for &toks in &w.chunk_toks {
+                      let enc_frames = toks * merge;
+                      copies.push((y * src, dst, enc_frames));
+                      dst += enc_frames;
+                      y += 1;
+                    }
+                    pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+                    let total_audio: usize = w.chunk_toks.iter().sum();
+                    adaptor.record(
+                      pass,
+                      &enc.adaptor_in,
+                      &a.adaptor_h,
+                      &enc.adaptor_out,
+                      total_audio,
+                      h,
+                    );
+                    pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                    for &(ids_off, row, len) in &w.plan.text_spans {
+                      on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                    }
+                    on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                  }
+                  pos_i += take;
+                }
+              })?;
+            }
+            idx = end;
+          }
+          for &(lane, wi) in &to_refill {
+            slot_item[lane] = Some(wi);
+            cur_tok[lane] = *items[wi].plan.text_ids.last().unwrap();
+            cur_pos[lane] = items[wi].plan.prompt_len - 1;
+            active_mask |= 1u32 << lane;
+          }
+          refilled = true;
+        }
+      }
+
+      let now = batch_len(items, &slot_item, active_mask, 0);
+      if let Some(nr) = next {
+        let mut max_pos2 = 0usize;
+        for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
+          if ((active_mask >> lane) & 1) != 0 {
+            max_pos2 = max_pos2.max(pos);
+          }
+        }
+        if !stopped
+          && !refilled
+          && active_mask == nr.active_mask
+          && now == nr.n
+          && max_pos2 == nr.max_pos
+        {
+          ping = nr.ping;
+          pending = Some(nr);
+        } else {
+          drop(nr);
+          ping = 1 - cur_ping;
+        }
+      } else {
+        ping = 1 - cur_ping;
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Chooses a safe KV-cache budget from OS-reported dedicated VRAM (or a conservative 2 GiB
+/// fallback when unknown).
+fn kv_budget_for_vram(vram_bytes: Option<u64>) -> usize {
+  let Some(total) = vram_bytes else {
+    return BATCH_KV_BUDGET;
+  };
+  let avail = total.saturating_sub(VRAM_RESERVE) / 2;
+  (avail as usize).clamp(MIN_KV_BUDGET, MAX_DISCRETE_KV_BUDGET)
 }
 
 /// Periodic Hann window of length `n` (matches PyTorch `torch.hann_window(n, periodic=True)`).
@@ -1589,6 +2463,16 @@ mod tests {
     assert!(is_unstructured_artifact("[8.00][S01]I'm sorry, I can't assist with that request."));
     assert!(is_unstructured_artifact("I'm sorry, I can't assist with that request."));
     assert!(!is_unstructured_artifact("Plain spoken fallback"));
+  }
+
+  #[test]
+  fn kv_budget_scales_safely_with_vram() {
+    assert_eq!(kv_budget_for_vram(None), 2 << 30);
+    assert_eq!(kv_budget_for_vram(Some(4 << 30)), 768 << 20);
+    assert_eq!(kv_budget_for_vram(Some(6 << 30)), 1792 << 20);
+    assert_eq!(kv_budget_for_vram(Some(8 << 30)), 2560 << 20);
+    assert_eq!(kv_budget_for_vram(Some(24 << 30)), 2560 << 20);
+    assert_eq!(kv_budget_for_vram(Some(2 << 30)), 512 << 20);
   }
 
   #[test]

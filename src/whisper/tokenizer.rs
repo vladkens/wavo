@@ -89,6 +89,16 @@ impl Merges {
 
   /// Builds merge tables directly from raw GPT-2 vocabulary pieces and space-separated merge rules.
   pub fn from_raw(tokens: &[&str], merges: &[&str]) -> Result<Self> {
+    Self::from_raw_inner(tokens, merges, true)
+  }
+
+  /// Like [`from_raw`](Self::from_raw), allowing vocabularies that omit unused single-byte
+  /// tokens (such as `hunyuan-dense`).
+  pub fn from_raw_partial(tokens: &[&str], merges: &[&str]) -> Result<Self> {
+    Self::from_raw_inner(tokens, merges, false)
+  }
+
+  fn from_raw_inner(tokens: &[&str], merges: &[&str], require_all_bytes: bool) -> Result<Self> {
     let ids: HashMap<&str, u32> = tokens.iter().enumerate().map(|(i, &t)| (t, i as u32)).collect();
     let mut bytes = [u32::MAX; 256];
     for (c, b) in byte_chars().iter().enumerate() {
@@ -97,7 +107,7 @@ impl Merges {
         bytes[*b as usize] = id;
       }
     }
-    if bytes.contains(&u32::MAX) {
+    if require_all_bytes && bytes.contains(&u32::MAX) {
       bail!("a byte has no token");
     }
     let mut pairs = HashMap::with_capacity(merges.len());
@@ -117,29 +127,37 @@ impl Merges {
   pub fn encode(&self, text: &str) -> Vec<u32> {
     let mut out = Vec::new();
     for piece in pieces_of(text) {
-      let mut ids: Vec<u32> = piece.bytes().map(|b| self.bytes[b as usize]).collect();
-      loop {
-        let best = (ids.windows(2).filter_map(|w| self.pairs.get(&(w[0], w[1]))))
-          .min_by_key(|m| m.0)
-          .copied();
-        let Some((rank, merged)) = best else { break };
-        let mut next = Vec::with_capacity(ids.len());
-        let mut i = 0;
-        while i < ids.len() {
-          let pair = ids.get(i + 1).and_then(|&b| self.pairs.get(&(ids[i], b)));
-          if pair.is_some_and(|m| m.0 == rank) {
-            next.push(merged);
-            i += 2;
-          } else {
-            next.push(ids[i]);
-            i += 1;
-          }
-        }
-        ids = next;
-      }
-      out.extend(ids);
+      self.encode_piece(piece, &mut out);
     }
     out
+  }
+
+  /// Appends the BPE tokens of one already pre-tokenized piece (its UTF-8 bytes merged greedily
+  /// by lowest merge rank) onto `out`.
+  pub fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
+    let mut ids: Vec<u32> = piece
+      .bytes()
+      .filter_map(|b| Some(self.bytes[b as usize]).filter(|&id| id != u32::MAX))
+      .collect();
+    loop {
+      let best =
+        (ids.windows(2).filter_map(|w| self.pairs.get(&(w[0], w[1])))).min_by_key(|m| m.0).copied();
+      let Some((rank, merged)) = best else { break };
+      let mut next = Vec::with_capacity(ids.len());
+      let mut i = 0;
+      while i < ids.len() {
+        let pair = ids.get(i + 1).and_then(|&b| self.pairs.get(&(ids[i], b)));
+        if pair.is_some_and(|m| m.0 == rank) {
+          next.push(merged);
+          i += 2;
+        } else {
+          next.push(ids[i]);
+          i += 1;
+        }
+      }
+      ids = next;
+    }
+    out.extend(ids);
   }
 }
 
@@ -211,7 +229,7 @@ fn pieces_of(text: &str) -> Vec<&str> {
 
 /// Whether `c` is a letter, `\p{L}`; `char::is_alphabetic` also takes marks such as Devanagari's
 /// vowel signs.
-fn is_letter(c: char) -> bool {
+pub(crate) fn is_letter(c: char) -> bool {
   let runs = LETTERS.as_chunks::<2>().0;
   let i = runs.partition_point(|r| r[1] < c as u32);
   runs.get(i).is_some_and(|r| r[0] <= c as u32)

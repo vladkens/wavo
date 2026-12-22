@@ -9,14 +9,20 @@ macro_rules! out {
 }
 
 mod audio;
+#[cfg(test)]
+mod cue_check;
 mod debug;
+mod eval_cli;
 mod http;
 mod lid;
+mod metrics;
 mod models;
 mod output;
+mod review_tags;
 mod serve;
 mod split;
 mod subtitles;
+mod translate;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -34,11 +40,13 @@ Usage: wavo COMMAND ...
 
 Commands:
   run [MODEL] AUDIO [OPTIONS]  transcribe AUDIO with MODEL (parakeet-ultra)
+  translate [TEXT...] [OPTS]   translate text or stdin offline
   pull MODEL...                download models, by name or Hugging Face link
   list                         list downloaded models
   rm MODEL                     delete a downloaded model
   bench MODEL AUDIO [OPTIONS]  time loading MODEL and transcribing AUDIO
   serve [MODEL...] [OPTIONS]   serve models over OpenAI's transcription API
+  eval-translation [PRED]      validate or score the RU-EN smoke fixture
   devices                      list the GPUs, numbered for --device
   debug                        print the system and its GPUs for a bug report
   help COMMAND                 a command's options, such as wavo help run
@@ -105,6 +113,13 @@ Options:
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
                                for meetings and recordings with long pauses
+  --translate-to CODE          translate non-target utterances/cues into CODE
+                               (en, ru, es, ...) after transcribing, keeping
+                               speaker IDs, timings and acoustic events
+  --translate-model MODEL      translation model for --translate-to
+                               (index-translate-2b)
+  --glossary TERMS|@FILE       terminology pairs (SRC=DST or SRC->DST) for
+                               --translate-to; repeatable
   -y, --yes                    download a missing model without asking
   --backend auto|gpu|ane|cpu   where the encoder runs: auto (the default) takes
                                the Neural Engine for Parakeet, GigaAM and
@@ -114,6 +129,39 @@ Options:
                                part of its name, ignoring case (the first that
                                matches); auto: wavo's default GPU (0 in wavo
                                devices), or the Neural Engine as --backend picks";
+
+const TRANSLATE_HELP: &str = "\
+Usage: wavo translate [TEXT...] [OPTIONS]
+
+Translates TEXT (or stdin when omitted) offline with a local GGUF translation
+model (index-translate-2b by default).
+
+Options:
+  --to CODE                    target language code (en)
+  --from CODE                  optional source language code (ru, es, ja, ...)
+  --model MODEL                model name or .gguf path (index-translate-2b)
+  --context TEXT               prior dialogue context for disambiguation
+  --glossary TERMS|@FILE       terminology pairs (SRC=DST or SRC->DST);
+                               repeatable
+  -y, --yes                    download a missing model without asking
+  --backend auto|gpu|cpu       where the translator runs (auto)
+  --device auto|N|NAME         the GPU to run on, as in wavo run";
+
+const EVAL_TRANSLATION_HELP: &str = "\
+Usage: wavo eval-translation [PREDICTIONS] [OPTIONS]
+
+Validates scripts/translation/eval-v1.tsv (or --fixture PATH), or scores a
+prediction TSV (columns id, ru, en) with pure-Rust corpus chrF.
+
+Options:
+  --fixture PATH               the reference TSV (the smoke fixture)
+  --metrics                    also print chrF, chrF++, macro chrF, BLEU and
+                               readability for ru→en, en→ru and combined
+  --smooth-bleu                floor zero-match BLEU orders in --metrics
+  --srt FILE                   print readability and CPS of FILE's cues, alone
+                               or with a prediction TSV
+  --tags                       print each error tag's count for ru→en and
+                               en→ru (labels only, never dialogue text)";
 
 const SERVE_HELP: &str = "\
 Usage: wavo serve [MODEL...] [OPTIONS]
@@ -134,6 +182,8 @@ Options:
                                request without a clean field
   --vad                        cut every request's audio with gigaam-vad, as
                                wavo run --vad does
+  --translate-model MODEL      translator for POST /asr?task=translate
+                               (index-translate-2b; loaded on first request)
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
   --device auto|N|NAME         the GPU every model runs on, as in wavo run,
                                chosen at start
@@ -158,8 +208,9 @@ diarized_json or diarize=true, unless listed (then it is downloaded as the
 others are), and gigaam-vad for vad=true. POST /asr, POST /detect-language and
 GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
 --hotwords, --clean and --vad by default; POST /asr also accepts
+task=translate (target in to=en, keeping language= as the ASR hint),
 output=verbose_json|diarized_json and query params model, {field}, clean, vad,
-diarize, window_ms and segment.";
+diarize, glossary, window_ms and segment.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...
@@ -175,11 +226,18 @@ no other model of that repository; HF_TOKEN opens private and gated ones.
 ";
 
 const BENCH_HELP: &str = "\
-Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]
+Usage: wavo bench MODEL [AUDIO] [OPTIONS]
 
-Loads MODEL, transcribes AUDIO once and then N more times (10), and prints the
-load, the first call, and the median and fastest of the others in milliseconds.
---backend and --device as in wavo run.";
+Loads MODEL, runs AUDIO (or built-in lines for translation models) once and
+then N more times (10), and prints the load, the first call, and the median
+and fastest of the others in milliseconds.
+
+Options:
+  -n N                         number of warm calls (10)
+  --batch B|auto               batch size for translation models, or auto to
+                               sweep 1..16 and print the fastest batch size
+  --backend auto|gpu|ane|cpu   where the model runs, as in wavo run
+  --device auto|N|NAME         the GPU to run on, as in wavo run";
 
 /// The help of `topic`: a command, or `models`; `None` for the overview.
 fn help(topic: Option<&str>) -> Result<String> {
@@ -199,6 +257,8 @@ fn help(topic: Option<&str>) -> Result<String> {
   Ok(match topic {
     None => USAGE.into(),
     Some("run") => hotwords(RUN_HELP),
+    Some("translate") => TRANSLATE_HELP.into(),
+    Some("eval-translation") => EVAL_TRANSLATION_HELP.into(),
     Some("serve") => hotwords(SERVE_HELP).replace("{field}", serve::HOTWORDS_FIELD),
     Some("bench") => BENCH_HELP.into(),
     Some("models") => models(),
@@ -209,7 +269,9 @@ fn help(topic: Option<&str>) -> Result<String> {
       let (usage, about) = line.trim().split_once("  ").unwrap_or_default();
       format!("Usage: wavo {usage}\n\n{}", about.trim())
     }
-    Some(topic) => bail!("no help for {topic}: try wavo help run, serve, pull, bench or models"),
+    Some(topic) => {
+      bail!("no help for {topic}: try wavo help run, translate, serve, pull, bench or models")
+    }
   })
 }
 
@@ -253,8 +315,20 @@ fn broken_pipe(e: &anyhow::Error) -> bool {
 }
 
 /// Win over a file of the same name in `wavo FILE`.
-const COMMANDS: &[&str] =
-  &["help", "run", "pull", "list", "ls", "rm", "bench", "serve", "devices", "debug"];
+const COMMANDS: &[&str] = &[
+  "help",
+  "run",
+  "translate",
+  "eval-translation",
+  "pull",
+  "list",
+  "ls",
+  "rm",
+  "bench",
+  "serve",
+  "devices",
+  "debug",
+];
 
 fn cli(args: &[&str]) -> Result<()> {
   // `wavo help run` and `wavo run --help`; `wavo AUDIO --help` is the overview.
@@ -271,10 +345,20 @@ fn cli(args: &[&str]) -> Result<()> {
     _ if let Some(topic) = topic => out!("{}", help(topic)?)?,
     ["-V" | "--version"] => out!("wavo {}", env!("CARGO_PKG_VERSION"))?,
     ["run", args @ ..] => run(args)?,
+    ["translate", args @ ..] => translate_cmd(args)?,
+    ["eval-translation", args @ ..] => eval_translation_cmd(args)?,
     ["pull", names @ ..] if !names.is_empty() => pull(names)?,
     ["list" | "ls"] => list()?,
     ["rm", name] => rm(name)?,
-    ["bench", model, audio, opts @ ..] => bench(model, audio, opts)?,
+    ["bench", model, opts @ ..] => {
+      if let Some(first) = opts.first()
+        && !first.starts_with('-')
+      {
+        bench(model, Some(first), &opts[1..])?;
+      } else {
+        bench(model, None, opts)?;
+      }
+    }
     ["serve", args @ ..] => serve::serve(args)?,
     ["devices"] => devices()?,
     ["debug"] => debug::print()?,
@@ -516,15 +600,287 @@ const DIARIZER: &str = "nemotron-diarization";
 /// The voice activity detector of `--vad`.
 const DETECTOR: &str = "gigaam-vad";
 
+fn load_translator(path: &Path, backend: Backend) -> Result<wavo::Translator> {
+  let on = if backend == Backend::NeuralEngine { Backend::Gpu } else { backend };
+  wavo::Translator::load_with(path, on).with_context(|| format!("loading {}", path.display()))
+}
+
+fn translate_cmd(args: &[&str]) -> Result<()> {
+  const USAGE: &str = "usage: wavo translate [TEXT...] [--to CODE] [--from CODE] [--model MODEL] \
+                       [--context TEXT] [--glossary TERMS|@FILE] [--backend B] [--device D] [-y]";
+  wavo::cli_user_initiated_qos();
+  let (mut model, mut from, mut to, mut context) = (models::DEFAULT_TRANSLATOR, None, "en", None);
+  let (mut glossary, mut download, mut on, mut gpu) =
+    (Vec::new(), Download::Ask, Backend::Auto, None);
+  let mut parts = Vec::new();
+  let mut args = args.iter();
+  while let Some(&arg) = args.next() {
+    match arg {
+      "--model" => model = args.next().context("--model takes a name or .gguf path")?,
+      "--from" => from = Some(*args.next().context("--from takes a language code")?),
+      "--to" => to = args.next().context("--to takes a language code")?,
+      "--context" => context = Some(*args.next().context("--context takes text")?),
+      "--glossary" => {
+        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
+        translate::parse_glossary(raw, &mut glossary)?;
+      }
+      "--backend" => on = backend(args.next())?,
+      "--device" => gpu = Some(device(args.next())?),
+      "-y" | "--yes" => download = Download::Yes,
+      _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
+      _ => parts.push(arg),
+    }
+  }
+  let text = if parts.is_empty() {
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    buf
+  } else {
+    parts.join(" ")
+  };
+  let on = target(on, gpu)?;
+  ensure!(
+    on != Backend::NeuralEngine,
+    "translation models run on the GPU or CPU, not --backend ane"
+  );
+  if text.trim().is_empty() {
+    return Ok(());
+  }
+  let path = model_path(model, download, on)?;
+  let tr = load_translator(&path, on)?;
+  let mut opts = wavo::TranslateOptions::new(to).glossary(glossary);
+  if let Some(s) = from {
+    opts = opts.source(s);
+  }
+  if let Some(c) = context {
+    opts = opts.context(c);
+  }
+  let translated = tr.translate_with(&text, &opts)?;
+  out!("{translated}")?;
+  Ok(())
+}
+
+/// A `id\tru\ten` TSV: id -> (ru, en).
+type TsvRows = std::collections::HashMap<String, (String, String)>;
+
+/// The options of `wavo eval-translation`.
+#[derive(Debug, Default, PartialEq)]
+struct EvalArgs {
+  fixture: Option<PathBuf>,
+  predictions: Option<PathBuf>,
+  metrics: bool,
+  smooth_bleu: bool,
+  srt: Option<PathBuf>,
+  tags: bool,
+}
+
+/// `wavo eval-translation`'s arguments: one optional prediction TSV and its options.
+fn parse_eval_args(args: &[&str]) -> Result<EvalArgs> {
+  const USAGE: &str = "usage: wavo eval-translation [PREDICTIONS] [--fixture PATH] [--metrics] \
+                       [--smooth-bleu] [--srt FILE] [--tags]";
+  let mut parsed = EvalArgs::default();
+  let mut args = args.iter();
+  while let Some(&arg) = args.next() {
+    match arg {
+      "--fixture" => {
+        parsed.fixture = Some(PathBuf::from(args.next().context("--fixture takes a path")?));
+      }
+      "--srt" => parsed.srt = Some(PathBuf::from(args.next().context("--srt takes a path")?)),
+      "--metrics" => parsed.metrics = true,
+      "--smooth-bleu" => parsed.smooth_bleu = true,
+      "--tags" => parsed.tags = true,
+      _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
+      _ if parsed.predictions.is_none() => parsed.predictions = Some(PathBuf::from(arg)),
+      _ => bail!(USAGE),
+    }
+  }
+  ensure!(
+    parsed.predictions.is_some() || (!parsed.metrics && !parsed.tags),
+    "--metrics and --tags need a prediction TSV\n{USAGE}"
+  );
+  Ok(parsed)
+}
+
+fn eval_translation_cmd(args: &[&str]) -> Result<()> {
+  const DEFAULT_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/translation/eval-v1.tsv");
+  let parsed = parse_eval_args(args)?;
+  let fixture = parsed.fixture.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FIXTURE));
+  match &parsed.predictions {
+    // --srt alone needs no fixture.
+    None if parsed.srt.is_none() => {
+      let n = translate::check_fixture(&fixture)?;
+      out!("{}: {n} examples valid", fixture.display())?;
+    }
+    None => {}
+    // The classic output, as before the extra flags.
+    Some(pred) if !parsed.metrics && !parsed.tags => {
+      let s = translate::score_chrf(&fixture, pred)?;
+      out!("ru→en chrF: {:.2}", s.ru_en)?;
+      out!("en→ru chrF: {:.2}", s.en_ru)?;
+      out!("combined chrF: {:.2}", s.combined)?;
+    }
+    Some(pred) => {
+      let fixtures = read_tsv(&fixture)?;
+      let predictions = read_tsv(pred)?;
+      let rows = matched_rows(&fixtures, &predictions)?;
+      if parsed.metrics {
+        let ru_en: Vec<(&str, &str)> = rows.iter().map(|r| (r.en_ref, r.en_pred)).collect();
+        let en_ru: Vec<(&str, &str)> = rows.iter().map(|r| (r.ru_ref, r.ru_pred)).collect();
+        let combined: Vec<(&str, &str)> = ru_en.iter().chain(&en_ru).copied().collect();
+        for (label, pairs) in [("ru→en", &ru_en), ("en→ru", &en_ru), ("combined", &combined)] {
+          let report = eval_cli::evaluate_pairs(pairs, parsed.smooth_bleu);
+          out!("{}", eval_cli::format_report(label, &report))?;
+        }
+      }
+      if parsed.tags {
+        let ru_en: Vec<(&str, &str)> = rows.iter().map(|r| (r.ru_ref, r.en_pred)).collect();
+        let en_ru: Vec<(&str, &str)> = rows.iter().map(|r| (r.en_ref, r.ru_pred)).collect();
+        out!("ru→en tags")?;
+        out!("{}", tag_summary("ru-en", &ru_en))?;
+        out!("en→ru tags")?;
+        out!("{}", tag_summary("en-ru", &en_ru))?;
+      }
+    }
+  }
+  if let Some(path) = &parsed.srt {
+    let srt =
+      std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    out!("{}", readability_summary(&eval_cli::readability_from_srt(&[], &srt)))?;
+  }
+  Ok(())
+}
+
+/// A `id\tru\ten` TSV as `translate.rs` reads it, id -> (ru, en).
+fn read_tsv(path: &Path) -> Result<TsvRows> {
+  let text =
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+  let mut lines = text.lines();
+  let header = lines.next().context("empty TSV file")?;
+  ensure!(header.trim_end_matches('\r') == "id\tru\ten", "expected columns id, ru, en");
+  let mut rows = TsvRows::new();
+  for (idx, line) in lines.enumerate() {
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() {
+      continue;
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    ensure!(cols.len() == 3, "line {}: expected three tab-separated fields", idx + 2);
+    let id = cols[0];
+    ensure!(!id.is_empty(), "line {}: missing id", idx + 2);
+    ensure!(!rows.contains_key(id), "line {}: duplicate id {id:?}", idx + 2);
+    rows.insert(id.to_string(), (cols[1].to_string(), cols[2].to_string()));
+  }
+  ensure!(!rows.is_empty(), "fixture has no examples");
+  Ok(rows)
+}
+
+/// One matched row: the fixture's references and the prediction's hypotheses.
+struct EvalRow<'a> {
+  ru_ref: &'a str,
+  en_ref: &'a str,
+  ru_pred: &'a str,
+  en_pred: &'a str,
+}
+
+/// The rows of `fixture` and `predictions` by id, sorted: both must name the same ids.
+fn matched_rows<'a>(fixture: &'a TsvRows, predictions: &'a TsvRows) -> Result<Vec<EvalRow<'a>>> {
+  let mut missing: Vec<&str> =
+    fixture.keys().filter(|k| !predictions.contains_key(*k)).map(String::as_str).collect();
+  let mut unexpected: Vec<&str> =
+    predictions.keys().filter(|k| !fixture.contains_key(*k)).map(String::as_str).collect();
+  missing.sort_unstable();
+  unexpected.sort_unstable();
+  ensure!(
+    missing.is_empty() && unexpected.is_empty(),
+    "prediction IDs differ: missing={missing:?}, unexpected={unexpected:?}"
+  );
+  let mut ids: Vec<&str> = fixture.keys().map(String::as_str).collect();
+  ids.sort_unstable();
+  Ok(
+    ids
+      .into_iter()
+      .map(|id| {
+        let (ru_ref, en_ref) = &fixture[id];
+        let (ru_pred, en_pred) = &predictions[id];
+        EvalRow {
+          ru_ref: ru_ref.as_str(),
+          en_ref: en_ref.as_str(),
+          ru_pred: ru_pred.as_str(),
+          en_pred: en_pred.as_str(),
+        }
+      })
+      .collect(),
+  )
+}
+
+/// Every error tag, in the order the summary lists them.
+const ERROR_TAGS: [review_tags::ErrorTag; 7] = [
+  review_tags::ErrorTag::EmptyOutput,
+  review_tags::ErrorTag::DroppedNumber,
+  review_tags::ErrorTag::AddedNumber,
+  review_tags::ErrorTag::UntranslatedCopy,
+  review_tags::ErrorTag::RepeatedSpan,
+  review_tags::ErrorTag::PromptLeakage,
+  review_tags::ErrorTag::NegationMismatch,
+];
+
+/// One `Label: N` line per tag over `(source, hypothesis)` pairs, in `ERROR_TAGS` order.
+///
+/// The tags carry identifiers and counts only, never dialogue text.
+fn tag_summary(direction: &str, pairs: &[(&str, &str)]) -> String {
+  let tagged: Vec<_> = pairs
+    .iter()
+    .enumerate()
+    .map(|(i, &(source, hypothesis))| {
+      review_tags::tag_translation(&i.to_string(), direction, "", source, hypothesis)
+    })
+    .collect();
+  ERROR_TAGS
+    .iter()
+    .map(|tag| format!("{tag:?}: {}", tagged.iter().filter(|row| row.tags.contains(tag)).count()))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// The readability lines of `r`: cue counts, CPS percentiles and shares, no text.
+fn readability_summary(r: &metrics::ReadabilityReport) -> String {
+  format!(
+    concat!(
+      "cues: {}\n",
+      "missing timing: {}\n",
+      "length ratio: {:.2}\n",
+      "cps p50: {:.2}\n",
+      "cps p95: {:.2}\n",
+      "over 17 cps: {:.2}\n",
+      "over 20 cps: {:.2}\n",
+      "over 42 cols: {:.2}\n",
+      "over 2 lines: {:.2}",
+    ),
+    r.total_cues,
+    r.missing_timing,
+    r.length_ratio,
+    r.cps_p50,
+    r.cps_p95,
+    r.over_17_cps,
+    r.over_20_cps,
+    r.over_42_cols,
+    r.over_2_lines,
+  )
+}
+
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
-                       [--vad] [--backend B] [--device D] [-y]";
+                       [--vad] [--translate-to CODE] [--translate-model MODEL] \
+                       [--glossary TERMS|@FILE] [--backend B] [--device D] [-y]";
 
   wavo::cli_user_initiated_qos();
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let (mut diarize, mut vad) = (false, false);
+  let (mut translate_to, mut translate_model, mut glossary) =
+    (None::<String>, models::DEFAULT_TRANSLATOR.to_string(), Vec::new());
   let mut options = wavo::Options::default();
   let (mut on, mut gpu) = (Backend::Auto, None);
 
@@ -532,6 +888,18 @@ fn run(args: &[&str]) -> Result<()> {
   while let Some(&arg) = args.next() {
     match arg {
       HOTWORDS => hotwords(args.next(), &mut options.hotwords)?,
+      "--glossary" => {
+        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
+        translate::parse_glossary(raw, &mut glossary)?;
+      }
+      "--translate-to" if translate_to.is_none() => {
+        let code = args.next().context("--translate-to takes a code such as en or ru")?;
+        translate_to = Some(code.to_string());
+      }
+      "--translate-model" => {
+        let m = args.next().context("--translate-model takes a model name or .gguf path")?;
+        translate_model = m.to_string();
+      }
       "--backend" => on = backend(args.next())?,
       "--device" => gpu = Some(device(args.next())?),
 
@@ -590,14 +958,22 @@ fn run(args: &[&str]) -> Result<()> {
     Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR"),
     None => !untimed(models::architecture(Path::new(model))),
   };
-  let (diarizer, detector) = match known {
-    Some(m) => (m.diarization(), m.vad()),
-    None => (models::diarization(Path::new(model)), models::detector(Path::new(model))),
+  let (diarizer, detector, translator_model) = match known {
+    Some(m) => (m.diarization(), m.vad(), m.translation()),
+    None => (
+      models::diarization(Path::new(model)),
+      models::detector(Path::new(model)),
+      models::translation(Path::new(model)),
+    ),
   };
   ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
+  ensure!(
+    !translator_model,
+    "{model} is a text translation model: use wavo translate or --translate-to"
+  );
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
-    let plain = !diarize && !vad && segment.is_none();
+    let plain = !diarize && !vad && segment.is_none() && translate_to.is_none();
     ensure!(
       plain && options.language.is_none() && options.hotwords.is_empty(),
       "--diarize, --vad, --segment, --language and {HOTWORDS} are for speech-to-text models; \
@@ -622,6 +998,14 @@ fn run(args: &[&str]) -> Result<()> {
   };
   let detector = match vad {
     true => Some(model_path(DETECTOR, download, Backend::Gpu)?),
+    false => None,
+  };
+  let translator_path = match translate_to.is_some() {
+    true => Some(model_path(
+      &translate_model,
+      download,
+      if on == Backend::NeuralEngine { Backend::Gpu } else { on },
+    )?),
     false => None,
   };
   let bar = spinner(); // cleared on errors too
@@ -677,20 +1061,59 @@ fn run(args: &[&str]) -> Result<()> {
     output::stretch(u, ms);
   }
 
-  let text = match (format, &utterances) {
-    (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
-    (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
-    (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
-      subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
+  let text = if let Some(target_lang) = translate_to.as_deref() {
+    let tr_path = translator_path.as_deref().unwrap();
+    let bar = spinner();
+    bar.set_message("loading the translation model");
+    let tr = load_translator(tr_path, on)?;
+    bar.set_message(format!("translating to {target_lang}"));
+    let mut t_in = transcript.clone();
+    if let Some(u) = &utterances {
+      t_in.utterances = u.clone();
     }
-    (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
-    (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
-    (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
-      format!("{}\n", transcript.text)
+    let input_cues = if !t_in.utterances.is_empty() {
+      Vec::new()
+    } else if let Some(u) = &utterances {
+      subtitles::speaker_cues(tokens, &starts, u, ms, timed)
+    } else {
+      subtitles::cues(tokens, &starts, ms, timed)
+    };
+    let translated = translate::transcript(
+      &t_in,
+      &input_cues,
+      &tr,
+      target_lang,
+      options.language.as_deref(),
+      &glossary,
+    )?;
+    bar.finish_and_clear();
+    let mut t_out = transcript.clone();
+    t_out.text = translated.text.clone();
+    t_out.utterances = translated.utterances.clone();
+    let out_utts = (!translated.utterances.is_empty()).then_some(translated.utterances.as_slice());
+    match (format, out_utts) {
+      (Some("--json"), _) => output::json(&t_out, out_utts) + "\n",
+      (Some(_), _) => subtitles::srt(&translated.cues),
+      (None, Some(u)) if diarize => output::by_speaker(u),
+      (None, _) if translated.text.is_empty() => String::new(),
+      (None, _) => format!("{}\n", translated.text),
     }
-    (None, Some(u)) => output::by_speaker(u),
-    (None, None) if transcript.text.is_empty() => String::new(),
-    (None, None) => format!("{}\n", transcript.text),
+  } else {
+    match (format, &utterances) {
+      (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
+      (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
+      (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
+        subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
+      }
+      (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
+      (Some(_), None) => subtitles::srt(&subtitles::cues(tokens, &starts, ms, timed)),
+      (None, Some(u)) if u.is_empty() && !transcript.text.is_empty() => {
+        format!("{}\n", transcript.text)
+      }
+      (None, Some(u)) => output::by_speaker(u),
+      (None, None) if transcript.text.is_empty() => String::new(),
+      (None, None) => format!("{}\n", transcript.text),
+    }
   };
   Ok(std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes())?)
 }
@@ -919,17 +1342,89 @@ fn rm(arg: &str) -> Result<()> {
   Ok(())
 }
 
-const BENCH: &str = "usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]";
+const BENCH: &str =
+  "usage: wavo bench MODEL [AUDIO] [-n N] [--batch B|auto] [--backend B] [--device D]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchBatch {
+  One,
+  Fixed(usize),
+  Auto,
+}
+
+fn parse_bench_batch(raw: Option<&&str>) -> Result<BenchBatch> {
+  match raw.copied() {
+    Some("auto") => Ok(BenchBatch::Auto),
+    Some(s) => match s.parse::<usize>() {
+      Ok(n) if n > 0 => Ok(BenchBatch::Fixed(n)),
+      _ => bail!("--batch takes a whole number of at least 1, or auto"),
+    },
+    None => bail!("--batch takes a whole number of at least 1, or auto"),
+  }
+}
+
+/// AMD sysfs VRAM used bytes per card name (`card0`, `card1`, ...).
+fn amd_vram_cards() -> Vec<(String, u64)> {
+  let Ok(cards) = std::fs::read_dir("/sys/class/drm") else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for card in cards.flatten() {
+    let name = card.file_name().to_string_lossy().into_owned();
+    if !name.starts_with("card") || name.contains('-') {
+      continue;
+    }
+    let dev = card.path().join("device");
+    let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+    if vendor.trim() == "0x1002"
+      && let Ok(raw) = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+      && let Ok(bytes) = raw.trim().parse::<u64>()
+    {
+      out.push((name, bytes));
+    }
+  }
+  out.sort_by(|a, b| a.0.cmp(&b.0));
+  out
+}
+
+fn amd_vram_card(name: &str) -> Option<u64> {
+  let path = format!("/sys/class/drm/{name}/device/mem_info_vram_used");
+  std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+/// 24 built-in RU lines (12 repeated twice) for repeatable, package-safe translation benchmarks.
+fn bench_translation_lines() -> Vec<&'static str> {
+  const BASE: [&str; 12] = [
+    "Здравствуйте.",
+    "Встреча начнётся в девять утра.",
+    "Я не отправлял это письмо.",
+    "Анна встретит Майкла у северного входа.",
+    "Поезд отправляется с платформы 12 в 18:45.",
+    "Завтра в Москве ожидается сильный дождь.",
+    "Вы уже проверили, закрыта ли задняя дверь?",
+    "Если документы придут до полудня, мы подпишем договор сегодня.",
+    "Сначала я думал, что автобус идёт прямо до музея, но водитель сказал пересесть на площади.",
+    "Мы прожили в этом доме почти двадцать лет, прежде чем переехали ближе к работе.",
+    "Кажется, ключи остались в синей сумке, хотя я помню, что положил их на стол.",
+    "Когда поезд остановился за городом, проводник попросил пассажиров оставаться на местах и ждать дальнейших объявлений.",
+  ];
+  let mut out = Vec::with_capacity(BASE.len() * 2);
+  out.extend_from_slice(&BASE);
+  out.extend_from_slice(&BASE);
+  out
+}
 
 /// Load time, first call and warm median/min over `-n` calls (10), in milliseconds.
-fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
-  let (mut n, mut on, mut gpu, mut opts) = (10, Backend::Auto, None, opts.iter());
+fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
+  let (mut n, mut batch, mut on, mut gpu, mut opts) =
+    (10, BenchBatch::One, Backend::Auto, None, opts.iter());
   while let Some(&opt) = opts.next() {
     match opt {
       "-n" => {
         let calls = opts.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0);
         n = calls.context("-n takes a whole number of calls, at least 1")?;
       }
+      "--batch" => batch = parse_bench_batch(opts.next())?,
       "--backend" => on = backend(opts.next())?,
       "--device" => gpu = Some(device(opts.next())?),
       _ => bail!(BENCH),
@@ -937,9 +1432,107 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
   }
 
   let on = target(on, gpu)?;
+  let known_translation = Hub::new().lookup(model).ok().is_some_and(hub::ModelInfo::translation)
+    || models::translation(Path::new(model));
+  if audio.is_none() && !known_translation {
+    bail!(BENCH);
+  }
   wavo::cli_user_initiated_qos();
-  let (pcm, path) = (audio::read(audio)?, model_path(model, Download::Never, on)?);
+  let path = model_path(model, Download::Never, on)?;
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+
+  if models::translation(&path) {
+    ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or CPU, not --backend ane");
+    let before = amd_vram_cards();
+    let t = Instant::now();
+    let tr = load_translator(&path, on)?;
+    let load = ms(t);
+    let after = amd_vram_cards();
+    let vram_track = before
+      .iter()
+      .filter_map(|(name, b0)| {
+        let b1 = after.iter().find(|(n, _)| n == name)?.1;
+        Some((name.clone(), *b0, b1.saturating_sub(*b0)))
+      })
+      .max_by_key(|(_, _, delta)| *delta)
+      .filter(|(_, _, delta)| *delta > 0);
+    eprintln!("device: {}", tr.device());
+    let lines = bench_translation_lines();
+    let opts = wavo::TranslateOptions::new("en").source("ru");
+    let run_pass = |bs: usize| -> Result<f64> {
+      let t = Instant::now();
+      for chunk in lines.chunks(bs) {
+        let _ = tr.translate_batch_with(chunk, &opts)?;
+      }
+      Ok(ms(t))
+    };
+    match batch {
+      BenchBatch::Auto => {
+        // Warm up lazy shader compilation and GPU clocks before the B=1 baseline.
+        let _ = tr.translate_with(lines[0], &opts)?;
+        let candidates = [1usize, 2, 4, 8, 12, 16];
+        let mut results = Vec::with_capacity(candidates.len());
+        out!("load {load:.1} ms ({} lines, post-call vram)", lines.len())?;
+        out!("{:>5}  {:>10}  {:>8}  {:>8}  vram", "batch", "total", "ms/line", "speedup")?;
+        let mut base_ms = 0.0f64;
+        for bs in candidates {
+          let total = run_pass(bs)?;
+          if bs == 1 {
+            base_ms = total;
+          }
+          let per_line = total / lines.len() as f64;
+          let speedup = base_ms / total;
+          let vram = match &vram_track {
+            Some((name, b0, _)) => match amd_vram_card(name) {
+              Some(now) => format!("+{:.1} MiB", now.saturating_sub(*b0) as f64 / 1048576.0),
+              None => "n/a".into(),
+            },
+            None => "n/a".into(),
+          };
+          out!("{bs:>5}  {total:>7.1} ms  {per_line:>8.1}  {speedup:>7.2}x  {vram}")?;
+          results.push((bs, total, speedup));
+        }
+        if let Some(&(best, _, speed)) = results.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+          out!("recommended: --batch {best} ({speed:.2}x vs batch 1)")?;
+        }
+      }
+      BenchBatch::Fixed(bs) => {
+        let first = run_pass(bs)?;
+        let mut warm = (0..n).map(|_| run_pass(bs)).collect::<Result<Vec<_>>>()?;
+        warm.sort_by(f64::total_cmp);
+        let median = (warm[(n - 1) / 2] + warm[n / 2]) / 2.0;
+        out!(
+          "batch {bs} ({} lines): load {load:.1} ms, first {first:.1} ms, \
+           warm median {median:.1} ms ({:.1} ms/line), min {:.1} ms",
+          lines.len(),
+          median / lines.len() as f64,
+          warm[0]
+        )?;
+      }
+      BenchBatch::One => {
+        let mut calls = (0..=n).map(|_| {
+          let t = Instant::now();
+          tr.translate("Здравствуйте, мир.", "en").map(|_| ms(t))
+        });
+        let first = calls.next().unwrap()?;
+        let mut warm = calls.collect::<Result<Vec<_>, _>>()?;
+        warm.sort_by(f64::total_cmp);
+        let median = (warm[(n - 1) / 2] + warm[n / 2]) / 2.0;
+        out!(
+          "load {load:.1} ms, first {first:.1} ms, warm median {median:.1} ms, min {:.1} ms",
+          warm[0]
+        )?;
+      }
+    }
+    return Ok(());
+  }
+
+  ensure!(
+    !matches!(batch, BenchBatch::Auto | BenchBatch::Fixed(2..)),
+    "--batch > 1 and --batch auto are supported for translation models only"
+  );
+  let audio = audio.context(BENCH)?;
+  let pcm = audio::read(audio)?;
   let t = Instant::now();
   // The call: `diarize` for a diarization model, `speech` for a voice activity detector.
   let pcm = &pcm;
@@ -1034,7 +1627,7 @@ mod tests {
     assert_eq!(error("run gigaam-v3 Cargo.toml --vad --segment 0"), one);
     assert_eq!(
       error("help frob"),
-      "no help for frob: try wavo help run, serve, pull, bench or models"
+      "no help for frob: try wavo help run, translate, serve, pull, bench or models"
     );
 
     let srt = "nemotron-diarization prints its turns as text or --json, not --srt";
@@ -1090,7 +1683,16 @@ mod tests {
   #[test]
   fn help_fits() {
     assert!(help(None).unwrap().lines().count() <= 30);
-    for topic in [None, Some("run"), Some("serve"), Some("bench"), Some("pull"), Some("rm")] {
+    for topic in [
+      None,
+      Some("run"),
+      Some("translate"),
+      Some("eval-translation"),
+      Some("serve"),
+      Some("bench"),
+      Some("pull"),
+      Some("rm"),
+    ] {
       let text = help(topic).unwrap();
       assert!(!text.contains('{'), "{topic:?}: a placeholder left");
       for line in text.lines() {
@@ -1125,5 +1727,79 @@ mod tests {
     for arg in ["whisper-tiny.en", "parakeet-tdt-0.6b-v3", "model.gguf", "wav", "talk"] {
       assert!(!audio_like(arg), "{arg}");
     }
+  }
+
+  #[test]
+  fn eval_flags_parse() {
+    let flags = ["pred.tsv", "--fixture", "ref.tsv", "--metrics", "--smooth-bleu"];
+    let args = parse_eval_args(&flags).unwrap();
+    assert_eq!(
+      args,
+      EvalArgs {
+        fixture: Some(PathBuf::from("ref.tsv")),
+        predictions: Some(PathBuf::from("pred.tsv")),
+        metrics: true,
+        smooth_bleu: true,
+        srt: None,
+        tags: false,
+      }
+    );
+
+    // --srt runs alone; --tags needs a prediction TSV.
+    let args = parse_eval_args(&["--srt", "out.srt"]).unwrap();
+    assert_eq!(args.srt, Some(PathBuf::from("out.srt")));
+    assert_eq!(args.predictions, None);
+    assert!(!args.metrics && !args.tags);
+
+    let args = parse_eval_args(&["--tags", "pred.tsv"]).unwrap();
+    assert!(args.tags);
+    assert_eq!(args.predictions, Some(PathBuf::from("pred.tsv")));
+
+    let err = |args: &[&str]| parse_eval_args(args).unwrap_err().to_string();
+    assert_eq!(err(&["--fixture"]), "--fixture takes a path");
+    assert_eq!(err(&["--srt"]), "--srt takes a path");
+    assert!(err(&["--metrics"]).starts_with("--metrics and --tags need a prediction TSV"));
+    assert!(err(&["--tags"]).starts_with("--metrics and --tags need a prediction TSV"));
+    assert!(err(&["a.tsv", "b.tsv"]).starts_with("usage: wavo eval-translation"));
+    assert!(err(&["--jsn"]).starts_with("unknown option --jsn"));
+  }
+
+  #[test]
+  fn eval_tsv_validates_rows() {
+    let path = std::env::temp_dir().join(format!("wavo-eval-{}.tsv", std::process::id()));
+    std::fs::write(&path, "id\tru\ten\n1\tПривет\tHello\n\n2\tМир\tWorld\n").unwrap();
+    let rows = read_tsv(&path).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows["2"], ("Мир".to_string(), "World".to_string()));
+
+    for (text, message) in [
+      ("1\tПривет\tHello\n", "expected columns id, ru, en"),
+      ("id\tru\ten\n1\tПривет\n", "line 2: expected three tab-separated fields"),
+      ("id\tru\ten\n", "fixture has no examples"),
+      ("id\tru\ten\n1\ta\tb\n1\tc\td\n", "line 3: duplicate id \"1\""),
+    ] {
+      std::fs::write(&path, text).unwrap();
+      assert_eq!(read_tsv(&path).unwrap_err().to_string(), message);
+    }
+    std::fs::remove_file(&path).unwrap();
+  }
+
+  #[test]
+  fn tag_summary_is_counts_only() {
+    const SECRET: &str = "CONFIDENTIAL_MARKER_991";
+    let source = format!("{SECRET} позвони в 12:30");
+    let pairs = [(source.as_str(), ""), ("Позвони в 12:30", "Call me."), ("Hello there", "Привет")];
+    let text = tag_summary("ru-en", &pairs);
+    assert_eq!(text.lines().count(), ERROR_TAGS.len());
+    assert!(text.contains("EmptyOutput: 1"), "{text}");
+    assert!(text.contains("DroppedNumber: 2"), "{text}");
+    assert!(text.contains("AddedNumber: 0"), "{text}");
+    assert!(!text.contains(SECRET) && !text.contains("позвони") && !text.contains("Call me"));
+    assert_eq!(text, tag_summary("ru-en", &pairs));
+
+    // The direction decides what counts as an untranslated copy.
+    let copy = [("Hello world", "Hello world")];
+    assert!(tag_summary("en-ru", &copy).contains("UntranslatedCopy: 1"));
+    assert!(tag_summary("en-en", &copy).contains("UntranslatedCopy: 0"));
   }
 }

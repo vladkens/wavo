@@ -7,6 +7,7 @@ use std::path::Path;
 use wavo::hub::ModelInfo;
 
 pub const DEFAULT: &str = "parakeet-ultra";
+pub const DEFAULT_TRANSLATOR: &str = "index-translate-2b";
 
 /// The model's line in the help: its languages, then what sets it apart.
 pub fn about(m: &ModelInfo) -> String {
@@ -16,6 +17,10 @@ pub fn about(m: &ModelInfo) -> String {
 
   if m.vad() {
     return "speech or not, for --vad".into();
+  }
+
+  if m.translation() {
+    return "text translation (wavo translate, --translate-to)".into();
   }
 
   let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
@@ -57,6 +62,11 @@ pub fn detector(path: &Path) -> bool {
 /// Whether the model file emits speaker-attributed utterances directly (MOSS).
 pub fn speakers(path: &Path) -> bool {
   architecture(path).as_deref() == Some("moss_transcribe_diarize")
+}
+
+/// Whether the model file is a text translation GGUF (`qwen35`, `hunyuan-dense`, or `qwen3`).
+pub fn translation(path: &Path) -> bool {
+  matches!(architecture(path).as_deref(), Some("qwen35" | "hunyuan-dense" | "qwen3"))
 }
 
 /// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other

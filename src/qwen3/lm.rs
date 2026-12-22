@@ -3,7 +3,8 @@
 //! norm on each head of q and k and NeoX rotary positions, then RMS norm and a SwiGLU FFN, all
 //! without biases; a final RMS norm and logits from the tied embedding. Rows of the prompt run
 //! together (`record_rows`), each attending causally over the F16 cache; generated tokens one
-//! per step (`record_step`).
+//! per step (`record_step`), or one step of up to four independent sequences at once
+//! (`record_batch_step`, each lane over its own cache).
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
@@ -22,6 +23,8 @@ pub struct Config {
   pub layers: usize,
   pub d_ff: usize,
   pub eps: f32,
+  /// Apply NeoX RoPE before multiplying by learned Q/K RMSNorm weights (Hunyuan Dense V1).
+  pub rope_first: bool,
 }
 
 impl Config {
@@ -83,6 +86,9 @@ struct Layer {
 pub struct Buffers {
   pub rows: usize,
   pub cols: usize,
+  /// Independent sequences sharing the weights: 1 for one, each with its own KV cache (and
+  /// logits row). `record_rows` and `record_step` use lane 0.
+  pub lanes: usize,
   /// `[rows][d]`, the residual stream.
   pub x: Buffer,
   /// `[rows][d]`, scratch the layers fill from `x`.
@@ -95,11 +101,15 @@ pub struct Buffers {
   /// `Pass::attend_rows`' scratch, `part_len` floats.
   part: Buffer,
   part_len: usize,
+  /// `[lanes][embed width]`, the LM head's rows.
   pub logits: Buffer,
   /// Zeros: the embedding's position row.
   zeros: Buffer,
-  /// Per layer `[cols][kv]` words, `Pass::pack`'s layout.
+  /// Per-layer contiguous KV cache (`lanes * cols * kv` u32 words per layer), `Pass::pack`'s
+  /// layout per lane.
   cache: Vec<Buffer>,
+  /// Scratch buffer for 2-stage batched argmax (`lanes * Q35_ARGMAX_PARTS * 2` u32 words).
+  pub arg_scratch: Buffer,
   rope: Buffer,
 }
 
@@ -157,16 +167,35 @@ impl Lm {
   /// Buffers for prompts of up to `rows` rows at a time and `cols` positions, with `table` the
   /// rotary table of the positions (`rope_table`).
   pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize, table: &[f32]) -> Buffers {
+    self.alloc(gpu, rows, cols, 1, table)
+  }
+
+  /// Buffers for `lanes` independent sequences decoded together: activations of up to `rows` rows,
+  /// one KV cache of `cols` positions per lane and `lanes` logits rows. `rows` must be at least
+  /// `lanes` (a step uses one row per lane).
+  pub fn batch_buffers(
+    &self,
+    gpu: &Gpu,
+    rows: usize,
+    cols: usize,
+    lanes: usize,
+    table: &[f32],
+  ) -> Buffers {
+    self.alloc(gpu, rows.max(lanes), cols, lanes.max(1), table)
+  }
+
+  fn alloc(&self, gpu: &Gpu, rows: usize, cols: usize, lanes: usize, table: &[f32]) -> Buffers {
     let c = &self.cfg;
     let r = rows.next_multiple_of(64);
     // All rows' attention at once up to 64 MB, else in groups that fit it.
-    let part_len = attend_len(cols, c.heads, c.hd);
-    let part_len = (rows * part_len).min(PART).max(part_len);
+    let one_part = attend_len(cols, c.heads, c.hd);
+    let part_len = (rows.max(lanes) * one_part).min(PART).max(lanes * one_part);
     let rope = gpu.buffer(cols * c.hd);
     gpu.write(&rope, &table[..cols * c.hd]);
     Buffers {
       rows,
       cols,
+      lanes,
       x: gpu.buffer(r * c.d),
       y: gpu.buffer(r * c.d),
       qkv: gpu.buffer(r * c.qkv()),
@@ -175,11 +204,17 @@ impl Lm {
       f: gpu.buffer(r * c.d_ff),
       part: gpu.buffer(part_len),
       part_len,
-      logits: gpu.buffer(self.embed.width()),
+      logits: gpu.buffer(lanes * self.embed.width()),
       zeros: gpu.buffer(c.d),
-      cache: (0..c.layers).map(|_| gpu.buffer(cols * c.kv())).collect(),
+      cache: (0..c.layers).map(|_| gpu.buffer(lanes * cols * c.kv())).collect(),
+      arg_scratch: gpu.buffer(lanes * crate::gpu::Q35_ARGMAX_PARTS * 2),
       rope,
     }
+  }
+
+  /// A row of [`Buffers::logits`]: the LM head's output width (the vocabulary, padded).
+  pub fn logits_width(&self) -> usize {
+    self.embed.width()
   }
 
   /// Rows `ids[i..i + n]` of the embedding into rows `row..` of `b.x`.
@@ -197,17 +232,49 @@ impl Lm {
   /// Records the layers over the first `rows` rows of `b.x`, at positions `pos..`: their K and V
   /// go to the cache, and each row attends to the positions up to its own.
   pub fn record_rows(&self, p: &mut Pass, b: &Buffers, rows: usize, pos: usize) {
+    self.record_rows_at(p, b, rows, pos, 0);
+  }
+
+  /// [`record_rows`](Self::record_rows) into lane `lane`'s KV cache, for a batch's prefill.
+  pub fn record_rows_at(&self, p: &mut Pass, b: &Buffers, rows: usize, pos: usize, lane: usize) {
+    assert!(
+      lane < b.lanes && pos + rows <= b.cols && rows <= b.rows,
+      "record_rows_at: lane {lane} ({} lanes), pos {pos} + rows {rows} (cols {}, rows {})",
+      b.lanes,
+      b.cols,
+      b.rows
+    );
     let c = &self.cfg;
     let (d, q, kv, stride) = (c.d, c.q(), c.kv(), c.qkv());
     let rope = Some((&b.rope, pos));
+    let kv_off = lane * b.cols * kv;
     p.layers(&self.layers.iter().zip(&b.cache).collect::<Vec<_>>(), |p, &(l, cache)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.qkv, &b.qkv, rows, Epilogue::Bias);
-      p.qk_norm(&b.qkv, &l.heads, rows, [stride, c.heads, c.kv_heads, c.hd], c.eps, rope);
-      p.pack(&b.qkv, [q, stride], cache, rows, kv, [b.cols, pos]);
+      p.qk_norm_order(
+        &b.qkv,
+        &l.heads,
+        rows,
+        [stride, c.heads, c.kv_heads, c.hd],
+        c.eps,
+        rope,
+        c.rope_first,
+      );
+      p.pack_at(&b.qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
       let group = c.heads / c.kv_heads;
       let (n, at) = ([pos + rows, b.cols], [rows, stride]);
-      p.attend_rows(&b.qkv, cache, (&b.part, b.part_len), &b.att, n, at, c.heads, c.hd, group);
+      p.attend_rows_at(
+        &b.qkv,
+        cache,
+        kv_off,
+        (&b.part, b.part_len),
+        &b.att,
+        n,
+        at,
+        c.heads,
+        c.hd,
+        group,
+      );
       p.gemm(&b.att, &l.out, &b.x, rows, Epilogue::Residual(1.0));
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
@@ -225,7 +292,7 @@ impl Lm {
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.gemv_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps, false, 0);
-      p.qkv_norm_pack(
+      p.qkv_norm_pack_order(
         &b.qkv,
         &l.heads,
         &b.rope,
@@ -233,6 +300,7 @@ impl Lm {
         [c.heads, c.kv_heads, c.hd],
         c.eps,
         [b.cols, pos],
+        c.rope_first,
       );
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);
@@ -242,5 +310,471 @@ impl Lm {
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.eps);
     p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
+  }
+
+  /// Records one step of `lanes` independent sequences together: the token `tokens.0[tokens.1
+  /// [lane]]` (u32 bits) of each lane at `positions[lane]`, each over its own KV cache, all
+  /// through one pass of the weights. Lane `l`'s logits go to row `l` of `b.logits` (read with
+  /// `Pass::argmax_at` at `l * logits_width()`). Positions must be inside `b.cols`, and each lane's
+  /// cache is written at its own position only, so lanes of different lengths never touch each
+  /// other's words. A lane may be kept at its last position to freeze it after it stops.
+  #[cfg(test)]
+  pub fn record_batch_step(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    lanes: usize,
+    tokens: (&Buffer, &[usize]),
+    positions: &[usize],
+  ) {
+    assert!(
+      lanes >= 1
+        && lanes <= b.lanes
+        && lanes <= b.rows
+        && positions.len() >= lanes
+        && tokens.1.len() >= lanes,
+      "batch of {lanes} lanes needs buffers for it, a token and a position each"
+    );
+    let c = &self.cfg;
+    let (d, q, kv, stride) = (c.d, c.q(), c.kv(), c.qkv());
+    let group = c.heads / c.kv_heads;
+    for lane in 0..lanes {
+      assert!(positions[lane] < b.cols, "lane {lane} position past the cache");
+      p.embed_rows(&self.embed, &b.zeros, (&b.x, lane), (tokens.0, tokens.1[lane]), 1, 0);
+    }
+    for (i, l) in self.layers.iter().enumerate() {
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, lanes, d, c.eps);
+      p.gemv_batch(&b.y, &l.qkv, &b.qkv, lanes, Epilogue::Bias);
+      for (lane, &pos) in positions.iter().enumerate().take(lanes) {
+        let kv_off = lane * b.cols * kv;
+        let cache = &b.cache[i];
+        p.qk_norm_lane(
+          &b.qkv,
+          &l.heads,
+          lane,
+          [stride, c.heads, c.kv_heads, c.hd],
+          c.eps,
+          (&b.rope, pos),
+          c.rope_first,
+        );
+        p.pack_at(&b.qkv, [lane * stride + q, stride], cache, kv_off, 1, kv, [b.cols, pos]);
+        p.attend_lane(
+          &b.qkv,
+          lane,
+          cache,
+          kv_off,
+          &b.part,
+          &b.att,
+          pos + 1,
+          b.cols,
+          c.heads,
+          c.hd,
+          group,
+          stride,
+        );
+      }
+      p.gemv_batch(&b.att, &l.out, &b.x, lanes, Epilogue::Residual(1.0));
+      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, lanes, c.eps, true);
+      p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
+    }
+    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.eps);
+    p.gemv_batch(&b.y, &self.embed, &b.logits, lanes, Epilogue::Bias);
+  }
+
+  /// Fast batched single-step decode using `qwen3_batch.wgsl` (`qkv_norm_pack_b`, GQA-paired
+  /// `attend_b`, `combine_b`), `gemv_batch` / `gemv_batch_swiglu`, and compact active-lane
+  /// mapping (`active_lanes` lists the physical KV lanes `0..b.lanes`, up to 8, so finished lanes
+  /// consume zero projection or attention work).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn record_batch_step_fast(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    active_lanes: &[usize],
+    (tok_buf, tok_off): (&Buffer, usize),
+    pos_buf: &Buffer,
+    max_pos: usize,
+  ) {
+    let n_active = active_lanes.len();
+    assert!(
+      (1..=8).contains(&n_active) && n_active <= b.lanes && n_active <= b.rows && max_pos < b.cols,
+      "record_batch_step_fast: active {n_active} (buf {}), max_pos {max_pos} (cols {})",
+      b.lanes,
+      b.cols
+    );
+    let mut lane_map = 0u32;
+    for (ci, &phys) in active_lanes.iter().enumerate() {
+      assert!(phys < b.lanes && phys < 16, "physical lane {phys} out of range");
+      lane_map |= (phys as u32) << (4 * ci);
+    }
+    let c = &self.cfg;
+    let (d, stride) = (c.d, c.qkv());
+    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
+    for (l, cache) in self.layers.iter().zip(&b.cache) {
+      p.gemv_batch_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, n_active, c.eps, false);
+      p.q3b_qkv_norm_pack(
+        &b.qkv,
+        &l.heads,
+        &b.rope,
+        cache,
+        pos_buf,
+        n_active,
+        [c.heads, c.kv_heads, c.hd, c.hd],
+        c.eps,
+        [b.cols, stride],
+        c.rope_first,
+        lane_map,
+      );
+      p.q3b_attend(
+        &b.qkv,
+        cache,
+        &b.part,
+        &b.att,
+        pos_buf,
+        n_active,
+        max_pos + 1,
+        [b.cols, c.heads, c.kv_heads, c.hd, stride],
+        lane_map,
+      );
+      p.gemv_batch(&b.att, &l.out, &b.x, n_active, Epilogue::Residual(1.0));
+      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
+      p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
+    }
+    p.rms_norm(&b.x, &self.norm, &b.y, None, n_active, d, c.eps);
+    p.gemv_batch(&b.y, &self.embed, &b.logits, n_active, Epilogue::Bias);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::gguf::Type;
+  use crate::transformer::rope_table;
+
+  fn random(n: usize, seed: u32) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(2654435761) | 1;
+    (0..n)
+      .map(|_| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as f32 / u32::MAX as f32 - 0.5
+      })
+      .collect()
+  }
+
+  fn add(ts: &mut Vec<(String, Vec<usize>, Vec<f32>)>, name: &str, dims: &[usize], seed: u32) {
+    let n = dims.iter().product();
+    ts.push((name.to_string(), dims.to_vec(), random(n, seed)));
+  }
+
+  /// A tiny Qwen3 LM (d 64, 2 heads of 32, one K/V head, 2 layers) with random weights and the
+  /// given vocabulary (40 is not a multiple of 32, so its logits row is wider than it).
+  fn tiny_with(gpu: &Gpu, rope_first: bool, vocab: usize) -> Lm {
+    let cfg =
+      Config { d: 64, heads: 2, kv_heads: 1, hd: 32, layers: 2, d_ff: 64, eps: 1e-6, rope_first };
+    let mut ts = Vec::new();
+    add(&mut ts, "dec.token_embd.weight", &[64, vocab], 1);
+    add(&mut ts, "dec.output_norm.weight", &[64], 2);
+    for i in 0..cfg.layers {
+      let p = |n: &str| format!("dec.blocks.{i}.{n}.weight");
+      let s = 10 * i as u32;
+      add(&mut ts, &p("norm_attn"), &[64], s + 1);
+      add(&mut ts, &p("attn.q"), &[64, 64], s + 2);
+      add(&mut ts, &p("attn.k"), &[64, 32], s + 3);
+      add(&mut ts, &p("attn.v"), &[64, 32], s + 4);
+      add(&mut ts, &p("attn.q_norm"), &[32], s + 5);
+      add(&mut ts, &p("attn.k_norm"), &[32], s + 6);
+      add(&mut ts, &p("attn.o"), &[64, 64], s + 7);
+      add(&mut ts, &p("norm_ffn"), &[64], s + 8);
+      add(&mut ts, &p("ffn.up"), &[64, 64], s + 9);
+      add(&mut ts, &p("ffn.gate"), &[64, 64], s + 10);
+      add(&mut ts, &p("ffn.down"), &[64, 64], s + 11);
+    }
+    let bytes: Vec<Vec<u8>> = ts.iter().map(|t| bytemuck::cast_slice(&t.2).to_vec()).collect();
+    let refs: Vec<(&str, &[usize], Type, &[u8])> = ts
+      .iter()
+      .zip(&bytes)
+      .map(|(t, b)| (t.0.as_str(), t.1.as_slice(), Type::F32, b.as_slice()))
+      .collect();
+    Lm::load(gpu, &Gguf::with_tensors(&refs), cfg, vocab).unwrap()
+  }
+
+  fn tiny(gpu: &Gpu) -> Lm {
+    tiny_with(gpu, false, 40)
+  }
+
+  /// Each lane decodes alone (prefill of `prompt[..last]`, then chained `record_step`s) and in
+  /// one `record_batch_step` batch of `prompts.len()` lanes over `cols` positions; every lane's
+  /// first `freeze[lane]` tokens must match. A lane frozen after step `s` keeps decoding at its
+  /// last position, as a stopped lane does.
+  fn check_batch(
+    gpu: &Gpu,
+    lm: &Lm,
+    prompts: &[&[u32]],
+    cols: usize,
+    steps: usize,
+    freeze: &[usize],
+  ) {
+    let table = rope_table(10_000.0, lm.cfg.hd, cols);
+    let cap = prompts.iter().map(|p| p.len()).max().unwrap() + steps + 1;
+
+    let mut want: Vec<Vec<u32>> = Vec::new();
+    for prompt in prompts {
+      let b = lm.buffers(gpu, prompt.len().max(1), cols, &table);
+      let (ids, read) = (gpu.buffer(cap), gpu.readback(cap));
+      let mut bits: Vec<f32> = prompt.iter().map(|&t| f32::from_bits(t)).collect();
+      bits.resize(cap, 0.0);
+      gpu.write(&ids, &bits);
+      let last = prompt.len() - 1;
+      let got = gpu
+        .run(&mut Vec::new(), &ids, &read, last + steps + 1, |p| {
+          if last > 0 {
+            p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
+            lm.record_rows(p, &b, last, 0);
+          }
+          for i in 0..steps {
+            lm.record_step(p, &b, (&ids, last + i), last + i);
+            p.argmax(&b.logits, (&ids, last + i + 1), lm.vocab);
+          }
+        })
+        .unwrap();
+      want.push(got[last + 1..last + 1 + steps].iter().map(|v| v.to_bits()).collect());
+    }
+
+    let lanes = prompts.len();
+    let max_pre = prompts.iter().map(|p| p.len()).max().unwrap_or(1);
+    let bb = lm.batch_buffers(gpu, max_pre, cols, lanes, &table);
+    let (ids, read) = (gpu.buffer(lanes * cap), gpu.readback(lanes * cap));
+    let mut bits = vec![0.0f32; lanes * cap];
+    for (lane, prompt) in prompts.iter().enumerate() {
+      for (j, &t) in prompt.iter().enumerate() {
+        bits[lane * cap + j] = f32::from_bits(t);
+      }
+    }
+    gpu.write(&ids, &bits);
+    let mut positions = vec![0usize; lanes];
+    let mut indices = vec![0usize; lanes];
+    for lane in 0..lanes {
+      positions[lane] = prompts[lane].len() - 1;
+      indices[lane] = lane * cap + prompts[lane].len() - 1;
+    }
+    let got = gpu
+      .run(&mut Vec::new(), &ids, &read, lanes * cap, |p| {
+        for (lane, prompt) in prompts.iter().enumerate() {
+          let last = prompt.len() - 1;
+          if last > 0 {
+            p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&ids, lane * cap), last, 0);
+            lm.record_rows_at(p, &bb, last, 0, lane);
+          }
+        }
+        for s in 0..steps {
+          lm.record_batch_step(p, &bb, lanes, (&ids, &indices), &positions);
+          for (lane, &index) in indices.iter().enumerate() {
+            p.argmax_at(&bb.logits, lane * lm.logits_width(), (&ids, index + 1), lm.vocab);
+          }
+          for lane in 0..lanes {
+            if s < freeze[lane] {
+              positions[lane] += 1;
+              indices[lane] += 1;
+            }
+          }
+        }
+      })
+      .unwrap();
+    for lane in 0..lanes {
+      let last = prompts[lane].len() - 1;
+      let got_lane: Vec<u32> = (1..=steps).map(|s| got[lane * cap + last + s].to_bits()).collect();
+      assert_eq!(
+        &got_lane[..freeze[lane]],
+        &want[lane][..freeze[lane]],
+        "lane {lane}: {:?} vs {:?}",
+        &got_lane[..freeze[lane]],
+        &want[lane][..freeze[lane]]
+      );
+    }
+  }
+
+  /// Lanes of different prompt lengths decode to the same tokens in one batched pass as each
+  /// does alone, also after a lane stops (frozen) while the others go on.
+  #[test]
+  fn batch_step_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
+    check_batch(&gpu, &lm, &prompts, 64, 6, &[2, 4, 6]);
+  }
+
+  /// One lane and four lanes: the batch kernels must hold the single-sequence path for one, and
+  /// the four KV caches stay apart for four.
+  #[test]
+  fn batch_step_one_and_four_lanes_match_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    check_batch(&gpu, &lm, &[&[1, 5, 7, 9]], 64, 5, &[5]);
+    let four: [&[u32]; 4] = [&[1, 5], &[2, 3, 9, 11], &[4, 6, 8], &[7]];
+    check_batch(&gpu, &lm, &four, 64, 6, &[6, 6, 6, 6]);
+  }
+
+  /// A prompt past 256 keys (and a 320-position cache) makes `attend_lane` split attention into
+  /// parts and combine them.
+  #[test]
+  fn batch_step_wide_attention_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    let prompt: Vec<u32> = (0..260).map(|i| (i % 30 + 1) as u32).collect();
+    let short: &[u32] = &[9, 4];
+    check_batch(&gpu, &lm, &[prompt.as_slice(), short], 320, 3, &[3, 3]);
+  }
+
+  /// `rope_first` applies the rotary table before the learned head norms in the batch path too.
+  #[test]
+  fn batch_step_rope_first_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny_with(&gpu, true, 40);
+    let prompts: [&[u32]; 2] = [&[1, 5, 7], &[2, 3, 9, 11]];
+    check_batch(&gpu, &lm, &prompts, 64, 5, &[5, 5]);
+  }
+
+  /// A vocabulary past 4096 takes `argmax_at`'s two-stage path; 4128 leaves a partial part.
+  #[test]
+  fn argmax_at_two_stage_matches_cpu() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let n = 4128;
+    let (out, read) = (gpu.buffer(1), gpu.readback(1));
+    for offset in [0, 64, n] {
+      // A permutation of `0..n` after `offset` zeros: the maximum is unique, so the tie rule
+      // never decides.
+      let mut vals = vec![0.0f32; offset + n];
+      for k in 0..n {
+        vals[offset + k] = ((k * 7919) % n) as f32;
+      }
+      let x = gpu.buffer(vals.len());
+      gpu.write(&x, &vals);
+      let got = gpu
+        .run(&mut Vec::new(), &out, &read, 1, |p| p.argmax_at(&x, offset, (&out, 0), n))
+        .unwrap();
+      let want =
+        (offset..offset + n).max_by(|&a, &b| vals[a].total_cmp(&vals[b])).unwrap() - offset;
+      assert_eq!(got[0].to_bits() as usize, want, "offset {offset}");
+    }
+  }
+
+  /// A full LM with a vocabulary past 4096 decodes its batch step as the single path does.
+  #[test]
+  fn batch_step_wide_vocab_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny_with(&gpu, false, 4128);
+    let prompts: [&[u32]; 2] = [&[1, 5, 7], &[2, 3, 9, 11]];
+    check_batch(&gpu, &lm, &prompts, 64, 4, &[4, 4]);
+  }
+
+  /// Exercises `record_batch_step_fast` (`qkv_norm_pack_b`, GQA-paired `attend_b` with `group = 2`,
+  /// `combine_b` past 256 keys, `q35_argmax_b`, `q35_inc_pos`, and `active_mask` stopping).
+  #[test]
+  fn batch_step_fast_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    for rope_first in [false, true] {
+      let lm = tiny_with(&gpu, rope_first, 4128);
+      let long_p: Vec<u32> = (0..260).map(|i| (i % 30 + 1) as u32).collect();
+      let prompts: [&[u32]; 3] = [long_p.as_slice(), &[2, 3, 9, 11, 13], &[4, 6]];
+      let (cols, steps) = (320, 4);
+      let table = rope_table(10_000.0, 32, cols);
+
+      let mut want: Vec<Vec<u32>> = Vec::new();
+      for prompt in prompts {
+        let cap = prompt.len() + steps + 1;
+        let b = lm.buffers(&gpu, prompt.len().max(1), cols, &table);
+        let (ids, read) = (gpu.buffer(cap), gpu.readback(cap));
+        let mut bits: Vec<f32> = prompt.iter().map(|&t| f32::from_bits(t)).collect();
+        bits.resize(cap, 0.0);
+        gpu.write(&ids, &bits);
+        let last = prompt.len() - 1;
+        let got = gpu
+          .run(&mut Vec::new(), &ids, &read, last + steps + 1, |p| {
+            if last > 0 {
+              p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
+              lm.record_rows(p, &b, last, 0);
+            }
+            for i in 0..steps {
+              lm.record_step(p, &b, (&ids, last + i), last + i);
+              p.argmax(&b.logits, (&ids, last + i + 1), lm.vocab);
+            }
+          })
+          .unwrap();
+        want.push(got[last + 1..last + 1 + steps].iter().map(|v| v.to_bits()).collect());
+      }
+
+      let lanes = prompts.len();
+      let max_pre = prompts.iter().map(|p| p.len()).max().unwrap();
+      let bb = lm.batch_buffers(&gpu, max_pre, cols, lanes, &table);
+      let pre_ids = gpu.buffer(lanes * max_pre);
+      let mut pbits = vec![0.0f32; lanes * max_pre];
+      for (l, p) in prompts.iter().enumerate() {
+        for (j, &t) in p.iter().enumerate() {
+          pbits[l * max_pre + j] = f32::from_bits(t);
+        }
+      }
+      gpu.write(&pre_ids, &pbits);
+      let pre_read = gpu.readback(1);
+      gpu
+        .run(&mut Vec::new(), &bb.x, &pre_read, 1, |p| {
+          for (l, prompt) in prompts.iter().enumerate() {
+            let last = prompt.len() - 1;
+            if last > 0 {
+              p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
+              lm.record_rows_at(p, &bb, last, 0, l);
+            }
+          }
+        })
+        .unwrap();
+
+      // Phase 1: steps 0..2 with all 3 lanes active; phase 2: steps 2..steps with lane 1 frozen
+      // (compact active_lanes = [0, 2]), verifying live-lane compaction and non-contiguous KV map.
+      let mut got_lanes = vec![Vec::new(); lanes];
+      let mut cur_tok: Vec<u32> = prompts.iter().map(|p| *p.last().unwrap()).collect();
+      let mut cur_pos: Vec<usize> = prompts.iter().map(|p| p.len() - 1).collect();
+      let pos_buf = gpu.buffer(lanes);
+      let pos_bits: Vec<f32> = cur_pos.iter().map(|&pos| f32::from_bits(pos as u32)).collect();
+      gpu.write(&pos_buf, &pos_bits);
+      for (phase_steps, active) in [(2usize, &[0usize, 1, 2][..]), (steps - 2, &[0usize, 2][..])] {
+        let na = active.len();
+        let mask: u32 = active.iter().fold(0, |m, &l| m | (1u32 << l));
+        let tok_buf = gpu.buffer((phase_steps + 1) * na);
+        let read = gpu.readback((phase_steps + 1) * na);
+        let tbits: Vec<f32> = active.iter().map(|&l| f32::from_bits(cur_tok[l])).collect();
+        gpu.write(&tok_buf, &tbits);
+        let max_pos = active.iter().map(|&l| cur_pos[l]).max().unwrap();
+        let got = gpu
+          .run(&mut Vec::new(), &tok_buf, &read, (phase_steps + 1) * na, |p| {
+            for s in 0..phase_steps {
+              lm.record_batch_step_fast(p, &bb, active, (&tok_buf, s * na), &pos_buf, max_pos + s);
+              p.q35_argmax_b(
+                &bb.logits,
+                &bb.arg_scratch,
+                &tok_buf,
+                na,
+                lm.vocab,
+                lm.logits_width(),
+                (s + 1) * na,
+                (1u32 << na) - 1,
+              );
+              p.q35_inc_pos(&pos_buf, lanes, mask);
+            }
+          })
+          .unwrap();
+        for (ci, &l) in active.iter().enumerate() {
+          for s in 0..phase_steps {
+            let id = got[(s + 1) * na + ci].to_bits();
+            got_lanes[l].push(id);
+            cur_tok[l] = id;
+            cur_pos[l] += 1;
+          }
+        }
+      }
+      for (l, active_steps) in [steps, 2, steps].into_iter().enumerate() {
+        assert_eq!(&got_lanes[l][..], &want[l][..active_steps], "rope_first={rope_first} lane {l}");
+      }
+    }
   }
 }

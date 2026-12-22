@@ -234,6 +234,8 @@ pub struct Gpu {
   halves: Mutex<Option<Buffer>>,
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
   subgroups: [u32; 2],
+  /// Dedicated VRAM reported by the OS for this adapter, when available (Linux DRM sysfs).
+  vram_bytes: Option<u64>,
 }
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
@@ -345,6 +347,10 @@ struct Portable {
   zap: OnceLock<Zap>,
   /// Compiled on first use: only Cohere Transcribe needs them.
   cohere: OnceLock<Cohere>,
+  /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
+  qwen35: OnceLock<Qwen35>,
+  /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
+  qwen3_batch: OnceLock<Qwen3Batch>,
 }
 
 /// `zap.wgsl`.
@@ -367,6 +373,33 @@ struct Cohere {
   head_norm: Pipeline,
   qkv_norm_pack: Pipeline,
   swiglu_rows: Pipeline,
+}
+
+/// `qwen35.wgsl`.
+struct Qwen35 {
+  conv_silu: Pipeline,
+  gdn_prep: Pipeline,
+  gdn_recur: Pipeline,
+  norm_gated: Pipeline,
+  attn_prep: Pipeline,
+  attend_gated: Pipeline,
+  combine_gated: Pipeline,
+  copy_u32: Pipeline,
+  conv_silu_b: Pipeline,
+  gdn_recur_b: Pipeline,
+  attn_prep_b: Pipeline,
+  attend_gated_b: Pipeline,
+  combine_gated_b: Pipeline,
+  argmax_b_part: Pipeline,
+  argmax_b_merge: Pipeline,
+  inc_pos: Pipeline,
+}
+
+/// `qwen3_batch.wgsl`.
+struct Qwen3Batch {
+  qkv_norm_pack_b: Pipeline,
+  attend_b: Pipeline,
+  combine_b: Pipeline,
 }
 
 impl Portable {
@@ -484,6 +517,8 @@ impl Portable {
       decoder: OnceLock::new(),
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
+      qwen35: OnceLock::new(),
+      qwen3_batch: OnceLock::new(),
     }
   }
 }
@@ -847,6 +882,9 @@ struct Decoder {
   layer_norm: Option<Pipeline>,
   gemv: ByWeight<Pipeline>,
   gemv_wide: ByWeight<Pipeline>,
+  gemv_b8: [ByWeight<Pipeline>; 3],
+  gemv_b8_rms: [ByWeight<Pipeline>; 3],
+  gemv_b8_rms_swiglu: [ByWeight<Pipeline>; 3],
   gemv_wide_rms: ByWeight<Pipeline>,
   gemv_wide_rms_swiglu: ByWeight<Pipeline>,
   embed: ByWeight<Pipeline>,
@@ -1173,6 +1211,7 @@ impl Gpu {
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
+    let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
       device,
@@ -1190,6 +1229,7 @@ impl Gpu {
       failure,
       halves: Mutex::new(None),
       subgroups: facts.subgroups,
+      vram_bytes,
     };
     match compiled {
       CompiledFast::None | CompiledFast::Subgroup { .. } => {
@@ -1237,6 +1277,11 @@ impl Gpu {
   /// The adapter this runs on.
   pub fn info(&self) -> &Device {
     &self.info
+  }
+
+  /// Dedicated VRAM in bytes when reported by the OS for this adapter.
+  pub(crate) fn vram_bytes(&self) -> Option<u64> {
+    self.vram_bytes
   }
 
   /// Dispatches each present probe in one submission with zeroed params and reads back
@@ -1686,9 +1731,8 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.gemm.is_some();
-      let sg_feat =
-        device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
-      let sg = (fast || sg_feat) && self.subgroups[0] >= 32;
+      let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
+      let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
       let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
       let gemm_owned;
       let gemm = match (sg, &self.kernels.gemm_module) {
@@ -1699,7 +1743,7 @@ impl Gpu {
         }
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
-      let flash_causal = (sg_feat
+      let flash_causal = (sg_sub
         && self.subgroups[0] >= 8
         && self.subgroups[0].is_multiple_of(8)
         && self.subgroups[1] <= 128
@@ -1711,6 +1755,21 @@ impl Gpu {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
         gemv_wide: gemms(device, gemm, "gemv_wide"),
+        gemv_b8: [
+          gemms_m(device, gemm, "gemv_b8", 2.0),
+          gemms_m(device, gemm, "gemv_b8", 4.0),
+          gemms_m(device, gemm, "gemv_b8", 8.0),
+        ],
+        gemv_b8_rms: [
+          gemms_m(device, gemm, "gemv_b8_rms", 2.0),
+          gemms_m(device, gemm, "gemv_b8_rms", 4.0),
+          gemms_m(device, gemm, "gemv_b8_rms", 8.0),
+        ],
+        gemv_b8_rms_swiglu: [
+          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 2.0),
+          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 4.0),
+          gemms_m(device, gemm, "gemv_b8_rms_swiglu", 8.0),
+        ],
         gemv_wide_rms: gemms(device, gemm, "gemv_wide_rms"),
         gemv_wide_rms_swiglu: gemms(device, gemm, "gemv_wide_rms_swiglu"),
         embed: gemms(device, gemm, "embed"),
@@ -1725,7 +1784,7 @@ impl Gpu {
   fn zap(&self) -> &Zap {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
-      let sg = device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg = device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn total64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("zap.wgsl"), rep)
@@ -1752,8 +1811,7 @@ impl Gpu {
 
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
-      let sg =
-        self.device.features().contains(wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER);
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
         swap_fns(include_str!("cohere.wgsl"), rep)
@@ -1766,6 +1824,57 @@ impl Gpu {
         head_norm: k("head_norm"),
         qkv_norm_pack: k("qkv_norm_pack"),
         swiglu_rows: k("swiglu_rows"),
+      }
+    })
+  }
+
+  fn qwen35(&self) -> &Qwen35 {
+    self.kernels.qwen35.get_or_init(|| {
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
+      let src = if sg {
+        let rep = "\nfn group_sum(s: f32, lid: u32) -> f32 {\n  if (subgroupAdd(1u) == 32u) { return subgroupAdd(s); }\n  var t = s + subgroupShuffleXor(s, 16u);\n  t += subgroupShuffleXor(t, 8u);\n  t += subgroupShuffleXor(t, 4u);\n  t += subgroupShuffleXor(t, 2u);\n  return t + subgroupShuffleXor(t, 1u);\n}\n\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { att_red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = att_red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = att_red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, att_red[i]); } else { t += att_red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("qwen35.wgsl"), rep)
+      } else {
+        include_str!("qwen35.wgsl").into()
+      };
+      let m = module(&self.device, &src);
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Qwen35 {
+        conv_silu: k("conv_silu"),
+        gdn_prep: k("gdn_prep"),
+        gdn_recur: k("gdn_recur"),
+        norm_gated: k("norm_gated"),
+        attn_prep: k("attn_prep"),
+        attend_gated: k("attend_gated"),
+        combine_gated: k("combine_gated"),
+        copy_u32: k("copy_u32"),
+        conv_silu_b: k("conv_silu_b"),
+        gdn_recur_b: k("gdn_recur_b"),
+        attn_prep_b: k("attn_prep_b"),
+        attend_gated_b: k("attend_gated_b"),
+        combine_gated_b: k("combine_gated_b"),
+        argmax_b_part: k("argmax_b_part"),
+        argmax_b_merge: k("argmax_b_merge"),
+        inc_pos: k("inc_pos"),
+      }
+    })
+  }
+
+  fn qwen3_batch(&self) -> &Qwen3Batch {
+    self.kernels.qwen3_batch.get_or_init(|| {
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
+      let src = if sg {
+        let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {\n  let width = subgroupAdd(1u);\n  let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);\n  let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);\n  if (width >= 256u) { return vec2(r0, r1); }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }\n  workgroupBarrier();\n  var t0: f32;\n  var t1: f32;\n  if (count <= width) {\n    let p0 = red[select(0u, sl, sl < count)];\n    let p1 = red2[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let m0 = select(pad, p0, sl < count);\n    let m1 = select(pad, p1, sl < count);\n    t0 = select(subgroupAdd(m0), subgroupMax(m0), is_max);\n    t1 = select(subgroupAdd(m1), subgroupMax(m1), is_max);\n  } else {\n    t0 = red[0];\n    t1 = red2[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t0 = max(t0, red[i]); t1 = max(t1, red2[i]); } else { t0 += red[i]; t1 += red2[i]; }\n    }\n  }\n  workgroupBarrier();\n  return vec2(t0, t1);\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("qwen3_batch.wgsl"), rep)
+      } else {
+        include_str!("qwen3_batch.wgsl").into()
+      };
+      let m = module(&self.device, &src);
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Qwen3Batch {
+        qkv_norm_pack_b: k("qkv_norm_pack_b"),
+        attend_b: k("attend_b"),
+        combine_b: k("combine_b"),
       }
     })
   }
@@ -2014,6 +2123,7 @@ fn fail(failure: &Mutex<Option<String>>, message: String) {
 
 /// Keys per workgroup of `Pass::attend`.
 const ATTEND_KEYS: usize = 256;
+pub(crate) const Q35_ARGMAX_PARTS: usize = 32;
 
 /// Floats of `Pass::attend`'s scratch for up to `n` keys.
 pub fn attend_len(n: usize, heads: usize, head_dim: usize) -> usize {
@@ -2557,9 +2667,58 @@ fn pipeline(
   })
 }
 
+/// Reads total dedicated VRAM for `info` from Linux DRM sysfs when a card's PCI vendor and
+/// device IDs match (for example AMD GPUs exposing `mem_info_vram_total`). Returns `None` on
+/// other platforms or drivers so callers fall back to a conservative budget.
+fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
+  #[cfg(target_os = "linux")]
+  {
+    if info.device_type != wgpu::DeviceType::DiscreteGpu || info.vendor == 0 || info.device == 0 {
+      return None;
+    }
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+      let name = entry.file_name();
+      let name = name.to_string_lossy();
+      if !name.starts_with("card") || name.contains('-') {
+        continue;
+      }
+      let dev = entry.path().join("device");
+      let parse_hex = |file: &str| -> Option<u32> {
+        let s = std::fs::read_to_string(dev.join(file)).ok()?;
+        u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok()
+      };
+      if parse_hex("vendor") == Some(info.vendor) && parse_hex("device") == Some(info.device) {
+        let total = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok()?;
+        if let Ok(bytes) = total.trim().parse::<u64>()
+          && bytes > 0
+        {
+          return Some(bytes);
+        }
+      }
+    }
+    None
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    let _ = info;
+    None
+  }
+}
+
 /// The `entry` specialized for each weight type.
 fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> ByWeight<Pipeline> {
   ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype())]))
+}
+
+/// The `entry` specialized for each weight type and a compile-time batch ceiling `M_MAX`.
+fn gemms_m(
+  device: &wgpu::Device,
+  module: &wgpu::ShaderModule,
+  entry: &str,
+  m_max: f64,
+) -> ByWeight<Pipeline> {
+  ByWeight::new(|w| pipeline(device, module, entry, &[("WTYPE", w.wtype()), ("M_MAX", m_max)]))
 }
 
 /// Records kernel dispatches into a compute pass.
@@ -2583,11 +2742,16 @@ impl<'a> Pass<'a> {
   }
 
   /// Records an encoder's layers, `layer(pass, item)` for each item, each returning the buffer it
-  /// wrote last; on the portable path each layer is its own submission (see `flush`).
+  /// wrote last; discrete GPUs flush every 8 layers (Apple M8 stays one submission), and other
+  /// adapters flush every layer to stay well under driver timeouts.
   pub fn layers<'b, T>(&mut self, items: &[T], mut layer: impl FnMut(&mut Self, &T) -> &'b Buffer) {
-    for item in items {
+    let every = if self.gpu.info.kind == DeviceKind::DiscreteGpu { 8 } else { 1 };
+    let last = items.len().saturating_sub(1);
+    for (i, item) in items.iter().enumerate() {
       let out = layer(self, item);
-      self.flush(out);
+      if (i + 1) % every == 0 || i == last {
+        self.flush(out);
+      }
     }
   }
 
@@ -2789,6 +2953,78 @@ impl<'a> Pass<'a> {
     }
   }
 
+  /// `c[r][..]` = `epilogue(a[r]·Wᵀ + b)` for `m` rows, reading each weight row once per up to 8
+  /// rows without the GEMM's 64-row tile padding or f16 activation rounding.
+  pub(crate) fn gemv_batch(
+    &mut self,
+    a: &Buffer,
+    l: &Linear,
+    c: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+  ) {
+    assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
+    let [mode, alpha] = epilogue.params();
+    let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let specs = &self.gpu.decoder().gemv_b8;
+    let wgs = l.cols.div_ceil(8);
+    let gx = wgs.min(65535);
+    let gy = wgs.div_ceil(65535);
+    for r0 in (0..m).step_by(8) {
+      let take = 8.min(m - r0);
+      let k = specs[if take <= 2 {
+        0
+      } else if take <= 4 {
+        1
+      } else {
+        2
+      }]
+      .get(l.weight.kind());
+      let params = [take as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
+      self.run(k, &buffers, &params, [gx, gy, 1]);
+    }
+  }
+
+  /// Single-pass fused `RMSNorm(x, n, eps) · Wᵀ` for `m` rows and a biasless `Linear`. With
+  /// `swiglu`, `l` is row-interleaved `[up_0, gate_0, ...]` and writes `SiLU(gate) · up`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemv_batch_rms(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &Linear,
+    c: &Buffer,
+    m: usize,
+    eps: f32,
+    swiglu: bool,
+  ) {
+    assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
+    let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
+    let dec = self.gpu.decoder();
+    let (specs, out_n, wgs) = if swiglu {
+      assert!(l.cols.is_multiple_of(2), "gemv_batch_rms swiglu expects interleaved up/gate rows");
+      let pairs = l.cols / 2;
+      (&dec.gemv_b8_rms_swiglu, pairs, pairs.div_ceil(4))
+    } else {
+      (&dec.gemv_b8_rms, l.cols, l.cols.div_ceil(8))
+    };
+    let gx = wgs.min(65535);
+    let gy = wgs.div_ceil(65535);
+    for r0 in (0..m).step_by(8) {
+      let take = 8.min(m - r0);
+      let k = specs[if take <= 2 {
+        0
+      } else if take <= 4 {
+        1
+      } else {
+        2
+      }]
+      .get(l.weight.kind());
+      let params = [take as u32, out_n as u32, l.k as u32, 0, eps.to_bits(), 0, r0 as u32];
+      self.run(k, &buffers, &params, [gx, gy, 1]);
+    }
+  }
+
   /// Fused `RMSNorm(x, n, eps) · Wᵀ` into `c[offset..]` for one row `x` and a biasless `Linear`
   /// (two rows per 64-thread workgroup). With `swiglu`, `l` is row-interleaved `[up_0, gate_0,
   /// ...]` and `c[offset + i] = SiLU(gate_i) · up_i`.
@@ -2892,6 +3128,25 @@ impl<'a> Pass<'a> {
     hd: usize,
     group: usize,
   ) {
+    self.attend_rows_at(q, kv, 0, (part, len), o, [n, cols], [rows, stride], heads, hd, group);
+  }
+
+  /// Like [`attend_rows`](Self::attend_rows), reading from `kv[kv_off..]` inside a contiguous
+  /// multi-lane KV cache.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn attend_rows_at(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    kv_off: usize,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    heads: usize,
+    hd: usize,
+    group: usize,
+  ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
     if rows >= 16
@@ -2909,6 +3164,7 @@ impl<'a> Pass<'a> {
         hd as u32,
         group as u32,
         scale,
+        kv_off as u32,
       ];
       self.run(fc, &[q, kv, o], &params, [rows.div_ceil(32), heads, 1]);
       return;
@@ -2918,13 +3174,52 @@ impl<'a> Pass<'a> {
       let r = per.min(rows - first);
       // The group's last row reads the keys up to its own position.
       let keys = n + first + r - rows;
-      let [n, c, g, f, s] = [keys, cols, group, first, stride].map(|v| v as u32);
-      let params = [n, hd as u32, scale, c, g, f, s];
+      let [n, c, g, f, s, ko] = [keys, cols, group, first, stride, kv_off].map(|v| v as u32);
+      let params = [n, hd as u32, scale, c, g, f, s, ko];
       self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
       // With one part per head `attend` writes o.
       if keys > ATTEND_KEYS {
         self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
       }
+    }
+  }
+
+  /// Attention of one query row `row` of `q` (`stride` floats per row) over keys `0..n` of the
+  /// F16 cache `kv` of `cols` positions, into row `row` of `o`, through `part`
+  /// (`attend_len(n, heads, hd)` floats): [`attend_rows`](Self::attend_rows) for one lane of a
+  /// batch, whose query and output row are explicit.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub fn attend_lane(
+    &mut self,
+    q: &Buffer,
+    row: usize,
+    kv: &Buffer,
+    kv_off: usize,
+    part: &Buffer,
+    o: &Buffer,
+    n: usize,
+    cols: usize,
+    heads: usize,
+    hd: usize,
+    group: usize,
+    stride: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let k = self.gpu.decoder();
+    let params = [
+      n as u32,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      row as u32,
+      stride as u32,
+      kv_off as u32,
+    ];
+    self.run(&k.attend, &[q, kv, part, o], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
+    if n > ATTEND_KEYS {
+      self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
     }
   }
 
@@ -2942,10 +3237,110 @@ impl<'a> Pass<'a> {
     d: usize,
     [cols, col]: [usize; 2],
   ) {
-    let params = [rows, d, 0, cols, col, src, stride].map(|v| v as u32);
+    self.pack_at(x, [src, stride], y, 0, rows, d, [cols, col]);
+  }
+
+  /// Like [`pack`](Self::pack), writing to `y[kv_off..]` inside a contiguous multi-lane KV cache.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn pack_at(
+    &mut self,
+    x: &Buffer,
+    [src, stride]: [usize; 2],
+    y: &Buffer,
+    kv_off: usize,
+    rows: usize,
+    d: usize,
+    [cols, col]: [usize; 2],
+  ) {
+    let params = [rows, d, 0, cols, col, src, stride, kv_off].map(|v| v as u32);
     let size =
       if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(16), d.div_ceil(16), 1] };
     self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
+  }
+
+  /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and F16 KV pack into contiguous
+  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_qkv_norm_pack(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    rope: &Buffer,
+    kv: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim]: [usize; 4],
+    eps: f32,
+    [cols, stride]: [usize; 2],
+    rope_first: bool,
+    lane_map: u32,
+  ) {
+    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let params = [
+      heads as u32,
+      kv_heads as u32,
+      hd as u32,
+      eps.to_bits(),
+      cols as u32,
+      stride as u32,
+      lane_map,
+      rope_param,
+    ];
+    self.run(
+      &self.gpu.qwen3_batch().qkv_norm_pack_b,
+      &[qkv, w, rope, kv, pos_buf],
+      &params,
+      [heads + 2 * kv_heads, batch, 1],
+    );
+  }
+
+  /// GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache `kv` using
+  /// per-lane `pos_buf[phys]` and packed 4-bit `lane_map` (`phys = (lane_map >> 4*compact) & 0xf`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q3b_attend(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    max_n: usize,
+    [cols, heads, kv_heads, hd, stride]: [usize; 5],
+    lane_map: u32,
+  ) {
+    let group = heads / kv_heads;
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    // When `max_n <= 4 * ATTEND_KEYS` and `batch * kv_heads` already fills a 40-CU GPU, run
+    // `ceil(max_n / 256)` online-softmax tiles per workgroup so `parts == 1` (zero `combine_b`
+    // dispatches/barriers and zero wasted empty tiles); keep `tpw = 1` for wide/small-batch runs.
+    let tpw: usize = if max_n > ATTEND_KEYS && max_n <= 4 * ATTEND_KEYS && batch * kv_heads >= 40 {
+      max_n.div_ceil(ATTEND_KEYS)
+    } else {
+      1
+    };
+    let part_keys = tpw * ATTEND_KEYS;
+    let params = [
+      max_n as u32,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      stride as u32,
+      lane_map,
+      (heads as u32) | ((tpw as u32) << 16),
+    ];
+    let k = self.gpu.qwen3_batch();
+    self.run(
+      &k.attend_b,
+      &[q, kv, part, o, pos_buf],
+      &params,
+      [max_n.div_ceil(part_keys), kv_heads, batch],
+    );
+    if max_n > part_keys {
+      assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
+      self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
+    }
   }
 
   /// Columns for a conv1d with `[kernel, stride, pad]` over `x` `[t][ch]`, rows of `ch · kernel`
@@ -3118,12 +3513,19 @@ impl<'a> Pass<'a> {
 
   /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
   pub fn argmax(&mut self, x: &Buffer, (out, i): (&Buffer, usize), n: usize) {
+    self.argmax_at(x, 0, (out, i), n);
+  }
+
+  /// [`argmax`](Self::argmax) of `x[offset..offset + n]`, a batch's lane of logits.
+  pub fn argmax_at(&mut self, x: &Buffer, offset: usize, (out, i): (&Buffer, usize), n: usize) {
     if n > 4096 {
       let part = &self.gpu.argmax_part;
-      self.run(&self.gpu.kernels.argmax_part, &[x, part], &[n as u32, 0], [64, 1, 1]);
+      let params = [n as u32, 0, offset as u32];
+      self.run(&self.gpu.kernels.argmax_part, &[x, part], &params, [64, 1, 1]);
       self.run(&self.gpu.kernels.argmax_merge, &[part, out], &[0, i as u32], [1, 1, 1]);
     } else {
-      self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+      let params = [n as u32, i as u32, offset as u32];
+      self.run(&self.gpu.kernels.argmax, &[x, out], &params, [1, 1, 1]);
     }
   }
 
@@ -3306,11 +3708,62 @@ impl<'a> Pass<'a> {
     x: &Buffer,
     w: &Buffer,
     rows: usize,
-    [stride, heads, kv_heads, hd]: [usize; 4],
+    dims: [usize; 4],
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
-    self.head_norms(x, (w, 0), rows, [stride, 0, heads + kv_heads, hd], heads, eps, rope);
+    self.qk_norm_order(x, w, rows, dims, eps, rope, false);
+  }
+
+  /// Like [`qk_norm`](Self::qk_norm), applying RoPE before the learned norm weights when
+  /// `rope_first` is true.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qk_norm_order(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    rows: usize,
+    [stride, heads, kv_heads, hd]: [usize; 4],
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+    rope_first: bool,
+  ) {
+    self.head_norms_order(
+      x,
+      (w, 0),
+      rows,
+      [stride, 0, heads + kv_heads, hd],
+      heads,
+      eps,
+      rope,
+      rope_first,
+    );
+  }
+
+  /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
+  /// `stride` floats apart, at the position `rope.1`.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub fn qk_norm_lane(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    row: usize,
+    [stride, heads, kv_heads, hd]: [usize; 4],
+    eps: f32,
+    rope: (&Buffer, usize),
+    rope_first: bool,
+  ) {
+    self.head_norms_order(
+      x,
+      (w, 0),
+      1,
+      [stride, row * stride, heads + kv_heads, hd],
+      heads,
+      eps,
+      Some(rope),
+      rope_first,
+    );
   }
 
   /// `head_norm` with the norm at `offset + hd` from head `split` on.
@@ -3320,21 +3773,65 @@ impl<'a> Pass<'a> {
     x: &Buffer,
     (w, offset): (&Buffer, usize),
     rows: usize,
-    [stride, first, heads, hd]: [usize; 4],
+    dims: [usize; 4],
     split: usize,
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
+    self.head_norms_order(x, (w, offset), rows, dims, split, eps, rope, false);
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn head_norms_order(
+    &mut self,
+    x: &Buffer,
+    (w, offset): (&Buffer, usize),
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    split: usize,
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+    rope_first: bool,
+  ) {
     let (table, pos) = rope.unwrap_or((w, 0));
-    let (rotate, eps) = (rope.is_some() as usize, eps.to_bits() as usize);
-    let params =
-      [stride, first, hd, eps, offset, pos, rotate, split.min(u32::MAX as usize)].map(|v| v as u32);
+    let rotate = match (rope.is_some(), rope_first) {
+      (false, _) => 0,
+      (true, false) => 1,
+      (true, true) => 2,
+    };
+    let params = [
+      stride,
+      first,
+      hd,
+      eps.to_bits() as usize,
+      offset,
+      pos,
+      rotate,
+      split.min(u32::MAX as usize),
+    ]
+    .map(|v| v as u32);
     self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }
 
-  /// Fused single-token `q_norm` + `k_norm` + NeoX RoPE + F16 KV cache `pack` for GQA steps.
-  #[allow(clippy::too_many_arguments)]
+  /// Like [`qkv_norm_pack_order`](Self::qkv_norm_pack_order), with norm before RoPE.
+  #[allow(dead_code, clippy::too_many_arguments)]
   pub fn qkv_norm_pack(
+    &mut self,
+    qkv: &Buffer,
+    w: &Buffer,
+    table: &Buffer,
+    cache: &Buffer,
+    dims: [usize; 3],
+    eps: f32,
+    pos_cols: [usize; 2],
+  ) {
+    self.qkv_norm_pack_order(qkv, w, table, cache, dims, eps, pos_cols, false);
+  }
+
+  /// Like [`qkv_norm_pack`](Self::qkv_norm_pack), applying RoPE before learned norm weights when
+  /// `rope_first` is true.
+  #[allow(clippy::too_many_arguments)]
+  pub fn qkv_norm_pack_order(
     &mut self,
     qkv: &Buffer,
     w: &Buffer,
@@ -3343,8 +3840,10 @@ impl<'a> Pass<'a> {
     [heads, kv_heads, hd]: [usize; 3],
     eps: f32,
     [cols, pos]: [usize; 2],
+    rope_first: bool,
   ) {
-    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, 0].map(|v| v as u32);
+    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, usize::from(rope_first)]
+      .map(|v| v as u32);
     self.run(
       &self.gpu.cohere().qkv_norm_pack,
       &[qkv, w, table, cache],
@@ -3375,6 +3874,613 @@ impl<'a> Pass<'a> {
   pub fn flatten(&mut self, x: &Buffer, (y, row): (&Buffer, usize), t: usize, f: usize, ch: usize) {
     let k = &self.gpu.kernels.flatten;
     self.run(k, &[x, y], &[t, f, ch, row].map(|v| v as u32), [t, 1, 1]);
+  }
+
+  /// Causal depthwise conv1d + SiLU over the first `conv_dim` channels of `input`
+  /// (`[rows][in_stride]`), updating `state` (`[conv_dim][conv_k - 1]`) and writing `out`
+  /// (`[rows][conv_dim]`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+  ) {
+    self
+      .q35_conv_silu_at(input, weight, state, out, rows, conv_dim, conv_k, in_stride, 0, 0, false);
+  }
+
+  /// Like [`q35_conv_silu`](Self::q35_conv_silu) starting at packed row `start_row` and flat
+  /// `state[state_off..]`, optionally resetting the initial state to zeros in registers.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu_at(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+    start_row: usize,
+    state_off: usize,
+    reset: bool,
+  ) {
+    let params = [
+      rows as u32,
+      conv_dim as u32,
+      conv_k as u32,
+      in_stride as u32,
+      start_row as u32,
+      state_off as u32,
+      reset as u32,
+      0,
+    ];
+    self.run(
+      &self.gpu.qwen35().conv_silu,
+      &[input, weight, state, out],
+      &params,
+      [conv_dim.div_ceil(256), 1, 1],
+    );
+  }
+
+  /// L2-normalizes Q and K heads in `qkv` and computes `g` and `beta` in place in `ba` at column
+  /// offset `0`.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_prep(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    dt_a: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride]: [usize; 5],
+    eps: f32,
+  ) {
+    self.q35_gdn_prep_at(
+      qkv,
+      ba,
+      dt_a,
+      rows,
+      [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride, 0],
+      eps,
+    );
+  }
+
+  /// Like [`q35_gdn_prep`](Self::q35_gdn_prep) reading/writing `alpha` and `beta` at column
+  /// offset `ba_off` inside `ba` (for example stacked at the tail of `qkvz`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_prep_at(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    dt_a: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
+    eps: f32,
+  ) {
+    let params = [
+      conv_dim as u32,
+      num_k_heads as u32,
+      head_k_dim as u32,
+      num_v_heads as u32,
+      ba_stride as u32,
+      eps.to_bits(),
+      ba_off as u32,
+      0,
+    ];
+    self.run(
+      &self.gpu.qwen35().gdn_prep,
+      &[qkv, ba, dt_a],
+      &params,
+      [2 * num_k_heads + 1, rows, 1],
+    );
+  }
+
+  /// Gated DeltaNet recurrence over `rows` tokens, updating `state` (`[H_v][S_v][S_k]`) and
+  /// writing `out` (`[rows][H_v * S_v]`).
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
+  ) {
+    self.q35_gdn_recur_at(
+      qkv,
+      ba,
+      state,
+      out,
+      rows,
+      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, 0],
+      0,
+      0,
+      false,
+    );
+  }
+
+  /// Like [`q35_gdn_recur`](Self::q35_gdn_recur) over packed rows `start_row..start_row + rows`
+  /// into flat batch `state` slot `lane`, reading `g`/`beta` at `ba_off` and optionally resetting
+  /// initial state to zeros.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur_at(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
+    start_row: usize,
+    lane: usize,
+    reset: bool,
+  ) {
+    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let params = [
+      (rows as u32 & 0x7fffffff) | if reset { 1 << 31 } else { 0 },
+      conv_dim as u32,
+      num_k_heads as u32,
+      head_dim as u32,
+      (num_v_heads as u32) | ((lane as u32) << 16),
+      (ba_stride as u32) | ((ba_off as u32) << 16),
+      scale,
+      start_row as u32,
+    ];
+    self.run(
+      &self.gpu.qwen35().gdn_recur,
+      &[qkv, ba, state, out],
+      &params,
+      [head_dim, num_v_heads, 1],
+    );
+  }
+
+  /// Per-head gated RMSNorm in place on `x` (`[rows][num_v_heads * head_v_dim]`) using `z` from
+  /// `qkvz` at offset `conv_dim` and `weight` (`[head_v_dim]`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_norm_gated(
+    &mut self,
+    x: &Buffer,
+    qkvz: &Buffer,
+    weight: &Buffer,
+    rows: usize,
+    [num_v_heads, head_v_dim, qkvz_stride, conv_dim]: [usize; 4],
+    eps: f32,
+  ) {
+    let params = [
+      num_v_heads as u32,
+      head_v_dim as u32,
+      qkvz_stride as u32,
+      conv_dim as u32,
+      eps.to_bits(),
+      0,
+      0,
+      0,
+    ];
+    self.run(&self.gpu.qwen35().norm_gated, &[x, qkvz, weight], &params, [num_v_heads, rows, 1]);
+  }
+
+  /// Full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV cache pack over `rows` rows.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    [heads, kv_heads, hd, rope_dim, cols, pos, stride]: [usize; 7],
+    eps: f32,
+  ) {
+    self.q35_attn_prep_at(
+      qkv,
+      head_norms,
+      rope,
+      cache,
+      rows,
+      [heads, kv_heads, hd, rope_dim, cols, pos, stride],
+      eps,
+      0,
+      0,
+    );
+  }
+
+  /// Like [`q35_attn_prep`](Self::q35_attn_prep) over packed rows `start_row..start_row + rows`
+  /// writing into flat batch KV `cache` slot `lane`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep_at(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    [heads, kv_heads, hd, rope_dim, cols, pos, stride]: [usize; 7],
+    eps: f32,
+    start_row: usize,
+    lane: usize,
+  ) {
+    let params = [
+      (heads as u32) | ((kv_heads as u32) << 16),
+      start_row as u32,
+      (hd as u32) | ((rope_dim as u32) << 16),
+      lane as u32,
+      eps.to_bits(),
+      cols as u32,
+      pos as u32,
+      stride as u32,
+    ];
+    self.run(
+      &self.gpu.qwen35().attn_prep,
+      &[qkv, head_norms, rope, cache],
+      &params,
+      [heads + 2 * kv_heads, rows, 1],
+    );
+  }
+
+  /// Causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+  ) {
+    self.q35_attend_gated_at(
+      q,
+      kv,
+      (part, len),
+      o,
+      [n, cols],
+      [rows, stride],
+      [heads, hd, group],
+      0,
+      0,
+    );
+  }
+
+  /// Like [`q35_attend_gated`](Self::q35_attend_gated) over packed rows `start_row..start_row + rows`
+  /// reading flat batch KV `kv` slot `lane`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated_at(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+    start_row: usize,
+    lane: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let per = (len / attend_len(n, heads, hd)).max(1);
+    for first in (0..rows).step_by(per) {
+      let r = per.min(rows - first);
+      let keys = n + first + r - rows;
+      let params = [
+        keys as u32,
+        hd as u32,
+        scale,
+        cols as u32,
+        group as u32,
+        (start_row + first) as u32,
+        stride as u32,
+        lane as u32,
+      ];
+      let k = self.gpu.qwen35();
+      self.run(&k.attend_gated, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      if keys > ATTEND_KEYS {
+        self.run(&k.combine_gated, &[part, q, o], &params, [heads, r, 1]);
+      }
+    }
+  }
+
+  /// Copies `count` 32-bit elements from `src[src_off..]` to `dst[dst_off..]`.
+  pub(crate) fn q35_copy_u32(
+    &mut self,
+    src: &Buffer,
+    src_off: usize,
+    dst: &Buffer,
+    dst_off: usize,
+    count: usize,
+  ) {
+    if count == 0 {
+      return;
+    }
+    let params = [count as u32, src_off as u32, dst_off as u32, 0, 0, 0, 0, 0];
+    let groups = count.div_ceil(256);
+    self.run(
+      &self.gpu.qwen35().copy_u32,
+      &[src, dst],
+      &params,
+      [groups.min(65535), groups.div_ceil(65535), 1],
+    );
+  }
+
+  /// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu_b(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+    active_mask: u32,
+  ) {
+    self.q35_conv_silu_b_mapped(
+      input,
+      weight,
+      state,
+      out,
+      batch,
+      conv_dim,
+      conv_k,
+      in_stride,
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_conv_silu_b`](Self::q35_conv_silu_b) with optional 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_conv_silu_b_mapped(
+    &mut self,
+    input: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    conv_dim: usize,
+    conv_k: usize,
+    in_stride: usize,
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
+    let a = (conv_dim as u32 & 0x7fffffff) | if lane_map.is_some() { 1 << 31 } else { 0 };
+    let params = [a, conv_k as u32, in_stride as u32, active_mask, lane_map.unwrap_or(0), 0, 0, 0];
+    self.run(
+      &self.gpu.qwen35().conv_silu_b,
+      &[input, weight, state, out],
+      &params,
+      [conv_dim.div_ceil(256), batch, 1],
+    );
+  }
+
+  /// Batched single-row Gated DeltaNet recurrence over `batch` lanes.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur_b(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
+    active_mask: u32,
+  ) {
+    self.q35_gdn_recur_b_mapped(
+      qkv,
+      ba,
+      state,
+      out,
+      batch,
+      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, 0],
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_gdn_recur_b`](Self::q35_gdn_recur_b) reading `g`/`beta` at `ba_off` with optional
+  /// 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_gdn_recur_b_mapped(
+    &mut self,
+    qkv: &Buffer,
+    ba: &Buffer,
+    state: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
+    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
+    let a = (conv_dim as u32 & 0x7fffffff) | if lane_map.is_some() { 1 << 31 } else { 0 };
+    let params = [
+      a,
+      num_k_heads as u32,
+      head_dim as u32,
+      num_v_heads as u32,
+      (ba_stride as u32) | ((ba_off as u32) << 16),
+      scale,
+      active_mask,
+      lane_map.unwrap_or(0),
+    ];
+    self.run(
+      &self.gpu.qwen35().gdn_recur_b,
+      &[qkv, ba, state, out],
+      &params,
+      [head_dim, num_v_heads, batch],
+    );
+  }
+
+  /// Batched single-row full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV pack.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep_b(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim, cols, stride]: [usize; 6],
+    eps: f32,
+    active_mask: u32,
+  ) {
+    self.q35_attn_prep_b_mapped(
+      qkv,
+      head_norms,
+      rope,
+      cache,
+      pos_buf,
+      batch,
+      [heads, kv_heads, hd, rope_dim, cols, stride],
+      eps,
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_attn_prep_b`](Self::q35_attn_prep_b) with optional 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attn_prep_b_mapped(
+    &mut self,
+    qkv: &Buffer,
+    head_norms: &Buffer,
+    rope: &Buffer,
+    cache: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [heads, kv_heads, hd, rope_dim, cols, stride]: [usize; 6],
+    eps: f32,
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
+    let params = [
+      (heads as u32) | ((kv_heads as u32) << 16),
+      lane_map.unwrap_or(0),
+      (hd as u32) | ((rope_dim as u32) << 16),
+      lane_map.is_some() as u32,
+      eps.to_bits(),
+      cols as u32,
+      stride as u32,
+      active_mask,
+    ];
+    self.run(
+      &self.gpu.qwen35().attn_prep_b,
+      &[qkv, head_norms, rope, cache, pos_buf],
+      &params,
+      [heads + 2 * kv_heads, batch, 1],
+    );
+  }
+
+  /// Batched causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated_b(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [max_n, cols, stride]: [usize; 3],
+    [heads, hd, group]: [usize; 3],
+    active_mask: u32,
+  ) {
+    self.q35_attend_gated_b_mapped(
+      q,
+      kv,
+      part,
+      o,
+      pos_buf,
+      batch,
+      [max_n, cols, stride],
+      [heads, hd, group],
+      active_mask,
+      None,
+    );
+  }
+
+  /// Like [`q35_attend_gated_b`](Self::q35_attend_gated_b) with optional 4-bit packed `lane_map`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_attend_gated_b_mapped(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    part: &Buffer,
+    o: &Buffer,
+    pos_buf: &Buffer,
+    batch: usize,
+    [max_n, cols, stride]: [usize; 3],
+    [heads, hd, group]: [usize; 3],
+    active_mask: u32,
+    lane_map: Option<u32>,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let a = (max_n as u32 & 0x7fffffff) | if lane_map.is_some() { 1 << 31 } else { 0 };
+    let params = [
+      a,
+      hd as u32,
+      scale,
+      cols as u32,
+      group as u32,
+      stride as u32,
+      active_mask,
+      lane_map.unwrap_or(0),
+    ];
+    let k = self.gpu.qwen35();
+    self.run(
+      &k.attend_gated_b,
+      &[q, kv, part, o, pos_buf],
+      &params,
+      [max_n.div_ceil(ATTEND_KEYS), heads, batch],
+    );
+    if max_n > ATTEND_KEYS {
+      assert!(max_n <= ATTEND_KEYS * 256, "q35 combine_gated_b supports at most 256 parts");
+      self.run(&k.combine_gated_b, &[part, q, o], &params, [heads, batch, 1]);
+    }
+  }
+
+  /// Per-lane argmax over `x[lane * stride .. lane * stride + n]` into `out[out_off + lane]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn q35_argmax_b(
+    &mut self,
+    x: &Buffer,
+    scratch: &Buffer,
+    out: &Buffer,
+    batch: usize,
+    n: usize,
+    stride: usize,
+    out_off: usize,
+    active_mask: u32,
+  ) {
+    let parts = Q35_ARGMAX_PARTS;
+    let k = self.gpu.qwen35();
+    let p_part = [n as u32, stride as u32, active_mask, parts as u32, 0, 0, 0, 0];
+    self.run(&k.argmax_b_part, &[x, scratch], &p_part, [parts, batch, 1]);
+    let p_merge = [out_off as u32, active_mask, parts as u32, 0, 0, 0, 0, 0];
+    self.run(&k.argmax_b_merge, &[scratch, out], &p_merge, [batch, 1, 1]);
+  }
+
+  /// Increments `pos_buf[lane]` by 1 for every active lane (`active_mask` bit `lane`).
+  pub(crate) fn q35_inc_pos(&mut self, pos_buf: &Buffer, batch: usize, active_mask: u32) {
+    let params = [batch as u32, active_mask, 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.qwen35().inc_pos, &[pos_buf], &params, [1, 1, 1]);
   }
 }
 
@@ -4034,6 +5140,139 @@ mod tests {
           let init = vec![0.5; 3 * k];
           let got = run(gpu, &init, |p, out| p.embed_rows(&l, &pb, (out, 1), (&ids, 1), 2, k));
           assert_close(&got, &want);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn gemv_batch_matches_gemv() {
+    let k = 96;
+    let n = 100;
+    let cols = 128;
+    let bias = random(n, 21);
+    for (ty, bytes) in weights(n, k) {
+      let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let w = t.to_f32().unwrap();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        for m in [1usize, 3, 8, 11] {
+          let a = random(m * k, 30 + m as u32);
+          let ab = up(gpu, &a);
+          let c = random(m * cols, 40 + m as u32);
+          for e in [Epilogue::Bias, Epilogue::Residual(1.0)] {
+            let want: Vec<f32> = (0..m * cols)
+              .map(|idx| {
+                let r = idx / cols;
+                let j = idx % cols;
+                let raw = if j < n {
+                  bias[j] + (0..k).map(|x| a[r * k + x] * w[j * k + x]).sum::<f32>()
+                } else {
+                  0.0
+                };
+                epilogue(e, raw, c[idx])
+              })
+              .collect();
+            let got = run(gpu, &c, |p, out| p.gemv_batch(&ab, &l, out, m, e));
+            assert_close(&got, &want);
+          }
+        }
+      }
+    }
+
+    // 2D grid: n > 65535 forces wg.y > 0 in gemv_b8.
+    let (n, k, m) = (65_537usize, 32usize, 2usize);
+    let bias = random(n, 77);
+    for (ty, bytes) in
+      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::Q8_0))
+    {
+      let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let w = t.to_f32().unwrap();
+      for gpu in gpus() {
+        let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        let a = random(m * k, 78);
+        let ab = up(gpu, &a);
+        let c = random(m * l.width(), 79);
+        let want: Vec<f32> = (0..m * l.width())
+          .map(|idx| {
+            let r = idx / l.width();
+            let j = idx % l.width();
+            let raw = if j < n {
+              bias[j] + (0..k).map(|x| a[r * k + x] * w[j * k + x]).sum::<f32>()
+            } else {
+              0.0
+            };
+            epilogue(Epilogue::Bias, raw, c[idx])
+          })
+          .collect();
+        let got = run(gpu, &c, |p, out| p.gemv_batch(&ab, &l, out, m, Epilogue::Bias));
+        assert_close(&got, &want);
+      }
+    }
+  }
+
+  #[test]
+  fn gemv_batch_rms_matches_reference() {
+    let (k, pairs, eps) = (96usize, 64usize, 1e-6f32);
+    let nw = random(k, 131);
+    for (ty, bu) in weights(pairs, k) {
+      let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
+      let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
+      let f_g = Gguf::with_tensors(&[("g", &[k, pairs], ty, &bg)]);
+      let wu = f_u.tensor("u", &[k, pairs]).unwrap().to_f32().unwrap();
+      let wg = f_g.tensor("g", &[k, pairs]).unwrap().to_f32().unwrap();
+      for gpu in gpus() {
+        let ch = gpu.channels(&nw, &vec![0.0; k]).unwrap();
+        let plain = gpu.linear(&[f_u.tensor("u", &[k, pairs]).unwrap()], &[]).unwrap();
+        let inter = gpu
+          .linear_interleaved(
+            &f_u.tensor("u", &[k, pairs]).unwrap(),
+            &f_g.tensor("g", &[k, pairs]).unwrap(),
+          )
+          .unwrap();
+        let stride = inter.cols / 2;
+        for m in [1usize, 2, 3, 4, 8, 11] {
+          let a = random(m * k, 140 + m as u32);
+          let ab = up(gpu, &a);
+          let mut xn = vec![0.0f32; m * k];
+          for r in 0..m {
+            let row = &a[r * k..(r + 1) * k];
+            let rms = (row.iter().map(|v| v * v).sum::<f32>() / k as f32 + eps).sqrt();
+            for j in 0..k {
+              xn[r * k + j] = row[j] / rms * nw[j];
+            }
+          }
+          let want_plain: Vec<f32> = (0..m * plain.cols)
+            .map(|idx| {
+              let (r, j) = (idx / plain.cols, idx % plain.cols);
+              if j >= pairs {
+                return 0.0;
+              }
+              (0..k).map(|x| xn[r * k + x] * wu[j * k + x]).sum::<f32>()
+            })
+            .collect();
+          let got_plain = run(gpu, &vec![0.0; m * plain.cols], |p, out| {
+            p.gemv_batch_rms(&ab, &ch, &plain, out, m, eps, false)
+          });
+          assert_close(&got_plain, &want_plain);
+
+          let want_sw: Vec<f32> = (0..m * stride)
+            .map(|idx| {
+              let (r, j) = (idx / stride, idx % stride);
+              if j >= pairs {
+                return 0.0;
+              }
+              let upv = (0..k).map(|x| xn[r * k + x] * wu[j * k + x]).sum::<f32>();
+              let gate = (0..k).map(|x| xn[r * k + x] * wg[j * k + x]).sum::<f32>();
+              silu(gate) * upv
+            })
+            .collect();
+          let got_sw = run(gpu, &vec![0.0; m * stride], |p, out| {
+            p.gemv_batch_rms(&ab, &ch, &inter, out, m, eps, true)
+          });
+          assert_close(&got_sw, &want_sw);
         }
       }
     }

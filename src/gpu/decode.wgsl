@@ -18,9 +18,10 @@ struct Params {
   // attention), 0 or 1 for one each.
   col: u32,
   // pack: the first source float; attend: the first query row. Then floats per source (query)
-  // row.
+  // row, and the base u32 offset into the KV cache (0 for single-lane caches).
   src: u32,
   stride: u32,
+  kv_off: u32,
 }
 
 var<immediate> p: Params;
@@ -95,9 +96,9 @@ fn attend(
   let r = wg.z;
   let group = max(p.col, 1u);
   let kv = h / group;
-  let k0 = kv * pairs * p.cols;
+  let k0 = p.kv_off + kv * pairs * p.cols;
   let v_stride = num_workgroups.y / group * pairs;
-  let v0 = v_stride * p.cols + kv * pairs;
+  let v0 = p.kv_off + v_stride * p.cols + kv * pairs;
   for (var i = lid; i < hd; i += 256u) {
     q[i] = to_half(at_q[(p.src + r) * p.stride + h * hd + i]);
   }
@@ -311,7 +312,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (i >= half) {
       at = half * p.cols + p.col * half + i - half;
     }
-    pk_y[at] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+    pk_y[p.kv_off + at] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
     return;
   }
   let tx = lid & 15u;
@@ -327,7 +328,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   }
   if (i0 >= half) {
     if (jr < p.n && ir < p.dim) {
-      pk_y[half * p.cols + (p.col + jr) * half + ir - half] = packed;
+      pk_y[p.kv_off + half * p.cols + (p.col + jr) * half + ir - half] = packed;
     }
     return;
   }
@@ -337,7 +338,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let iw = i0 + ty;
     let jw = j0 + tx;
     if (jw < p.n && iw < p.dim) {
-      pk_y[iw * p.cols + p.col + jw] = pk_tile[tx * 17u + ty];
+      pk_y[p.kv_off + iw * p.cols + p.col + jw] = pk_tile[tx * 17u + ty];
     }
     return;
   }
@@ -346,7 +347,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (ir >= half) {
       at = half * p.cols + (p.col + jr) * half + ir - half;
     }
-    pk_y[at] = packed;
+    pk_y[p.kv_off + at] = packed;
   }
 }
 

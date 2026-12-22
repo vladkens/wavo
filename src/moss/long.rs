@@ -48,9 +48,15 @@ struct WindowPlan {
   cut_right_ms: Option<u32>,
 }
 
-/// Plans overlapping windows around the quiet cuts produced by [`crate::split`].
+/// Plans overlapping windows around the quiet cuts produced by [`crate::split`], keeping every
+/// padded window within `window_ms` so encoder chunk counts stay aligned (4 at 120 s, 2 at 60 s,
+/// 1 at 30 s).
 fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
-  let base = crate::split(pcm, window_ms);
+  if pcm.len() <= window_ms as usize * 16 {
+    return vec![WindowPlan { samples: 0..pcm.len(), cut_left_ms: None, cut_right_ms: None }];
+  }
+  let overlap_ms = OVERLAP_MS.min(window_ms / 4);
+  let base = crate::split(pcm, window_ms.saturating_sub(overlap_ms).max(1_000));
   if base.len() <= 1 {
     return base
       .into_iter()
@@ -58,7 +64,6 @@ fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
       .collect();
   }
 
-  let overlap_ms = OVERLAP_MS.min(window_ms / 4);
   let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
   let last = base.len() - 1;
   base
@@ -599,63 +604,71 @@ pub(super) fn transcribe_long(
   let mut last_fallback: Option<String> = None;
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
-  for (index, win) in windows.iter().enumerate() {
-    let win_start_ms = (win.samples.start / 16) as u32;
-    let win_end_ms = (win.samples.end / 16) as u32;
-    let (raw, raw_segs, mel_all) =
-      moss.infer_window(&pcm[win.samples.clone()], language, hotwords)?;
-    let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+  let mut index = 0;
+  while index < count {
+    let batch = moss.batch_limit(windows[index].samples.len(), language, hotwords);
+    let end = (index + batch * 4).min(count);
+    let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
+    let results = moss.infer_windows(&slices, language, hotwords)?;
+    for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
+      let index = index + offset;
+      let win = &windows[index];
+      let win_start_ms = (win.samples.start / 16) as u32;
+      let win_end_ms = (win.samples.end / 16) as u32;
+      let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
 
-    // Shift segment timestamps into global audio time.
-    let mut shifted = raw_segs;
-    for seg in &mut shifted {
-      seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
-      seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
+      // Shift segment timestamps into global audio time.
+      let mut shifted = raw_segs;
+      for seg in &mut shifted {
+        seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
+        seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
+      }
+
+      let overlap_range =
+        (index > 0 && prev_win_end_ms > win_start_ms).then_some((win_start_ms, prev_win_end_ms));
+      let mapping =
+        tracker.reconcile(&prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
+
+      let global_segs: Vec<Segment> = shifted
+        .into_iter()
+        .map(|mut seg| {
+          if let Some(&g_spk) = mapping.get(&seg.speaker) {
+            seg.speaker = g_spk;
+          }
+          seg
+        })
+        .collect();
+
+      let (kept, next_deferred) = select_kept_segments(
+        &global_segs,
+        &prev_emitted,
+        &prev_deferred,
+        win.cut_left_ms,
+        win.cut_right_ms,
+      );
+      let piece_start_ms = win.cut_left_ms.unwrap_or(0);
+      let piece_transcript = finish_window_transcript(
+        &kept,
+        global_segs.is_empty(),
+        &raw,
+        &mut last_fallback,
+        lang_owned.clone(),
+        piece_start_ms,
+        win_end_ms,
+      );
+      if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
+        .is_break()
+      {
+        return Err(Error::Cancelled);
+      }
+
+      crate::split::append(&mut out, piece_transcript, true);
+      prev_all_global = global_segs;
+      prev_emitted = kept;
+      prev_deferred = next_deferred;
+      prev_win_end_ms = win_end_ms;
     }
-
-    let overlap_range =
-      (index > 0 && prev_win_end_ms > win_start_ms).then_some((win_start_ms, prev_win_end_ms));
-    let mapping =
-      tracker.reconcile(&prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
-
-    let global_segs: Vec<Segment> = shifted
-      .into_iter()
-      .map(|mut seg| {
-        if let Some(&g_spk) = mapping.get(&seg.speaker) {
-          seg.speaker = g_spk;
-        }
-        seg
-      })
-      .collect();
-
-    let (kept, next_deferred) = select_kept_segments(
-      &global_segs,
-      &prev_emitted,
-      &prev_deferred,
-      win.cut_left_ms,
-      win.cut_right_ms,
-    );
-    let piece_start_ms = win.cut_left_ms.unwrap_or(0);
-    let piece_transcript = finish_window_transcript(
-      &kept,
-      global_segs.is_empty(),
-      &raw,
-      &mut last_fallback,
-      lang_owned.clone(),
-      piece_start_ms,
-      win_end_ms,
-    );
-    if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
-      .is_break()
-    {
-      return Err(Error::Cancelled);
-    }
-
-    crate::split::append(&mut out, piece_transcript, true);
-    prev_all_global = global_segs;
-    prev_emitted = kept;
-    prev_deferred = next_deferred;
-    prev_win_end_ms = win_end_ms;
+    index = end;
   }
 
   Ok(out)
@@ -696,40 +709,53 @@ pub(super) fn transcribe_pieces(
   let mut tracker = SpeakerTracker::new(mels);
   let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
 
-  for (index, ranges) in split_pieces.iter().enumerate() {
-    let start_ms = (ranges[0].start / 16) as u32;
-    let audio: std::borrow::Cow<'_, [f32]> = match &ranges[..] {
-      [r] => std::borrow::Cow::Borrowed(&pcm[r.clone()]),
-      _ => std::borrow::Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect()),
-    };
-    let (raw, raw_segs, mel_all) = moss.infer_window(&audio, language, hotwords)?;
-    let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
-    let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
-    let global_segs: Vec<Segment> = raw_segs
-      .into_iter()
-      .map(|mut seg| {
-        if let Some(&g_spk) = mapping.get(&seg.speaker) {
-          seg.speaker = g_spk;
+  let mut index = 0;
+  while index < count {
+    let end = (index + super::MAX_LANES).min(count);
+    let audios: Vec<std::borrow::Cow<'_, [f32]>> = split_pieces[index..end]
+      .iter()
+      .map(|ranges| match &ranges[..] {
+        [r] => std::borrow::Cow::Borrowed(&pcm[r.clone()]),
+        _ => {
+          std::borrow::Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect())
         }
-        (seg.start_ms, seg.end_ms) = crate::shift_span(seg.start_ms, seg.end_ms, ranges);
-        seg
       })
       .collect();
-    let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
-    let mut no_prev = None;
-    let piece_transcript = finish_window_transcript(
-      &global_segs,
-      global_segs.is_empty(),
-      &raw,
-      &mut no_prev,
-      lang_owned.clone(),
-      start_ms,
-      end_ms,
-    );
-    if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
-      return Err(Error::Cancelled);
+    let slices: Vec<&[f32]> = audios.iter().map(|a| a.as_ref()).collect();
+    let results = moss.infer_windows(&slices, language, hotwords)?;
+    for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
+      let index = index + offset;
+      let ranges = &split_pieces[index];
+      let start_ms = (ranges[0].start / 16) as u32;
+      let (local_profiles, win_speech) = window_mel_profiles(&raw_segs, &mel_all, mel_frames, mels);
+      let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
+      let global_segs: Vec<Segment> = raw_segs
+        .into_iter()
+        .map(|mut seg| {
+          if let Some(&g_spk) = mapping.get(&seg.speaker) {
+            seg.speaker = g_spk;
+          }
+          (seg.start_ms, seg.end_ms) = crate::shift_span(seg.start_ms, seg.end_ms, ranges);
+          seg
+        })
+        .collect();
+      let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
+      let mut no_prev = None;
+      let piece_transcript = finish_window_transcript(
+        &global_segs,
+        global_segs.is_empty(),
+        &raw,
+        &mut no_prev,
+        lang_owned.clone(),
+        start_ms,
+        end_ms,
+      );
+      if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
+        return Err(Error::Cancelled);
+      }
+      crate::split::append(&mut out, piece_transcript, true);
     }
-    crate::split::append(&mut out, piece_transcript, true);
+    index = end;
   }
   Ok(out)
 }

@@ -168,6 +168,9 @@ impl ModelInfo {
     if self.family == "MOSS" {
       return format!("{}/{}.cpp-gguf", self.owner, self.full_name);
     }
+    if self.family == "Translation" {
+      return format!("{}/{}-GGUF", self.owner, self.full_name);
+    }
     let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
     format!("{}/{}-{suffix}", self.owner, self.full_name)
   }
@@ -181,9 +184,26 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.file.into();
     }
+    if self.family == "Translation" {
+      let sep = if self.name == "index-translate-2b" { '.' } else { '-' };
+      return format!("{}{sep}Q8_0.gguf", self.full_name);
+    }
     let quant = if self.vad() { "F16" } else { "Q8_0" };
     let file = format!("{}-{quant}.gguf", self.full_name);
     if self.owner == MU { file.to_lowercase() } else { file }
+  }
+
+  /// Whether it is a text translation model, for [`Translator::load`](crate::Translator::load)
+  /// rather than [`Model::load`](crate::Model::load): `index-translate-2b`, `hy-mt3-1.8b` and
+  /// `qwen3-4b-translate`.
+  ///
+  /// ```
+  /// let translators: Vec<&str> =
+  ///   wavo::hub::MODELS.iter().filter(|m| m.translation()).map(|m| m.name).collect();
+  /// assert!(translators.contains(&"index-translate-2b"));
+  /// ```
+  pub fn translation(&self) -> bool {
+    self.family == "Translation"
   }
 
   /// Whether it is a speaker diarization model, for [`Diarizer::load`](crate::Diarizer::load)
@@ -216,7 +236,10 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.neural_engine;
     }
-    !self.vad() && self.name != "cohere-v2" && crate::program(&self.arch()).is_some()
+    !self.vad()
+      && !self.translation()
+      && self.name != "cohere-v2"
+      && crate::program(&self.arch()).is_some()
   }
 
   /// Whether it is a custom model, from a link ([`Hub::inspect`]), rather than one of [`MODELS`].
@@ -362,6 +385,12 @@ const HC: &str = "handy-computer";
 const VK: &str = "vladkens";
 /// parakeet.cpp's author's account, for the diarization model.
 const MU: &str = "mudler";
+/// IndexTeam's account, for Index-Translate-2B.
+const IT: &str = "IndexTeam";
+/// Tencent's account, for Hy-MT3-1.8B.
+const TC: &str = "tencent";
+/// Unsloth's account, for Qwen3-4B-Instruct-2507.
+const US: &str = "unsloth";
 
 static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
@@ -447,6 +476,9 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "qwen3-asr-0.6b", owner: HC, full_name: "Qwen3-ASR-0.6B", size: 850_423_456, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B", commit: "7e7c69a577fa2725dfedbe34b5e999336e30a19b", sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8", custom: None },
   ModelInfo { name: "qwen3-asr-1.7b", owner: HC, full_name: "Qwen3-ASR-1.7B", size: 2_185_030_624, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B", commit: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f", sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7", custom: None },
   ModelInfo { name: "moss-transcribe", owner: MU, full_name: "moss-transcribe", size: 986_881_024, languages: "32 languages", langs: MOSS, punctuated: true, family: "MOSS", maker: "OpenMOSS", card: "https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize", commit: "54e4bbd17da3f84adf1c1bcf7791b9b9266f741e", sha256: "ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c", custom: None },
+  ModelInfo { name: "index-translate-2b", owner: IT, full_name: "Index-Translate-2B", size: 2_076_674_560, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "IndexTeam", card: "https://huggingface.co/IndexTeam/Index-Translate-2B", commit: "3a0eca6ce931d88d00614d427ab3ed8ff0743902", sha256: "a09d287f41d297206947a2e51acc29dd03c8b22356111fdb1e289c0c97c173f3", custom: None },
+  ModelInfo { name: "hy-mt3-1.8b", owner: TC, full_name: "Hy-MT3-1.8B", size: 1_908_528_448, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "Tencent", card: "https://huggingface.co/tencent/Hy-MT3-1.8B", commit: "02969629feae5b30a9c084179517a5de188f8862", sha256: "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8", custom: None },
+  ModelInfo { name: "qwen3-4b-translate", owner: US, full_name: "Qwen3-4B-Instruct-2507", size: 4_280_405_600, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "Qwen", card: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF", commit: "a06e946bb6b655725eafa393f4a9745d460374c9", sha256: "391c1e410fd9f4cf2de2b510273b56a84c19ce18f4fa3bfb3774031dac4ef068", custom: None },
   ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00", custom: None },
   ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9", custom: None },
 ];
@@ -494,7 +526,10 @@ pub fn lookup(name: &str) -> Result<&'static ModelInfo> {
 /// assert_eq!(wavo::hub::best_for("no such code"), None);
 /// ```
 pub fn best_for(language: &str) -> Option<&'static ModelInfo> {
-  let measured = MODELS.iter().filter_map(|m| Some((m, m.wer(language)?)));
+  let measured = MODELS
+    .iter()
+    .filter(|m| !m.diarization() && !m.vad() && !m.translation())
+    .filter_map(|m| Some((m, m.wer(language)?)));
   measured.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(m, _)| m)
 }
 
@@ -1078,6 +1113,18 @@ mod tests {
     let m = lookup("gigaam-vad").unwrap();
     assert_eq!(m.repo(), "vladkens/gigaam-vad-gguf");
     assert_eq!(m.file(), "gigaam-vad-F16.gguf");
+    let m = lookup("index-translate-2b").unwrap();
+    assert_eq!(m.repo(), "IndexTeam/Index-Translate-2B-GGUF");
+    assert_eq!(m.file(), "Index-Translate-2B.Q8_0.gguf");
+    assert!(m.translation() && !m.neural_engine());
+    let m = lookup("hy-mt3-1.8b").unwrap();
+    assert_eq!(m.repo(), "tencent/Hy-MT3-1.8B-GGUF");
+    assert_eq!(m.file(), "Hy-MT3-1.8B-Q8_0.gguf");
+    assert!(m.translation() && !m.neural_engine());
+    let m = lookup("qwen3-4b-translate").unwrap();
+    assert_eq!(m.repo(), "unsloth/Qwen3-4B-Instruct-2507-GGUF");
+    assert_eq!(m.file(), "Qwen3-4B-Instruct-2507-Q8_0.gguf");
+    assert!(m.translation() && !m.neural_engine());
   }
 
   #[test]
@@ -1096,7 +1143,7 @@ mod tests {
   fn langs() {
     for m in MODELS {
       let codes = m.langs;
-      assert_eq!(codes.is_empty(), m.diarization() || m.vad(), "{}", m.name);
+      assert_eq!(codes.is_empty(), m.diarization() || m.vad() || m.translation(), "{}", m.name);
       for c in codes {
         let ok = (2..=3).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase());
         assert!(ok, "{}: {c:?}", m.name);
@@ -1114,8 +1161,17 @@ mod tests {
   #[test]
   fn catalog_fields() {
     for m in MODELS {
-      let families =
-        ["Parakeet", "GigaAM", "Whisper", "Moonshine", "Cohere", "Qwen3-ASR", "MOSS", "Sortformer"];
+      let families = [
+        "Parakeet",
+        "GigaAM",
+        "Whisper",
+        "Moonshine",
+        "Cohere",
+        "Qwen3-ASR",
+        "MOSS",
+        "Sortformer",
+        "Translation",
+      ];
       assert!(families.contains(&m.family), "{}", m.name);
       assert!(!m.maker.is_empty() && !m.languages.is_empty(), "{}", m.name);
       let repo: Vec<&str> =
@@ -1208,9 +1264,10 @@ mod tests {
   fn model_lists_match() {
     let read = |path: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
     let row = |m: &ModelInfo| {
-      let output = match (m.diarization(), m.vad(), m.punctuated) {
+      let output = match (m.diarization(), m.vad(), m.translation(), m.punctuated) {
         (true, ..) => "speaker turns",
-        (_, true, _) => "speech segments",
+        (_, true, ..) => "speech segments",
+        (_, _, true, _) => "text translation",
         (.., true) => "cased, punctuated",
         _ => "lowercase, no punctuation",
       };
@@ -1234,7 +1291,8 @@ mod tests {
       Err(e) => panic!("tests/models.rs: {e}"),
     };
 
-    let mut full: Vec<&str> = MODELS.iter().map(|m| m.full_name).collect();
+    let mut full: Vec<&str> =
+      MODELS.iter().filter(|m| !m.translation()).map(|m| m.full_name).collect();
     full.sort();
     let mut tested: Vec<&str> = (tests.lines())
       .filter_map(|l| l.trim_start().strip_prefix("check(\"")?.split('"').next())

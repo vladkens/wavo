@@ -13,6 +13,7 @@ struct Params {
   hd: u32,
   group: u32,
   scale: f32,
+  kv_off: u32,
 }
 
 var<immediate> p: Params;
@@ -100,7 +101,7 @@ fn load_k_half(
     var w2 = 0u;
     var w3 = 0u;
     if (pair < pairs) {
-      let at = k0 + pair * p.cols + k_base;
+      let at = p.kv_off + k0 + pair * p.cols + k_base;
       if (k_base < max_key) { w0 = fc_kv[at]; }
       if (k_base + 1u < max_key) { w1 = fc_kv[at + 1u]; }
       if (k_base + 2u < max_key) { w2 = fc_kv[at + 2u]; }
@@ -127,7 +128,7 @@ fn load_v_half(
     let pi = pair_base + 2u * vc;
     var v = vec2(0u);
     if (j0 + vr < max_key && pi + 1u < pairs) {
-      let at = v0 + (j0 + vr) * kv_pairs + pi;
+      let at = p.kv_off + v0 + (j0 + vr) * kv_pairs + pi;
       v = vec2(fc_kv[at], fc_kv[at + 1u]);
     }
     fk[e] = v;

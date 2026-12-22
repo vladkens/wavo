@@ -75,6 +75,9 @@
 //! | `qwen3-asr-0.6b` | `Qwen3-ASR-0.6B` | 0.85 GB | 30 languages | cased, punctuated |
 //! | `qwen3-asr-1.7b` | `Qwen3-ASR-1.7B` | 2.19 GB | 30 languages | cased, punctuated |
 //! | `moss-transcribe` | `moss-transcribe` | 0.99 GB | 32 languages | cased, punctuated |
+//! | `index-translate-2b` | `Index-Translate-2B` | 2.08 GB | multilingual text translation | text translation |
+//! | `hy-mt3-1.8b` | `Hy-MT3-1.8B` | 1.91 GB | multilingual text translation | text translation |
+//! | `qwen3-4b-translate` | `Qwen3-4B-Instruct-2507` | 4.28 GB | multilingual text translation | text translation |
 //! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
 //!
@@ -320,6 +323,7 @@ mod sortformer;
 mod speakers;
 mod split;
 mod transformer;
+mod translate;
 mod vad;
 mod whisper;
 mod words;
@@ -335,6 +339,7 @@ pub use error::{Error, Result};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
+pub use translate::{TranslateOptions, Translator};
 pub use vad::Vad;
 pub use words::Word;
 
@@ -986,7 +991,8 @@ impl Model {
 
   /// Transcribes 16 kHz mono PCM samples in [-1, 1] of any length: cut at pauses by [`split`]
   /// into pieces of up to [`Options::window_ms`] (by default the model's
-  /// [`max_audio_ms`](Self::max_audio_ms), or 60 s for Parakeet and Qwen3-ASR), or into the speech
+  /// [`max_audio_ms`](Self::max_audio_ms), 60 s for Parakeet and Qwen3-ASR, or 60 s when MOSS
+  /// splits audio longer than `max_audio_ms()` on the GPU), or into the speech
   /// that [`Options::vad`] finds, each transcribed by [`transcribe_with`](Self::transcribe_with) on
   /// its own. The texts are joined with a space (an empty one is skipped), but where Chinese or
   /// Japanese text goes on, and the tokens follow each other with `start_ms` from the start of
@@ -1039,6 +1045,13 @@ impl Model {
     }
 
     if let Family::Moss(m) = &self.family {
+      if options.window_ms.is_none()
+        && options.vad.is_none()
+        && m.gpu_batched()
+        && pcm.len() > window as usize * 16
+      {
+        window = moss::GPU_LONG_WINDOW_MS;
+      }
       let lang = match &options.language {
         Some(code) => language(code, &self.languages, self.language_tokens())?
           .map(|i| self.languages[i].as_str()),
@@ -1048,7 +1061,8 @@ impl Model {
         None => m.transcribe_long(pcm, window, lang, &options.hotwords, on_piece),
         Some(vad) => {
           let speech = vad.speech(pcm, window)?;
-          let pieces = vad::pack(speech, (window as usize).saturating_mul(16));
+          let max = (window as usize).saturating_mul(16).min(25 * 16_000);
+          let pieces = vad::pack_bounded(speech, max, 1_500 * 16);
           m.transcribe_pieces(pcm, &pieces, lang, &options.hotwords, on_piece)
         }
       };
@@ -1061,7 +1075,10 @@ impl Model {
         match &self.family {
           // On meetings GigaAM loses words in longer pieces.
           Family::Gigaam(_) => speech.into_iter().map(|r| vec![r]).collect(),
-          _ => vad::pack(speech, (window as usize).saturating_mul(16)),
+          _ => {
+            let max = (window as usize).saturating_mul(16).min(25 * 16_000);
+            vad::pack_bounded(speech, max, 1_500 * 16)
+          }
         }
       }
     };
@@ -1679,6 +1696,8 @@ mod tests {
     fn check<T: Send + Sync>() {}
     check::<super::Model>();
     check::<super::Diarizer>();
+    check::<super::Translator>();
+    check::<super::TranslateOptions>();
     check::<super::Vad>();
     check::<super::Device>();
   }

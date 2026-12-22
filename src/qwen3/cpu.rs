@@ -9,7 +9,7 @@ use half::f16;
 use super::encoder::Config;
 use super::lm;
 use crate::cpu::gemm::{Linear, NR, Out, gemm, gemv, gemv_argmax, product, product_strided};
-use crate::cpu::ops::{head_norm, im2col2d, rms_norm, softmax_row, swiglu};
+use crate::cpu::ops::{head_norm_order, im2col2d, rms_norm, softmax_row, swiglu};
 use crate::cpu::transformer::{Encoder as Blocks, linear, parallel};
 use crate::cpu::{attend_head_f16, f16_to_f32, f32_to_f16, par_range, round_f16};
 use crate::error::Result;
@@ -482,8 +482,22 @@ impl Lm {
     for (li, l) in self.layers.iter().enumerate() {
       rms_norm(&x, &l.norm_attn, &mut y, cfg.eps);
       mm(&y, &l.qkv, &mut qkv, Epilogue::Bias);
-      head_norm(&mut qkv, [stride, 0, cfg.heads], &l.q_norm, cfg.eps, Some(table));
-      head_norm(&mut qkv, [stride, q, cfg.kv_heads], &l.k_norm, cfg.eps, Some(table));
+      head_norm_order(
+        &mut qkv,
+        [stride, 0, cfg.heads],
+        &l.q_norm,
+        cfg.eps,
+        Some(table),
+        cfg.rope_first,
+      );
+      head_norm_order(
+        &mut qkv,
+        [stride, q, cfg.kv_heads],
+        &l.k_norm,
+        cfg.eps,
+        Some(table),
+        cfg.rope_first,
+      );
       self.pack_layer(li, &qkv, rows, pos, c);
       if rows == 1 {
         self.attend_step(li, &qkv, c, pos + 1, &mut att, &mut scores);
@@ -525,8 +539,22 @@ impl Lm {
     for (li, l) in self.layers.iter().enumerate() {
       rms_norm(&s.x, &l.norm_attn, &mut s.y, cfg.eps);
       gemv(&s.y, &l.qkv, &mut s.qkv, Epilogue::Bias);
-      head_norm(&mut s.qkv, [stride, 0, cfg.heads], &l.q_norm, cfg.eps, Some(table));
-      head_norm(&mut s.qkv, [stride, q, cfg.kv_heads], &l.k_norm, cfg.eps, Some(table));
+      head_norm_order(
+        &mut s.qkv,
+        [stride, 0, cfg.heads],
+        &l.q_norm,
+        cfg.eps,
+        Some(table),
+        cfg.rope_first,
+      );
+      head_norm_order(
+        &mut s.qkv,
+        [stride, q, cfg.kv_heads],
+        &l.k_norm,
+        cfg.eps,
+        Some(table),
+        cfg.rope_first,
+      );
       self.pack_layer(li, &s.qkv, 1, pos, c);
       self.attend_step(li, &s.qkv, c, pos + 1, &mut s.att, &mut s.scores);
       gemv(&s.att, &l.out, &mut s.x, Epilogue::Residual(1.0));

@@ -12,6 +12,8 @@
 override WTYPE: u32;
 // Rows of the GEMM's tile: 64, or 32 (more workgroups).
 override ROWS: u32 = 64u;
+// Maximum batch rows handled by a `gemv_b8` / `gemv_b8_swiglu` specialization (2, 4, or 8).
+override M_MAX: u32 = 8u;
 
 struct Params {
   m: u32,
@@ -35,6 +37,8 @@ var<immediate> p: Params;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 // F32 as bits, F16 as pairs, Q8_0 as 4 int8 per word.
 @group(0) @binding(3) var<storage, read> w: array<u32>;
+// Q8_0 64-bit coalesced pair alias (8 int8 weights per lane per load).
+@group(0) @binding(3) var<storage, read> w2: array<vec2<u32>>;
 // Q8_0 block scales as f16 pairs (any buffer for other types).
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 // `a` for the GEMM's 16-byte loads.
@@ -481,4 +485,521 @@ fn embed(@builtin(global_invocation_id) id: vec3<u32>) {
     default: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
   }
   c[p.n + id.y * p.k + i] = v + a[p.offset + i] + bias[i];
+}
+
+// Loads 4 weights of row `row` at vec4 index `j` (element offset `4*j`) for F32/F16 via `w2`.
+fn load_w4(row: u32, j: u32) -> vec4<f32> {
+  let nq = p.k / 4u;
+  let idx = row * nq + j;
+  switch WTYPE {
+    case 0u: {
+      let a = w2[2u * idx];
+      let b = w2[2u * idx + 1u];
+      return bitcast<vec4<f32>>(vec4(a.x, a.y, b.x, b.y));
+    }
+    default: {
+      let h = w2[idx];
+      return vec4(unpack2x16float(h.x), unpack2x16float(h.y));
+    }
+  }
+}
+
+// Batched GEMV for up to 8 rows of `a` (`p.m` in 1..=8, starting at `p.offset`):
+// 4 independent 32-lane groups per 128-thread workgroup, 2 weight rows per group (8 rows/WG).
+// Uses `group_sum` (barrier-free on both Wave32 and Wave64). For Q8_0, 4 adjacent lanes share
+// one 32-weight block (each lane reads 8 contiguous weights = 2 u32 words, so 32 lanes read 256
+// contiguous bytes = 2 exact cache lines, unpacking each weight once and reusing across `m` rows).
+// Grid: (min(ceil(n / 8), 65535), ceil(ceil(n / 8) / 65535), 1).
+@compute @workgroup_size(128)
+fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = lid % 32u;
+  let grp = lid / 32u;
+  let row0 = (wg.y * 65535u + wg.x) * 8u + grp * 2u;
+  let row1 = row0 + 1u;
+  let valid0 = row0 < p.n;
+  let valid1 = row1 < p.n;
+  let r0w = min(row0, p.n - 1u);
+  let r1w = min(row1, p.n - 1u);
+  let m = min(p.m, 8u);
+  let r0 = p.offset;
+  let a_stride = p.k / 4u;
+  let c_stride = p.n + p.dual;
+
+  var s0_0 = 0.0; var s0_1 = 0.0; var s0_2 = 0.0; var s0_3 = 0.0;
+  var s0_4 = 0.0; var s0_5 = 0.0; var s0_6 = 0.0; var s0_7 = 0.0;
+  var s1_0 = 0.0; var s1_1 = 0.0; var s1_2 = 0.0; var s1_3 = 0.0;
+  var s1_4 = 0.0; var s1_5 = 0.0; var s1_6 = 0.0; var s1_7 = 0.0;
+
+  if (WTYPE == 2u) {
+    let nj = p.k / 8u;
+    let r0_w2 = r0w * nj;
+    let r1_w2 = r1w * nj;
+    for (var j = lane; j < nj; j += 32u) {
+      let i0 = r0_w2 + j;
+      let i1 = r1_w2 + j;
+      let sc0 = scale(i0 >> 2u);
+      let sc1 = scale(i1 >> 2u);
+      let wp0 = w2[i0];
+      let wp1 = w2[i1];
+      let w0a = vec4<f32>(unpack4xI8(wp0.x)) * sc0;
+      let w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0;
+      let w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
+      let w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
+      let aj = 2u * j;
+      let ab0 = r0 * a_stride + aj;
+      let va0 = a4[ab0]; let vb0 = a4[ab0 + 1u];
+      s0_0 += dot(w0a, va0) + dot(w0b, vb0);
+      s1_0 += dot(w1a, va0) + dot(w1b, vb0);
+      if (M_MAX > 1u && m > 1u) {
+        let ab = (r0 + 1u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_1 += dot(w0a, va) + dot(w0b, vb);
+        s1_1 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 2u && m > 2u) {
+        let ab = (r0 + 2u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_2 += dot(w0a, va) + dot(w0b, vb);
+        s1_2 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 3u && m > 3u) {
+        let ab = (r0 + 3u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_3 += dot(w0a, va) + dot(w0b, vb);
+        s1_3 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 4u && m > 4u) {
+        let ab = (r0 + 4u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_4 += dot(w0a, va) + dot(w0b, vb);
+        s1_4 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 5u && m > 5u) {
+        let ab = (r0 + 5u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_5 += dot(w0a, va) + dot(w0b, vb);
+        s1_5 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 6u && m > 6u) {
+        let ab = (r0 + 6u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_6 += dot(w0a, va) + dot(w0b, vb);
+        s1_6 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 7u && m > 7u) {
+        let ab = (r0 + 7u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        s0_7 += dot(w0a, va) + dot(w0b, vb);
+        s1_7 += dot(w1a, va) + dot(w1b, vb);
+      }
+    }
+  } else {
+    let nq = p.k / 4u;
+    for (var j = lane; j < nq; j += 32u) {
+      let w0 = load_w4(r0w, j);
+      let w1 = load_w4(r1w, j);
+      let a0 = a4[r0 * a_stride + j];
+      s0_0 += dot(w0, a0); s1_0 += dot(w1, a0);
+      if (M_MAX > 1u && m > 1u) { let av = a4[(r0 + 1u) * a_stride + j]; s0_1 += dot(w0, av); s1_1 += dot(w1, av); }
+      if (M_MAX > 2u && m > 2u) { let av = a4[(r0 + 2u) * a_stride + j]; s0_2 += dot(w0, av); s1_2 += dot(w1, av); }
+      if (M_MAX > 3u && m > 3u) { let av = a4[(r0 + 3u) * a_stride + j]; s0_3 += dot(w0, av); s1_3 += dot(w1, av); }
+      if (M_MAX > 4u && m > 4u) { let av = a4[(r0 + 4u) * a_stride + j]; s0_4 += dot(w0, av); s1_4 += dot(w1, av); }
+      if (M_MAX > 5u && m > 5u) { let av = a4[(r0 + 5u) * a_stride + j]; s0_5 += dot(w0, av); s1_5 += dot(w1, av); }
+      if (M_MAX > 6u && m > 6u) { let av = a4[(r0 + 6u) * a_stride + j]; s0_6 += dot(w0, av); s1_6 += dot(w1, av); }
+      if (M_MAX > 7u && m > 7u) { let av = a4[(r0 + 7u) * a_stride + j]; s0_7 += dot(w0, av); s1_7 += dot(w1, av); }
+    }
+  }
+
+  let bv0 = bias[r0w];
+  let bv1 = bias[r1w];
+  let t0_0 = group_sum(s0_0, lid); let t1_0 = group_sum(s1_0, lid);
+  if (lane == 0u) {
+    if (valid0) { store_one(r0 * c_stride + row0, t0_0 + bv0); }
+    if (valid1) { store_one(r0 * c_stride + row1, t1_0 + bv1); }
+  }
+  if (M_MAX > 1u && m > 1u) {
+    let t0 = group_sum(s0_1, lid); let t1 = group_sum(s1_1, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 1u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 1u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+  if (M_MAX > 2u && m > 2u) {
+    let t0 = group_sum(s0_2, lid); let t1 = group_sum(s1_2, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 2u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 2u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+  if (M_MAX > 3u && m > 3u) {
+    let t0 = group_sum(s0_3, lid); let t1 = group_sum(s1_3, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 3u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 3u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+  if (M_MAX > 4u && m > 4u) {
+    let t0 = group_sum(s0_4, lid); let t1 = group_sum(s1_4, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 4u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 4u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+  if (M_MAX > 5u && m > 5u) {
+    let t0 = group_sum(s0_5, lid); let t1 = group_sum(s1_5, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 5u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 5u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+  if (M_MAX > 6u && m > 6u) {
+    let t0 = group_sum(s0_6, lid); let t1 = group_sum(s1_6, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 6u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 6u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+  if (M_MAX > 7u && m > 7u) {
+    let t0 = group_sum(s0_7, lid); let t1 = group_sum(s1_7, lid);
+    if (lane == 0u) {
+      if (valid0) { store_one((r0 + 7u) * c_stride + row0, t0 + bv0); }
+      if (valid1) { store_one((r0 + 7u) * c_stride + row1, t1 + bv1); }
+    }
+  }
+}
+
+// Single-pass fused RMSNorm (`eps` in `p.alpha`, `norm_w4` in binding 1, no bias) + batched GEMV
+// for up to 8 rows (`M_MAX` = 2/4/8). Computes `inv_r * sum_j (x_r · (norm_w * w))` in a single
+// pass over `a4`, multiplying `norm_w` into `w` once per weight row and `inv_r` once after
+// `group_sum` (0 barriers on Wave32, eliminating `rms_norm` dispatch + `b.y` DRAM traffic).
+@compute @workgroup_size(128)
+fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = lid % 32u;
+  let grp = lid / 32u;
+  let row0 = (wg.y * 65535u + wg.x) * 8u + grp * 2u;
+  let row1 = row0 + 1u;
+  let valid0 = row0 < p.n;
+  let valid1 = row1 < p.n;
+  let r0w = min(row0, p.n - 1u);
+  let r1w = min(row1, p.n - 1u);
+  let m = min(p.m, 8u);
+  let r0 = p.offset;
+  let a_stride = p.k / 4u;
+  let c_stride = p.n + p.dual;
+
+  var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0;
+  var q4 = 0.0; var q5 = 0.0; var q6 = 0.0; var q7 = 0.0;
+  var s0_0 = 0.0; var s0_1 = 0.0; var s0_2 = 0.0; var s0_3 = 0.0;
+  var s0_4 = 0.0; var s0_5 = 0.0; var s0_6 = 0.0; var s0_7 = 0.0;
+  var s1_0 = 0.0; var s1_1 = 0.0; var s1_2 = 0.0; var s1_3 = 0.0;
+  var s1_4 = 0.0; var s1_5 = 0.0; var s1_6 = 0.0; var s1_7 = 0.0;
+
+  if (WTYPE == 2u) {
+    let nj = p.k / 8u;
+    let r0_w2 = r0w * nj;
+    let r1_w2 = r1w * nj;
+    for (var j = lane; j < nj; j += 32u) {
+      let i0 = r0_w2 + j;
+      let i1 = r1_w2 + j;
+      let sc0 = scale(i0 >> 2u);
+      let sc1 = scale(i1 >> 2u);
+      let wp0 = w2[i0];
+      let wp1 = w2[i1];
+      let aj = 2u * j;
+      let nwa = norm_w4[aj];
+      let nwb = norm_w4[aj + 1u];
+      let w0a = vec4<f32>(unpack4xI8(wp0.x)) * sc0 * nwa;
+      let w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0 * nwb;
+      let w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1 * nwa;
+      let w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1 * nwb;
+      let ab0 = r0 * a_stride + aj;
+      let va0 = a4[ab0]; let vb0 = a4[ab0 + 1u];
+      q0 += dot(va0, va0) + dot(vb0, vb0);
+      s0_0 += dot(w0a, va0) + dot(w0b, vb0);
+      s1_0 += dot(w1a, va0) + dot(w1b, vb0);
+      if (M_MAX > 1u && m > 1u) {
+        let ab = (r0 + 1u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q1 += dot(va, va) + dot(vb, vb);
+        s0_1 += dot(w0a, va) + dot(w0b, vb);
+        s1_1 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 2u && m > 2u) {
+        let ab = (r0 + 2u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q2 += dot(va, va) + dot(vb, vb);
+        s0_2 += dot(w0a, va) + dot(w0b, vb);
+        s1_2 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 3u && m > 3u) {
+        let ab = (r0 + 3u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q3 += dot(va, va) + dot(vb, vb);
+        s0_3 += dot(w0a, va) + dot(w0b, vb);
+        s1_3 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 4u && m > 4u) {
+        let ab = (r0 + 4u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q4 += dot(va, va) + dot(vb, vb);
+        s0_4 += dot(w0a, va) + dot(w0b, vb);
+        s1_4 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 5u && m > 5u) {
+        let ab = (r0 + 5u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q5 += dot(va, va) + dot(vb, vb);
+        s0_5 += dot(w0a, va) + dot(w0b, vb);
+        s1_5 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 6u && m > 6u) {
+        let ab = (r0 + 6u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q6 += dot(va, va) + dot(vb, vb);
+        s0_6 += dot(w0a, va) + dot(w0b, vb);
+        s1_6 += dot(w1a, va) + dot(w1b, vb);
+      }
+      if (M_MAX > 7u && m > 7u) {
+        let ab = (r0 + 7u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q7 += dot(va, va) + dot(vb, vb);
+        s0_7 += dot(w0a, va) + dot(w0b, vb);
+        s1_7 += dot(w1a, va) + dot(w1b, vb);
+      }
+    }
+  } else {
+    let nq = p.k / 4u;
+    for (var j = lane; j < nq; j += 32u) {
+      let nw = norm_w4[j];
+      let w0 = load_w4(r0w, j) * nw;
+      let w1 = load_w4(r1w, j) * nw;
+      let a0 = a4[r0 * a_stride + j];
+      q0 += dot(a0, a0); s0_0 += dot(w0, a0); s1_0 += dot(w1, a0);
+      if (M_MAX > 1u && m > 1u) { let av = a4[(r0 + 1u) * a_stride + j]; q1 += dot(av, av); s0_1 += dot(w0, av); s1_1 += dot(w1, av); }
+      if (M_MAX > 2u && m > 2u) { let av = a4[(r0 + 2u) * a_stride + j]; q2 += dot(av, av); s0_2 += dot(w0, av); s1_2 += dot(w1, av); }
+      if (M_MAX > 3u && m > 3u) { let av = a4[(r0 + 3u) * a_stride + j]; q3 += dot(av, av); s0_3 += dot(w0, av); s1_3 += dot(w1, av); }
+      if (M_MAX > 4u && m > 4u) { let av = a4[(r0 + 4u) * a_stride + j]; q4 += dot(av, av); s0_4 += dot(w0, av); s1_4 += dot(w1, av); }
+      if (M_MAX > 5u && m > 5u) { let av = a4[(r0 + 5u) * a_stride + j]; q5 += dot(av, av); s0_5 += dot(w0, av); s1_5 += dot(w1, av); }
+      if (M_MAX > 6u && m > 6u) { let av = a4[(r0 + 6u) * a_stride + j]; q6 += dot(av, av); s0_6 += dot(w0, av); s1_6 += dot(w1, av); }
+      if (M_MAX > 7u && m > 7u) { let av = a4[(r0 + 7u) * a_stride + j]; q7 += dot(av, av); s0_7 += dot(w0, av); s1_7 += dot(w1, av); }
+    }
+  }
+
+  let inv_k = 1.0 / f32(p.k);
+  let iv0 = inverseSqrt(group_sum(q0, lid) * inv_k + p.alpha);
+  let t0_0 = group_sum(s0_0, lid) * iv0; let t1_0 = group_sum(s1_0, lid) * iv0;
+  if (lane == 0u) {
+    if (valid0) { c[r0 * c_stride + row0] = t0_0; }
+    if (valid1) { c[r0 * c_stride + row1] = t1_0; }
+  }
+  if (M_MAX > 1u && m > 1u) {
+    let iv = inverseSqrt(group_sum(q1, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_1, lid) * iv; let t1 = group_sum(s1_1, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 1u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 1u) * c_stride + row1] = t1; }
+    }
+  }
+  if (M_MAX > 2u && m > 2u) {
+    let iv = inverseSqrt(group_sum(q2, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_2, lid) * iv; let t1 = group_sum(s1_2, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 2u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 2u) * c_stride + row1] = t1; }
+    }
+  }
+  if (M_MAX > 3u && m > 3u) {
+    let iv = inverseSqrt(group_sum(q3, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_3, lid) * iv; let t1 = group_sum(s1_3, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 3u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 3u) * c_stride + row1] = t1; }
+    }
+  }
+  if (M_MAX > 4u && m > 4u) {
+    let iv = inverseSqrt(group_sum(q4, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_4, lid) * iv; let t1 = group_sum(s1_4, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 4u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 4u) * c_stride + row1] = t1; }
+    }
+  }
+  if (M_MAX > 5u && m > 5u) {
+    let iv = inverseSqrt(group_sum(q5, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_5, lid) * iv; let t1 = group_sum(s1_5, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 5u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 5u) * c_stride + row1] = t1; }
+    }
+  }
+  if (M_MAX > 6u && m > 6u) {
+    let iv = inverseSqrt(group_sum(q6, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_6, lid) * iv; let t1 = group_sum(s1_6, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 6u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 6u) * c_stride + row1] = t1; }
+    }
+  }
+  if (M_MAX > 7u && m > 7u) {
+    let iv = inverseSqrt(group_sum(q7, lid) * inv_k + p.alpha);
+    let t0 = group_sum(s0_7, lid) * iv; let t1 = group_sum(s1_7, lid) * iv;
+    if (lane == 0u) {
+      if (valid0) { c[(r0 + 7u) * c_stride + row0] = t0; }
+      if (valid1) { c[(r0 + 7u) * c_stride + row1] = t1; }
+    }
+  }
+}
+
+// Single-pass fused RMSNorm (`eps` in `p.alpha`, `norm_w4` in binding 1, no bias) + interleaved
+// `[up_0, gate_0, ...]` batched SwiGLU GEMV for up to 8 rows (`M_MAX` = 2/4/8).
+@compute @workgroup_size(128)
+fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = lid % 32u;
+  let grp = lid / 32u;
+  let pair = (wg.y * 65535u + wg.x) * 4u + grp;
+  let valid = pair < p.n;
+  let pw = min(pair, p.n - 1u);
+  let up_row = 2u * pw;
+  let gate_row = up_row + 1u;
+  let m = min(p.m, 8u);
+  let r0 = p.offset;
+  let a_stride = p.k / 4u;
+
+  var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0;
+  var q4 = 0.0; var q5 = 0.0; var q6 = 0.0; var q7 = 0.0;
+  var u0 = 0.0; var u1 = 0.0; var u2 = 0.0; var u3 = 0.0;
+  var u4 = 0.0; var u5 = 0.0; var u6 = 0.0; var u7 = 0.0;
+  var g0 = 0.0; var g1 = 0.0; var g2 = 0.0; var g3 = 0.0;
+  var g4 = 0.0; var g5 = 0.0; var g6 = 0.0; var g7 = 0.0;
+
+  if (WTYPE == 2u) {
+    let nj = p.k / 8u;
+    let up_w2 = up_row * nj;
+    let gate_w2 = gate_row * nj;
+    for (var j = lane; j < nj; j += 32u) {
+      let iu = up_w2 + j;
+      let ig = gate_w2 + j;
+      let scu = scale(iu >> 2u);
+      let scg = scale(ig >> 2u);
+      let wpu = w2[iu];
+      let wpg = w2[ig];
+      let aj = 2u * j;
+      let nwa = norm_w4[aj];
+      let nwb = norm_w4[aj + 1u];
+      let wua = vec4<f32>(unpack4xI8(wpu.x)) * scu * nwa;
+      let wub = vec4<f32>(unpack4xI8(wpu.y)) * scu * nwb;
+      let wga = vec4<f32>(unpack4xI8(wpg.x)) * scg * nwa;
+      let wgb = vec4<f32>(unpack4xI8(wpg.y)) * scg * nwb;
+      let ab0 = r0 * a_stride + aj;
+      let va0 = a4[ab0]; let vb0 = a4[ab0 + 1u];
+      q0 += dot(va0, va0) + dot(vb0, vb0);
+      u0 += dot(wua, va0) + dot(wub, vb0);
+      g0 += dot(wga, va0) + dot(wgb, vb0);
+      if (M_MAX > 1u && m > 1u) {
+        let ab = (r0 + 1u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q1 += dot(va, va) + dot(vb, vb);
+        u1 += dot(wua, va) + dot(wub, vb);
+        g1 += dot(wga, va) + dot(wgb, vb);
+      }
+      if (M_MAX > 2u && m > 2u) {
+        let ab = (r0 + 2u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q2 += dot(va, va) + dot(vb, vb);
+        u2 += dot(wua, va) + dot(wub, vb);
+        g2 += dot(wga, va) + dot(wgb, vb);
+      }
+      if (M_MAX > 3u && m > 3u) {
+        let ab = (r0 + 3u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q3 += dot(va, va) + dot(vb, vb);
+        u3 += dot(wua, va) + dot(wub, vb);
+        g3 += dot(wga, va) + dot(wgb, vb);
+      }
+      if (M_MAX > 4u && m > 4u) {
+        let ab = (r0 + 4u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q4 += dot(va, va) + dot(vb, vb);
+        u4 += dot(wua, va) + dot(wub, vb);
+        g4 += dot(wga, va) + dot(wgb, vb);
+      }
+      if (M_MAX > 5u && m > 5u) {
+        let ab = (r0 + 5u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q5 += dot(va, va) + dot(vb, vb);
+        u5 += dot(wua, va) + dot(wub, vb);
+        g5 += dot(wga, va) + dot(wgb, vb);
+      }
+      if (M_MAX > 6u && m > 6u) {
+        let ab = (r0 + 6u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q6 += dot(va, va) + dot(vb, vb);
+        u6 += dot(wua, va) + dot(wub, vb);
+        g6 += dot(wga, va) + dot(wgb, vb);
+      }
+      if (M_MAX > 7u && m > 7u) {
+        let ab = (r0 + 7u) * a_stride + aj;
+        let va = a4[ab]; let vb = a4[ab + 1u];
+        q7 += dot(va, va) + dot(vb, vb);
+        u7 += dot(wua, va) + dot(wub, vb);
+        g7 += dot(wga, va) + dot(wgb, vb);
+      }
+    }
+  } else {
+    let nq = p.k / 4u;
+    for (var j = lane; j < nq; j += 32u) {
+      let nw = norm_w4[j];
+      let wu = load_w4(up_row, j) * nw;
+      let wg_v = load_w4(gate_row, j) * nw;
+      let a0 = a4[r0 * a_stride + j];
+      q0 += dot(a0, a0); u0 += dot(wu, a0); g0 += dot(wg_v, a0);
+      if (M_MAX > 1u && m > 1u) { let av = a4[(r0 + 1u) * a_stride + j]; q1 += dot(av, av); u1 += dot(wu, av); g1 += dot(wg_v, av); }
+      if (M_MAX > 2u && m > 2u) { let av = a4[(r0 + 2u) * a_stride + j]; q2 += dot(av, av); u2 += dot(wu, av); g2 += dot(wg_v, av); }
+      if (M_MAX > 3u && m > 3u) { let av = a4[(r0 + 3u) * a_stride + j]; q3 += dot(av, av); u3 += dot(wu, av); g3 += dot(wg_v, av); }
+      if (M_MAX > 4u && m > 4u) { let av = a4[(r0 + 4u) * a_stride + j]; q4 += dot(av, av); u4 += dot(wu, av); g4 += dot(wg_v, av); }
+      if (M_MAX > 5u && m > 5u) { let av = a4[(r0 + 5u) * a_stride + j]; q5 += dot(av, av); u5 += dot(wu, av); g5 += dot(wg_v, av); }
+      if (M_MAX > 6u && m > 6u) { let av = a4[(r0 + 6u) * a_stride + j]; q6 += dot(av, av); u6 += dot(wu, av); g6 += dot(wg_v, av); }
+      if (M_MAX > 7u && m > 7u) { let av = a4[(r0 + 7u) * a_stride + j]; q7 += dot(av, av); u7 += dot(wu, av); g7 += dot(wg_v, av); }
+    }
+  }
+
+  let inv_k = 1.0 / f32(p.k);
+  let iv0 = inverseSqrt(group_sum(q0, lid) * inv_k + p.alpha);
+  let t0 = group_sum(u0, lid) * iv0; let v0 = group_sum(g0, lid) * iv0;
+  if (lane == 0u && valid) { c[r0 * p.n + pair] = (v0 / (1.0 + exp(-v0))) * t0; }
+  if (M_MAX > 1u && m > 1u) {
+    let iv = inverseSqrt(group_sum(q1, lid) * inv_k + p.alpha);
+    let t = group_sum(u1, lid) * iv; let v = group_sum(g1, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 1u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
+  if (M_MAX > 2u && m > 2u) {
+    let iv = inverseSqrt(group_sum(q2, lid) * inv_k + p.alpha);
+    let t = group_sum(u2, lid) * iv; let v = group_sum(g2, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 2u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
+  if (M_MAX > 3u && m > 3u) {
+    let iv = inverseSqrt(group_sum(q3, lid) * inv_k + p.alpha);
+    let t = group_sum(u3, lid) * iv; let v = group_sum(g3, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 3u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
+  if (M_MAX > 4u && m > 4u) {
+    let iv = inverseSqrt(group_sum(q4, lid) * inv_k + p.alpha);
+    let t = group_sum(u4, lid) * iv; let v = group_sum(g4, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 4u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
+  if (M_MAX > 5u && m > 5u) {
+    let iv = inverseSqrt(group_sum(q5, lid) * inv_k + p.alpha);
+    let t = group_sum(u5, lid) * iv; let v = group_sum(g5, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 5u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
+  if (M_MAX > 6u && m > 6u) {
+    let iv = inverseSqrt(group_sum(q6, lid) * inv_k + p.alpha);
+    let t = group_sum(u6, lid) * iv; let v = group_sum(g6, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 6u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
+  if (M_MAX > 7u && m > 7u) {
+    let iv = inverseSqrt(group_sum(q7, lid) * inv_k + p.alpha);
+    let t = group_sum(u7, lid) * iv; let v = group_sum(g7, lid) * iv;
+    if (lane == 0u && valid) { c[(r0 + 7u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
+  }
 }
