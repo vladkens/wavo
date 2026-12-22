@@ -9,9 +9,11 @@ CLI, and `serve` changes require maintainer approval before shipping.
 
 - [x] Hand-written RU↔EN smoke fixture (`scripts/translation/eval-v1.tsv`) and dependency-free
       corpus chrF scorer (`wavo eval-translation`).
-- [ ] Licensed paired evaluation set (clean text + Wavo transcripts, including short speech,
-      unpunctuated/lowercased text, names, numbers, negation, silence, mixed-silence language
-      drift, and long subtitle cases); keep audio out of the repo.
+- [x] Paired evaluation sets: hand-written RU↔EN smoke (`scripts/translation/eval-v1.tsv`),
+      5-direction multilingual (`scripts/translation/eval-multilingual.tsv`), and real Wavo
+      transcripts of repo samples (`scripts/translation/eval-real.tsv`: short speech,
+      unpunctuated/lowercased CTC text, names, numbers, negation, silence, mixed-language drift,
+      and long subtitle phrasing; no audio copied into the repo).
 - [x] Model selection: compare modern small text MT GGUFs (`Hy-MT3-1.8B` Apache-2.0, 102 langs,
       `1.78 GiB` Q8_0, `HunYuanDenseV1` — close to `src/qwen3/lm.rs` except RoPE-before-QK-norm
       and Hunyuan BPE pre-tokenizer; `Hy-MT2-1.8B` regression baseline; `Index-Translate-2B`
@@ -30,8 +32,9 @@ CLI, and `serve` changes require maintainer approval before shipping.
       chosen architecture.
 - [x] Reusable CPU translator model beside `Model`, `Diarizer`, and `Vad` (empty input,
       unsupported pairs, context bounds, sequential reuse).
-- [ ] GPU backend verification on Metal and Vulkan (output tolerance vs CPU, cold load,
-      throughput, peak combined memory).
+- [ ] GPU backend verification on Metal and Vulkan (Linux Vulkan RX 5700 XT verified across
+      `index-translate-2b`, `hy-mt3-1.8b`, `qwen3-4b-translate`, and combined `moss-transcribe` +
+      `index-translate-2b` residency; Metal/macOS and Windows/DX12 still pending).
 - [x] Model catalog & cache: add pinned artifact to `hub::MODELS` with an explicit translation
       model kind excluded from speech defaults, `GET /v1/models`, and speech language routing
       (`!diarization() && !vad()`).

@@ -42,29 +42,59 @@ fn delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
   Some(after.saturating_sub(before))
 }
 
-/// The used VRAM of the first AMD GPU in bytes, from
-/// `/sys/class/drm/card*/device/mem_info_vram_used` of a card whose `vendor` is `0x1002`. `None`
-/// on a machine without it, such as a Mac or an NVIDIA GPU.
+/// The used VRAM of the selected AMD GPU in bytes, from
+/// `/sys/class/drm/card*/device/mem_info_vram_used` of a card whose `vendor` is `0x1002`.
+/// Selects the discrete AMD card (largest `mem_info_vram_total`, falling back to the first
+/// `0x1002` card with `mem_info_vram_used`). Prints the selected card name and total VRAM once.
+/// `None` on a machine without it, such as a Mac or an NVIDIA GPU.
 fn amd_vram_used_bytes() -> Option<u64> {
-  let cards = std::fs::read_dir("/sys/class/drm").ok()?;
-  for card in cards.flatten() {
-    let name = card.file_name();
-    let name = name.to_string_lossy();
-    // `card0`, not its connectors (`card0-DP-1`) or a render node (`renderD128`).
-    if !name.starts_with("card") || name.contains('-') {
-      continue;
+  use std::sync::OnceLock;
+  static SELECTED: OnceLock<Option<(String, Option<u64>)>> = OnceLock::new();
+  let selected = SELECTED.get_or_init(|| {
+    let cards = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut candidates: Vec<(String, std::path::PathBuf, Option<u64>, Option<u64>)> = Vec::new();
+    for card in cards.flatten() {
+      let name = card.file_name().to_string_lossy().into_owned();
+      // `card0`, not its connectors (`card0-DP-1`) or a render node (`renderD128`).
+      if !name.starts_with("card") || name.contains('-') {
+        continue;
+      }
+      let device = card.path().join("device");
+      let vendor = std::fs::read_to_string(device.join("vendor")).unwrap_or_default();
+      if vendor.trim() != "0x1002" {
+        continue;
+      }
+      let read_u64 = |file: &str| {
+        std::fs::read_to_string(device.join(file)).ok().and_then(|s| s.trim().parse::<u64>().ok())
+      };
+      let total = read_u64("mem_info_vram_total");
+      let used = read_u64("mem_info_vram_used");
+      candidates.push((name, device, total, used));
     }
-    let device = card.path().join("device");
-    let vendor = std::fs::read_to_string(device.join("vendor")).unwrap_or_default();
-    if vendor.trim() != "0x1002" {
-      continue;
-    }
-    let used = std::fs::read_to_string(device.join("mem_info_vram_used")).ok();
-    if let Some(bytes) = used.and_then(|used| used.trim().parse::<u64>().ok()) {
-      return Some(bytes);
-    }
-  }
-  None
+    // Prefer largest total VRAM (discrete), then first card with a used reading.
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let picked = candidates
+      .iter()
+      .find(|c| c.2.is_some())
+      .or_else(|| candidates.iter().find(|c| c.3.is_some()))
+      .or(candidates.first())?;
+    let total = picked.2;
+    let name = picked.0.clone();
+    println!(
+      "selected AMD GPU: {name} (total VRAM {})",
+      total.map_or_else(
+        || "n/a".to_string(),
+        |b| format!("{:.2} GiB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+      )
+    );
+    Some((name, total))
+  });
+
+  let (name, _) = selected.as_ref()?;
+  let device = std::path::Path::new("/sys/class/drm").join(name).join("device");
+  std::fs::read_to_string(device.join("mem_info_vram_used"))
+    .ok()
+    .and_then(|used| used.trim().parse::<u64>().ok())
 }
 
 /// A `Vm*` field of `/proc/self/status` in bytes: the file lists them as `VmRSS:\t  123456 kB`.
