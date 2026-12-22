@@ -3897,7 +3897,9 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and F16 KV pack into contiguous
-  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`.
+  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`. With
+  /// `no_norm` (a model without learned Q/K head norms) the norms are skipped and the rope is
+  /// interleaved: pairs `(2i, 2i + 1)` rotate instead of NeoX `(i, i + hd/2)`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_qkv_norm_pack(
     &mut self,
@@ -3911,9 +3913,12 @@ impl<'a> Pass<'a> {
     eps: f32,
     [cols, stride]: [usize; 2],
     rope_first: bool,
+    no_norm: bool,
     lane_map: u32,
   ) {
-    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let rope_param = (rope_dim as u32 & 0x3fffffff)
+      | (if rope_first { 1 << 31 } else { 0 })
+      | (if no_norm { 1 << 30 } else { 0 });
     let params = [
       heads as u32,
       kv_heads as u32,
@@ -4016,7 +4021,8 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and per-32-element Q8_0 KV pack into
-  /// contiguous `kv` + F16 block `scales`.
+  /// contiguous `kv` + F16 block `scales`. `no_norm` as in
+  /// [`q3b_qkv_norm_pack`](Self::q3b_qkv_norm_pack).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_qkv_norm_pack_q8(
     &mut self,
@@ -4031,13 +4037,16 @@ impl<'a> Pass<'a> {
     eps: f32,
     [cols, stride]: [usize; 2],
     rope_first: bool,
+    no_norm: bool,
     lane_map: u32,
   ) {
     assert!(
       hd.is_multiple_of(32) && hd <= 128,
       "q3b_qkv_norm_pack_q8 requires hd in {{32, 64, 96, 128}}"
     );
-    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let rope_param = (rope_dim as u32 & 0x3fffffff)
+      | (if rope_first { 1 << 31 } else { 0 })
+      | (if no_norm { 1 << 30 } else { 0 });
     let params = [
       heads as u32,
       kv_heads as u32,
@@ -4500,6 +4509,21 @@ impl<'a> Pass<'a> {
     );
   }
 
+  /// Rotary embedding in place over `heads` heads of `hd` from float `first` of each of `rows`
+  /// rows `stride` floats apart, at the positions `pos..`, for a model whose heads have no learned
+  /// norm. The pairs (i, i + hd / 2) rotate by the table's per-position hd / 2 cosines, then as
+  /// many sines.
+  pub fn rope_heads(
+    &mut self,
+    x: &Buffer,
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    (table, pos): (&Buffer, usize),
+  ) {
+    let params = [stride, first, hd, 0, 0, pos, 3, u32::MAX as usize].map(|v| v as u32);
+    self.run(&self.gpu.cohere().head_norm, &[x, table, table], &params, [heads, rows, 1]);
+  }
+
   /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
   /// `stride` floats apart, at the position `rope.1`.
   #[cfg(test)]
@@ -4607,6 +4631,26 @@ impl<'a> Pass<'a> {
     self.run(
       &self.gpu.cohere().qkv_norm_pack,
       &[qkv, w, table, cache],
+      &params,
+      [heads + 2 * kv_heads, 1, 1],
+    );
+  }
+
+  /// [`qkv_norm_pack_order`](Self::qkv_norm_pack_order) for a model whose heads have no learned
+  /// norm: rotates q in place and k into the cache, and packs k and v into the F16 cache, at
+  /// `pos`.
+  pub fn qkv_rope_pack_order(
+    &mut self,
+    qkv: &Buffer,
+    table: &Buffer,
+    cache: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    [cols, pos]: [usize; 2],
+  ) {
+    let params = [heads, kv_heads, hd, 0, cols, pos, 0, 1].map(|v| v as u32);
+    self.run(
+      &self.gpu.cohere().qkv_norm_pack,
+      &[qkv, table, table, cache],
       &params,
       [heads + 2 * kv_heads, 1, 1],
     );

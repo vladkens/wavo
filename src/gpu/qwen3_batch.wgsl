@@ -105,7 +105,9 @@ fn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {
 // Per-lane Q/K RMSNorm + NeoX RoPE (in place on compact `qkv`) and F16 KV pack into contiguous
 // `[lanes][cols][kv]` cache. Compact row `wg.y` maps to physical KV lane `(p.g >> (4*wg.y)) & 0xf`.
 // a: heads, b: kv_heads, c: hd (<= 256), d: eps bits, e: cols, f: stride, g: lane_map (4 bits/lane),
-// h: rope_dim | (rope_first << 31).
+// h: rope_dim | (rope_first << 31) | (no_norm << 30). Set no_norm for a model without learned Q/K
+// head norms (Llama-family): the normalisation and weights are skipped and the pairs
+// (2i, 2i + 1) rotate (interleaved RoPE) instead of NeoX (i, i + hd/2).
 // Grid: (heads + 2 * kv_heads, n_active, 1).
 @group(0) @binding(0) var<storage, read_write> qnp_x: array<f32>;
 @group(0) @binding(1) var<storage, read> qnp_w: array<f32>;
@@ -123,7 +125,8 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
   let cols = p.e;
   let stride = p.f;
   let rope_first = (p.h >> 31u) != 0u;
-  let rope_dim = p.h & 0x7fffffffu;
+  let no_norm = ((p.h >> 30u) & 1u) != 0u;
+  let rope_dim = p.h & 0x3fffffffu;
   let compact = wg.y;
   let phys = (p.g >> (4u * compact)) & 0xfu;
   let head = wg.x;
@@ -150,17 +153,21 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
   let base = compact * stride + head * hd;
   let w_off = select(0u, hd, is_k);
 
-  // Fast register-resident path for HD=128, full NeoX RoPE (MOSS / Qwen3): each thread owns one
-  // NeoX pair `(lid, lid + 64)`, avoiding staging round-trips (0 barriers for Q, 1 for K pack).
+  // Fast register-resident path for HD=128, full rope (MOSS / Qwen3 / Riva): each thread owns one
+  // pair, NeoX `(lid, lid + 64)` or, with no_norm, interleaved `(2*lid, 2*lid + 1)`, avoiding
+  // staging round-trips (0 barriers for Q, 1 for K pack).
   if (hd == 128u && rope_dim == 128u) {
-    let x0 = qnp_x[base + lid];
-    let x1 = qnp_x[base + lid + 64u];
-    let inv = inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps);
+    let i0 = select(lid, 2u * lid, no_norm);
+    let i1 = select(lid + 64u, 2u * lid + 1u, no_norm);
+    let x0 = qnp_x[base + i0];
+    let x1 = qnp_x[base + i1];
+    // The reduction (and its barrier) always runs; no_norm only ignores its result.
+    let inv = select(inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps), 1.0, no_norm);
     let tbl = pos * 128u;
     let co = qnp_rope[tbl + lid];
     let si = qnp_rope[tbl + 64u + lid];
-    let w0 = qnp_w[w_off + lid];
-    let w1 = qnp_w[w_off + 64u + lid];
+    let w0 = select(qnp_w[w_off + lid], 1.0, no_norm);
+    let w1 = select(qnp_w[w_off + 64u + lid], 1.0, no_norm);
     var r0: f32;
     var r1: f32;
     if (rope_first) {
@@ -175,11 +182,11 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
       r1 = a1 * co + a0 * si;
     }
     if (!is_k) {
-      qnp_x[base + lid] = r0;
-      qnp_x[base + lid + 64u] = r1;
+      qnp_x[base + i0] = r0;
+      qnp_x[base + i1] = r1;
     } else {
-      qnp_tmp[lid] = r0;
-      qnp_tmp[lid + 64u] = r1;
+      qnp_tmp[i0] = r0;
+      qnp_tmp[i1] = r1;
       workgroupBarrier();
       let kh = head - heads;
       let dst_base = kv_lane + kh * 64u * cols + pos;
@@ -196,7 +203,8 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
     qnp_tmp[i] = v;
     ss += v * v;
   }
-  let inv = inverseSqrt(sum64(ss, lid) / f32(hd) + eps);
+  // The reduction (and its barrier) always runs; no_norm only ignores its result.
+  let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
   workgroupBarrier();
 
   if (rope_first) {
@@ -208,36 +216,40 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
     }
     workgroupBarrier();
     for (var i = lid; i < half; i += 64u) {
-      let x0 = qnp_tmp[i];
-      let x1 = qnp_tmp[i + half];
+      let i0 = select(i, 2u * i, no_norm);
+      let i1 = select(i + half, 2u * i + 1u, no_norm);
+      let x0 = qnp_tmp[i0];
+      let x1 = qnp_tmp[i1];
       let co = qnp_rope[tbl + i];
       let si = qnp_rope[tbl + half + i];
-      qnp_tmp[i] = x0 * co - x1 * si;
-      qnp_tmp[i + half] = x1 * co + x0 * si;
+      qnp_tmp[i0] = x0 * co - x1 * si;
+      qnp_tmp[i1] = x1 * co + x0 * si;
     }
     workgroupBarrier();
     for (var i = lid; i < hd; i += 64u) {
-      let v = qnp_tmp[i] * qnp_w[w_off + i];
+      let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
       qnp_tmp[i] = v;
       if (!is_k) {
         qnp_x[base + i] = v;
       }
     }
   } else {
-    // Multiply by learned norm weights first, then apply NeoX RoPE.
+    // Multiply by learned norm weights first, then apply NeoX or interleaved RoPE.
     for (var i = lid; i < hd; i += 64u) {
-      qnp_tmp[i] = qnp_tmp[i] * inv * qnp_w[w_off + i];
+      qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
     }
     workgroupBarrier();
     let half = rope_dim / 2u;
     let tbl = pos * rope_dim;
     for (var i = lid; i < half; i += 64u) {
-      let x0 = qnp_tmp[i];
-      let x1 = qnp_tmp[i + half];
+      let i0 = select(i, 2u * i, no_norm);
+      let i1 = select(i + half, 2u * i + 1u, no_norm);
+      let x0 = qnp_tmp[i0];
+      let x1 = qnp_tmp[i1];
       let co = qnp_rope[tbl + i];
       let si = qnp_rope[tbl + half + i];
-      qnp_tmp[i] = x0 * co - x1 * si;
-      qnp_tmp[i + half] = x1 * co + x0 * si;
+      qnp_tmp[i0] = x0 * co - x1 * si;
+      qnp_tmp[i1] = x1 * co + x0 * si;
     }
     workgroupBarrier();
     if (!is_k) {
@@ -746,7 +758,8 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
 // into contiguous `[lanes][2][kv_heads][quads][cols]` data + `[lanes][2][kv_heads][sc_pairs][cols]`
 // F16 scale buffers.
 // a: heads, b: kv_heads, c: hd (multiple of 32, <= 128), d: eps bits, e: cols, f: stride,
-// g: lane_map (4 bits/lane), h: rope_dim | (rope_first << 31).
+// g: lane_map (4 bits/lane), h: rope_dim | (rope_first << 31) | (no_norm << 30). With no_norm the
+// learned Q/K norms are skipped and the pairs (2i, 2i + 1) rotate (interleaved RoPE).
 // Grid: (heads + 2 * kv_heads, n_active, 1).
 @group(0) @binding(5) var<storage, read_write> qnp_sc: array<u32>;
 
@@ -764,7 +777,8 @@ fn qkv_norm_pack_b_q8(
   let cols = p.e;
   let stride = p.f;
   let rope_first = (p.h >> 31u) != 0u;
-  let rope_dim = p.h & 0x7fffffffu;
+  let no_norm = ((p.h >> 30u) & 1u) != 0u;
+  let rope_dim = p.h & 0x3fffffffu;
   let compact = wg.y;
   let phys = (p.g >> (4u * compact)) & 0xfu;
   let head = wg.x;
@@ -826,14 +840,17 @@ fn qkv_norm_pack_b_q8(
   let w_off = select(0u, hd, is_k);
 
   if (hd == 128u && rope_dim == 128u) {
-    let x0 = qnp_x[base + lid];
-    let x1 = qnp_x[base + lid + 64u];
-    let inv = inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps);
+    let i0 = select(lid, 2u * lid, no_norm);
+    let i1 = select(lid + 64u, 2u * lid + 1u, no_norm);
+    let x0 = qnp_x[base + i0];
+    let x1 = qnp_x[base + i1];
+    // The reduction (and its barrier) always runs; no_norm only ignores its result.
+    let inv = select(inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps), 1.0, no_norm);
     let tbl = pos * 128u;
     let co = qnp_rope[tbl + lid];
     let si = qnp_rope[tbl + 64u + lid];
-    let w0 = qnp_w[w_off + lid];
-    let w1 = qnp_w[w_off + 64u + lid];
+    let w0 = select(qnp_w[w_off + lid], 1.0, no_norm);
+    let w1 = select(qnp_w[w_off + 64u + lid], 1.0, no_norm);
     var r0: f32;
     var r1: f32;
     if (rope_first) {
@@ -848,12 +865,12 @@ fn qkv_norm_pack_b_q8(
       r1 = a1 * co + a0 * si;
     }
     if (!is_k) {
-      qnp_x[base + lid] = r0;
-      qnp_x[base + lid + 64u] = r1;
+      qnp_x[base + i0] = r0;
+      qnp_x[base + i1] = r1;
       return;
     }
-    qnp_tmp[lid] = r0;
-    qnp_tmp[lid + 64u] = r1;
+    qnp_tmp[i0] = r0;
+    qnp_tmp[i1] = r1;
     workgroupBarrier();
   } else {
     var ss = 0.0;
@@ -862,7 +879,8 @@ fn qkv_norm_pack_b_q8(
       qnp_tmp[i] = v;
       ss += v * v;
     }
-    let inv = inverseSqrt(sum64(ss, lid) / f32(hd) + eps);
+    // The reduction (and its barrier) always runs; no_norm only ignores its result.
+    let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
     workgroupBarrier();
     if (rope_first) {
       let half = rope_dim / 2u;
@@ -872,16 +890,18 @@ fn qkv_norm_pack_b_q8(
       }
       workgroupBarrier();
       for (var i = lid; i < half; i += 64u) {
-        let x0 = qnp_tmp[i];
-        let x1 = qnp_tmp[i + half];
+        let i0 = select(i, 2u * i, no_norm);
+        let i1 = select(i + half, 2u * i + 1u, no_norm);
+        let x0 = qnp_tmp[i0];
+        let x1 = qnp_tmp[i1];
         let co = qnp_rope[tbl + i];
         let si = qnp_rope[tbl + half + i];
-        qnp_tmp[i] = x0 * co - x1 * si;
-        qnp_tmp[i + half] = x1 * co + x0 * si;
+        qnp_tmp[i0] = x0 * co - x1 * si;
+        qnp_tmp[i1] = x1 * co + x0 * si;
       }
       workgroupBarrier();
       for (var i = lid; i < hd; i += 64u) {
-        let v = qnp_tmp[i] * qnp_w[w_off + i];
+        let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
         qnp_tmp[i] = v;
         if (!is_k) {
           qnp_x[base + i] = v;
@@ -889,18 +909,20 @@ fn qkv_norm_pack_b_q8(
       }
     } else {
       for (var i = lid; i < hd; i += 64u) {
-        qnp_tmp[i] = qnp_tmp[i] * inv * qnp_w[w_off + i];
+        qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
       }
       workgroupBarrier();
       let half = rope_dim / 2u;
       let tbl = pos * rope_dim;
       for (var i = lid; i < half; i += 64u) {
-        let x0 = qnp_tmp[i];
-        let x1 = qnp_tmp[i + half];
+        let i0 = select(i, 2u * i, no_norm);
+        let i1 = select(i + half, 2u * i + 1u, no_norm);
+        let x0 = qnp_tmp[i0];
+        let x1 = qnp_tmp[i1];
         let co = qnp_rope[tbl + i];
         let si = qnp_rope[tbl + half + i];
-        qnp_tmp[i] = x0 * co - x1 * si;
-        qnp_tmp[i + half] = x1 * co + x0 * si;
+        qnp_tmp[i0] = x0 * co - x1 * si;
+        qnp_tmp[i1] = x1 * co + x0 * si;
       }
       workgroupBarrier();
       if (!is_k) {

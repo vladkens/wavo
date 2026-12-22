@@ -35,8 +35,9 @@ fn total(v: f32, lid: u32) -> f32 {
 // Head wg.x of row wg.y in place: x · w / √(mean(x²) + eps) over its hd values, then with g = 1
 // pairs (i, i + hd/2) by the table's [position][cos | sin] of hd/2 frequencies each, at position
 // f + wg.y. a: floats per row, b: the first head's first float, c: hd, d: eps bits, e: the norm's
-// offset in w, f: the first position, g: 1 to norm then rotate, 2 to rotate then norm, h: the
-// first head normed by the hd values after e instead (k's heads after q's).
+// offset in w, f: the first position, g: 1 to norm then rotate, 2 to rotate then norm, 3 to
+// rotate only (no learned norm), h: the first head normed by the hd values after e instead
+// (k's heads after q's).
 
 @group(0) @binding(0) var<storage, read_write> hn_x: array<f32>;
 @group(0) @binding(1) var<storage, read> hn_w: array<f32>;
@@ -47,33 +48,40 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let hd = p.c;
   let half = hd / 2u;
   let at = wg.y * p.a + p.b + wg.x * hd;
+  // g == 3: no learned norm, only the rotation (a model without q/k head norms). The reduction
+  // still runs (a barrier is never under a branch), but its result and the weights are ignored.
+  let skip = p.g == 3u;
   let e = select(p.e, p.e + hd, wg.x >= p.h);
   var s = 0.0;
   for (var i = lid; i < hd; i += 64u) {
     let v = hn_x[at + i];
     s += v * v;
   }
-  let r = 1.0 / sqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d));
+  let r = select(1.0, 1.0 / sqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d)), !skip);
   let t = (p.f + wg.y) * hd;
   for (var i = lid; i < half; i += 64u) {
+    let i0 = select(i, 2u * i, skip);
+    let i1 = select(half + i, 2u * i + 1u, skip);
+    let w0 = select(hn_w[e + i], 1.0, skip);
+    let w1 = select(hn_w[e + half + i], 1.0, skip);
     if (p.g == 2u) {
-      let x0 = hn_x[at + i] * r;
-      let x1 = hn_x[at + half + i] * r;
+      let x0 = hn_x[at + i0] * r;
+      let x1 = hn_x[at + i1] * r;
       let cs = hn_t[t + i];
       let sn = hn_t[t + half + i];
-      hn_x[at + i] = (x0 * cs - x1 * sn) * hn_w[e + i];
-      hn_x[at + half + i] = (x1 * cs + x0 * sn) * hn_w[e + half + i];
+      hn_x[at + i0] = (x0 * cs - x1 * sn) * w0;
+      hn_x[at + i1] = (x1 * cs + x0 * sn) * w1;
     } else {
-      let x0 = hn_x[at + i] * r * hn_w[e + i];
-      let x1 = hn_x[at + half + i] * r * hn_w[e + half + i];
-      if (p.g == 1u) {
+      let x0 = hn_x[at + i0] * r * w0;
+      let x1 = hn_x[at + i1] * r * w1;
+      if (p.g == 1u || skip) {
         let cs = hn_t[t + i];
         let sn = hn_t[t + half + i];
-        hn_x[at + i] = x0 * cs - x1 * sn;
-        hn_x[at + half + i] = x1 * cs + x0 * sn;
+        hn_x[at + i0] = x0 * cs - x1 * sn;
+        hn_x[at + i1] = x1 * cs + x0 * sn;
       } else {
-        hn_x[at + i] = x0;
-        hn_x[at + half + i] = x1;
+        hn_x[at + i0] = x0;
+        hn_x[at + i1] = x1;
       }
     }
   }
@@ -102,7 +110,8 @@ fn swiglu_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 
 // Fused single-token q_norm + k_norm + NeoX RoPE + F16 KV cache pack for GQA decoder steps.
 // Grid: (heads + 2 * kv_heads, 1, 1).
-// a: heads, b: kv_heads, c: hd, d: eps bits, e: cache cols, f: pos, g: 1 to rotate before norm.
+// a: heads, b: kv_heads, c: hd, d: eps bits, e: cache cols, f: pos, g: 1 to rotate before norm,
+// h: 1 to skip the learned head norm (rotate only).
 
 @group(0) @binding(3) var<storage, read_write> qp_kv: array<u32>;
 
@@ -143,36 +152,43 @@ fn qkv_norm_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
   let is_k = h >= heads;
   let idx = select(h, h - heads, is_k);
   let at = select(idx * hd, q_len + idx * hd, is_k);
-  let w_off = select(0u, hd, is_k);
+  // h == 1: no learned head norm, only the rotation (a model without q/k head norms). The
+  // reduction still runs (a barrier is never under a branch), but its result is ignored.
+  let skip = p.h == 1u;
+  let w_off = select(select(0u, hd, is_k), 0u, skip);
   var s = 0.0;
   for (var i = lid; i < hd; i += 64u) {
     let v = hn_x[at + i];
     s += v * v;
   }
-  let r = inverseSqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d));
+  let r = select(inverseSqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d)), 1.0, skip);
   let t = pos * hd;
   for (var i = lid; i < half; i += 64u) {
+    let i0 = select(i, 2u * i, skip);
+    let i1 = select(half + i, 2u * i + 1u, skip);
     let cs = hn_t[t + i];
     let sn = hn_t[t + half + i];
+    let w0 = select(hn_w[w_off + i], 1.0, skip);
+    let w1 = select(hn_w[w_off + half + i], 1.0, skip);
     var r0: f32;
     var r1: f32;
     if (p.g == 1u) {
-      let x0 = hn_x[at + i] * r;
-      let x1 = hn_x[at + half + i] * r;
-      r0 = (x0 * cs - x1 * sn) * hn_w[w_off + i];
-      r1 = (x1 * cs + x0 * sn) * hn_w[w_off + half + i];
+      let x0 = hn_x[at + i0] * r;
+      let x1 = hn_x[at + i1] * r;
+      r0 = (x0 * cs - x1 * sn) * w0;
+      r1 = (x1 * cs + x0 * sn) * w1;
     } else {
-      let x0 = hn_x[at + i] * r * hn_w[w_off + i];
-      let x1 = hn_x[at + half + i] * r * hn_w[w_off + half + i];
+      let x0 = hn_x[at + i0] * r * w0;
+      let x1 = hn_x[at + i1] * r * w1;
       r0 = x0 * cs - x1 * sn;
       r1 = x1 * cs + x0 * sn;
     }
     if (is_k) {
-      qp_tmp[i] = r0;
-      qp_tmp[half + i] = r1;
+      qp_tmp[i0] = r0;
+      qp_tmp[i1] = r1;
     } else {
-      hn_x[at + i] = r0;
-      hn_x[at + half + i] = r1;
+      hn_x[at + i0] = r0;
+      hn_x[at + i1] = r1;
     }
   }
   if (is_k) {

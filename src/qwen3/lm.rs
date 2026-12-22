@@ -25,6 +25,9 @@ pub struct Config {
   pub eps: f32,
   /// Apply NeoX RoPE before multiplying by learned Q/K RMSNorm weights (Hunyuan Dense V1).
   pub rope_first: bool,
+  /// Whether each q/k head has a learned RMS norm (`attn_q_norm`/`attn_k_norm`). Llama-family
+  /// models such as Riva-Translate have none: their heads only rotate.
+  pub qk_norm: bool,
 }
 
 impl Config {
@@ -71,11 +74,12 @@ pub struct Lm {
   lm_head: Option<Linear>,
 }
 
-/// `qkv` is `[q | k | v]`, `up` `[up | gate]`; `heads` holds q's head norm, then k's.
+/// `qkv` is `[q | k | v]`, `up` `[up | gate]`; `heads` holds q's head norm, then k's, when the
+/// model has one.
 struct Layer {
   norm_attn: Channels,
   qkv: StackedLinear,
-  heads: Buffer,
+  heads: Option<Buffer>,
   out: Linear,
   norm_ffn: Channels,
   up: Linear,
@@ -175,11 +179,17 @@ impl Lm {
       let w = |n: &str, dims: &[usize]| g.tensor(&layer_name(i, n), dims);
       let qkv =
         [w("attn.q", &[d, cfg.q()])?, w("attn.k", &[d, cfg.kv()])?, w("attn.v", &[d, cfg.kv()])?];
-      let norms = [w("attn.q_norm", &[cfg.hd])?.to_f32()?, w("attn.k_norm", &[cfg.hd])?.to_f32()?];
+      let heads = if cfg.qk_norm {
+        let norms =
+          [w("attn.q_norm", &[cfg.hd])?.to_f32()?, w("attn.k_norm", &[cfg.hd])?.to_f32()?];
+        Some(gpu.upload(&norms.concat())?)
+      } else {
+        None
+      };
       Ok(Layer {
         norm_attn: channels(&layer_name(i, "norm_attn"))?,
         qkv: gpu.linear_grouped(&qkv)?,
-        heads: gpu.upload(&norms.concat())?,
+        heads,
         out: gpu.linear(&[w("attn.o", &[cfg.q(), d])?], &[])?,
         norm_ffn: channels(&layer_name(i, "norm_ffn"))?,
         up: gpu.linear_interleaved(&w("ffn.up", &[d, f])?, &w("ffn.gate", &[d, f])?)?,
@@ -341,15 +351,23 @@ impl Lm {
     p.layers(&q8_layers, |p, &(l, cache, scales)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
-      p.qk_norm_order(
-        &b.qkv,
-        &l.heads,
-        rows,
-        [stride, c.heads, c.kv_heads, c.hd],
-        c.eps,
-        rope,
-        c.rope_first,
-      );
+      match (&l.heads, rope) {
+        (Some(heads), rope) => p.qk_norm_order(
+          &b.qkv,
+          heads,
+          rows,
+          [stride, c.heads, c.kv_heads, c.hd],
+          c.eps,
+          rope,
+          c.rope_first,
+        ),
+        // No learned head norm: rotate q and k in place, each over its own heads.
+        (None, Some((table, pos))) => {
+          p.rope_heads(&b.qkv, rows, [stride, 0, c.heads, c.hd], (table, pos));
+          p.rope_heads(&b.qkv, rows, [stride, c.q(), c.kv_heads, c.hd], (table, pos));
+        }
+        (None, None) => {}
+      }
       let group = c.heads / c.kv_heads;
       if let (Some(scales), Some(prefill_kv)) = (scales, b.prefill_kv.as_ref()) {
         p.pack_at(&b.qkv, [q, stride], prefill_kv, 0, rows, kv, [rows, 0]);
@@ -408,16 +426,21 @@ impl Lm {
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.gemv_rms_stacked(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps);
-      p.qkv_norm_pack_order(
-        &b.qkv,
-        &l.heads,
-        &b.rope,
-        cache,
-        [c.heads, c.kv_heads, c.hd],
-        c.eps,
-        [b.cols, pos],
-        c.rope_first,
-      );
+      match &l.heads {
+        Some(heads) => p.qkv_norm_pack_order(
+          &b.qkv,
+          heads,
+          &b.rope,
+          cache,
+          [c.heads, c.kv_heads, c.hd],
+          c.eps,
+          [b.cols, pos],
+          c.rope_first,
+        ),
+        None => {
+          p.qkv_rope_pack_order(&b.qkv, &b.rope, cache, [c.heads, c.kv_heads, c.hd], [b.cols, pos])
+        }
+      }
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);
       p.gemv(&b.att, &l.out, &b.x, Epilogue::Residual(1.0), 0);
@@ -464,15 +487,22 @@ impl Lm {
       for (lane, &pos) in positions.iter().enumerate().take(lanes) {
         let kv_off = lane * b.cols * kv;
         let cache = &b.cache[i];
-        p.qk_norm_lane(
-          &b.qkv,
-          &l.heads,
-          lane,
-          [stride, c.heads, c.kv_heads, c.hd],
-          c.eps,
-          (&b.rope, pos),
-          c.rope_first,
-        );
+        match &l.heads {
+          Some(heads) => p.qk_norm_lane(
+            &b.qkv,
+            heads,
+            lane,
+            [stride, c.heads, c.kv_heads, c.hd],
+            c.eps,
+            (&b.rope, pos),
+            c.rope_first,
+          ),
+          // No learned head norm: rotate q and k in place, each over its own heads.
+          None => {
+            p.rope_heads(&b.qkv, 1, [stride, lane * stride, c.heads, c.hd], (&b.rope, pos));
+            p.rope_heads(&b.qkv, 1, [stride, lane * stride + q, c.kv_heads, c.hd], (&b.rope, pos));
+          }
+        }
         p.pack_at(&b.qkv, [lane * stride + q, stride], cache, kv_off, 1, kv, [b.cols, pos]);
         p.attend_lane(
           &b.qkv,
@@ -537,10 +567,14 @@ impl Lm {
         n_active,
         c.eps,
       );
+      // Without learned head norms the kernel rotates only; its weight binding is ignored, so
+      // reuse the rotary table (as the single-sequence `qkv_rope_pack_order` does).
+      let no_norm = !c.qk_norm;
+      let heads = l.heads.as_ref().unwrap_or(&b.rope);
       if let Some(scales) = b.q8_scales.as_ref().map(|s| &s[i]) {
         p.q3b_qkv_norm_pack_q8(
           &b.qkv,
-          &l.heads,
+          heads,
           &b.rope,
           cache,
           scales,
@@ -550,6 +584,7 @@ impl Lm {
           c.eps,
           [b.cols, stride],
           c.rope_first,
+          no_norm,
           lane_map,
         );
         p.q3b_attend_q8(
@@ -567,7 +602,7 @@ impl Lm {
       } else {
         p.q3b_qkv_norm_pack(
           &b.qkv,
-          &l.heads,
+          heads,
           &b.rope,
           cache,
           pos_buf,
@@ -576,6 +611,7 @@ impl Lm {
           c.eps,
           [b.cols, stride],
           c.rope_first,
+          no_norm,
           lane_map,
         );
         p.q3b_attend(
@@ -621,28 +657,32 @@ mod tests {
     ts.push((name.to_string(), dims.to_vec(), random(n, seed)));
   }
 
-  /// A tiny Qwen3 LM (d 64, 2 heads of 32, one K/V head, 2 layers) with random weights and the
-  /// given vocabulary (40 is not a multiple of 32, so its logits row is wider than it).
-  fn tiny_with(gpu: &Gpu, rope_first: bool, vocab: usize) -> Lm {
+  /// A tiny Qwen3 LM (`d = 2·hd`, 2 heads of `hd`, one K/V head, 2 layers) with random weights,
+  /// learned Q/K head norms when `qk_norm`, and the given vocabulary (40 is not a multiple of 32,
+  /// so its logits row is wider than it).
+  fn tiny_model(gpu: &Gpu, hd: usize, rope_first: bool, qk_norm: bool, vocab: usize) -> Lm {
+    let d = 2 * hd;
     let cfg =
-      Config { d: 64, heads: 2, kv_heads: 1, hd: 32, layers: 2, d_ff: 64, eps: 1e-6, rope_first };
+      Config { d, heads: 2, kv_heads: 1, hd, layers: 2, d_ff: d, eps: 1e-6, rope_first, qk_norm };
     let mut ts = Vec::new();
-    add(&mut ts, "dec.token_embd.weight", &[64, vocab], 1);
-    add(&mut ts, "dec.output_norm.weight", &[64], 2);
+    add(&mut ts, "dec.token_embd.weight", &[d, vocab], 1);
+    add(&mut ts, "dec.output_norm.weight", &[d], 2);
     for i in 0..cfg.layers {
       let p = |n: &str| format!("dec.blocks.{i}.{n}.weight");
       let s = 10 * i as u32;
-      add(&mut ts, &p("norm_attn"), &[64], s + 1);
-      add(&mut ts, &p("attn.q"), &[64, 64], s + 2);
-      add(&mut ts, &p("attn.k"), &[64, 32], s + 3);
-      add(&mut ts, &p("attn.v"), &[64, 32], s + 4);
-      add(&mut ts, &p("attn.q_norm"), &[32], s + 5);
-      add(&mut ts, &p("attn.k_norm"), &[32], s + 6);
-      add(&mut ts, &p("attn.o"), &[64, 64], s + 7);
-      add(&mut ts, &p("norm_ffn"), &[64], s + 8);
-      add(&mut ts, &p("ffn.up"), &[64, 64], s + 9);
-      add(&mut ts, &p("ffn.gate"), &[64, 64], s + 10);
-      add(&mut ts, &p("ffn.down"), &[64, 64], s + 11);
+      add(&mut ts, &p("norm_attn"), &[d], s + 1);
+      add(&mut ts, &p("attn.q"), &[d, 2 * hd], s + 2);
+      add(&mut ts, &p("attn.k"), &[d, hd], s + 3);
+      add(&mut ts, &p("attn.v"), &[d, hd], s + 4);
+      if qk_norm {
+        add(&mut ts, &p("attn.q_norm"), &[hd], s + 5);
+        add(&mut ts, &p("attn.k_norm"), &[hd], s + 6);
+      }
+      add(&mut ts, &p("attn.o"), &[2 * hd, d], s + 7);
+      add(&mut ts, &p("norm_ffn"), &[d], s + 8);
+      add(&mut ts, &p("ffn.up"), &[d, d], s + 9);
+      add(&mut ts, &p("ffn.gate"), &[d, d], s + 10);
+      add(&mut ts, &p("ffn.down"), &[d, d], s + 11);
     }
     let bytes: Vec<Vec<u8>> = ts.iter().map(|t| bytemuck::cast_slice(&t.2).to_vec()).collect();
     let refs: Vec<(&str, &[usize], Type, &[u8])> = ts
@@ -651,6 +691,10 @@ mod tests {
       .map(|(t, b)| (t.0.as_str(), t.1.as_slice(), Type::F32, b.as_slice()))
       .collect();
     Lm::load(gpu, &Gguf::with_tensors(&refs), cfg, vocab).unwrap()
+  }
+
+  fn tiny_with(gpu: &Gpu, rope_first: bool, vocab: usize) -> Lm {
+    tiny_model(gpu, 32, rope_first, true, vocab)
   }
 
   fn tiny(gpu: &Gpu) -> Lm {
@@ -754,6 +798,15 @@ mod tests {
   fn batch_step_matches_single_sequence() {
     let Ok(gpu) = Gpu::new(false, None) else { return };
     let lm = tiny(&gpu);
+    let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
+    check_batch(&gpu, &lm, &prompts, 64, 6, &[2, 4, 6]);
+  }
+
+  /// A model without learned Q/K head norms (interleaved RoPE) also batches like it decodes alone.
+  #[test]
+  fn batch_step_no_qk_norm_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny_model(&gpu, 32, false, false, 40);
     let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
     check_batch(&gpu, &lm, &prompts, 64, 6, &[2, 4, 6]);
   }
@@ -939,8 +992,17 @@ mod tests {
     let Ok(gpu) = Gpu::new(false, None) else { return };
     for (hd, cols, prompt_len) in [(32usize, 64usize, 5usize), (128, 320, 270)] {
       let d = 2 * hd;
-      let cfg =
-        Config { d, heads: 2, kv_heads: 1, hd, layers: 2, d_ff: d, eps: 1e-6, rope_first: false };
+      let cfg = Config {
+        d,
+        heads: 2,
+        kv_heads: 1,
+        hd,
+        layers: 2,
+        d_ff: d,
+        eps: 1e-6,
+        rope_first: false,
+        qk_norm: true,
+      };
       let vocab = 40usize;
       let mut ts = Vec::new();
       add(&mut ts, "dec.token_embd.weight", &[d, vocab], 101);
@@ -1037,6 +1099,106 @@ mod tests {
         }
       }
       assert!(max_err < 0.08, "hd={hd}: Q8_0 KV max logit diff {max_err} too large");
+    }
+  }
+
+  /// Prefill each prompt into its own lane, run one `record_batch_step_fast` step, and return the
+  /// logits of every lane (`q8` selects the Q8_0 KV cache).
+  fn fast_step_logits(gpu: &Gpu, lm: &Lm, prompts: &[&[u32]], cols: usize, q8: bool) -> Vec<f32> {
+    let table = rope_table(10_000.0, lm.cfg.hd, cols);
+    let lanes = prompts.len();
+    let max_pre = prompts.iter().map(|p| p.len()).max().unwrap();
+    let bb = if q8 {
+      lm.batch_buffers_q8(gpu, max_pre, cols, lanes, &table)
+    } else {
+      lm.batch_buffers(gpu, max_pre, cols, lanes, &table)
+    };
+    let pre_ids = gpu.buffer(lanes * max_pre);
+    let mut pbits = vec![0.0f32; lanes * max_pre];
+    for (l, p) in prompts.iter().enumerate() {
+      for (j, &t) in p.iter().enumerate() {
+        pbits[l * max_pre + j] = f32::from_bits(t);
+      }
+    }
+    gpu.write(&pre_ids, &pbits);
+    let pre_read = gpu.readback(1);
+    gpu
+      .run(&mut Vec::new(), &bb.x, &pre_read, 1, |p| {
+        for (l, prompt) in prompts.iter().enumerate() {
+          let last = prompt.len() - 1;
+          if last > 0 {
+            p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
+            lm.record_rows_at(p, &bb, last, 0, l);
+          }
+        }
+      })
+      .unwrap();
+    let pos_buf = gpu.buffer(lanes);
+    let pos_bits: Vec<f32> = prompts.iter().map(|p| f32::from_bits((p.len() - 1) as u32)).collect();
+    gpu.write(&pos_buf, &pos_bits);
+    let tok_buf = gpu.buffer(lanes);
+    let tbits: Vec<f32> = prompts.iter().map(|p| f32::from_bits(*p.last().unwrap())).collect();
+    gpu.write(&tok_buf, &tbits);
+    let max_pos = prompts.iter().map(|p| p.len() - 1).max().unwrap();
+    let active: Vec<usize> = (0..lanes).collect();
+    let w = lm.logits_width();
+    let read = gpu.readback(lanes * w);
+    gpu
+      .run(&mut Vec::new(), &bb.logits, &read, lanes * w, |p| {
+        lm.record_batch_step_fast(p, &bb, &active, (&tok_buf, 0), &pos_buf, max_pos);
+      })
+      .unwrap()
+  }
+
+  /// One single-sequence `record_step` step's logits after prefill.
+  fn single_step_logits(gpu: &Gpu, lm: &Lm, prompt: &[u32], cols: usize) -> Vec<f32> {
+    let table = rope_table(10_000.0, lm.cfg.hd, cols);
+    let b = lm.buffers(gpu, prompt.len().max(1), cols, &table);
+    let (ids, read) = (gpu.buffer(prompt.len()), gpu.readback(lm.logits_width()));
+    let bits: Vec<f32> = prompt.iter().map(|&t| f32::from_bits(t)).collect();
+    gpu.write(&ids, &bits);
+    let last = prompt.len() - 1;
+    gpu
+      .run(&mut Vec::new(), &b.logits, &read, lm.logits_width(), |p| {
+        if last > 0 {
+          p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
+          lm.record_rows(p, &b, last, 0);
+        }
+        lm.record_step(p, &b, (&ids, last), last);
+      })
+      .unwrap()
+  }
+
+  /// A model without learned Q/K head norms (Riva-style interleaved RoPE) decodes the same tokens
+  /// through the batched `qk_norm == false` kernel as through single-sequence `record_step`, for
+  /// both the generic (`hd = 32`) and the HD=128 register-resident path, and its Q8_0 KV keeps the
+  /// F16 logits within a small tolerance.
+  #[test]
+  fn batch_step_fast_no_qk_norm_matches_single_sequence() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    for hd in [32usize, 128] {
+      let lm = tiny_model(&gpu, hd, false, false, 40);
+      let cols = 64;
+      let p0: Vec<u32> = (1..=7).collect();
+      let p1: Vec<u32> = (2..=9).collect();
+      let p2: Vec<u32> = (3..=5).collect();
+      let prompts: [&[u32]; 3] = [p0.as_slice(), p1.as_slice(), p2.as_slice()];
+      let f16 = fast_step_logits(&gpu, &lm, &prompts, cols, false);
+      let q8 = fast_step_logits(&gpu, &lm, &prompts, cols, true);
+      let w = lm.logits_width();
+      let am = |v: &[f32]| (0..lm.vocab).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+      for (lane, prompt) in prompts.iter().enumerate() {
+        let want = single_step_logits(&gpu, &lm, prompt, cols);
+        let row = &f16[lane * w..lane * w + lm.vocab];
+        assert_eq!(am(row), am(&want), "hd={hd} lane {lane}: batched no-norm argmax");
+        let mut max_err = 0.0f32;
+        for j in 0..lm.vocab {
+          let (a, b) = (row[j], q8[lane * w + j]);
+          assert!(a.is_finite() && b.is_finite(), "hd={hd} non-finite logit");
+          max_err = max_err.max((a - b).abs());
+        }
+        assert!(max_err < 0.08, "hd={hd} lane {lane}: Q8_0 KV max logit diff {max_err} too large");
+      }
     }
   }
 }

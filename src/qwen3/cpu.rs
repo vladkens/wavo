@@ -82,6 +82,23 @@ impl Encoder {
   }
 }
 
+/// Rotary embedding in place over `heads` heads of `hd` from float `first` of each row `stride`
+/// floats apart: interleaved pairs `(2i, 2i + 1)` (llama/Mistral-NeMo convention) rotate by the
+/// table row's `hd / 2` cosines, then as many sines.
+fn rope_heads(x: &mut [f32], stride: usize, first: usize, heads: usize, hd: usize, table: &[f32]) {
+  let half = hd / 2;
+  for (j, row) in x.chunks_exact_mut(stride).enumerate() {
+    let (cos, sin) = table[j * hd..][..hd].split_at(half);
+    for head in row[first..][..heads * hd].chunks_exact_mut(hd) {
+      for i in 0..half {
+        let (a, b) = (head[2 * i], head[2 * i + 1]);
+        head[2 * i] = a * cos[i] - b * sin[i];
+        head[2 * i + 1] = a * sin[i] + b * cos[i];
+      }
+    }
+  }
+}
+
 pub struct Lm {
   cfg: lm::Config,
   vocab: usize,
@@ -90,12 +107,12 @@ pub struct Lm {
   embed: Linear,
 }
 
-/// `qkv` is `[q | k | v]`, `up` `[up | gate]`.
+/// `qkv` is `[q | k | v]`, `up` `[up | gate]`; the head norms are absent on models without them.
 struct Layer {
   norm_attn: Vec<f32>,
   qkv: Linear,
-  q_norm: Vec<f32>,
-  k_norm: Vec<f32>,
+  q_norm: Option<Vec<f32>>,
+  k_norm: Option<Vec<f32>>,
   out: Linear,
   norm_ffn: Vec<f32>,
   up: Linear,
@@ -171,11 +188,16 @@ impl Lm {
       let w = |n: &str, dims: &[usize]| g.tensor(&layer_name(i, n), dims);
       let qkv =
         [w("attn.q", &[d, cfg.q()])?, w("attn.k", &[d, cfg.kv()])?, w("attn.v", &[d, cfg.kv()])?];
+      let (q_norm, k_norm) = if cfg.qk_norm {
+        (Some(w("attn.q_norm", &[cfg.hd])?.to_f32()?), Some(w("attn.k_norm", &[cfg.hd])?.to_f32()?))
+      } else {
+        (None, None)
+      };
       Ok(Layer {
         norm_attn: w("norm_attn", &[d])?.to_f32()?,
         qkv: Linear::new(&qkv, Vec::new())?,
-        q_norm: w("attn.q_norm", &[cfg.hd])?.to_f32()?,
-        k_norm: w("attn.k_norm", &[cfg.hd])?.to_f32()?,
+        q_norm,
+        k_norm,
         out: Linear::new(&[w("attn.o", &[cfg.q(), d])?], Vec::new())?,
         norm_ffn: w("norm_ffn", &[d])?.to_f32()?,
         up: Linear::new(&[w("ffn.up", &[d, f])?, w("ffn.gate", &[d, f])?], Vec::new())?,
@@ -482,22 +504,30 @@ impl Lm {
     for (li, l) in self.layers.iter().enumerate() {
       rms_norm(&x, &l.norm_attn, &mut y, cfg.eps);
       mm(&y, &l.qkv, &mut qkv, Epilogue::Bias);
-      head_norm_order(
-        &mut qkv,
-        [stride, 0, cfg.heads],
-        &l.q_norm,
-        cfg.eps,
-        Some(table),
-        cfg.rope_first,
-      );
-      head_norm_order(
-        &mut qkv,
-        [stride, q, cfg.kv_heads],
-        &l.k_norm,
-        cfg.eps,
-        Some(table),
-        cfg.rope_first,
-      );
+      match (&l.q_norm, &l.k_norm) {
+        (Some(qn), Some(kn)) => {
+          head_norm_order(
+            &mut qkv,
+            [stride, 0, cfg.heads],
+            qn,
+            cfg.eps,
+            Some(table),
+            cfg.rope_first,
+          );
+          head_norm_order(
+            &mut qkv,
+            [stride, q, cfg.kv_heads],
+            kn,
+            cfg.eps,
+            Some(table),
+            cfg.rope_first,
+          );
+        }
+        _ => {
+          rope_heads(&mut qkv, stride, 0, cfg.heads, hd, table);
+          rope_heads(&mut qkv, stride, q, cfg.kv_heads, hd, table);
+        }
+      }
       self.pack_layer(li, &qkv, rows, pos, c);
       if rows == 1 {
         self.attend_step(li, &qkv, c, pos + 1, &mut att, &mut scores);
@@ -539,22 +569,30 @@ impl Lm {
     for (li, l) in self.layers.iter().enumerate() {
       rms_norm(&s.x, &l.norm_attn, &mut s.y, cfg.eps);
       gemv(&s.y, &l.qkv, &mut s.qkv, Epilogue::Bias);
-      head_norm_order(
-        &mut s.qkv,
-        [stride, 0, cfg.heads],
-        &l.q_norm,
-        cfg.eps,
-        Some(table),
-        cfg.rope_first,
-      );
-      head_norm_order(
-        &mut s.qkv,
-        [stride, q, cfg.kv_heads],
-        &l.k_norm,
-        cfg.eps,
-        Some(table),
-        cfg.rope_first,
-      );
+      match (&l.q_norm, &l.k_norm) {
+        (Some(qn), Some(kn)) => {
+          head_norm_order(
+            &mut s.qkv,
+            [stride, 0, cfg.heads],
+            qn,
+            cfg.eps,
+            Some(table),
+            cfg.rope_first,
+          );
+          head_norm_order(
+            &mut s.qkv,
+            [stride, q, cfg.kv_heads],
+            kn,
+            cfg.eps,
+            Some(table),
+            cfg.rope_first,
+          );
+        }
+        _ => {
+          rope_heads(&mut s.qkv, stride, 0, cfg.heads, hd, table);
+          rope_heads(&mut s.qkv, stride, q, cfg.kv_heads, hd, table);
+        }
+      }
       self.pack_layer(li, &s.qkv, 1, pos, c);
       self.attend_step(li, &s.qkv, c, pos + 1, &mut s.att, &mut s.scores);
       gemv(&s.att, &l.out, &mut s.x, Epilogue::Residual(1.0));

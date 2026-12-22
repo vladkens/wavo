@@ -1510,8 +1510,75 @@ fn ggml_id(ty: Type) -> u32 {
   }
 }
 
+/// A metadata value for [`Gguf::with_meta`] in tests.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) enum TestValue {
+  U32(u32),
+  F32(f32),
+  Str(&'static str),
+  ArrI32(Vec<i32>),
+  ArrStr(Vec<&'static str>),
+}
+
+#[cfg(test)]
+impl TestValue {
+  fn type_id(&self) -> u32 {
+    match self {
+      Self::U32(_) => 4,
+      Self::F32(_) => 6,
+      Self::Str(_) => 8,
+      Self::ArrI32(_) | Self::ArrStr(_) => 9,
+    }
+  }
+
+  fn write(&self, out: &mut Vec<u8>) {
+    match self {
+      Self::U32(v) => out.extend_from_slice(&v.to_le_bytes()),
+      Self::F32(v) => out.extend_from_slice(&v.to_le_bytes()),
+      Self::Str(s) => write_str(out, s),
+      Self::ArrI32(items) => {
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for v in items {
+          out.extend_from_slice(&v.to_le_bytes());
+        }
+      }
+      Self::ArrStr(items) => {
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for s in items {
+          write_str(out, s);
+        }
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+fn write_str(out: &mut Vec<u8>, s: &str) {
+  out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+  out.extend_from_slice(s.as_bytes());
+}
+
 #[cfg(test)]
 impl Gguf {
+  /// An in-memory file holding only metadata `(key, value)` entries, for tests of the readers
+  /// that do not touch tensor data.
+  pub(crate) fn with_meta(meta: &[(&str, TestValue)]) -> Self {
+    let mut head = Vec::new();
+    let mut map = HashMap::new();
+    for (key, value) in meta {
+      write_str(&mut head, key);
+      let ty = value.type_id();
+      head.extend_from_slice(&ty.to_le_bytes());
+      let pos = head.len();
+      value.write(&mut head);
+      map.insert((*key).to_string(), (ty, pos));
+    }
+    Self { path: None, head, meta: map, tensors: HashMap::new(), data: 0 }
+  }
+
   /// An in-memory file holding `(name, ggml dims, type, data)` tensors, for tests.
   pub(crate) fn with_tensors(tensors: &[(&str, &[usize], Type, &[u8])]) -> Self {
     let mut head = Vec::new();

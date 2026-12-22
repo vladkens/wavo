@@ -773,6 +773,7 @@ impl Moss {
       d_ff: cfg.text.ffn,
       eps: cfg.text.rms_eps,
       rope_first: false,
+      qk_norm: true,
     };
     let load_tok = || {
       let tokens = g.array::<&str>("tokenizer.tokens")?;
