@@ -64,10 +64,13 @@ pub fn speakers(path: &Path) -> bool {
   architecture(path).as_deref() == Some("moss_transcribe_diarize")
 }
 
-/// Whether the model file is a text translation GGUF (`qwen35`, `hunyuan-dense`, `qwen3` or
-/// `gemma3`).
+/// Whether the model file is a text translation GGUF (`qwen35`, `hunyuan-dense`, `qwen3`,
+/// `gemma3` or `gemma4`).
 pub fn translation(path: &Path) -> bool {
-  matches!(architecture(path).as_deref(), Some("qwen35" | "hunyuan-dense" | "qwen3" | "gemma3"))
+  matches!(
+    architecture(path).as_deref(),
+    Some("qwen35" | "hunyuan-dense" | "qwen3" | "gemma3" | "gemma4")
+  )
 }
 
 /// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other
@@ -190,6 +193,32 @@ mod tests {
     std::fs::write(&path, &nested).unwrap();
     assert_eq!(architecture(&path), None);
     std::fs::remove_file(path).unwrap();
+  }
+
+  /// A GGUF holding only `general.architecture = arch`, at a path unique to it.
+  fn architecture_file(arch: &str) -> std::path::PathBuf {
+    let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+    gguf.extend(0u64.to_le_bytes()); // tensors
+    gguf.extend(1u64.to_le_bytes()); // keys
+    gguf.extend((b"general.architecture".len() as u64).to_le_bytes());
+    gguf.extend(b"general.architecture");
+    gguf.extend(8u32.to_le_bytes());
+    gguf.extend((arch.len() as u64).to_le_bytes());
+    gguf.extend(arch.as_bytes());
+    let path = std::env::temp_dir().join(format!("wavo-arch-{}-{arch}.gguf", std::process::id()));
+    std::fs::write(&path, &gguf).unwrap();
+    path
+  }
+
+  #[test]
+  fn translation_routes_gemma4_like_the_other_translators() {
+    let archs = ["gemma4", "gemma3", "qwen3", "qwen35", "hunyuan-dense", "gigaam"];
+    for arch in archs {
+      let path = architecture_file(arch);
+      assert_eq!(translation(&path), arch != "gigaam", "{arch}");
+      std::fs::remove_file(path).unwrap();
+    }
+    assert!(!translation(Path::new("/nonexistent.gguf")));
   }
 
   #[test]

@@ -20,8 +20,8 @@ pub(crate) const ARCH: &str = "gemma4";
 /// Separates the system and user messages in a prompt handed to [`encode_chat`].
 pub(crate) const PROMPT_SPLIT: char = '\u{0}';
 
-/// Floats of one row of the widest activation (the PLE projection is `layers * ple_dim`).
-const MAX_HEAD: usize = 1024;
+/// The widest head, set by the GPU attention kernel (`Pass::g4_attend`); Gemma 4 uses 256 and 512.
+const MAX_HEAD: usize = crate::gpu::G4_MAX_HEAD;
 
 // ============================================================================
 // Configuration
@@ -167,7 +167,7 @@ impl Config {
     }
     for (name, hd) in [("key_length", self.hd_full), ("key_length_swa", self.hd_swa)] {
       if hd == 0 || !hd.is_multiple_of(2) || hd > MAX_HEAD {
-        bail!("unsupported gemma4 {name}: {hd}");
+        bail!("unsupported gemma4 {name}: {hd} (max {MAX_HEAD})");
       }
     }
     if self.sliding_window == 0 {
@@ -1875,6 +1875,14 @@ mod tests {
     let mut c = config(10, 0);
     c.sliding.clear();
     assert!(c.validate().is_err());
+    // The GPU attention kernel takes heads up to MAX_HEAD: reject wider ones instead of
+    // panicking there.
+    let mut c = config(10, 0);
+    c.hd_full = MAX_HEAD;
+    assert!(c.validate().is_ok());
+    c.hd_full = MAX_HEAD + 2;
+    let err = c.validate().unwrap_err();
+    assert!(err.to_string().contains("max 512"), "{err}");
   }
 
   #[test]

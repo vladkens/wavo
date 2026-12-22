@@ -956,7 +956,7 @@ fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> 
     // gemm` body.
     let f16_module = module(
       device,
-      &source.replace("stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"),
+      &replace_exact(&source, "stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"),
     );
     let compile_row = |rows: u16| {
       ByWeight::new(|ty| {
@@ -2273,7 +2273,8 @@ impl Gpu {
       let fast = self.fast.gemm.is_some();
       let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
       let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
-      let source = |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
+      let source =
+        |s: &str| if sg { swap_fns(s, include_str!("subgroup.wgsl"), false) } else { s.into() };
       let gemm_owned;
       let gemm = match (sg, &self.kernels.gemm_module) {
         (false, Some(m)) => m,
@@ -2327,7 +2328,7 @@ impl Gpu {
       let sg = device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  if (count <= width) {\n    t = subgroupAdd(select(0.0, red[select(0u, sl, sl < count)], sl < count));\n  } else {\n    for (var i = 0u; i < count; i++) { t += red[i]; }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn total64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("zap.wgsl"), rep)
+        swap_fns(include_str!("zap.wgsl"), rep, true)
       } else {
         include_str!("zap.wgsl").into()
       };
@@ -2354,7 +2355,7 @@ impl Gpu {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("cohere.wgsl"), rep)
+        swap_fns(include_str!("cohere.wgsl"), rep, true)
       } else {
         include_str!("cohere.wgsl").into()
       };
@@ -2373,7 +2374,7 @@ impl Gpu {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn group_sum(s: f32, lid: u32) -> f32 {\n  if (subgroupAdd(1u) == 32u) { return subgroupAdd(s); }\n  var t = s + subgroupShuffleXor(s, 16u);\n  t += subgroupShuffleXor(t, 8u);\n  t += subgroupShuffleXor(t, 4u);\n  t += subgroupShuffleXor(t, 2u);\n  return t + subgroupShuffleXor(t, 1u);\n}\n\nfn total(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { att_red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = att_red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = att_red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, att_red[i]); } else { t += att_red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("qwen35.wgsl"), rep)
+        swap_fns(include_str!("qwen35.wgsl"), rep, true)
       } else {
         include_str!("qwen35.wgsl").into()
       };
@@ -2405,7 +2406,7 @@ impl Gpu {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn g4_max(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupMax(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = g4_red[0];\n  for (var i = 1u; i < count; i++) { t = max(t, g4_red[i]); }\n  workgroupBarrier();\n  return t;\n}\n\nfn g4_sum(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += g4_red[i]; }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("gemma4.wgsl"), rep)
+        swap_fns(include_str!("gemma4.wgsl"), rep, true)
       } else {
         include_str!("gemma4.wgsl").into()
       };
@@ -2442,7 +2443,7 @@ impl Gpu {
       let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
       let src = if sg {
         let rep = "\nfn sum64(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += red[i]; }\n  workgroupBarrier();\n  return t;\n}\n\nfn max32(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  if (width == 32u) { return subgroupMax(v); }\n  if (width >= 64u) {\n    var t = max(v, subgroupShuffleXor(v, 16u));\n    t = max(t, subgroupShuffleXor(t, 8u));\n    t = max(t, subgroupShuffleXor(t, 4u));\n    t = max(t, subgroupShuffleXor(t, 2u));\n    return max(t, subgroupShuffleXor(t, 1u));\n  }\n  red[lid] = v;\n  workgroupBarrier();\n  let half_off = lid & 32u;\n  let sub = lid & 31u;\n  for (var s = 16u; s > 0u; s >>= 1u) {\n    if (sub < s) {\n      red[half_off + sub] = max(red[half_off + sub], red[half_off + sub + s]);\n    }\n    workgroupBarrier();\n  }\n  let r = red[half_off];\n  workgroupBarrier();\n  return r;\n}\n\nfn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 256u) { return r; }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}\n\nfn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {\n  let width = subgroupAdd(1u);\n  let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);\n  let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);\n  if (width >= 256u) { return vec2(r0, r1); }\n  let count = 256u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }\n  workgroupBarrier();\n  var t0: f32;\n  var t1: f32;\n  if (count <= width) {\n    let p0 = red[select(0u, sl, sl < count)];\n    let p1 = red2[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let m0 = select(pad, p0, sl < count);\n    let m1 = select(pad, p1, sl < count);\n    t0 = select(subgroupAdd(m0), subgroupMax(m0), is_max);\n    t1 = select(subgroupAdd(m1), subgroupMax(m1), is_max);\n  } else {\n    t0 = red[0];\n    t1 = red2[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t0 = max(t0, red[i]); t1 = max(t1, red2[i]); } else { t0 += red[i]; t1 += red2[i]; }\n    }\n  }\n  workgroupBarrier();\n  return vec2(t0, t1);\n}\n\nfn reduce128(v: f32, lid: u32, is_max: bool) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = select(subgroupAdd(v), subgroupMax(v), is_max);\n  if (width >= 128u) { return r; }\n  let count = 128u / width;\n  let sl = lid % width;\n  if (sl == 0u) { red[lid / width] = r; }\n  workgroupBarrier();\n  var t: f32;\n  if (count <= width) {\n    let p = red[select(0u, sl, sl < count)];\n    let pad = select(0.0, -3.0e38, is_max);\n    let masked = select(pad, p, sl < count);\n    t = select(subgroupAdd(masked), subgroupMax(masked), is_max);\n  } else {\n    t = red[0];\n    for (var i = 1u; i < count; i++) {\n      if (is_max) { t = max(t, red[i]); } else { t += red[i]; }\n    }\n  }\n  workgroupBarrier();\n  return t;\n}";
-        swap_fns(include_str!("qwen3_batch.wgsl"), rep)
+        swap_fns(include_str!("qwen3_batch.wgsl"), rep, true)
       } else {
         include_str!("qwen3_batch.wgsl").into()
       };
@@ -2678,19 +2679,37 @@ fn gemm_f32_wt_source() -> String {
     "let p = wt16[i];\n  return vec4(unpack2x16float(p.x), unpack2x16float(p.y));";
   const NEW_LOAD: &str = "return wt[i];";
   let src = include_str!("gemm.wgsl");
-  assert!(
-    src.contains(OLD_DECL) && src.contains(OLD_STORE) && src.contains(OLD_LOAD),
-    "gemm.wgsl wt16 layout changed"
-  );
-  src.replace(OLD_DECL, NEW_DECL).replace(OLD_STORE, NEW_STORE).replace(OLD_LOAD, NEW_LOAD)
+  let src = replace_exact(src, OLD_DECL, NEW_DECL);
+  let src = replace_exact(&src, OLD_STORE, NEW_STORE);
+  replace_exact(&src, OLD_LOAD, NEW_LOAD)
+}
+
+/// `source` with the single occurrence of `from` replaced by `to`.
+///
+/// Panics if `from` is absent or appears more than once: a shader edit that renames, removes or
+/// duplicates it must update the caller too, instead of the replacement silently doing nothing.
+fn replace_exact(source: &str, from: &str, to: &str) -> String {
+  let count = source.matches(from).count();
+  assert_eq!(count, 1, "shader pattern {from:?} appears {count} times, want exactly 1");
+  source.replace(from, to)
 }
 
 /// `source` with each function of `fns` (WGSL) in place of the function of the same name.
-fn swap_fns(source: &str, fns: &str) -> String {
+///
+/// Panics if a named function appears more than once, and with `required`, if it is missing:
+/// the decoder shares one set across gemm, decode and ops, which each define only some of it.
+fn swap_fns(source: &str, fns: &str, required: bool) -> String {
   let mut out = source.to_string();
   for f in fns.split("\nfn ").skip(1) {
     let name = &f[..f.find('(').unwrap()];
-    let Some(start) = out.find(&format!("\nfn {name}(")) else { continue };
+    let pattern = format!("\nfn {name}(");
+    let count = out.matches(&pattern).count();
+    assert!(count <= 1, "fn {name} appears {count} times in the shader, want at most 1");
+    if count == 0 {
+      assert!(!required, "fn {name} is missing from the shader");
+      continue;
+    }
+    let start = out.find(&pattern).unwrap();
     let end = start + out[start..].find("\n}").unwrap() + 2;
     out.replace_range(start..end, &format!("\nfn {}", &f[..f.find("\n}").unwrap() + 2]));
   }
@@ -2703,6 +2722,10 @@ fn fail(failure: &Mutex<Option<String>>, message: String) {
 
 /// Keys per workgroup of `Pass::attend`.
 const ATTEND_KEYS: usize = 256;
+
+/// The widest head `Pass::g4_attend` supports (Gemma 4 uses 256 and 512).
+pub(crate) const G4_MAX_HEAD: usize = 512;
+
 pub(crate) const Q35_ARGMAX_PARTS: usize = 32;
 
 /// Floats of `Pass::attend`'s scratch for up to `n` keys.
@@ -4588,7 +4611,7 @@ impl<'a> Pass<'a> {
     window: usize,
     rows: usize,
   ) {
-    assert!(hd <= 512, "g4_attend_rows supports head_dim <= 512, got {hd}");
+    assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
     let p =
       [hd as u32, heads as u32, kv_heads as u32, cols as u32, pos as u32, window as u32, 0, 0];
     self.run(&self.gpu.gemma4().attend, &[q, k, v, o], &p, [heads, rows, 1]);
@@ -5583,10 +5606,16 @@ mod tests {
   fn gpus() -> &'static [Gpu; 2] {
     static GPUS: OnceLock<[Gpu; 2]> = OnceLock::new();
     GPUS.get_or_init(|| {
+      // `Gpu::new` honors WAVO_KERNELS, so compare against the plan it would pick, not always
+      // the automatic one: a forced portable tier has no fast kernels to check.
+      let forced = Forced::parse(
+        std::env::var_os("WAVO_KERNELS").as_ref().map(|v| v.to_string_lossy()).as_deref(),
+      )
+      .unwrap();
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
       let facts = AdapterFacts::from(&adapter().unwrap());
-      match KernelPlan::choose(true, None, &facts) {
+      match KernelPlan::choose(true, forced, &facts) {
         KernelPlan::Matrix8 { tensor } => {
           assert!(
             f.gemm.is_some()
@@ -5718,31 +5747,134 @@ mod tests {
     Epilogue::SwishL,
   ];
 
-  /// A random [n][k] weight as each GGUF type the GEMM loads. The block-32 types are empty unless
-  /// `n * k` is a multiple of 32.
-  fn weights(n: usize, k: usize) -> [(Type, Vec<u8>); 7] {
+  /// Every GGUF type the GEMM loads, in pipeline order.
+  const WEIGHT_TYPES: [Type; 10] = [
+    Type::F32,
+    Type::F16,
+    Type::Q8_0,
+    Type::Q5_0,
+    Type::Q4_0,
+    Type::Q4_1,
+    Type::Q5_1,
+    Type::Q4_K,
+    Type::Q6_K,
+    Type::Q5_K,
+  ];
+
+  /// A random [n][k] weight as each GGUF type the GEMM loads. A block type is empty unless
+  /// `n * k` is a whole number of its blocks (32, or 256 for the K-quants); callers skip those.
+  fn weights(n: usize, k: usize) -> [(Type, Vec<u8>); 10] {
     let w = random(n * k, 1);
-    let f32s: Vec<u8> = bytemuck::cast_slice(&w).to_vec();
-    let f16s: Vec<u8> = w.iter().flat_map(|x| f16::from_f32(*x).to_le_bytes()).collect();
-    let q8: Vec<u8> = (w.chunks(32))
-      .flat_map(|block| {
-        let d = block.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
-        let q = block.iter().map(move |x| (x / d).round() as i8 as u8);
-        f16::from_f32(d).to_le_bytes().into_iter().chain(q)
-      })
-      .collect();
-    let quant = |quantize: fn(&[f32]) -> Vec<u8>| {
-      if (n * k).is_multiple_of(32) { quantize(&w) } else { Vec::new() }
+    WEIGHT_TYPES.map(|ty| (ty, weight(&w, ty)))
+  }
+
+  /// `w` encoded as GGUF `ty`, or empty when `w` isn't a whole number of its blocks.
+  fn weight(w: &[f32], ty: Type) -> Vec<u8> {
+    let quant = |block: usize, encode: fn(&[f32]) -> Vec<u8>| {
+      if w.len().is_multiple_of(block) { encode(w) } else { Vec::new() }
     };
-    [
-      (Type::F32, f32s),
-      (Type::F16, f16s),
-      (Type::Q8_0, q8),
-      (Type::Q5_0, quant(quantize_q5_0)),
-      (Type::Q4_0, quant(quantize_q4_0)),
-      (Type::Q4_1, quant(quantize_q4_1)),
-      (Type::Q5_1, quant(quantize_q5_1)),
-    ]
+    match ty {
+      Type::F32 => bytemuck::cast_slice(w).to_vec(),
+      Type::F16 => w.iter().flat_map(|x| f16::from_f32(*x).to_le_bytes()).collect(),
+      Type::Q8_0 => (w.chunks(32))
+        .flat_map(|block| {
+          let d = block.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+          let q = block.iter().map(move |x| (x / d).round() as i8 as u8);
+          f16::from_f32(d).to_le_bytes().into_iter().chain(q)
+        })
+        .collect(),
+      Type::Q5_0 => quant(32, quantize_q5_0),
+      Type::Q4_0 => quant(32, quantize_q4_0),
+      Type::Q4_1 => quant(32, quantize_q4_1),
+      Type::Q5_1 => quant(32, quantize_q5_1),
+      Type::Q4_K => quant(256, quantize_q4_k),
+      Type::Q6_K if w.len().is_multiple_of(256) => q6k_blocks(w.len() / 256),
+      Type::Q5_K if w.len().is_multiple_of(256) => q5k_blocks(w.len() / 256),
+      Type::Q6_K | Type::Q5_K => Vec::new(),
+      _ => unreachable!("{ty:?} is not a GEMM weight type"),
+    }
+  }
+
+  /// A valid Q6_K stream of `count` blocks: finite scales and codes.
+  fn q6k_blocks(count: usize) -> Vec<u8> {
+    let mut out = vec![0u8; count * 210];
+    for b in 0..count {
+      let block = &mut out[b * 210..(b + 1) * 210];
+      block[208..210].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
+      for s in 0..16 {
+        block[192 + s] = ((s as i8) - 8) as u8;
+      }
+      for ip in 0..2 {
+        for il in 0..32 {
+          let at = 128 * ip + il;
+          let code = |i: usize| ((b * 3 + i) % 64) as u8;
+          let (c0, c32, c64, c96) = (code(at), code(at + 32), code(at + 64), code(at + 96));
+          block[64 * ip + il] = (c0 & 0x0f) | ((c64 & 0x0f) << 4);
+          block[64 * ip + 32 + il] = (c32 & 0x0f) | ((c96 & 0x0f) << 4);
+          block[128 + 32 * ip + il] =
+            (c0 >> 4) | ((c32 >> 4) << 2) | ((c64 >> 4) << 4) | ((c96 >> 4) << 6);
+        }
+      }
+    }
+    out
+  }
+
+  /// A valid Q5_K stream of `count` blocks with finite scales.
+  fn q5k_blocks(count: usize) -> Vec<u8> {
+    let mut out = vec![0u8; count * 176];
+    for b in 0..count {
+      let codes: [u8; 256] = std::array::from_fn(|i| ((b * 5 + i * 3) % 32) as u8);
+      let scale: [u8; 8] = std::array::from_fn(|j| ((b + j * 3) % 63) as u8 + 1);
+      let min: [u8; 8] = std::array::from_fn(|j| ((b * 2 + j * 5) % 63) as u8);
+      let d = 0.0625 * (1 + (b % 4)) as f32;
+      let block = q5k_block(d, 0.03125, &scale, &min, &codes);
+      out[b * 176..(b + 1) * 176].copy_from_slice(&block);
+    }
+    out
+  }
+
+  #[test]
+  fn replace_exact_replaces_one_occurrence() {
+    assert_eq!(replace_exact("a b a", "b", "c"), "a c a");
+    assert_eq!(replace_exact("abc", "abc", "x"), "x");
+  }
+
+  #[test]
+  #[should_panic(expected = "appears 0 times")]
+  fn replace_exact_rejects_a_missing_pattern() {
+    replace_exact("a b", "c", "d");
+  }
+
+  #[test]
+  #[should_panic(expected = "appears 2 times")]
+  fn replace_exact_rejects_an_ambiguous_pattern() {
+    replace_exact("a a", "a", "b");
+  }
+
+  #[test]
+  fn swap_fns_replaces_the_named_function() {
+    let src = "fn a(x: u32) -> u32 {\n  return x;\n}\nfn b() -> u32 {\n  return 2u;\n}";
+    let swapped = swap_fns(src, "\nfn b() -> u32 {\n  return 3u;\n}", true);
+    let want = "fn a(x: u32) -> u32 {\n  return x;\n}\nfn b() -> u32 {\n  return 3u;\n}";
+    assert_eq!(swapped, want);
+  }
+
+  #[test]
+  fn swap_fns_allows_a_missing_function_when_shared() {
+    let src = "fn a() -> u32 {\n  return 1u;\n}";
+    assert_eq!(swap_fns(src, "\nfn missing() {\n}", false), src);
+  }
+
+  #[test]
+  #[should_panic(expected = "fn missing is missing from the shader")]
+  fn swap_fns_rejects_a_missing_function() {
+    swap_fns("fn a() {\n}", "\nfn missing() {\n}", true);
+  }
+
+  #[test]
+  #[should_panic(expected = "fn a appears 2 times")]
+  fn swap_fns_rejects_an_ambiguous_function() {
+    swap_fns("\nfn a() {\n}\nfn a() {\n}", "\nfn a() {\n  return;\n}", true);
   }
 
   #[test]
@@ -5770,7 +5902,14 @@ mod tests {
     // `gpus` checks that every fast kernel the features allow passes its probe.
     assert_eq!(device.kernels, Kernels::Portable);
     assert_eq!(*gpus()[1].info(), Device { kernels: gpus()[1].info().kernels, ..device.clone() });
-    assert_eq!(devices(0).unwrap()[0], *gpus()[1].info());
+    // devices() reports the kernels the adapter allows, before probes; WAVO_KERNELS can force
+    // gpus()[1] to another tier, so compare the rest of the device either way.
+    let reported = devices(0).unwrap()[0].clone();
+    if std::env::var_os("WAVO_KERNELS").is_none() {
+      assert_eq!(reported, *gpus()[1].info());
+    } else {
+      assert_eq!(reported, Device { kernels: reported.kernels, ..gpus()[1].info().clone() });
+    }
   }
 
   #[test]
@@ -6256,31 +6395,8 @@ mod tests {
     // 64×256 keeps every block inside a row. 8×288 shares a block across rows.
     let half = |x: &f32| f16::from_f32(*x).to_f32();
     // Finite scales and codes. Random bytes put NaN in the f16 superblock scale.
-    let blocks = |n: usize, k: usize| -> Vec<u8> {
-      let count = n * k / 256;
-      let mut out = vec![0u8; count * 210];
-      for b in 0..count {
-        let block = &mut out[b * 210..(b + 1) * 210];
-        block[208..210].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
-        for s in 0..16 {
-          block[192 + s] = ((s as i8) - 8) as u8;
-        }
-        for ip in 0..2 {
-          for il in 0..32 {
-            let at = 128 * ip + il;
-            let code = |i: usize| ((b * 3 + i) % 64) as u8;
-            let (c0, c32, c64, c96) = (code(at), code(at + 32), code(at + 64), code(at + 96));
-            block[64 * ip + il] = (c0 & 0x0f) | ((c64 & 0x0f) << 4);
-            block[64 * ip + 32 + il] = (c32 & 0x0f) | ((c96 & 0x0f) << 4);
-            block[128 + 32 * ip + il] =
-              (c0 >> 4) | ((c32 >> 4) << 2) | ((c64 >> 4) << 4) | ((c96 >> 4) << 6);
-          }
-        }
-      }
-      out
-    };
     for (n, k, cols) in [(64, 256, 64), (8, 288, 64)] {
-      let bytes = blocks(n, k);
+      let bytes = q6k_blocks(n * k / 256);
       let bias = random(n, 2);
       let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q6_K, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
@@ -6329,7 +6445,7 @@ mod tests {
     }
 
     let (n, k) = (256, 256);
-    let bytes = blocks(n, k);
+    let bytes = q6k_blocks(n * k / 256);
     let bias = random(n, 2);
     let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q6_K, &bytes)]);
     let wf = file.tensor("w", &[k, n]).unwrap().to_f32().unwrap();
@@ -6348,21 +6464,8 @@ mod tests {
     // Same shapes as q4_k_gemm. 64×256 keeps every block inside a row. 8×288 shares a block
     // across rows. Scales stay finite: a NaN f16 superblock scale dequantizes to NaN.
     let half = |x: &f32| f16::from_f32(*x).to_f32();
-    let blocks = |n: usize, k: usize| -> Vec<u8> {
-      let count = n * k / 256;
-      let mut out = vec![0u8; count * 176];
-      for b in 0..count {
-        let codes: [u8; 256] = std::array::from_fn(|i| ((b * 5 + i * 3) % 32) as u8);
-        let scale: [u8; 8] = std::array::from_fn(|j| ((b + j * 3) % 63) as u8 + 1);
-        let min: [u8; 8] = std::array::from_fn(|j| ((b * 2 + j * 5) % 63) as u8);
-        let d = 0.0625 * (1 + (b % 4)) as f32;
-        let block = q5k_block(d, 0.03125, &scale, &min, &codes);
-        out[b * 176..(b + 1) * 176].copy_from_slice(&block);
-      }
-      out
-    };
     for (n, k, cols) in [(64, 256, 64), (8, 288, 64)] {
-      let bytes = blocks(n, k);
+      let bytes = q5k_blocks(n * k / 256);
       let bias = random(n, 2);
       let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q5_K, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
@@ -6411,7 +6514,7 @@ mod tests {
     }
 
     let (n, k) = (256, 256);
-    let bytes = blocks(n, k);
+    let bytes = q5k_blocks(n * k / 256);
     let bias = random(n, 2);
     let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q5_K, &bytes)]);
     let wf = file.tensor("w", &[k, n]).unwrap().to_f32().unwrap();
@@ -6437,6 +6540,10 @@ mod tests {
       let mut a = random(m * kp, 3);
       a.chunks_mut(kp).for_each(|row| row[k..].fill(0.0));
       for (ty, bytes) in weights(rows, k) {
+        // A type whose block doesn't divide `rows * k` (the K-quants here) has no bytes.
+        if bytes.is_empty() {
+          continue;
+        }
         let file = Gguf::with_tensors(&[("w", &[k, rows], ty, &bytes)]);
         let t = file.tensor("w", &[k, rows]).unwrap();
         let wf: Vec<f32> = t.to_f32().unwrap().iter().map(half).collect();
@@ -6501,6 +6608,10 @@ mod tests {
       let a = random(k, 3);
       let pos = random(2 * k, 6);
       for (ty, bytes) in weights(n, k) {
+        // A type whose block doesn't divide `n * k` (the K-quants at 100 rows) has no bytes.
+        if bytes.is_empty() {
+          continue;
+        }
         let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
         let t = file.tensor("w", &[k, n]).unwrap();
         let w = t.to_f32().unwrap();
@@ -6578,17 +6689,27 @@ mod tests {
       }
     }
 
-    // 2D grid: n > 65535 forces wg.y > 0 in gemv_b8.
-    let (n, k, m) = (65_537usize, 32usize, 2usize);
+    // 2D grid: gemv_b8 dispatches [min(wgs, 65535), ceil(wgs / 65535), 1] workgroups, where `wgs`
+    // is the padded output width over 8 rows each. `n = 65535 * 8 + 8` gives `wgs = 65536`, so
+    // the last workgroup runs at wg.y = 1: the old 65_537 stayed at 8192 workgroups, wg.y = 0.
+    // k = 32 and m = 2 keep it cheap.
+    let (n, k, m) = (65_535usize * 8 + 8, 32usize, 2usize);
     let bias = random(n, 77);
-    for (ty, bytes) in
-      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::Q8_0))
-    {
+    let w = random(n * k, 80);
+    for ty in [Type::F32, Type::Q8_0] {
+      let bytes = weight(&w, ty);
       let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
       let w = t.to_f32().unwrap();
       for gpu in gpus() {
         let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+        let wgs = l.cols.div_ceil(8);
+        assert_eq!(
+          (wgs.min(65_535), wgs.div_ceil(65_535)),
+          (65_535, 2),
+          "the case must dispatch workgroups at wg.y > 0"
+        );
+        assert!(n > 65_535 * 8, "rows past the wg.y = 0 boundary");
         let a = random(m * k, 78);
         let ab = up(gpu, &a);
         let c = random(m * l.width(), 79);
