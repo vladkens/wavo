@@ -571,6 +571,46 @@ fn finish_window_transcript(
   piece_transcript
 }
 
+/// Stably orders MOSS utterances (with aligned tokens and text) and acoustic events by
+/// `(start_ms, end_ms)` so cross-window rescues or jittered timestamps never leave backward jumps.
+fn sort_transcript(t: &mut Transcript) {
+  let events_unsorted =
+    t.events.windows(2).any(|w| (w[0].start_ms, w[0].end_ms) > (w[1].start_ms, w[1].end_ms));
+  if events_unsorted {
+    t.events.sort_by_key(|e| (e.start_ms, e.end_ms));
+  }
+  let utt_unsorted =
+    t.utterances.windows(2).any(|w| (w[0].start_ms, w[0].end_ms) > (w[1].start_ms, w[1].end_ms));
+  if !utt_unsorted {
+    return;
+  }
+  let mut order: Vec<usize> = (0..t.utterances.len()).collect();
+  order.sort_by_key(|&i| (t.utterances[i].start_ms, t.utterances[i].end_ms));
+
+  let mut rebuilt = Transcript { language: t.language.clone(), ..Default::default() };
+  rebuilt.events = std::mem::take(&mut t.events);
+  for i in order {
+    let mut u = t.utterances[i].clone();
+    let mut tokens = t.tokens.get(u.tokens.clone()).map(<[_]>::to_vec).unwrap_or_default();
+    if let Some(first) = tokens.first_mut()
+      && first.piece.len() == u.text.len() + 1
+      && first.piece.starts_with(' ')
+    {
+      first.piece.remove(0);
+    }
+    u.tokens = 0..tokens.len();
+    let part = Transcript {
+      text: u.text.clone(),
+      tokens,
+      language: None,
+      utterances: vec![u],
+      events: Vec::new(),
+    };
+    crate::split::append(&mut rebuilt, part, true);
+  }
+  *t = rebuilt;
+}
+
 /// Runs overlapping windowed MOSS inference with cross-window speaker stitching.
 pub(super) fn transcribe_long(
   moss: &Moss,
@@ -673,6 +713,7 @@ pub(super) fn transcribe_long(
     index = end;
   }
 
+  sort_transcript(&mut out);
   Ok(out)
 }
 
@@ -759,6 +800,7 @@ pub(super) fn transcribe_pieces(
     }
     index = end;
   }
+  sort_transcript(&mut out);
   Ok(out)
 }
 
@@ -1071,5 +1113,28 @@ mod tests {
     assert_eq!(out.utterances[1].tokens, 1..2);
     assert_eq!(out.utterances[2].tokens, 2..2);
     assert!(out.tokens.get(out.utterances[2].tokens.clone()).is_some_and(<[_]>::is_empty));
+  }
+
+  #[test]
+  fn sort_transcript_reorders_cross_window_utterances_and_tokens() {
+    let mut out = to_transcript(&[seg(59_200, 60_600, 1, "Tail of win 0.")], Some("en".into()));
+    let next = to_transcript(
+      &[seg(58_900, 61_300, 2, "Start of win 1."), seg(61_500, 62_000, 1, "After cut.")],
+      Some("en".into()),
+    );
+    crate::split::append(&mut out, next, true);
+    sort_transcript(&mut out);
+
+    let spans: Vec<(u32, u32)> = out.utterances.iter().map(|u| (u.start_ms, u.end_ms)).collect();
+    assert_eq!(spans, [(58_900, 61_300), (59_200, 60_600), (61_500, 62_000)]);
+    assert_eq!(out.text, "Start of win 1. Tail of win 0. After cut.");
+    assert_eq!(
+      out.tokens.iter().map(|t| t.piece.as_str()).collect::<Vec<_>>(),
+      ["Start of win 1.", " Tail of win 0.", " After cut.",]
+    );
+    assert_eq!(
+      out.utterances.iter().map(|u| u.tokens.clone()).collect::<Vec<_>>(),
+      [0..1, 1..2, 2..3]
+    );
   }
 }

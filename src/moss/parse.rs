@@ -468,6 +468,16 @@ pub(crate) fn to_transcript_with(
   language: Option<String>,
   renumber_first_seen: bool,
 ) -> Transcript {
+  let sorted_buf: Vec<Segment>;
+  let segments =
+    if segments.windows(2).any(|w| (w[0].start_ms, w[0].end_ms) > (w[1].start_ms, w[1].end_ms)) {
+      let mut v = segments.to_vec();
+      v.sort_by_key(|s| (s.start_ms, s.end_ms));
+      sorted_buf = v;
+      &sorted_buf
+    } else {
+      segments
+    };
   let has_zero = renumber_first_seen || segments.iter().any(|s| s.speaker.0 == 0);
   let mut map: HashMap<SpeakerId, u32> = HashMap::new();
   let mut text = String::new();
@@ -1033,5 +1043,23 @@ mod tests {
     assert!(!np.loop_detected());
     assert_eq!(nsegs.len(), 5);
     assert_eq!(nsegs[4].text, "Okay let us move on.");
+  }
+
+  #[test]
+  fn to_transcript_sorts_out_of_order_segments() {
+    let segs = [
+      seg(5_000, 6_000, 1, "Second."),
+      seg(1_000, 2_500, 2, "First."),
+      seg(1_000, 2_000, 1, "Earlier end."),
+    ];
+    let tr = to_transcript_with(&segs, Some("en".into()), true);
+    let spans: Vec<(u32, u32)> = tr.utterances.iter().map(|u| (u.start_ms, u.end_ms)).collect();
+    assert_eq!(spans, [(1_000, 2_000), (1_000, 2_500), (5_000, 6_000)]);
+    assert_eq!(tr.text, "Earlier end. First. Second.");
+    assert_eq!(
+      tr.tokens.iter().map(|t| t.piece.as_str()).collect::<Vec<_>>(),
+      ["Earlier end.", " First.", " Second.",]
+    );
+    assert_eq!(tr.tokens.iter().map(|t| t.start_ms).collect::<Vec<_>>(), [1_000, 1_000, 5_000]);
   }
 }
