@@ -607,7 +607,7 @@ pub(super) fn transcribe_long(
   let mut index = 0;
   while index < count {
     let batch = moss.batch_limit(windows[index].samples.len(), language, hotwords);
-    let end = (index + batch).min(count);
+    let end = (index + batch * 4).min(count);
     let slices: Vec<&[f32]> = windows[index..end].iter().map(|w| &pcm[w.samples.clone()]).collect();
     let results = moss.infer_windows(&slices, language, hotwords)?;
     for (offset, (raw, raw_segs, mel_all)) in results.into_iter().enumerate() {
