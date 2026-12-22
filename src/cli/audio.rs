@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::audio::{ChannelLabel, Channels, Position};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error;
@@ -146,6 +146,7 @@ pub fn read(path: &str) -> Result<Vec<f32>> {
 /// `max_secs` seconds (fewer above 48 kHz): a small compressed file can decode to more samples
 /// than fit in memory.
 /// Fails with [`Unsupported`] for a format it doesn't decode.
+#[allow(dead_code)]
 pub fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Result<Vec<f32>> {
   pcm(Box::new(Cursor::new(bytes)), ext, Some(max_secs))
 }
@@ -155,7 +156,7 @@ pub fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Resul
 pub fn read_with_mode(path: &str, mode: ChannelMode) -> Result<SelectedAudio> {
   let file = File::open(path).with_context(|| format!("reading {path}"))?;
   let ext = Path::new(path).extension().and_then(|e| e.to_str());
-  pcm_with_mode(Box::new(file), ext, None, mode).map_err(|e| match e.is::<Unsupported>() {
+  pcm_with_mode(Box::new(file), ext, None, mode, true).map_err(|e| match e.is::<Unsupported>() {
     true => anyhow!("{path}: {e}"),
     false => e.context(format!("reading {path}")),
   })
@@ -169,7 +170,20 @@ pub fn decode_bytes_with_mode(
   max_secs: usize,
   mode: ChannelMode,
 ) -> Result<SelectedAudio> {
-  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode)
+  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, true)
+}
+
+/// [`decode_bytes_with_mode`] keeping the comparison `Mix` PCM only when `keep_mix`: the
+/// server uses `pcm` alone.
+#[allow(dead_code)]
+pub fn decode_bytes_with_mode_keep(
+  bytes: Vec<u8>,
+  ext: Option<&str>,
+  max_secs: usize,
+  mode: ChannelMode,
+  keep_mix: bool,
+) -> Result<SelectedAudio> {
+  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, keep_mix)
 }
 
 /// Wraps caller-prepared 16 kHz mono samples without modifying any sample value.
@@ -193,11 +207,27 @@ pub fn passthrough_mono_16k(pcm: Vec<f32>) -> SelectedAudio {
 }
 
 fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> Result<Vec<f32>> {
-  let (pcm, rate) = decode(source, ext, max).map_err(|e| match e.downcast_ref() {
+  let mut pcm = Vec::new();
+  let mut exact = true;
+  decode_into(source, ext, max, &mut |step| {
+    match step {
+      Step::Reserve { frames, exact: known } => {
+        pcm.reserve(frames);
+        exact = known;
+      }
+      Step::Samples(samples) => pcm.extend_from_slice(samples),
+    }
+    Ok(())
+  })
+  .map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
-  resample_to_16k(pcm, rate)
+  // The header's frame count was unknown: give back what the guess reserved.
+  if !exact {
+    pcm.shrink_to_fit();
+  }
+  Ok(pcm)
 }
 
 fn pcm_with_mode(
@@ -205,18 +235,19 @@ fn pcm_with_mode(
   ext: Option<&str>,
   max: Option<usize>,
   mode: ChannelMode,
+  keep_mix: bool,
 ) -> Result<SelectedAudio> {
   let decoded = decode_multi(source, ext, max).map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
   let mut selected =
-    select_channels(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode)?;
+    select_with_mix(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode, keep_mix)?;
   if decoded.sample_rate != RATE {
     let same_mix = selected.selection.selected_source == SelectedSource::Mix;
     selected.pcm = resample_to_16k(selected.pcm, decoded.sample_rate)?;
     selected.mix_pcm = match selected.mix_pcm {
-      Some(_) if same_mix => Some(selected.pcm.clone()),
+      Some(_) if same_mix && keep_mix => Some(selected.pcm.clone()),
       Some(mix) => Some(resample_to_16k(mix, decoded.sample_rate)?),
       None => None,
     };
@@ -234,12 +265,24 @@ fn resample_to_16k(pcm: Vec<f32>, rate: usize) -> Result<Vec<f32>> {
   Ok(resampler.process_all(&input, pcm.len(), None)?.take_data())
 }
 
-/// Mono samples and their rate, of up to `max_secs` seconds.
-fn decode(
-  source: Box<dyn MediaSource>,
+/// What [`decode_into`] reports: the expected length before the samples, then the samples.
+enum Step<'a> {
+  /// The output should hold `frames` 16 kHz frames; `exact` when the file's header says so.
+  Reserve {
+    frames: usize,
+    exact: bool,
+  },
+  Samples(&'a [f32]),
+}
+
+/// Decodes `source` to 16 kHz mono, passing the samples to `out` as they decode: a packet is
+/// downmixed, resampled and handed on, so no full native-rate buffer is held.
+fn decode_into(
+  source: Box<dyn MediaSource + '_>,
   ext: Option<&str>,
   max_secs: Option<usize>,
-) -> Result<(Vec<f32>, usize)> {
+  out: &mut impl FnMut(Step) -> Result<()>,
+) -> Result<()> {
   let mut hint = Hint::new();
   if let Some(ext) = ext {
     hint.with_extension(ext);
@@ -249,10 +292,25 @@ fn decode(
   let mut format = symphonia::default::get_probe().probe(&hint, source, options.0, options.1)?;
   let track = format.default_track(TrackType::Audio).context("no audio track")?;
   let params = track.codec_params.as_ref().and_then(|p| p.audio()).context("not audio")?.clone();
-  let (id, rate) = (track.id, bounded(&params)?);
+  let (id, rate, frames) = (track.id, bounded(&params)?, track.num_frames);
   let codecs = symphonia::default::get_codecs();
   let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default())?;
-  let (mut pcm, mut frame) = (Vec::new(), Vec::new());
+
+  // Reserve from the header's frame count, scaled to 16 kHz and clamped to the longest audio
+  // taken: a forged count can never make a huge allocation.
+  let cap = max_secs.unwrap_or(DEFAULT_SECS).saturating_mul(RATE);
+  let expected = frames.map(|n| {
+    let scaled = (n as u128 * RATE as u128).div_ceil(rate as u128);
+    scaled.min(cap as u128) as usize
+  });
+  out(Step::Reserve { frames: expected.unwrap_or(0), exact: expected.is_some() })?;
+
+  let mut resampler = (rate != RATE).then(|| Resample::new(rate)).transpose()?;
+  let (mut mono, mut frame) = (Vec::new(), Vec::new());
+  let mut total = 0usize;
+  let too_long = |max: usize| {
+    anyhow!("the audio is longer than {:.1} hours: send it in parts", max as f64 / 3600.0)
+  };
   while let Some(packet) = format.next_packet()? {
     if packet.track_id != id {
       continue;
@@ -267,14 +325,152 @@ fn decode(
       continue;
     }
     audio.copy_to_vec_interleaved(&mut frame);
-    append_downmixed(&mut pcm, &frame, channels);
-
-    // Counted at 48 kHz at most, so that memory stays in bounds at higher rates too.
-    if let Some(max) = max_secs.filter(|&max| pcm.len() > max * rate.min(48_000)) {
-      bail!("the audio is longer than {:.1} hours: send it in parts", max as f64 / 3600.0);
+    mono.clear();
+    append_downmixed(&mut mono, &frame, channels);
+    match &mut resampler {
+      None => {
+        total += mono.len();
+        if let Some(max) = max_secs.filter(|&max| total > max * RATE) {
+          return Err(too_long(max));
+        }
+        out(Step::Samples(&mono))?;
+      }
+      Some(rs) => {
+        rs.push(&mono, &mut |samples| out(Step::Samples(samples)))?;
+        if let Some(max) = max_secs.filter(|&max| rs.input() > max * rate.min(48_000)) {
+          return Err(too_long(max));
+        }
+      }
     }
   }
-  Ok((pcm, rate))
+  if let Some(mut rs) = resampler {
+    rs.finish(&mut |samples| out(Step::Samples(samples)))?;
+  }
+  Ok(())
+}
+
+/// Decodes `source`, which need not be seekable, to 16 kHz mono samples of up to `max_secs`
+/// seconds, handing each decoded chunk to `out`: a request's upload streams straight into it.
+pub fn decode_stream(
+  source: Box<dyn MediaSource + '_>,
+  ext: Option<&str>,
+  max_secs: usize,
+  out: &mut impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+  let seekable = source.is_seekable();
+  decode_into(source, ext, Some(max_secs), &mut |step| match step {
+    Step::Samples(samples) => out(samples),
+    Step::Reserve { .. } => Ok(()),
+  })
+  .map_err(|e| seek_hint(e, seekable))
+}
+
+/// Explains a container that needs seeking when the source can't seek, as a request's upload.
+fn seek_hint(e: anyhow::Error, seekable: bool) -> anyhow::Error {
+  let text = format!("{e:#}").to_ascii_lowercase();
+  if seekable || !text.contains("seek") {
+    return e;
+  }
+  e.context(
+    "the audio's container needs seeking to read it from a request: send wav, flac, ogg, mp3 or a \
+     faststart mp4 (its index at the start), or convert it to one",
+  )
+}
+
+/// The longest audio decoded when the caller names no limit, for a reserve hint.
+const DEFAULT_SECS: usize = 3600;
+
+/// Resamples one mono stream to 16 kHz as it arrives, keeping a chunk or two in memory.
+struct Resample {
+  inner: Fft<f32>,
+  pending_in: Vec<f32>,
+  pending_out: Vec<f32>,
+  /// The startup delay still to drop from the output.
+  delay: usize,
+  emitted: usize,
+  total_in: usize,
+}
+
+impl Resample {
+  fn new(rate: usize) -> Result<Resample> {
+    let inner = Fft::<f32>::new(rate, RATE, 1024, 1, FixedSync::Input)?;
+    let delay = inner.output_delay();
+    Ok(Resample {
+      inner,
+      pending_in: Vec::new(),
+      pending_out: Vec::new(),
+      delay,
+      emitted: 0,
+      total_in: 0,
+    })
+  }
+
+  /// The input frames resampled so far, for the length limit.
+  fn input(&self) -> usize {
+    self.total_in
+  }
+
+  /// Resamples `samples`, handing on all but the last chunk (the end may not need it).
+  fn push(&mut self, samples: &[f32], out: &mut impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+    self.pending_in.extend_from_slice(samples);
+    self.total_in += samples.len();
+    while self.pending_in.len() >= self.inner.input_frames_next() {
+      self.process(None, None, out)?;
+    }
+    Ok(())
+  }
+
+  /// Resamples the end, then zeros until the expected output is complete.
+  fn finish(&mut self, out: &mut impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+    if !self.pending_in.is_empty() {
+      let left = self.pending_in.len();
+      self.process(Some(left), None, out)?;
+    }
+    let expected = (self.inner.resample_ratio() * self.total_in as f64).ceil() as usize;
+    while self.emitted < expected {
+      self.process(Some(0), Some(expected), out)?;
+    }
+    Ok(())
+  }
+
+  /// One resampler call: `partial` valid input frames (zeros past them), and with `target` the
+  /// final length, emitted at once instead of held back.
+  fn process(
+    &mut self,
+    partial: Option<usize>,
+    target: Option<usize>,
+    out: &mut impl FnMut(&[f32]) -> Result<()>,
+  ) -> Result<()> {
+    let frames = self.inner.input_frames_next();
+    let len = partial.unwrap_or(frames).min(self.pending_in.len());
+    let input = InterleavedSlice::new(&self.pending_in[..len], 1, len)?;
+    let out_frames = self.inner.output_frames_next();
+    let mut output = vec![0.0f32; out_frames];
+    let mut adapter = InterleavedSlice::new_mut(&mut output, 1, out_frames)?;
+    let indexing = Indexing {
+      input_offset: 0,
+      output_offset: 0,
+      partial_len: partial,
+      active_channels_mask: None,
+    };
+    let (_, n) = self.inner.process_into_buffer(&input, &mut adapter, Some(&indexing))?;
+    output.truncate(n);
+    self.pending_in.drain(..len);
+
+    // Drop the resampler's startup delay, then hold back a chunk until the end sets the length.
+    let drop = self.delay.min(output.len());
+    self.delay -= drop;
+    self.pending_out.extend_from_slice(&output[drop..]);
+    let keep = if target.is_some() { 0 } else { self.inner.output_frames_next() };
+    let room = target.map_or(usize::MAX, |target| target.saturating_sub(self.emitted));
+    let n = self.pending_out.len().saturating_sub(keep).min(room);
+    if n > 0 {
+      out(&self.pending_out[..n])?;
+      self.emitted += n;
+      self.pending_out.drain(..n);
+    }
+    Ok(())
+  }
 }
 
 /// Decodes interleaved multi-channel samples while preserving channel layout until selection.
@@ -437,6 +633,18 @@ pub fn select_channels(
   sample_rate: usize,
   mode: ChannelMode,
 ) -> Result<SelectedAudio> {
+  select_with_mix(interleaved, channels, sample_rate, mode, mode == ChannelMode::AutoCenter)
+}
+
+/// [`select_channels`], keeping `mix_pcm` only when `keep_mix`: callers that use `pcm` alone
+/// don't pay for a second copy of the track.
+fn select_with_mix(
+  interleaved: &[f32],
+  channels: &Channels,
+  sample_rate: usize,
+  mode: ChannelMode,
+  keep_mix: bool,
+) -> Result<SelectedAudio> {
   if sample_rate == 0 {
     bail!("sample rate must be positive");
   }
@@ -445,7 +653,7 @@ pub fn select_channels(
   if channel_count == 0 || interleaved.is_empty() {
     return Ok(SelectedAudio {
       pcm: Vec::new(),
-      mix_pcm: (mode == ChannelMode::AutoCenter).then(Vec::new),
+      mix_pcm: keep_mix.then(Vec::new),
       selection: ChannelSelection {
         mode,
         selected_source: if channel_count == 1 {
@@ -471,7 +679,7 @@ pub fn select_channels(
   if channel_count == 1 {
     return Ok(SelectedAudio {
       pcm: interleaved.to_vec(),
-      mix_pcm: (mode == ChannelMode::AutoCenter).then(|| interleaved.to_vec()),
+      mix_pcm: keep_mix.then(|| interleaved.to_vec()),
       selection: ChannelSelection {
         mode,
         selected_source: SelectedSource::MonoPassthrough,
@@ -510,7 +718,7 @@ pub fn select_channels(
     CenterLookup::NoFrontCenter => {
       return Ok(SelectedAudio {
         pcm: mix.clone(),
-        mix_pcm: (mode == ChannelMode::AutoCenter).then_some(mix),
+        mix_pcm: keep_mix.then_some(mix),
         selection: ChannelSelection {
           mode,
           selected_source: SelectedSource::Mix,
@@ -527,7 +735,7 @@ pub fn select_channels(
     _ => {
       return Ok(SelectedAudio {
         pcm: mix.clone(),
-        mix_pcm: (mode == ChannelMode::AutoCenter).then_some(mix),
+        mix_pcm: keep_mix.then_some(mix),
         selection: ChannelSelection {
           mode,
           selected_source: SelectedSource::Mix,
@@ -545,7 +753,7 @@ pub fn select_channels(
 
   let center = extract_channel(interleaved, channel_count, center_idx);
   if mode == ChannelMode::AutoCenter {
-    return select_auto_center(&center, &mix, channels, sample_rate);
+    return auto_center(&center, &mix, channels, sample_rate, keep_mix);
   }
 
   if rms(&center) < SILENCE_FLOOR && rms(&mix) >= SILENCE_FLOOR {
@@ -644,6 +852,16 @@ pub fn select_auto_center(
   channels: &Channels,
   sample_rate: usize,
 ) -> Result<SelectedAudio> {
+  auto_center(center, mix, channels, sample_rate, true)
+}
+
+fn auto_center(
+  center: &[f32],
+  mix: &[f32],
+  channels: &Channels,
+  sample_rate: usize,
+  keep_mix: bool,
+) -> Result<SelectedAudio> {
   if sample_rate == 0 {
     bail!("sample rate must be positive");
   }
@@ -655,7 +873,7 @@ pub fn select_auto_center(
   let layout = layout_summary(channels);
   let fallback = |reason: FallbackReason| SelectedAudio {
     pcm: mix.iter().copied().map(sanitize).collect(),
-    mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+    mix_pcm: keep_mix.then(|| mix.iter().copied().map(sanitize).collect()),
     selection: ChannelSelection {
       mode: ChannelMode::AutoCenter,
       selected_source: SelectedSource::Mix,
@@ -672,7 +890,7 @@ pub fn select_auto_center(
   if channel_count == 1 {
     return Ok(SelectedAudio {
       pcm: center.to_vec(),
-      mix_pcm: Some(mix.to_vec()),
+      mix_pcm: keep_mix.then(|| mix.to_vec()),
       selection: ChannelSelection {
         mode: ChannelMode::AutoCenter,
         selected_source: SelectedSource::MonoPassthrough,
@@ -694,7 +912,7 @@ pub fn select_auto_center(
   if center.is_empty() {
     return Ok(SelectedAudio {
       pcm: Vec::new(),
-      mix_pcm: Some(Vec::new()),
+      mix_pcm: keep_mix.then(Vec::new),
       selection: ChannelSelection {
         mode: ChannelMode::AutoCenter,
         selected_source: SelectedSource::FrontCenter,
@@ -757,7 +975,7 @@ pub fn select_auto_center(
     if mix_has_speech {
       return Ok(SelectedAudio {
         pcm: mix.iter().copied().map(sanitize).collect(),
-        mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+        mix_pcm: keep_mix.then(|| mix.iter().copied().map(sanitize).collect()),
         selection: ChannelSelection {
           mode: ChannelMode::AutoCenter,
           selected_source: SelectedSource::Mix,
@@ -773,7 +991,7 @@ pub fn select_auto_center(
     }
     return Ok(SelectedAudio {
       pcm: center.iter().copied().map(sanitize).collect(),
-      mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+      mix_pcm: keep_mix.then(|| mix.iter().copied().map(sanitize).collect()),
       selection: ChannelSelection {
         mode: ChannelMode::AutoCenter,
         selected_source: SelectedSource::FrontCenter,
@@ -833,7 +1051,7 @@ pub fn select_auto_center(
   if spans.is_empty() {
     return Ok(SelectedAudio {
       pcm: center.iter().copied().map(sanitize).collect(),
-      mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+      mix_pcm: keep_mix.then(|| mix.iter().copied().map(sanitize).collect()),
       selection: ChannelSelection {
         mode: ChannelMode::AutoCenter,
         selected_source: SelectedSource::FrontCenter,
@@ -856,7 +1074,7 @@ pub fn select_auto_center(
   if fallback_windows as f32 / active_windows as f32 >= WHOLE_FALLBACK_FRACTION {
     return Ok(SelectedAudio {
       pcm: mix.iter().copied().map(sanitize).collect(),
-      mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+      mix_pcm: keep_mix.then(|| mix.iter().copied().map(sanitize).collect()),
       selection: ChannelSelection {
         mode: ChannelMode::AutoCenter,
         selected_source: SelectedSource::Mix,
@@ -898,7 +1116,7 @@ pub fn select_auto_center(
 
   Ok(SelectedAudio {
     pcm,
-    mix_pcm: Some(mix.iter().copied().map(sanitize).collect()),
+    mix_pcm: keep_mix.then(|| mix.iter().copied().map(sanitize).collect()),
     selection: ChannelSelection {
       mode: ChannelMode::AutoCenter,
       selected_source: SelectedSource::HybridCenterMix,
