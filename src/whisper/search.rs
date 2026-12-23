@@ -7,9 +7,8 @@
 
 use crate::error::Result;
 
-/// Tokens generated per window at most, and the decoder's context.
+/// Tokens generated per window at most.
 const MAX_NEW: usize = 256;
-const CONTEXT: usize = 448;
 /// The first timestamp is at most this many 20 ms steps in (1.0 s).
 const MAX_INITIAL: usize = 50;
 
@@ -29,11 +28,12 @@ impl Ids {
 }
 
 /// Greedy decoding of one window, from the logits of the prompt's last token at position
-/// `prompt - 1`. `step(token, position)` runs the decoder and returns the logits. Returns the
-/// generated tokens, without EOT, and their average log-probability when `logprobs` is set (else
-/// 0).
+/// `prompt - 1`. `context` is the decoder's positions, `step(token, position)` runs the decoder
+/// and returns the logits. Returns the generated tokens, without EOT, and their average
+/// log-probability when `logprobs` is set (else 0).
 pub fn decode(
   ids: &Ids,
+  context: usize,
   mut logits: Vec<f32>,
   prompt: usize,
   logprobs: bool,
@@ -61,7 +61,8 @@ pub fn decode(
       break;
     }
     generated.push(next);
-    if pos + 1 > CONTEXT {
+    // A position past the context would index the decoder's position table out of bounds.
+    if pos >= context {
       break;
     }
     logits = step(next, pos)?;
@@ -162,7 +163,8 @@ pub fn retrieve(ids: &Ids, generated: &[usize], frames: usize) -> (Vec<Segment>,
   }
   let (mut segments, mut last) = (Vec::new(), 0);
   for (k, &end) in slices.iter().enumerate() {
-    let closing = if k + 1 < slices.len() || single { end - 1 } else { end - 2 };
+    // A pair at the window's start gives `end` 1: no closed timestamp before it.
+    let closing = if k + 1 < slices.len() || single { end - 1 } else { end.saturating_sub(2) };
     if end > last && ts(last) && closing >= last && closing < n && ts(closing) {
       segments.push(Segment { start: generated[last] - ids.begin, text: text(last..end) });
     }
@@ -214,7 +216,7 @@ mod tests {
     let script = [3, T + 4, 10];
     let one_hot = |id: usize| (0..20).map(|i| if i == id { 5.0 } else { 0.0 }).collect::<Vec<_>>();
     let mut calls = Vec::new();
-    let (out, lp) = decode(&ids, one_hot(T), 3, true, |token, pos| {
+    let (out, lp) = decode(&ids, 448, one_hot(T), 3, true, |token, pos| {
       calls.push((token, pos));
       Ok(one_hot(script[calls.len() - 1]))
     })
@@ -239,6 +241,8 @@ mod tests {
     // An unfinished tail after the last pair is dropped, the next window starts at that pair.
     let g = [T, 1, T + 2, T + 3, 4];
     assert_eq!(retrieve(&ids, &g, 3000), (vec![seg(0, &[1])], 4));
+    // Two timestamps at the start: no closed timestamp before them, no underflow.
+    assert_eq!(retrieve(&ids, &[T, T], 3000), (vec![seg(0, &[])], 0));
     assert_eq!(retrieve(&ids, &[], 3000), (vec![], 3000));
   }
 }
