@@ -11,7 +11,7 @@ mod repeat;
 
 use encoder::{Encoder, STEM, frames};
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::cpu::transformer as on_cpu;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
@@ -34,7 +34,7 @@ pub struct Moonshine {
   freqs: Vec<f32>,
   /// The decoder's positions.
   context: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -138,7 +138,7 @@ impl Moonshine {
       let encoder = cpu::Encoder::load(g, config("encoder")?, eps)?;
       Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, config("decoder")?, vocab, context)? })
     };
-    let backend = Backend::new(target, gpu, cpu)?;
+    let backend = Compute::new(target.try_into()?, gpu, cpu)?;
     Ok(Self { tok, bos, eos, freqs, context, backend })
   }
 
@@ -150,8 +150,8 @@ impl Moonshine {
   #[cfg(all(test, feature = "hub"))]
   pub(crate) fn weight_bytes(&self) -> Vec<crate::gpu::WeightBytes> {
     match &self.backend {
-      Backend::Gpu(b) => b.0.weight_bytes(),
-      Backend::Cpu(_) | Backend::Ane(_) => Vec::new(),
+      Compute::Gpu(b) => b.0.weight_bytes(),
+      Compute::Cpu(_) => Vec::new(),
     }
   }
 
@@ -161,8 +161,8 @@ impl Moonshine {
       return Ok(Transcript::default());
     }
     let ids = match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, pcm)?,
-      Backend::Cpu(on) => {
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, pcm)?,
+      Compute::Cpu(on) => {
         let table = self.table(t.max(self.context));
         let enc = on.encoder.run(pcm, &table);
         let mut cache = on.decoder.cache(&enc, t);
@@ -170,7 +170,6 @@ impl Moonshine {
           Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, Some(&table), true))])
         })?
       }
-      Backend::Ane(_) => unreachable!("Moonshine has no Neural Engine program"),
     };
     let pieces = self.tok.pieces(&ids);
     let text = sentencepiece::text(&pieces);

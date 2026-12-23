@@ -18,7 +18,7 @@ use frontend::{Frontend, HOP, N_FFT};
 use search::Ids;
 use tokenizer::Tokenizer;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::cpu::transformer::{self as on_cpu, Cache};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
@@ -44,7 +44,7 @@ pub struct Whisper {
   context: usize,
   languages: Vec<usize>,
   mels: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -227,7 +227,7 @@ impl Whisper {
       tok,
       ids,
       mels,
-      backend: Backend::new(target, gpu, cpu)?,
+      backend: Compute::new(target.try_into()?, gpu, cpu)?,
     })
   }
 
@@ -237,11 +237,10 @@ impl Whisper {
 
   fn lock(&self) -> Run<'_> {
     match &self.backend {
-      Backend::Gpu(b) => {
+      Compute::Gpu(b) => {
         Run::Gpu(&b.0, &b.1, b.1.arena.lock().unwrap_or_else(PoisonError::into_inner))
       }
-      Backend::Cpu(c) => Run::Cpu(c, None),
-      Backend::Ane(_) => unreachable!("Whisper has no Neural Engine program"),
+      Compute::Cpu(c) => Run::Cpu(c, None),
     }
   }
 

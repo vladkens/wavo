@@ -18,7 +18,7 @@ use std::cell::Cell;
 use encoder::Encoder;
 use lm::Lm;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{ArenaSlot, Buffer, Gpu, Groups};
@@ -89,7 +89,7 @@ pub struct Qwen3 {
   positions: Vec<f32>,
   theta: f32,
   hd: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -244,13 +244,11 @@ impl Qwen3 {
     let cpu = || {
       Ok(OnCpu { encoder: cpu::Encoder::load(g, enc, blocks)?, lm: cpu::Lm::load(g, lm, vocab)? })
     };
-    if let Target::Ane(_) = target {
-      bail!("Qwen3-ASR has no Neural Engine program");
-    }
+    let target = target.try_into()?;
     // The merges are read while the weights load.
     let (merges, backend) = std::thread::scope(|s| {
       let merges = s.spawn(|| Merges::new(g));
-      let backend = Backend::new(target, gpu, cpu);
+      let backend = Compute::new(target, gpu, cpu);
       (merges.join().unwrap(), backend)
     });
     Ok(Self {
@@ -335,8 +333,8 @@ impl Qwen3 {
     mel.resize(chunks * c.chunk * c.mels, 0.0);
 
     let ids = match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
-      Backend::Cpu(on) => {
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
+      Compute::Cpu(on) => {
         let enc = on.encoder.run(&mel, &self.positions, audio);
         let init_cols = (prompt.len() + 256).next_multiple_of(256);
         let mut table = rope_table(self.theta, self.hd, init_cols);
@@ -356,7 +354,6 @@ impl Qwen3 {
           Ok(vec![on.lm.step_argmax(&mut cache, &mut scratch, token, pos, &table)])
         })?
       }
-      Backend::Ane(_) => unreachable!("Qwen3-ASR has no Neural Engine program"),
     };
     Ok(self.text(&ids, language))
   }

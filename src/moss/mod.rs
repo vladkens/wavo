@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, DeviceKind, Epilogue, Gpu, Groups, Linear, Pass};
@@ -762,7 +762,7 @@ pub struct Moss {
   prefix: Vec<u32>,
   suffix: Vec<u32>,
   max_ctx: usize,
-  backend: Backend<OnGpu, cpu::OnCpu>,
+  backend: Compute<OnGpu, cpu::OnCpu>,
   /// Encoder and adaptor on the Neural Engine, Qwen3 LM on the GPU.
   ane: Option<crate::ane::Model>,
   /// Priority queue of language-detection probes that piggyback on active GPU waves.
@@ -1291,9 +1291,10 @@ impl Moss {
       });
       Ok(OnGpu { encoder: enc_res?, adaptor: adaptor?, lm: lm?, arena: Mutex::new(None) })
     };
+    let target = target.try_into()?;
     let (tok_res, backend) = std::thread::scope(|s| {
       let tok = s.spawn(load_tok);
-      let backend = Backend::new(target, gpu, || cpu::OnCpu::load(g, &cfg, lm_cfg, header_only));
+      let backend = Compute::new(target, gpu, || cpu::OnCpu::load(g, &cfg, lm_cfg, header_only));
       (tok.join().unwrap(), backend)
     });
     let (tok, merges, im_start, im_end, audio_end, prefix, suffix) = tok_res?;
@@ -1364,7 +1365,7 @@ impl Moss {
     }
 
     let gpu = match &self.backend {
-      Backend::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
+      Compute::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
       _ => None,
     };
     const MAX_WAVE: usize = 64;
@@ -1434,7 +1435,7 @@ impl Moss {
       return Ok(Transcript::default());
     };
     let (gpu, on) = match &self.backend {
-      Backend::Gpu(b) => (&b.0, &b.1),
+      Compute::Gpu(b) => (&b.0, &b.1),
       _ => unreachable!("gpu_batched() checked"),
     };
     let max_budget =
@@ -1665,13 +1666,12 @@ impl Moss {
       let mut guard =
         DecodeGuard::new(&self.tok, self.cfg.eos_token_id, prep.budget, Some(prep.max_duration_ms));
       let ids = match &self.backend {
-        Backend::Gpu(b) => {
+        Compute::Gpu(b) => {
           self.on_gpu(&b.0, &b.1, &mel, &prep.chunk_toks, &prep.plan, prep.budget, &mut guard)?
         }
-        Backend::Cpu(on) => {
+        Compute::Cpu(on) => {
           on.run(&self.cfg, &mel, &prep.chunk_toks, &prep.plan, prep.budget, &mut guard)?
         }
-        Backend::Ane(_) => unreachable!("MOSS's Qwen3 LM runs on the GPU"),
       };
       if ids.len() >= prep.budget
         && prep.budget < max_budget
@@ -1861,7 +1861,7 @@ impl Moss {
   ) -> Result<Vec<WindowOutput>> {
     let mut out = Vec::with_capacity(windows.len());
     let gpu = match &self.backend {
-      Backend::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
+      Compute::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
       _ => None,
     };
     let suffix = self.prompt_suffix(language, hotwords);
@@ -1932,7 +1932,7 @@ impl Moss {
   /// Whether this model runs batched GPU window decoding (GPU without ANE, and a head dim
   /// accepted by `batch_buffers_q8`).
   pub(crate) fn gpu_batched(&self) -> bool {
-    matches!(self.backend, Backend::Gpu(_))
+    matches!(self.backend, Compute::Gpu(_))
       && self.ane.is_none()
       && self.cfg.text.head_dim.is_multiple_of(32)
       && self.cfg.text.head_dim <= 128
@@ -1942,7 +1942,7 @@ impl Moss {
   /// VRAM when available so 4–6 GiB cards stay well within VRAM and 8+ GiB cards fill 8 lanes.
   fn kv_budget(&self) -> usize {
     match &self.backend {
-      Backend::Gpu(b) => kv_budget_for_vram(b.0.vram_bytes()),
+      Compute::Gpu(b) => kv_budget_for_vram(b.0.vram_bytes()),
       _ => BATCH_KV_BUDGET,
     }
   }
@@ -1956,7 +1956,7 @@ impl Moss {
       * cols
       * (2 * self.cfg.text.head_dim + 8 * sc_pairs);
     let max_lanes = match &self.backend {
-      Backend::Gpu(b) => max_lanes_for_vram(b.0.vram_bytes()),
+      Compute::Gpu(b) => max_lanes_for_vram(b.0.vram_bytes()),
       // The ANE and CPU paths decode one window at a time; keep their old ceiling.
       _ => 8,
     };

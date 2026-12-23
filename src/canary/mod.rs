@@ -17,7 +17,7 @@ mod runner;
 
 use std::path::Path;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::cpu::argmax;
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
@@ -300,7 +300,7 @@ struct OnCpu {
 
 /// A Canary-1B-v2 model, loaded on the GPU or the CPU.
 pub struct Canary {
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
   frontend: Frontend,
   tok: Tokenizer,
   /// Tokens left out of the result: unknown and control ones.
@@ -328,10 +328,6 @@ impl Canary {
 
   /// The model of an open GGUF, its encoder and decoder on `target`.
   pub fn from_gguf(g: &Gguf, target: Target) -> Result<Self> {
-    let target = match target {
-      Target::Ane(_) => bail!("Canary runs on the GPU or the CPU, not the Neural Engine"),
-      t => t,
-    };
     let cfg = Config::load(g)?;
     encoder_config(&cfg).check()?;
     let languages = g.array::<&str>("general.languages")?;
@@ -352,7 +348,8 @@ impl Canary {
     // SentencePiece token types 2 and 3: unknown and control.
     let special = types.iter().map(|&t| matches!(t, 2 | 3)).collect();
     let tok = Tokenizer::new(&vocab).spelling(&types, scores);
-    let backend = Backend::new(target, |gpu| gpu_model(gpu, g, &cfg), || cpu_model(g, &cfg))?;
+    let backend =
+      Compute::new(target.try_into()?, |gpu| gpu_model(gpu, g, &cfg), || cpu_model(g, &cfg))?;
     Ok(Self { backend, frontend: Frontend::new(), tok, special, ids, prompt: Prompt::default() })
   }
 
@@ -388,18 +385,17 @@ impl Canary {
     }
     let t = encoder_frames(mel.len() / MELS);
     let generated = match &self.backend {
-      Backend::Gpu(b) => {
+      Compute::Gpu(b) => {
         let (gpu, on) = &**b;
         // Allocating a call's buffers keeps the encoder stateless; the decoder's are reused.
         let enc = on.encoder.run(gpu, &mel, mel.len() / MELS)?;
         let enc = gpu.upload(&enc)?;
         on.decoder.generate(gpu, &enc, t, &prompt, self.ids.eos)?
       }
-      Backend::Cpu(on) => {
+      Compute::Cpu(on) => {
         let enc = on.encoder.run(&mel, mel.len() / MELS, t);
         on.decoder.generate(&enc, t, &prompt, self.ids.eos)?
       }
-      Backend::Ane(_) => unreachable!("Canary has no Neural Engine program"),
     };
     Ok(self.transcript(&generated, language))
   }

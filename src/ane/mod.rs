@@ -72,6 +72,58 @@ pub enum Backend<E, C> {
   Cpu(Box<C>),
 }
 
+/// Where a model without a Neural Engine program runs.
+#[derive(Clone, Copy)]
+pub enum ComputeTarget {
+  /// The GPU at an index of `crate::devices`, by default the first.
+  Gpu(Option<usize>),
+  Cpu,
+}
+
+impl TryFrom<Target> for ComputeTarget {
+  type Error = Error;
+
+  fn try_from(target: Target) -> Result<Self> {
+    Ok(match target {
+      Target::Gpu(index) => Self::Gpu(index),
+      Target::Cpu => Self::Cpu,
+      Target::Ane(_) => return Err(unsupported("this model has no Neural Engine program")),
+    })
+  }
+}
+
+/// Where a model that has no Neural Engine program runs: the GPU with its model (`G`), or the
+/// CPU (`C`).
+pub enum Compute<G, C> {
+  Gpu(Box<(Gpu, G)>),
+  Cpu(Box<C>),
+}
+
+impl<G, C> Compute<G, C> {
+  /// The model on `target`: `gpu` loads it on a GPU, `cpu` for the CPU.
+  pub fn new(
+    target: ComputeTarget,
+    gpu: impl FnOnce(&Gpu) -> Result<G>,
+    cpu: impl FnOnce() -> Result<C>,
+  ) -> Result<Self> {
+    Ok(match target {
+      ComputeTarget::Gpu(index) => {
+        let device = Gpu::new(true, index)?;
+        let g = gpu(&device)?;
+        Self::Gpu(Box::new((device, g)))
+      }
+      ComputeTarget::Cpu => Self::Cpu(Box::new(cpu()?)),
+    })
+  }
+
+  pub fn device(&self) -> &Device {
+    match self {
+      Self::Gpu(gpu) => gpu.0.info(),
+      Self::Cpu(_) => crate::cpu::device(),
+    }
+  }
+}
+
 /// Where `Model::load_with` loads a family's encoder.
 pub enum Target {
   /// The GPU at an index of `crate::devices`, by default the first.
