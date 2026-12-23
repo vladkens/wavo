@@ -763,6 +763,8 @@ impl Gpu {
         max_buffer_size: supported.max_buffer_size,
         max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
         max_compute_workgroup_storage_size: supported.max_compute_workgroup_storage_size,
+        // Compute-only: don't fail on mobile drivers (e.g. PowerVR) reporting < 16.
+        max_inter_stage_shader_variables: 16.min(supported.max_inter_stage_shader_variables),
         ..Default::default()
       },
       // SAFETY: cooperative matrices are only used by the bundled kernels, after a probe.
