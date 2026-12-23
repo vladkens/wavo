@@ -17,7 +17,7 @@ use std::ops::Range;
 
 use encoder::Encoder;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::conformer::{self, Attention, Buffers};
 use crate::cpu::transformer as on_cpu;
 use crate::error::{Result, bail};
@@ -59,14 +59,28 @@ pub struct Cohere {
   /// The encoder's and decoder's rotary frequency bases (θ).
   enc_theta: f32,
   dec_theta: f32,
-  backend: Backend<OnGpu, OnCpu>,
-  /// The encoder on the Neural Engine, the decoder on the GPU.
-  ane: Option<crate::ane::Model>,
+  backend: Compute<OnGpu, OnCpu>,
+}
+
+/// The encoder of a Cohere Transcribe model: on the GPU, or on the Neural Engine (with the
+/// decoder on the GPU).
+enum CohereEncoder {
+  Gpu(Box<Encoder>),
+  Ane(crate::ane::Model),
+}
+
+impl CohereEncoder {
+  /// The device the encoder runs on: the Neural Engine's model makes the whole model report it.
+  fn device<'a>(&'a self, gpu: &'a Gpu) -> &'a crate::Device {
+    match self {
+      Self::Gpu(_) => gpu.info(),
+      Self::Ane(_) => crate::ane::device(),
+    }
+  }
 }
 
 struct OnGpu {
-  /// None with the encoder on the Neural Engine.
-  encoder: Option<Encoder>,
+  encoder: CohereEncoder,
   decoder: Decoder,
   arena: ArenaSlot<Arena>,
 }
@@ -83,8 +97,9 @@ struct OnCpu {
 struct Arena {
   /// Encoder frames the buffers hold.
   frames: usize,
-  /// The encoder's activations and its mel, on the GPU.
-  enc: Option<(Buffers, Buffer)>,
+  /// The encoder's activations and its mel on the GPU, or nothing on the Neural Engine, whose
+  /// output the encoder writes to `out`.
+  enc: EncBuffers,
   /// The encoder's output in the decoder's width.
   out: Buffer,
   /// The decoder's cross K/V before they go to their caches, `[frames][2·d]`.
@@ -98,6 +113,14 @@ struct Arena {
   read: Buffer,
   first: Groups,
   steps: Groups,
+}
+
+/// The encoder's buffers, one per [`CohereEncoder`] variant.
+enum EncBuffers {
+  /// The GPU encoder's activations and the mel it reads.
+  Gpu { buffers: Box<Buffers>, mel: Buffer },
+  /// The Neural Engine's encoder writes its output to `Arena::out`.
+  Ane,
 }
 
 /// The long-form cut (`longform.cpp`): pieces of up to `size` samples, each ending at the quietest
@@ -241,8 +264,8 @@ impl Cohere {
     };
     let gpu = |gpu: &Gpu| {
       let encoder = match ane {
-        Some(_) => None,
-        None => Some(Encoder::load(gpu, g, enc, ch, d)?),
+        Some(model) => CohereEncoder::Ane(model),
+        None => CohereEncoder::Gpu(Box::new(Encoder::load(gpu, g, enc, ch, d)?)),
       };
       let decoder = Decoder::load(gpu, g, dec, vocab.len(), context)?;
       Ok(OnGpu { encoder, decoder, arena: ArenaSlot::new() })
@@ -256,7 +279,7 @@ impl Cohere {
       let dec_table = rope_table(dec_theta, dec.head_dim(), context);
       Ok(OnCpu { encoder, decoder, enc_table, dec_table })
     };
-    let backend = Backend::new(target, gpu, cpu)?;
+    let backend = Compute::new(target.try_into()?, gpu, cpu)?;
     Ok(Self {
       frontend: Frontend::new(),
       tok,
@@ -272,14 +295,13 @@ impl Cohere {
       enc_theta,
       dec_theta,
       backend,
-      ane,
     })
   }
 
   pub fn device(&self) -> &crate::Device {
-    match self.ane {
-      Some(_) => crate::ane::device(),
-      None => self.backend.device(),
+    match &self.backend {
+      Compute::Gpu(b) => b.1.encoder.device(&b.0),
+      Compute::Cpu(_) => self.backend.device(),
     }
   }
 
@@ -332,8 +354,8 @@ impl Cohere {
     let valid = mel.len() / MELS - 1;
     let t = half(half(half(valid)));
     match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, valid, t, prompt),
-      Backend::Cpu(on) => {
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, valid, t, prompt),
+      Compute::Cpu(on) => {
         let enc = on.encoder.run(&mel, valid, t, &on.enc_table);
         let mut cache = on.decoder.cache(&enc, t);
         let table = Some(&on.dec_table[..]);
@@ -345,8 +367,6 @@ impl Cohere {
           Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, table, true))])
         })
       }
-      // `load` keeps the Neural Engine's model next to the GPU's decoder.
-      Backend::Ane(_) => unreachable!("Cohere Transcribe's decoder runs on the GPU"),
     }
   }
 
@@ -386,10 +406,6 @@ impl Cohere {
     t: usize,
     prompt: &[u32],
   ) -> Result<Vec<usize>> {
-    let encoded = match &self.ane {
-      Some(model) => Some(ane::run(model, mel, valid, t)?),
-      None => None,
-    };
     let mel_frames = mel.len() / MELS;
     // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
     let all = half(half(half(mel_frames)));
@@ -397,10 +413,17 @@ impl Cohere {
       .arena
       .get_or_rebuild(|a| a.frames >= all, || self.arena(gpu, on, all.next_multiple_of(64)));
     let a = arena.as_mut().expect("the arena is built when missing");
-    match (&a.enc, &encoded) {
-      (Some((_, buffer)), _) => gpu.write(buffer, mel),
-      (None, Some(x)) => gpu.write(&a.out, x),
-      (None, None) => unreachable!("an encoder on neither the GPU nor the Neural Engine"),
+    // The arena is built for the encoder the model loaded with.
+    match &on.encoder {
+      CohereEncoder::Gpu(_) => {
+        if let EncBuffers::Gpu { mel: buffer, .. } = &mut a.enc {
+          gpu.write(buffer, mel);
+        }
+      }
+      CohereEncoder::Ane(model) => {
+        let x = ane::run(model, mel, valid, t)?;
+        gpu.write(&a.out, &x);
+      }
     }
     let bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
     gpu.write(&a.ids, &bits);
@@ -419,8 +442,10 @@ impl Cohere {
       let groups = if pos == last { &mut *first } else { &mut *steps };
       let got = gpu.run(groups, ids, read, at + n + 1, |p| {
         if pos == last {
-          if let (Some(encoder), Some((enc, mel))) = (&on.encoder, enc) {
-            encoder.record(p, enc, mel, frames, t, out);
+          if let (CohereEncoder::Gpu(encoder), EncBuffers::Gpu { buffers, mel }) =
+            (&on.encoder, enc)
+          {
+            encoder.record(p, buffers, mel, frames, t, out);
           }
           on.decoder.record_cross(p, dec, out, cross, t);
           for i in 0..last {
@@ -442,10 +467,14 @@ impl Cohere {
     let dec_table = rope_table(self.dec_theta, on.decoder.cfg.head_dim(), self.context);
     let rope = gpu.buffer(dec_table.len());
     gpu.write(&rope, &dec_table);
-    let enc = (on.encoder.as_ref()).map(|e| {
-      let table = rope_table(self.enc_theta, e.conformer.cfg.head_dim(), frames);
-      (e.buffers(gpu, frames, d, &table), gpu.buffer(8 * frames * MELS))
-    });
+    let enc = match &on.encoder {
+      CohereEncoder::Gpu(e) => {
+        let table = rope_table(self.enc_theta, e.conformer.cfg.head_dim(), frames);
+        let buffers = Box::new(e.buffers(gpu, frames, d, &table));
+        EncBuffers::Gpu { buffers, mel: gpu.buffer(8 * frames * MELS) }
+      }
+      CohereEncoder::Ane(_) => EncBuffers::Ane,
+    };
     Arena {
       frames,
       enc,
