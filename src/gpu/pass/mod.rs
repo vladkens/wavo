@@ -7,8 +7,8 @@ use wgpu::BindGroup;
 use super::pipelines::{BatchCap, GemvOp};
 use super::tiers::{MatrixSize, MetalGemm};
 use super::{
-  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, Groups, Kernels, Linear,
-  Pipeline, StackedLinear, attend_len, half,
+  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKey, Groups, Kernels,
+  Linear, Pipeline, StackedLinear, attend_len, half,
 };
 
 mod cohere;
@@ -105,7 +105,8 @@ pub struct Pass<'a> {
   encoder: wgpu::CommandEncoder,
   pass: Option<wgpu::ComputePass<'static>>,
   groups: &'a mut Groups,
-  next: usize,
+  /// Last pipeline bound on the active compute pass (reset whenever a new pass begins).
+  last_pipeline: Option<Pipeline>,
   /// The call's number and the submissions marked so far (see `Gpu::marks`).
   call: u32,
   marked: u32,
@@ -116,7 +117,16 @@ pub struct Pass<'a> {
 impl<'a> Pass<'a> {
   pub(super) fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
     let (encoder, pass) = gpu.begin();
-    Self { gpu, encoder, pass: Some(pass), groups, next: 0, call, marked: 0, queued: None }
+    Self {
+      gpu,
+      encoder,
+      pass: Some(pass),
+      groups,
+      last_pipeline: None,
+      call,
+      marked: 0,
+      queued: None,
+    }
   }
 
   /// Ends the active compute pass and returns the underlying encoder for readback copies.
@@ -174,6 +184,7 @@ impl<'a> Pass<'a> {
     self.mark(after);
     let (encoder, pass) = self.gpu.begin();
     self.pass = Some(pass);
+    self.last_pipeline = None;
     let done = std::mem::replace(&mut self.encoder, encoder);
     let index = self.gpu.queue.submit([done.finish()]);
     if let Some(previous) = self.queued.replace(index) {
@@ -183,18 +194,10 @@ impl<'a> Pass<'a> {
   }
 
   /// Marks the work recorded since the last mark done, once `after` is written.
-  /// Its bind group stays out of `groups`, so callers may reuse a cache across recordings that
-  /// share only a prefix of dispatches.
+  /// Cached in `groups` by `(pipeline, buffers)` like every other dispatch.
   pub(super) fn mark(&mut self, after: &Buffer) {
     let gpu = self.gpu;
-    let group = self.bind_group(&gpu.kernels.mark, &[after, &gpu.marks]);
-    Self::dispatch(
-      self.pass.as_mut().unwrap(),
-      &gpu.kernels.mark,
-      &group,
-      &[self.marked, self.call],
-      [1, 1, 1],
-    );
+    self.run(&gpu.kernels.mark, &[after, &gpu.marks], &[self.marked, self.call], [1, 1, 1]);
     self.marked += 1;
   }
 
@@ -225,6 +228,7 @@ impl<'a> Pass<'a> {
       );
     }
     self.pass = Some(self.encoder.begin_compute_pass(&Default::default()).forget_lifetime());
+    self.last_pipeline = None;
   }
 
   /// Dispatches `kernel` with `buffers` bound in order and `params` as immediates.
@@ -235,24 +239,60 @@ impl<'a> Pass<'a> {
     params: &[u32],
     size: [usize; 3],
   ) {
-    // A group fits only the pipeline and buffers it was made for (the GEMM picks its tile per
-    // call, the tensor GEMM's f16 input may grow).
-    let cached =
-      |(k, b, _): &(Pipeline, Vec<Buffer>, _)| k == kernel && b.iter().eq(buffers.iter().copied());
-    if !self.groups.get(self.next).is_some_and(cached) {
-      let owned = buffers.iter().map(|&b| b.clone()).collect();
-      let group = (kernel.clone(), owned, self.bind_group(kernel, buffers));
-      match self.groups.get_mut(self.next) {
-        Some(g) => *g = group,
-        None => self.groups.push(group),
-      }
+    self.run_with(kernel, None, buffers, params, size);
+  }
+
+  /// Like [`Self::run`], keying the cached `BindGroup` on a shared explicit `BindGroupLayout`
+  /// so compatible pipelines reuse the same `BindGroup` across transitions.
+  pub(super) fn run_shared(
+    &mut self,
+    kernel: &Pipeline,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&Buffer],
+    params: &[u32],
+    size: [usize; 3],
+  ) {
+    self.run_with(kernel, Some(layout), buffers, params, size);
+  }
+
+  fn run_with(
+    &mut self,
+    kernel: &Pipeline,
+    shared: Option<&wgpu::BindGroupLayout>,
+    buffers: &[&Buffer],
+    params: &[u32],
+    size: [usize; 3],
+  ) {
+    let key = match shared {
+      Some(l) => GroupKey::Shared(l.clone()),
+      None => GroupKey::Pipeline(kernel.clone()),
+    };
+    let group = if let Some(bg) = self.groups.get(&key, buffers) {
+      bg
+    } else {
+      let bg = match shared {
+        Some(l) => self.bind_group_with_layout(l, buffers),
+        None => self.bind_group(kernel, buffers),
+      };
+      self.groups.insert(key, buffers, bg)
+    };
+    let set_pipe = self.last_pipeline.as_ref() != Some(kernel);
+    if set_pipe {
+      self.last_pipeline = Some(kernel.clone());
     }
-    Self::dispatch(self.pass.as_mut().unwrap(), kernel, &self.groups[self.next].2, params, size);
-    self.next += 1;
+    Self::dispatch(self.pass.as_mut().unwrap(), kernel, set_pipe, group, params, size);
   }
 
   fn bind_group(&self, kernel: &Pipeline, buffers: &[&Buffer]) -> BindGroup {
     let layout = kernel.get_bind_group_layout(0);
+    self.bind_group_with_layout(&layout, buffers)
+  }
+
+  fn bind_group_with_layout(
+    &self,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&Buffer],
+  ) -> BindGroup {
     fn entry<'a>(i: usize, b: &'a Buffer) -> wgpu::BindGroupEntry<'a> {
       wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }
     }
@@ -265,11 +305,11 @@ impl<'a> Pass<'a> {
       let entries = unsafe {
         std::slice::from_raw_parts(stack.as_ptr().cast::<wgpu::BindGroupEntry<'_>>(), buffers.len())
       };
-      let desc = wgpu::BindGroupDescriptor { label: None, layout: &layout, entries };
+      let desc = wgpu::BindGroupDescriptor { label: None, layout, entries };
       self.gpu.device.create_bind_group(&desc)
     } else {
       let entries: Vec<_> = buffers.iter().enumerate().map(|(i, b)| entry(i, b)).collect();
-      let desc = wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries };
+      let desc = wgpu::BindGroupDescriptor { label: None, layout, entries: &entries };
       self.gpu.device.create_bind_group(&desc)
     }
   }
@@ -277,11 +317,14 @@ impl<'a> Pass<'a> {
   fn dispatch(
     pass: &mut wgpu::ComputePass<'_>,
     kernel: &Pipeline,
+    set_pipe: bool,
     group: &BindGroup,
     params: &[u32],
     [x, y, z]: [usize; 3],
   ) {
-    pass.set_pipeline(kernel);
+    if set_pipe {
+      pass.set_pipeline(kernel);
+    }
     pass.set_bind_group(0, group, &[]);
     pass.set_immediates(0, bytemuck::cast_slice(params));
     pass.dispatch_workgroups(x as u32, y as u32, z as u32);
@@ -383,10 +426,10 @@ impl<'a> Pass<'a> {
     let dec = self.gpu.decoder();
     if l.cols <= 8192 && l.k >= 512 {
       let k = dec.gemvs.get(&self.gpu.device, GemvOp::Wide, l.weight.kind());
-      self.run(k, &buffers, &params, [l.cols, 1, 1]);
+      self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols, 1, 1]);
     } else {
       let k = dec.gemvs.get(&self.gpu.device, GemvOp::Plain, l.weight.kind());
-      self.run(k, &buffers, &params, [l.cols / 8, 1, 1]);
+      self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols / 8, 1, 1]);
     }
   }
 
@@ -534,7 +577,7 @@ impl<'a> Pass<'a> {
         r0 as u32,
         l.src_k as u32,
       ];
-      self.run(k, buffers, &params, [gx, gy, 1]);
+      self.run_shared(k, dec.gemvs.shared_layout(), buffers, &params, [gx, gy, 1]);
     }
   }
 
@@ -619,10 +662,10 @@ impl<'a> Pass<'a> {
     let dec = self.gpu.decoder();
     if swiglu {
       let k = dec.gemvs.get(&self.gpu.device, GemvOp::WideRmsSwiGlu, l.weight.kind());
-      self.run(k, &buffers, &params, [l.cols / 2, 1, 1]);
+      self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols / 2, 1, 1]);
     } else {
       let k = dec.gemvs.get(&self.gpu.device, GemvOp::WideRms, l.weight.kind());
-      self.run(k, &buffers, &params, [l.cols, 1, 1]);
+      self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols, 1, 1]);
     }
   }
 

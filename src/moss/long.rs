@@ -979,9 +979,8 @@ impl Stream {
       self.ready.extend(more);
     }
     let Some(last) = self.ready.last() else { return Ok(()) };
-    // Accumulate multiple ready windows up to the 2x default-window buffer cap (15.36 MB) so
-    // MOSS keeps using multi-lane GPU batching instead of flushing one window per call.
-    let batch_cap = (2 * super::WINDOW_MS as usize * 16).max(self.window_samples());
+    // Accumulate enough ready windows to fill `target_lanes` (capped at `batch_cap`) so MOSS runs
+    // full multi-lane GPU waves instead of flushing early and draining half-empty lanes.
     let target_lanes = match self.target_lanes {
       Some(n) => n,
       None => {
@@ -995,6 +994,9 @@ impl Stream {
         n
       }
     };
+    let target_cap =
+      target_lanes.saturating_mul(self.base_max).saturating_add(self.window_samples());
+    let batch_cap = (2 * super::WINDOW_MS as usize * 16).max(self.window_samples()).max(target_cap);
     if self.ready.len() < target_lanes && self.buf.len() < batch_cap {
       return Ok(());
     }

@@ -461,8 +461,8 @@ impl Cohere {
       rope,
       ids: gpu.buffer(self.prefix.len() + 2 + AHEAD),
       read: gpu.readback(self.prefix.len() + 2 + AHEAD),
-      first: Vec::new(),
-      steps: Vec::new(),
+      first: Groups::new(),
+      steps: Groups::new(),
     }
   }
 }

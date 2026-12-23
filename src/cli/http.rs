@@ -294,9 +294,34 @@ fn param(value: &str, key: &str) -> Option<String> {
   })
 }
 
+/// Finds `needle` in `haystack[from..]`, prefiltering on the first (and second/last) byte so
+/// LLVM auto-vectorizes the scan instead of calling `memcmp` at every byte offset.
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-  let i = haystack.get(from..)?.windows(needle.len()).position(|w| w == needle)?;
-  Some(from + i)
+  if needle.is_empty() {
+    return (from <= haystack.len()).then_some(from);
+  }
+  let hay = haystack.get(from..)?;
+  if hay.len() < needle.len() {
+    return None;
+  }
+  let first = needle[0];
+  let last_idx = needle.len() - 1;
+  let last = needle[last_idx];
+  let second = needle.get(1).copied();
+  let limit = hay.len() - last_idx;
+  let mut i = 0;
+  while i < limit {
+    let rel = hay[i..limit].iter().position(|&b| b == first)?;
+    let pos = i + rel;
+    if hay[pos + last_idx] == last
+      && second.is_none_or(|b| hay[pos + 1] == b)
+      && &hay[pos..pos + needle.len()] == needle
+    {
+      return Some(from + pos);
+    }
+    i = pos + 1;
+  }
+  None
 }
 
 /// The longest small form field `multipart_stream` keeps, in bytes.
@@ -341,6 +366,10 @@ struct Form<'a, R: BufRead> {
   body: BodyReader<'a, R>,
   buf: Vec<u8>,
   pos: usize,
+  len: usize,
+  /// Offset in `buf` (`>= pos`) proven free of `delim` before this position, so repeated small
+  /// reads scan each byte at most once.
+  scanned: usize,
   delim: Vec<u8>,
   parts: usize,
   state: FormState,
@@ -360,10 +389,15 @@ impl<'a, R: BufRead> Form<'a, R> {
     }
     let body = BodyReader::new(r, w, head, limit)?;
     // A leading line end lets the first boundary match like every other one.
+    let mut buf = vec![0u8; FORM_BUFFER];
+    buf[0] = b'\r';
+    buf[1] = b'\n';
     Ok(Form {
       body,
-      buf: b"\r\n".to_vec(),
+      buf,
       pos: 0,
+      len: 2,
+      scanned: 0,
       delim: format!("\r\n--{boundary}").into_bytes(),
       parts: 0,
       state: FormState::Boundary,
@@ -377,20 +411,49 @@ impl<'a, R: BufRead> Form<'a, R> {
     }
   }
 
-  /// Reads from the body until `want` bytes are unread, unless it ends first.
+  fn advance(&mut self, n: usize) {
+    self.pos += n;
+    if self.scanned < self.pos {
+      self.scanned = self.pos;
+    }
+  }
+
+  fn find_delim(&mut self) -> Option<usize> {
+    if let Some(abs) = find(&self.buf[..self.len], &self.delim, self.scanned) {
+      self.scanned = abs;
+      return Some(abs - self.pos);
+    }
+    let overlap = self.delim.len().saturating_sub(1);
+    self.scanned = self.len.saturating_sub(overlap).max(self.pos);
+    None
+  }
+
+  /// Reads from the body directly into `self.buf` until `want` bytes are unread, unless it ends
+  /// first.
   fn fill(&mut self, want: usize) -> Res<bool> {
-    let mut tmp = [0u8; 8192];
-    while self.buf.len() - self.pos < want {
-      let n = match self.body.read(&mut tmp) {
+    while self.len - self.pos < want {
+      let avail = self.len - self.pos;
+      if avail == 0 {
+        self.pos = 0;
+        self.len = 0;
+        self.scanned = 0;
+      } else if self.len == self.buf.len()
+        || (self.pos > 0 && self.buf.len() - self.len < want.saturating_sub(avail))
+      {
+        self.buf.copy_within(self.pos..self.len, 0);
+        self.len -= self.pos;
+        self.scanned = self.scanned.saturating_sub(self.pos);
+        self.pos = 0;
+      }
+      if self.buf.len() < want {
+        self.buf.resize(want, 0);
+      }
+      let n = match self.body.read(&mut self.buf[self.len..]) {
         Ok(0) => return Ok(false),
         Ok(n) => n,
         Err(e) => return Err(self.body.finish_err(e)),
       };
-      if self.pos > 0 && self.buf.len().saturating_add(n) > FORM_BUFFER {
-        self.buf.drain(..self.pos);
-        self.pos = 0;
-      }
-      self.buf.extend_from_slice(&tmp[..n]);
+      self.len += n;
     }
     Ok(true)
   }
@@ -406,10 +469,10 @@ impl<'a, R: BufRead> Form<'a, R> {
       FormState::Boundary => {}
     }
     loop {
-      if let Some(i) = find(&self.buf[self.pos..], &self.delim, 0) {
-        self.pos += i + self.delim.len();
+      if let Some(i) = self.find_delim() {
+        self.advance(i + self.delim.len());
         self.fill(2)?;
-        let rest = &self.buf[self.pos..];
+        let rest = &self.buf[self.pos..self.len];
         if rest.starts_with(b"--") {
           self.state = FormState::Done;
           return Ok(false);
@@ -419,12 +482,12 @@ impl<'a, R: BufRead> Form<'a, R> {
             return Err(fail(400, format!("a form of over {MAX_PARTS} fields")));
           }
           self.parts += 1;
-          self.pos += 2;
+          self.advance(2);
           return Ok(true);
         }
         return Err(fail(400, "a broken multipart/form-data body"));
       }
-      let available = self.buf.len() - self.pos;
+      let available = self.len - self.pos;
       if available > MAX_HEAD + self.delim.len() {
         return Err(fail(400, "a broken multipart/form-data body"));
       }
@@ -438,8 +501,8 @@ impl<'a, R: BufRead> Form<'a, R> {
   fn headers(&mut self) -> Res<(String, Option<String>)> {
     let mut bytes = Vec::new();
     loop {
-      let Some(nl) = self.buf[self.pos..].iter().position(|&b| b == b'\n') else {
-        let available = self.buf.len() - self.pos;
+      let Some(nl) = self.buf[self.pos..self.len].iter().position(|&b| b == b'\n') else {
+        let available = self.len - self.pos;
         if bytes.len().saturating_add(available) > MAX_HEAD {
           return Err(fail(431, "the part's headers are over 64 KiB"));
         }
@@ -455,7 +518,7 @@ impl<'a, R: BufRead> Form<'a, R> {
         return Err(fail(431, "the part's headers are over 64 KiB"));
       }
       bytes.extend_from_slice(line);
-      self.pos = end;
+      self.advance(nl + 1);
       if empty {
         break;
       }
@@ -485,22 +548,22 @@ impl<'a, R: BufRead> Form<'a, R> {
       FormState::Part => {}
     }
     loop {
-      if let Some(i) = find(&self.buf[self.pos..], &self.delim, 0) {
+      if let Some(i) = self.find_delim() {
         if i == 0 {
           self.state = FormState::Boundary;
           return Ok(0);
         }
         let n = out.len().min(i);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-        self.pos += n;
+        self.advance(n);
         return Ok(n);
       }
-      let available = self.buf.len() - self.pos;
+      let available = self.len - self.pos;
       let safe = available.saturating_sub(self.delim.len() - 1);
       if safe > 0 {
         let n = out.len().min(safe);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-        self.pos += n;
+        self.advance(n);
         return Ok(n);
       }
       if !self.fill(self.delim.len())? {
@@ -951,5 +1014,44 @@ mod tests {
     assert!(body.read_to_end(&mut bytes).is_err());
     assert_eq!(body.take_error().unwrap().status, 413, "not a plain 400");
     assert!(body.read(&mut [0u8; 4]).is_err(), "subsequent reads stay failed");
+  }
+
+  #[test]
+  fn find_handles_edges_and_one_byte_stream_reads() {
+    assert_eq!(find(b"abcdef", b"", 2), Some(2));
+    assert_eq!(find(b"abcdef", b"", 7), None);
+    assert_eq!(find(b"abcdef", b"a", 0), Some(0));
+    assert_eq!(find(b"abcdef", b"f", 0), Some(5));
+    assert_eq!(find(b"abcdef", b"f", 6), None);
+    assert_eq!(find(b"\r\n--ab\r\n--abc", b"\r\n--abc", 0), Some(6));
+    assert_eq!(find(b"\r\n--ab", b"\r\n--abc", 0), None);
+    assert_eq!(find(b"xx\r\r\n--b", b"\r\n--b", 0), Some(3));
+
+    // One-byte reads force the cached `scanned` cursor through every partial overlap.
+    let payload = [b"abc\r\n--fake\r\n".as_slice(), &vec![b'\r'; 200], b"end"].concat();
+    let body = [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n".as_slice(),
+      &payload,
+      b"\r\n--XyZ--\r\n",
+    ]
+    .concat();
+    let req = form_request(&body);
+    let mut r = &req[..];
+    let head = head(&mut r).unwrap().unwrap();
+    let mut w = Vec::new();
+    let mut form = Form::new(&mut r, &mut w, &head, 1 << 20).unwrap();
+    assert!(form.next_part().unwrap());
+    assert_eq!(form.headers().unwrap().0, "file");
+    let mut got = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+      let n = form.read_part(&mut one).unwrap();
+      if n == 0 {
+        break;
+      }
+      got.extend_from_slice(&one[..n]);
+    }
+    assert_eq!(got, payload);
+    assert!(!form.next_part().unwrap());
   }
 }

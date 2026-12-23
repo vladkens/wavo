@@ -312,9 +312,9 @@ impl CanaryQwen {
           lm: on.lm.buffers(gpu, fit_rows, fit_cols, &table),
           ids: gpu.buffer(fit_len),
           read: gpu.readback(fit_len),
-          prefix_groups: Vec::new(),
-          first_groups: Vec::new(),
-          step_groups: Vec::new(),
+          prefix_groups: Groups::new(),
+          first_groups: Groups::new(),
+          step_groups: Groups::new(),
           prefix_cached: false,
           bits: Vec::new(),
         })

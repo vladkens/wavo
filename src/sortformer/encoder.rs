@@ -88,8 +88,8 @@ impl Encoder {
       mel: gpu.buffer(frames * STACK * MELS),
       out: gpu.buffer(out),
       read: gpu.readback(out),
-      embed: Vec::new(),
-      predict: Vec::new(),
+      embed: Groups::new(),
+      predict: Groups::new(),
     };
 
     Ok(Self {

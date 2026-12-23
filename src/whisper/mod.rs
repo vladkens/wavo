@@ -165,8 +165,8 @@ impl Whisper {
         dec: decoder.steps(gpu, FRAMES),
         ids: gpu.buffer(2),
         read: gpu.readback(vocab),
-        window: Vec::new(),
-        steps: Vec::new(),
+        window: Groups::new(),
+        steps: Groups::new(),
         next: None,
       };
       Ok(OnGpu { encoder, decoder, arena: Mutex::new(arena) })

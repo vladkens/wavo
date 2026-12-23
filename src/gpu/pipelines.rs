@@ -113,15 +113,48 @@ impl GemvOp {
   }
 }
 
-/// Lazy specialization cache for `gemm.wgsl`'s decoder entry points.
+/// Lazy specialization cache for `gemm.wgsl`'s decoder entry points. All 5-buffer GEMV ops
+/// share one explicit `PipelineLayout` / `BindGroupLayout` so `wgpu-core`'s `Binder` hits its
+/// `Arc::ptr_eq` fast path and bind groups stay valid across `BatchCap` / op transitions.
 pub(super) struct GemvCache {
   module: wgpu::ShaderModule,
+  bgl: wgpu::BindGroupLayout,
+  layout: wgpu::PipelineLayout,
   slots: [LazyByWeight; GemvOp::COUNT],
 }
 
 impl GemvCache {
-  pub(super) fn new(module: wgpu::ShaderModule) -> Self {
-    Self { module, slots: [const { LazyByWeight::new() }; GemvOp::COUNT] }
+  pub(super) fn new(device: &wgpu::Device, module: wgpu::ShaderModule) -> Self {
+    let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+      binding,
+      visibility: wgpu::ShaderStages::COMPUTE,
+      ty: wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      },
+      count: None,
+    };
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("gemv_shared_bgl"),
+      entries: &[
+        storage(0, true),
+        storage(1, true),
+        storage(2, false),
+        storage(3, true),
+        storage(4, true),
+      ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+      label: Some("gemv_shared_layout"),
+      bind_group_layouts: &[Some(&bgl)],
+      immediate_size: 32,
+    });
+    Self { module, bgl, layout, slots: [const { LazyByWeight::new() }; GemvOp::COUNT] }
+  }
+
+  pub(super) fn shared_layout(&self) -> &wgpu::BindGroupLayout {
+    &self.bgl
   }
 
   fn slot(&self, op: GemvOp) -> &LazyByWeight {
@@ -130,14 +163,23 @@ impl GemvCache {
 
   pub(super) fn get(&self, device: &wgpu::Device, op: GemvOp, w: GemmWeight) -> &Pipeline {
     let cap = op.batch_cap();
+    let shared = !matches!(op, GemvOp::Embed);
+    let layout = shared.then_some(&self.layout);
     self.slot(op).get_or_init(w, || match cap {
-      Some(cap) => super::pipeline(
+      Some(cap) => super::pipeline_with_layout(
         device,
         &self.module,
         op.entry(),
         &[("WTYPE", w.wtype()), ("M_MAX", cap.max_rows())],
+        layout,
       ),
-      None => super::pipeline(device, &self.module, op.entry(), &[("WTYPE", w.wtype())]),
+      None => super::pipeline_with_layout(
+        device,
+        &self.module,
+        op.entry(),
+        &[("WTYPE", w.wtype())],
+        layout,
+      ),
     })
   }
 

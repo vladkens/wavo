@@ -641,6 +641,10 @@ struct Arena {
   ids_len: usize,
   read: Buffer,
   steps_groups: Groups,
+  /// Persisted bind-group cache shared across `fresh`, `spec`, `refill`, and `mark` in waves.
+  wave_groups: Groups,
+  /// Persisted wave decode I/O buffers `(out_bufs, pos_bufs, read_fast, lanes_cap)`.
+  wave_out: Option<([Buffer; 2], [Buffer; 2], Buffer, usize)>,
 }
 
 enum AudioPart {
@@ -1959,7 +1963,9 @@ impl Moss {
           ids: gpu.buffer(ids_len),
           ids_len,
           read: gpu.readback(ids_len),
-          steps_groups: Vec::new(),
+          steps_groups: Groups::new(),
+          wave_groups: Groups::new(),
+          wave_out: None,
         })
       }
     };
@@ -1975,7 +1981,7 @@ impl Moss {
 
     let vocab = on.lm.vocab;
     let last_slot = plan.text_ids.len() - 1;
-    let mut first_groups = Vec::new();
+    let mut first_groups = Groups::new();
     let mut out = Vec::new();
     let start_pos = plan.prompt_len - 1;
     let mut push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
@@ -2219,7 +2225,9 @@ impl Moss {
             ids: gpu.buffer(ids_len),
             ids_len,
             read: gpu.readback(ids_len),
-            steps_groups: Vec::new(),
+            steps_groups: Groups::new(),
+            wave_groups: Groups::new(),
+            wave_out: None,
           })
         }
       };
@@ -2305,9 +2313,9 @@ impl Moss {
         }
       }
 
-      let mut first_groups = Vec::new();
+      let mut wave_groups = std::mem::take(&mut a.wave_groups);
       if grouped {
-        gpu.run(&mut first_groups, &a.ids, &a.read, 1, |pass| {
+        gpu.run(&mut wave_groups, &a.ids, &a.read, 1, |pass| {
           // A lane's prompt prefill from the adaptor's rows in `a.adaptor_h`.
           let lm_prefill = |pass: &mut Pass, lane: usize| {
             let w = &items[init[lane]];
@@ -2451,7 +2459,7 @@ impl Moss {
         if grouped && small[lane] {
           continue;
         }
-        prefill_one(&mut first_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
+        prefill_one(&mut wave_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
       }
 
       // Steps for all active slots using contiguous `qwen3_batch.wgsl` kernels (GQA-paired
@@ -2476,12 +2484,15 @@ impl Moss {
           slot_item[lane] = None;
         }
       }
-      let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
-      let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
-      let read_fast = gpu.readback((AHEAD + 1) * lanes);
-      let mut fresh_groups = [Groups::new(), Groups::new()];
-      let mut spec_groups = [Groups::new(), Groups::new()];
-      let mut refill_groups = Groups::new();
+      let (out_bufs, pos_bufs, read_fast, wave_cap) = match a.wave_out.take() {
+        Some((ob, pb, rf, cap)) if cap >= lanes => (ob, pb, rf, cap),
+        _ => (
+          [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)],
+          [gpu.buffer(lanes), gpu.buffer(lanes)],
+          gpu.readback((AHEAD + 1) * lanes),
+          lanes,
+        ),
+      };
       let mut tok_bits = vec![0.0f32; lanes];
       let mut pos_bits = vec![0.0f32; lanes];
       let mut ping = 0usize;
@@ -2534,12 +2545,8 @@ impl Moss {
           let compact_mask = (1u32 << na) - 1;
           gpu.write(&out_bufs[ping], &tok_bits[..na]);
           gpu.write(&pos_bufs[ping], &pos_bits);
-          let rec = gpu.record(
-            &mut fresh_groups[ping],
-            &out_bufs[ping],
-            &read_fast,
-            (n + 1) * na,
-            |pass| {
+          let rec =
+            gpu.record(&mut wave_groups, &out_bufs[ping], &read_fast, (n + 1) * na, |pass| {
               for k in 0..n {
                 on.lm.record_batch_step_fast(
                   pass,
@@ -2561,8 +2568,7 @@ impl Moss {
                 );
                 pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
               }
-            },
-          );
+            });
           (rec, n, active_mask, active_lanes, ping)
         };
 
@@ -2590,7 +2596,7 @@ impl Moss {
           let next_ping = 1 - cur_ping;
           gpu.write(&pos_bufs[next_ping], &pos_bits);
           let rec2 = gpu.record(
-            &mut spec_groups[next_ping],
+            &mut wave_groups,
             &out_bufs[next_ping],
             &read_fast,
             (next_n + 1) * na,
@@ -2715,7 +2721,7 @@ impl Moss {
               rbits[j] = f32::from_bits(id);
             }
             gpu.write(sids, &rbits);
-            prefill_one(&mut refill_groups, w, lane, sids, 0)?;
+            prefill_one(&mut wave_groups, w, lane, sids, 0)?;
             slot_item[lane] = Some(wi);
             cur_tok[lane] = *w.plan.text_ids.last().unwrap();
             cur_pos[lane] = w.plan.prompt_len - 1;
@@ -2753,7 +2759,7 @@ impl Moss {
                 || slice.iter().any(|&(_, wi)| items[wi].chunk_toks.len() > batch_max)
               {
                 for &(lane, wi) in slice {
-                  prefill_one(&mut refill_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
+                  prefill_one(&mut wave_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
                 }
               } else {
                 let mut mel_offs = Vec::with_capacity(slice.len());
@@ -2768,7 +2774,7 @@ impl Moss {
                     gpu.write_at(&enc.enc_mels, mel_offs[k] * mel_frames * mels, mel);
                   }
                 }
-                gpu.run(&mut refill_groups, &a.ids, &a.read, 1, |pass| {
+                gpu.run(&mut wave_groups, &a.ids, &a.read, 1, |pass| {
                   let (Some(enc), Some(encoder), Some(adaptor)) =
                     (&a.enc, &on.encoder, &on.adaptor)
                   else {
@@ -2884,6 +2890,8 @@ impl Moss {
           ping = 1 - cur_ping;
         }
       }
+      a.wave_groups = wave_groups;
+      a.wave_out = Some((out_bufs, pos_bufs, read_fast, wave_cap));
       drop(_wave);
       drop(guard);
     }

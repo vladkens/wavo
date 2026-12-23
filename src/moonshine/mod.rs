@@ -136,8 +136,8 @@ impl Moonshine {
         rope: gpu.buffer(1),
         next: gpu.buffer(AHEAD + 1),
         read: gpu.readback(AHEAD + 1),
-        window: Vec::new(),
-        steps: Vec::new(),
+        window: Groups::new(),
+        steps: Groups::new(),
       };
       Ok(OnGpu { encoder, decoder, arena: Mutex::new(arena) })
     };

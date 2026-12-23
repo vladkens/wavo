@@ -128,7 +128,7 @@ impl Encoder {
       mel: gpu.buffer(8 * frames * MELS),
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
-      groups: Vec::new(),
+      groups: Groups::new(),
     })
   }
 }

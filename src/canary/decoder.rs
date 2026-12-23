@@ -157,7 +157,7 @@ impl Decoder {
     // The prompt's steps and the first batch in one pass: only the last prompt step needs its
     // token, since the ones before it are known.
     let n0 = AHEAD.min(c.context - last);
-    let got = gpu.run(&mut Vec::new(), ids, read, last + n0 + 1, |pass| {
+    let got = gpu.run(&mut Groups::new(), ids, read, last + n0 + 1, |pass| {
       for i in 0..last {
         self.record_step(pass, steps, (ids, i), i, frames);
       }
@@ -222,8 +222,8 @@ impl Decoder {
       },
       ids: gpu.buffer(c.context + 1),
       read: gpu.readback(c.context + 1),
-      cross_groups: Vec::new(),
-      groups: Vec::new(),
+      cross_groups: Groups::new(),
+      groups: Groups::new(),
     }
   }
 

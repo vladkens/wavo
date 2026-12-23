@@ -28,8 +28,81 @@ const WEIGHT_TYPES: usize = GemmWeight::ALL.len();
 
 type Pipeline = wgpu::ComputePipeline;
 
-/// Bind groups cached per dispatch, each with the pipeline and buffers it was made for.
-pub type Groups = Vec<(Pipeline, Vec<Buffer>, BindGroup)>;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone, PartialEq, Eq)]
+enum GroupKey {
+  Pipeline(Pipeline),
+  Shared(wgpu::BindGroupLayout),
+}
+
+impl GroupKey {
+  fn hash_into(&self, hasher: &mut impl Hasher) {
+    match self {
+      Self::Pipeline(p) => {
+        0u8.hash(hasher);
+        p.hash(hasher);
+      }
+      Self::Shared(l) => {
+        1u8.hash(hasher);
+        l.hash(hasher);
+      }
+    }
+  }
+}
+
+/// Cached `BindGroup`s keyed by `(layout_or_pipeline, buffer handles)` with a zero-allocation
+/// hash lookup on cache hits. Reused across `AHEAD` steps, `M8/M4/M2` transitions, waves, and
+/// `Pass::mark`.
+#[derive(Default)]
+pub struct Groups {
+  map: HashMap<u64, Vec<(GroupKey, Vec<Buffer>, BindGroup)>>,
+  entries: usize,
+}
+
+impl Groups {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn clear(&mut self) {
+    self.map.clear();
+    self.entries = 0;
+  }
+
+  fn hash_key(key: &GroupKey, buffers: &[&Buffer]) -> u64 {
+    let mut h = DefaultHasher::new();
+    key.hash_into(&mut h);
+    buffers.len().hash(&mut h);
+    for b in buffers {
+      b.hash(&mut h);
+    }
+    h.finish()
+  }
+
+  fn get(&self, key: &GroupKey, buffers: &[&Buffer]) -> Option<&BindGroup> {
+    let hash = Self::hash_key(key, buffers);
+    let bucket = self.map.get(&hash)?;
+    bucket
+      .iter()
+      .find(|(k, b, _)| k == key && b.iter().eq(buffers.iter().copied()))
+      .map(|(_, _, bg)| bg)
+  }
+
+  fn insert(&mut self, key: GroupKey, buffers: &[&Buffer], bg: BindGroup) -> &BindGroup {
+    if self.entries >= 2048 {
+      self.clear();
+    }
+    let hash = Self::hash_key(&key, buffers);
+    let owned = buffers.iter().map(|&b| b.clone()).collect();
+    let bucket = self.map.entry(hash).or_default();
+    bucket.push((key, owned, bg));
+    self.entries += 1;
+    &bucket.last().expect("just pushed").2
+  }
+}
 
 /// Submissions a call may make (slots in `Gpu::marks`).
 const MARKS: u64 = 512;
@@ -631,7 +704,7 @@ impl Gpu {
   /// `[subgroup_size, num_subgroups]` per entry. Returns `None` on a device or readback error.
   fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> Option<Vec<[f32; 2]>> {
     let read = self.readback(2 * probes.len());
-    let mut groups = Vec::new();
+    let mut groups = Groups::new();
     let mut p = Pass::new(self, &mut groups, 0);
     let outs: Vec<Buffer> = probes
       .iter()
@@ -678,7 +751,7 @@ impl Gpu {
       PortableGemm::F32 { .. } => None,
     };
     let read = self.readback(6);
-    let mut groups = Vec::new();
+    let mut groups = Groups::new();
     let mut p = Pass::new(self, &mut groups, 0);
     let mut run_zero = |spec: ProbeSpec<'_>| -> Buffer {
       let mut buffers: Vec<Buffer> = (0..spec.bindings).map(|_| self.buffer(16)).collect();
@@ -777,7 +850,7 @@ impl Gpu {
     };
     let (c, read) = (self.buffer(m * n), self.readback(m * n));
     let got =
-      self.run(&mut Vec::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias));
+      self.run(&mut Groups::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias));
     let want = (0..m * n).map(|i| (i % n % 32 + i / n % 32) as f32);
     got.is_ok_and(|got| got.into_iter().eq(want))
   }
@@ -1291,7 +1364,7 @@ impl Gpu {
       let ops = sg.then(|| module(device, &shader::ops_source(Reduction::Subgroup)));
       Decoder {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
-        gemvs: GemvCache::new(gemm_mod),
+        gemvs: GemvCache::new(device, gemm_mod),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
         flash_causal,
@@ -1675,9 +1748,19 @@ fn pipeline(
   entry: &str,
   constants: &[(&str, f64)],
 ) -> Pipeline {
+  pipeline_with_layout(device, module, entry, constants, None)
+}
+
+fn pipeline_with_layout(
+  device: &wgpu::Device,
+  module: &wgpu::ShaderModule,
+  entry: &str,
+  constants: &[(&str, f64)],
+  layout: Option<&wgpu::PipelineLayout>,
+) -> Pipeline {
   device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
     label: Some(entry),
-    layout: None,
+    layout,
     module,
     entry_point: Some(entry),
     compilation_options: wgpu::PipelineCompilationOptions {

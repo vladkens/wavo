@@ -123,6 +123,6 @@ impl Encoder {
       yr: gpu.buffer(((n + 64) * d).max(chunk)),
       pos: gpu.buffer(n * d),
     };
-    Ok(Arena { frames, bufs, pos_table, mel: gpu.buffer(8 * frames * MELS), groups: Vec::new() })
+    Ok(Arena { frames, bufs, pos_table, mel: gpu.buffer(8 * frames * MELS), groups: Groups::new() })
   }
 }

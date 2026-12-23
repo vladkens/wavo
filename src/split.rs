@@ -69,19 +69,25 @@ fn frame_energy(pcm: &[f32]) -> Vec<f32> {
   pcm.chunks(FRAME).map(|f| f.iter().map(|x| x * x).sum()).collect()
 }
 
+/// Quietest cut frame inside `energy` (`energy[0]` corresponds to frame `first`).
+fn quietest_cut(energy: &[f32], first: usize) -> usize {
+  let sums: Vec<f32> =
+    (0..=energy.len() - WINDOW).map(|f| energy[f..f + WINDOW].iter().sum()).collect();
+  let least = sums.iter().copied().fold(f32::INFINITY, f32::min);
+  // None only when every sum is NaN: then the latest window.
+  let quiet = sums.iter().rposition(|&s| s <= 2.0 * least);
+  let window = quiet.unwrap_or(sums.len() - 1);
+  let frames = (window..window + WINDOW).rev();
+  (first + frames.min_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap()) * FRAME
+}
+
 /// The cut ending the piece of `pcm` that starts at `start` (a frame start) and may run `max`
 /// samples, in the audio of `len` samples whose frame energies are `energy`: what [`split`] cuts
 /// at there. `len - start` must be past `max`.
 fn next_cut(len: usize, energy: &[f32], start: usize, max: usize) -> usize {
   let first = (start + max / 2) / FRAME;
   let end = (start + max).min(len - MIN_TAIL) / FRAME;
-  let sums: Vec<f32> = (first..=end - WINDOW).map(|f| energy[f..f + WINDOW].iter().sum()).collect();
-  let least = sums.iter().copied().fold(f32::INFINITY, f32::min);
-  // None only when every sum is NaN: then the latest window.
-  let quiet = sums.iter().rposition(|&s| s <= 2.0 * least);
-  let window = first + quiet.unwrap_or(sums.len() - 1);
-  let frames = (window..window + WINDOW).rev();
-  frames.min_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap() * FRAME
+  quietest_cut(&energy[first..end], first)
 }
 
 /// The cut [`split`] would make in `pcm` at its first piece (`max_ms` below 5000 counts as 5000):
@@ -91,7 +97,10 @@ pub(crate) fn cut_one(pcm: &[f32], max_ms: u32) -> Option<usize> {
   if pcm.len() <= max {
     return None;
   }
-  Some(next_cut(pcm.len(), &frame_energy(pcm), 0, max))
+  let first = (max / 2) / FRAME;
+  let end = max.min(pcm.len() - MIN_TAIL) / FRAME;
+  let energy = frame_energy(&pcm[first * FRAME..(end * FRAME).min(pcm.len())]);
+  Some(quietest_cut(&energy, first))
 }
 
 /// Appends the transcript of the next piece, its token times already from the start of the
