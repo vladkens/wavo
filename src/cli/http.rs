@@ -544,6 +544,22 @@ pub fn multipart_stream<'a, R: BufRead, T>(
   fields: &mut Vec<(String, Vec<u8>)>,
   mut file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>) -> Res<T>,
 ) -> Res<Option<T>> {
+  multipart_stream_with(r, w, head, limit, file_field, fields, |filename, reader, _| {
+    file(filename, reader)
+  })
+}
+
+/// [`multipart_stream`], giving the file callback the small fields read before it too: it can
+/// decide on the file by fields sent ahead of it, while fields after it are read once it returns.
+pub fn multipart_stream_with<'a, R: BufRead, T>(
+  r: &'a mut R,
+  w: &mut impl Write,
+  head: &Head,
+  limit: usize,
+  file_field: &str,
+  fields: &mut Vec<(String, Vec<u8>)>,
+  mut file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
+) -> Res<Option<T>> {
   let mut form = Form::new(r, w, head, limit)?;
   let mut found = None;
   while form.next_part()? {
@@ -551,7 +567,7 @@ pub fn multipart_stream<'a, R: BufRead, T>(
     if name == file_field && found.is_none() {
       let value = {
         let mut reader = FileReader { form: &mut form };
-        file(filename.as_deref(), &mut reader)
+        file(filename.as_deref(), &mut reader, fields)
       };
       if let Some(err) = form.take_error() {
         return Err(err);
