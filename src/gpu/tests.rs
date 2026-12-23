@@ -91,7 +91,7 @@ fn run(gpu: &Gpu, init: &[f32], record: impl FnOnce(&mut Pass, &Buffer)) -> Vec<
   let out = gpu.buffer(init.len());
   gpu.write(&out, init);
   let read = gpu.readback(init.len());
-  gpu.run(&mut Vec::new(), &out, &read, init.len(), |p| record(p, &out)).unwrap()
+  gpu.run(&mut Groups::new(), &out, &read, init.len(), |p| record(p, &out)).unwrap()
 }
 
 fn assert_close(got: &[f32], want: &[f32]) {

@@ -8,7 +8,7 @@ use super::{Config, encoder_config, encoder_frames};
 use crate::conformer::{self, Buffers, Conformer, Subsampling};
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Gpu, Pass, pos_rows};
+use crate::gpu::{Gpu, Groups, Pass, pos_rows};
 use crate::parakeet::frontend::MELS;
 
 pub struct Encoder {
@@ -49,7 +49,7 @@ impl Encoder {
     // of them and back in `x` after an even one (each swaps its two buffers).
     let out = if c.layers.is_multiple_of(2) { &bufs.x } else { &bufs.y };
     let read = gpu.readback(t * d);
-    let mut groups = Vec::new();
+    let mut groups = Groups::new();
     gpu.run(&mut groups, out, &read, t * d, |p: &mut Pass| {
       self.subsampling.record(p, &bufs, &mel_buf, [mel_frames, valid], t);
       self.conformer.record(p, &bufs, t);

@@ -457,8 +457,8 @@ impl Qwen3 {
           len,
           read: gpu.readback(len),
           prefix: Vec::new(),
-          first: Vec::new(),
-          steps: Vec::new(),
+          first: Groups::new(),
+          steps: Groups::new(),
         })
       }
     };

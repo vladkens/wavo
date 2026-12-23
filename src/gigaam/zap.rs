@@ -999,7 +999,7 @@ impl Gpu {
       pos: gpu.upload(&rope(frames, st[0].qdim, c.rope_base))?,
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
-      groups: Vec::new(),
+      groups: gpu::Groups::new(),
     })
   }
 }

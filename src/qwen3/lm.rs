@@ -8,6 +8,8 @@
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
+#[cfg(test)]
+use crate::gpu::Groups;
 use crate::gpu::{
   Buffer, Channels, Epilogue, Gpu, KvCacheRef, Linear, Pass, StackedLinear, attend_len,
 };
@@ -707,7 +709,7 @@ mod tests {
       gpu.write(&ids, &bits);
       let last = prompt.len() - 1;
       let got = gpu
-        .run(&mut Vec::new(), &ids, &read, last + steps + 1, |p| {
+        .run(&mut Groups::new(), &ids, &read, last + steps + 1, |p| {
           if last > 0 {
             p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
             lm.record_rows(p, &b, last, 0);
@@ -739,7 +741,7 @@ mod tests {
       indices[lane] = lane * cap + prompts[lane].len() - 1;
     }
     let got = gpu
-      .run(&mut Vec::new(), &ids, &read, lanes * cap, |p| {
+      .run(&mut Groups::new(), &ids, &read, lanes * cap, |p| {
         for (lane, prompt) in prompts.iter().enumerate() {
           let last = prompt.len() - 1;
           if last > 0 {
@@ -840,7 +842,7 @@ mod tests {
       let x = gpu.buffer(vals.len());
       gpu.write(&x, &vals);
       let got = gpu
-        .run(&mut Vec::new(), &out, &read, 1, |p| p.argmax_at(&x, offset, (&out, 0), n))
+        .run(&mut Groups::new(), &out, &read, 1, |p| p.argmax_at(&x, offset, (&out, 0), n))
         .unwrap();
       let want =
         (offset..offset + n).max_by(|&a, &b| vals[a].total_cmp(&vals[b])).unwrap() - offset;
@@ -879,7 +881,7 @@ mod tests {
         gpu.write(&ids, &bits);
         let last = prompt.len() - 1;
         let got = gpu
-          .run(&mut Vec::new(), &ids, &read, last + steps + 1, |p| {
+          .run(&mut Groups::new(), &ids, &read, last + steps + 1, |p| {
             if last > 0 {
               p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
               lm.record_rows(p, &b, last, 0);
@@ -906,7 +908,7 @@ mod tests {
       gpu.write(&pre_ids, &pbits);
       let pre_read = gpu.readback(1);
       gpu
-        .run(&mut Vec::new(), &bb.x, &pre_read, 1, |p| {
+        .run(&mut Groups::new(), &bb.x, &pre_read, 1, |p| {
           for (l, prompt) in prompts.iter().enumerate() {
             let last = prompt.len() - 1;
             if last > 0 {
@@ -934,7 +936,7 @@ mod tests {
         gpu.write(&tok_buf, &tbits);
         let max_pos = active.iter().map(|&l| cur_pos[l]).max().unwrap();
         let got = gpu
-          .run(&mut Vec::new(), &tok_buf, &read, (phase_steps + 1) * na, |p| {
+          .run(&mut Groups::new(), &tok_buf, &read, (phase_steps + 1) * na, |p| {
             for s in 0..phase_steps {
               lm.record_batch_step_fast(p, &bb, active, (&tok_buf, s * na), &pos_buf, max_pos + s);
               p.q35_argmax_b(
@@ -1037,7 +1039,7 @@ mod tests {
         gpu.write(&pre_ids, &pbits);
         let pre_read = gpu.readback(1);
         gpu
-          .run(&mut Vec::new(), &bb.x, &pre_read, 1, |p| {
+          .run(&mut Groups::new(), &bb.x, &pre_read, 1, |p| {
             for (l, prompt) in prompts.iter().enumerate() {
               let last = prompt.len() - 1;
               if last > 0 {
@@ -1060,7 +1062,7 @@ mod tests {
         let w = lm.logits_width();
         let read = gpu.readback(2 * w);
         gpu
-          .run(&mut Vec::new(), &bb.logits, &read, 2 * w, |p| {
+          .run(&mut Groups::new(), &bb.logits, &read, 2 * w, |p| {
             lm.record_batch_step_fast(p, &bb, &[0, 1, 2], (&tok_buf, 0), &pos_buf, max_pos);
             p.q35_inc_pos(&pos_buf, lanes, 0b111);
             lm.record_batch_step_fast(p, &bb, &[0, 2], (&tok_buf, 0), &pos_buf, max_pos + 1);
@@ -1105,7 +1107,7 @@ mod tests {
     gpu.write(&pre_ids, &pbits);
     let pre_read = gpu.readback(1);
     gpu
-      .run(&mut Vec::new(), &bb.x, &pre_read, 1, |p| {
+      .run(&mut Groups::new(), &bb.x, &pre_read, 1, |p| {
         for (l, prompt) in prompts.iter().enumerate() {
           let last = prompt.len() - 1;
           if last > 0 {
@@ -1126,7 +1128,7 @@ mod tests {
     let w = lm.logits_width();
     let read = gpu.readback(lanes * w);
     gpu
-      .run(&mut Vec::new(), &bb.logits, &read, lanes * w, |p| {
+      .run(&mut Groups::new(), &bb.logits, &read, lanes * w, |p| {
         lm.record_batch_step_fast(p, &bb, &active, (&tok_buf, 0), &pos_buf, max_pos);
       })
       .unwrap()
@@ -1141,7 +1143,7 @@ mod tests {
     gpu.write(&ids, &bits);
     let last = prompt.len() - 1;
     gpu
-      .run(&mut Vec::new(), &b.logits, &read, lm.logits_width(), |p| {
+      .run(&mut Groups::new(), &b.logits, &read, lm.logits_width(), |p| {
         if last > 0 {
           p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
           lm.record_rows(p, &b, last, 0);
