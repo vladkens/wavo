@@ -2186,8 +2186,13 @@ fn stream_audio_into<R: BufRead + Send + Sync>(
     // Channel selection needs the whole interleaved track: hold the upload, not a temp file.
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
-    let pcm = audio::decode_bytes_channel(bytes, ext, MAX_AUDIO, channel).map_err(decode_error)?;
-    let _ = out(&pcm);
+    let selected =
+      audio::decode_bytes_channel(bytes, ext, MAX_AUDIO, channel).map_err(decode_error)?;
+    // Internal only: the retry counts of auto-center go to the request log, not the response.
+    if let Some(note) = selected.selection.fallback_note() {
+      eprintln!("channel {note}");
+    }
+    let _ = out(&selected.pcm);
     return Ok(());
   }
 
