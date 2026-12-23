@@ -7,4 +7,5 @@ Collapse duplicate speaker IDs across scenes on long episodes transcribed with M
 - [x] Add pure-Rust `src/redimnet/` speaker-embedding encoder reading `redimnet2-plus-F32.gguf` (mel frontend from bundled `mel.dft`/`mel.bank`, stem, 6 ReDimNet stages, ASTP pooling, L2-normalized 192-d embedding).
 - [x] Add episode-level cosine agglomerative clustering over per-track `ReDimNet2+` embeddings to relabel MOSS global speaker IDs across scenes without merging distinct voices.
 - [x] Verify exactness of the `ReDimNet2+` port against the reference PyTorch model and multi-speaker real audio (`same = 0.634–0.788`, `diff = -0.094–0.104`, `relink: 4 -> 2`, load `99.9 ms`, 4 s embed `872.3 ms`).
-- [ ] Add `redimnet2-plus` to `hub::MODELS` and wire an opt-in CLI/`serve` flag after approving the public surface, then measure full 45-minute episodes.
+- [x] Add `redimnet2-plus` to `hub::MODELS` and wire an opt-in `--cluster-speakers` flag in `wavo run` and `wavo serve`.
+- [ ] Measure speaker count reduction, false merges/splits, and latency on 2–3 full 45-minute episodes.

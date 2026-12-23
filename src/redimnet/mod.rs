@@ -7,8 +7,8 @@ use std::path::Path;
 
 use crate::error::{Result, bail};
 use crate::gguf::{Gguf, Type};
-use crate::speakers::apply_speaker_map;
-use crate::{Transcript, cpu};
+use crate::speakers::apply_speaker_map_slice;
+use crate::{AcousticEvent, Transcript, Utterance, cpu};
 
 const N_MELS: usize = 72;
 const WIN_LEN: usize = 400;
@@ -29,12 +29,23 @@ const MAX_EMBED_SAMPLES: usize = 96_000;
 /// Maximum longest non-overlapping spans concatenated per speaker cluster.
 const MAX_EMBED_SPANS: usize = 3;
 /// Default average-linkage cosine threshold for merging ReDimNet2+ speaker embeddings.
-#[allow(dead_code)]
-pub(crate) const DEFAULT_CLUSTER_COS: f64 = 0.40;
+const DEFAULT_CLUSTER_COS: f64 = 0.40;
 
-/// A loaded `ReDimNet2+` speaker-embedding model.
-#[allow(dead_code)]
-pub(crate) struct RedimNet {
+/// A loaded `ReDimNet2+` speaker-embedding model (`redimnet2-plus-F32.gguf`), run on the CPU to
+/// extract 192-dimensional L2-normalized voiceprints and collapse matching speaker IDs across
+/// scenes.
+///
+/// # Examples
+///
+/// ```no_run
+/// let embedder = wavo::SpeakerEmbedder::load("redimnet2-plus-F32.gguf")?;
+/// # let pcm = vec![0.0f32; 16_000 * 4];
+/// # let mut transcript = wavo::Transcript::default();
+/// let (before, after) = embedder.relink(&pcm, &mut transcript)?;
+/// println!("speakers: {before} -> {after}");
+/// # Ok::<(), wavo::Error>(())
+/// ```
+pub struct SpeakerEmbedder {
   preemph: f32,
   base_c: usize,
   base_f: usize,
@@ -164,10 +175,14 @@ fn read_i32_array(g: &Gguf, key: &str, len: usize) -> Result<Vec<usize>> {
   Ok(out)
 }
 
-impl RedimNet {
-  /// Loads and validates a `ReDimNet2+` F32 GGUF model.
-  #[allow(dead_code)]
-  pub(crate) fn load(path: impl AsRef<Path>) -> Result<Self> {
+impl SpeakerEmbedder {
+  /// Loads and validates a `ReDimNet2+` F32 GGUF model from `path`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Io`](crate::Error::Io) if the file cannot be read, or
+  /// [`Error::Model`](crate::Error::Model) if it is not a valid `redimnet` F32 GGUF.
+  pub fn load(path: impl AsRef<Path>) -> Result<Self> {
     let g = Gguf::open(path.as_ref())?;
     let arch: &str = g.get("general.architecture")?;
     if arch != "redimnet" {
@@ -334,8 +349,11 @@ impl RedimNet {
   }
 
   /// Extracts a 192-dimensional L2-normalized speaker embedding from 16 kHz mono PCM.
-  #[allow(dead_code)]
-  pub(crate) fn embed(&self, pcm: &[f32]) -> Result<Vec<f32>> {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Model`](crate::Error::Model) if `pcm` is empty.
+  pub fn embed(&self, pcm: &[f32]) -> Result<Vec<f32>> {
     if pcm.is_empty() {
       bail!("cannot embed empty audio");
     }
@@ -408,6 +426,32 @@ impl RedimNet {
     let mut emb = linear_one(&stats, &self.emb);
     l2_normalize(&mut emb);
     Ok(emb)
+  }
+
+  /// Relabels matching speaker IDs in `transcript` using representative non-overlapping audio
+  /// spans from `pcm` (16 kHz mono) and compacts speaker IDs in order of first appearance.
+  /// Returns `(before, after)` distinct speaker counts.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if embedding a representative speech span fails.
+  pub fn relink(&self, pcm: &[f32], transcript: &mut Transcript) -> Result<(usize, usize)> {
+    self.relink_slice(pcm, &mut transcript.utterances, &mut transcript.events)
+  }
+
+  /// Like [`Self::relink`], operating on standalone `utterances` and `events` slices (for example
+  /// utterances built from an external [`Diarizer`](crate::Diarizer)).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if embedding a representative speech span fails.
+  pub fn relink_slice(
+    &self,
+    pcm: &[f32],
+    utterances: &mut [Utterance],
+    events: &mut [AcousticEvent],
+  ) -> Result<(usize, usize)> {
+    relink_speakers(self, pcm, utterances, events, DEFAULT_CLUSTER_COS)
   }
 
   /// Computes `[t][72]` mean-normalized log-mel spectrogram using the GGUF's bundled `mel.dft`
@@ -932,34 +976,33 @@ pub(crate) fn cluster_embeddings(embeddings: &[Option<Vec<f32>>], min_cos: f64) 
   out
 }
 
-/// Extracts representative clean non-overlapping audio for each speaker ID in `t`, embeds each
-/// speaker with `embedder`, merges matching voices by average-linkage cosine clustering at
-/// `min_cos`, and compacts speaker IDs in order of first appearance. Returns `(before, after)`
-/// distinct speaker counts.
-#[allow(dead_code)]
-pub(crate) fn relink_speakers(
-  embedder: &RedimNet,
+/// Extracts representative clean non-overlapping audio for each speaker ID in `utterances`,
+/// embeds each speaker with `embedder`, merges matching voices by average-linkage cosine
+/// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
+/// `(before, after)` distinct speaker counts.
+fn relink_speakers(
+  embedder: &SpeakerEmbedder,
   pcm: &[f32],
-  t: &mut Transcript,
+  utterances: &mut [Utterance],
+  events: &mut [AcousticEvent],
   min_cos: f64,
 ) -> Result<(usize, usize)> {
-  let max_id = t
-    .utterances
+  let max_id = utterances
     .iter()
     .filter_map(|u| u.speaker)
-    .chain(t.events.iter().filter_map(|e| e.speaker))
+    .chain(events.iter().filter_map(|e| e.speaker))
     .max();
   let Some(max_id) = max_id else {
     return Ok((0, 0));
   };
   let n = max_id as usize + 1;
   let mut spans: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
-  for (i, u) in t.utterances.iter().enumerate() {
+  for (i, u) in utterances.iter().enumerate() {
     let Some(s) = u.speaker else { continue };
     if u.end_ms <= u.start_ms {
       continue;
     }
-    let overlaps_other = t.utterances.iter().enumerate().any(|(j, other)| {
+    let overlaps_other = utterances.iter().enumerate().any(|(j, other)| {
       j != i && other.speaker != u.speaker && other.start_ms < u.end_ms && u.start_ms < other.end_ms
     });
     if !overlaps_other {
@@ -968,7 +1011,7 @@ pub(crate) fn relink_speakers(
   }
 
   let before =
-    t.utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
+    utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
   if before <= 1 {
     return Ok((before, before));
   }
@@ -1001,9 +1044,9 @@ pub(crate) fn relink_speakers(
   }
 
   let remap = cluster_embeddings(&embs, min_cos);
-  apply_speaker_map(t, &remap);
+  apply_speaker_map_slice(utterances, events, &remap);
   let mut seen: HashMap<u32, ()> = HashMap::new();
-  for u in &t.utterances {
+  for u in utterances.iter() {
     if let Some(s) = u.speaker {
       seen.insert(s, ());
     }
@@ -1065,7 +1108,7 @@ mod tests {
       "{home}/.cache/huggingface/hub/models--Soothsayer-CK--redimnet2-plus/snapshots/387b035792d573e32a44a0666f059bdf888d6b0c/redimnet2-plus-F32.gguf"
     );
     let t0 = std::time::Instant::now();
-    let model = RedimNet::load(&model_path).expect("load redimnet");
+    let model = SpeakerEmbedder::load(&model_path).expect("load redimnet");
     eprintln!("load: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
     let local_samples = format!("{}/3rd/transcribe.cpp/samples", env!("CARGO_MANIFEST_DIR"));
     let samples_dir = if Path::new(&local_samples).exists() {
@@ -1159,7 +1202,7 @@ mod tests {
       ],
       ..Default::default()
     };
-    let (before, after) = relink_speakers(&model, &mix, &mut t, DEFAULT_CLUSTER_COS).unwrap();
+    let (before, after) = model.relink(&mix, &mut t).unwrap();
     eprintln!("relink: {before} -> {after} speakers");
     assert_eq!((before, after), (4, 2));
     assert_eq!(

@@ -119,6 +119,16 @@ impl Transcript {
 /// Applies a `0`-based speaker relabel map to a transcript's utterances and acoustic events,
 /// compacting resulting IDs in order of first appearance.
 pub(crate) fn apply_speaker_map(t: &mut Transcript, remap: &[u32]) {
+  apply_speaker_map_slice(&mut t.utterances, &mut t.events, remap);
+}
+
+/// Applies a `0`-based speaker relabel map to standalone `utterances` and `events`, compacting
+/// resulting IDs in order of first appearance.
+pub(crate) fn apply_speaker_map_slice(
+  utterances: &mut [Utterance],
+  events: &mut [AcousticEvent],
+  remap: &[u32],
+) {
   if remap.is_empty() {
     return;
   }
@@ -128,12 +138,12 @@ pub(crate) fn apply_speaker_map(t: &mut Transcript, remap: &[u32]) {
     let next = dense.len() as u32;
     *dense.entry(target).or_insert(next)
   };
-  for u in &mut t.utterances {
+  for u in utterances {
     if let Some(s) = u.speaker.as_mut() {
       *s = map_one(*s);
     }
   }
-  for e in &mut t.events {
+  for e in events {
     if let Some(s) = e.speaker.as_mut() {
       *s = map_one(*s);
     }

@@ -21,6 +21,10 @@ pub fn about(m: &ModelInfo) -> String {
     return "speech or not, for --vad".into();
   }
 
+  if m.speaker_embedding() {
+    return "clusters matching speakers across scenes".into();
+  }
+
   if m.translation() {
     return "text translation (wavo translate, --translate-to)".into();
   }
@@ -59,6 +63,11 @@ pub fn diarization(path: &Path) -> bool {
 /// Whether the model file is a voice activity detector: `stt.gigaam.head_kind` is `vad`.
 pub fn detector(path: &Path) -> bool {
   header(path).detector
+}
+
+/// Whether the model file is a speaker-embedding model: `general.architecture` is `redimnet`.
+pub fn speaker_embedding(path: &Path) -> bool {
+  architecture(path).as_deref() == Some("redimnet")
 }
 
 /// Whether the model file emits speaker-attributed utterances directly (MOSS).
@@ -227,6 +236,7 @@ mod tests {
     assert_eq!(about("whisper-turbo"), "100 languages");
     assert_eq!(about("nemotron-diarization"), "who speaks when, up to 8 speakers");
     assert_eq!(about("gigaam-vad"), "speech or not, for --vad");
+    assert_eq!(about("redimnet2-plus"), "clusters matching speakers across scenes");
     assert_eq!(gb(255_076_352), "0.26 GB");
     assert_eq!(gb(2_914_848), "2.91 MB");
   }

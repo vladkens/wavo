@@ -109,6 +109,9 @@ Options:
                                speaker changes in --srt; not with Moonshine,
                                Cohere or Qwen3-ASR, which don't time their
                                words
+  --cluster-speakers           merge returning speaker IDs across scenes on the
+                               CPU with redimnet2-plus (downloaded as MODEL is;
+                               with MOSS or --diarize)
   --vad                        transcribe only the speech gigaam-vad finds
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
@@ -182,6 +185,8 @@ Options:
                                request without a clean field
   --vad                        cut every request's audio with gigaam-vad, as
                                wavo run --vad does
+  --cluster-speakers           merge returning speaker IDs across scenes on the
+                               CPU with redimnet2-plus for diarized requests
   --translate-model MODEL      translator for POST /asr?task=translate
                                (index-translate-2b; loaded on first request)
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
@@ -599,6 +604,8 @@ fn devices() -> Result<()> {
 const DIARIZER: &str = "nemotron-diarization";
 /// The voice activity detector of `--vad`.
 const DETECTOR: &str = "gigaam-vad";
+/// The speaker-embedding model of `--cluster-speakers`.
+const CLUSTERER: &str = "redimnet2-plus";
 
 fn load_translator(path: &Path, backend: Backend) -> Result<wavo::Translator> {
   let on = if backend == Backend::NeuralEngine { Backend::Gpu } else { backend };
@@ -872,13 +879,14 @@ fn readability_summary(r: &metrics::ReadabilityReport) -> String {
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
-                       [--vad] [--translate-to CODE] [--translate-model MODEL] \
-                       [--glossary TERMS|@FILE] [--backend B] [--device D] [-y]";
+                       [--cluster-speakers] [--vad] [--translate-to CODE] \
+                       [--translate-model MODEL] [--glossary TERMS|@FILE] [--backend B] \
+                       [--device D] [-y]";
 
   wavo::cli_user_initiated_qos();
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
-  let (mut diarize, mut vad) = (false, false);
+  let (mut diarize, mut cluster_speakers, mut vad) = (false, false, false);
   let (mut translate_to, mut translate_model, mut glossary) =
     (None::<String>, models::DEFAULT_TRANSLATOR.to_string(), Vec::new());
   let mut options = wavo::Options::default();
@@ -919,6 +927,7 @@ fn run(args: &[&str]) -> Result<()> {
       "-y" | "--yes" => download = Download::Yes,
       "--clean" if !options.clean => options.clean = true,
       "--diarize" if !diarize => diarize = true,
+      "--cluster-speakers" if !cluster_speakers => cluster_speakers = true,
       "--vad" if !vad => vad = true,
       _ if arg.starts_with('-') => bail!("unknown or repeated option {arg}\n{USAGE}"),
       _ => rest.push(arg),
@@ -959,15 +968,21 @@ fn run(args: &[&str]) -> Result<()> {
     Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen"),
     None => !untimed(models::architecture(Path::new(model))),
   };
-  let (diarizer, detector, translator_model) = match known {
-    Some(m) => (m.diarization(), m.vad(), m.translation()),
+  let (diarizer, detector, clusterer_model, translator_model) = match known {
+    Some(m) => (m.diarization(), m.vad(), m.speaker_embedding(), m.translation()),
     None => (
       models::diarization(Path::new(model)),
       models::detector(Path::new(model)),
+      models::speaker_embedding(Path::new(model)),
       models::translation(Path::new(model)),
     ),
   };
   ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
+  ensure!(
+    !clusterer_model,
+    "{model} is a speaker embedding model, used by --cluster-speakers: \
+     wavo run moss-transcribe AUDIO --cluster-speakers"
+  );
   ensure!(
     !translator_model,
     "{model} is a text translation model: use wavo translate or --translate-to"
@@ -999,6 +1014,16 @@ fn run(args: &[&str]) -> Result<()> {
   };
   let detector = match vad {
     true => Some(model_path(DETECTOR, download, Backend::Gpu)?),
+    false => None,
+  };
+  let clusterer_path = match cluster_speakers {
+    true => {
+      ensure!(
+        diarize || native_speakers,
+        "--cluster-speakers requires speaker labels: use MOSS or pass --diarize"
+      );
+      Some(model_path(CLUSTERER, download, Backend::Cpu)?)
+    }
     false => None,
   };
   let translator_path = match translate_to.is_some() {
@@ -1036,7 +1061,7 @@ fn run(args: &[&str]) -> Result<()> {
 
   bar.set_message("transcribing");
   let each = |done: usize, n| bar.set_message(format!("transcribing {}/{n}", (done + 1).min(n)));
-  let (transcript, starts) = split::transcribe(&model, &pcm, segment, &options, each)?;
+  let (mut transcript, starts) = split::transcribe(&model, &pcm, segment, &options, each)?;
   bar.finish_and_clear();
   // Silence or noise: not an error, so that a batch of files goes on.
   if transcript.text.is_empty() {
@@ -1051,11 +1076,22 @@ fn run(args: &[&str]) -> Result<()> {
       let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
       Some(transcript.utterances(&diarize_with(&diarizer, on, &pcm, &bar)?))
     }
-    None if model.has_speakers() && (diarize || format == Some("--json")) => {
+    None if model.has_speakers() && (diarize || cluster_speakers || format == Some("--json")) => {
       Some(transcript.utterances.clone())
     }
     None => None,
   };
+
+  if let Some(cluster_path) = clusterer_path
+    && let Some(u) = utterances.as_mut()
+  {
+    let bar = spinner();
+    bar.set_message("loading the speaker embedding model");
+    let embedder = load_clusterer(&cluster_path)?;
+    bar.set_message("clustering speakers across scenes");
+    embedder.relink_slice(&pcm, u, &mut transcript.events)?;
+    bar.finish_and_clear();
+  }
 
   let (tokens, ms, timed) = (&transcript.tokens, (pcm.len() / 16) as u32, models::timed(&path));
   if let Some(u) = utterances.as_mut().filter(|_| !timed && !model.has_speakers()) {
@@ -1138,6 +1174,11 @@ fn diarize_with(
 fn load_vad(path: &Path, on: Backend) -> Result<wavo::Vad> {
   let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
   wavo::Vad::load_with(path, on).with_context(|| format!("loading {}", path.display()))
+}
+
+/// The speaker-embedding model at `path`, run on the CPU with zero extra GPU VRAM.
+fn load_clusterer(path: &Path) -> Result<wavo::SpeakerEmbedder> {
+  wavo::SpeakerEmbedder::load(path).with_context(|| format!("loading {}", path.display()))
 }
 
 /// A model by name or link, for the commands that manage the cache: one of `MODELS`, a custom
@@ -1624,6 +1665,11 @@ mod tests {
     assert_eq!(error("run nemotron-diarization Cargo.toml --vad"), only);
     let vad = "gigaam-vad is a voice activity detector, used by --vad: wavo run AUDIO --vad";
     assert_eq!(error("run gigaam-vad Cargo.toml"), vad);
+    let clu = "redimnet2-plus is a speaker embedding model, used by --cluster-speakers: \
+               wavo run moss-transcribe AUDIO --cluster-speakers";
+    assert_eq!(error("run redimnet2-plus Cargo.toml"), clu);
+    let need_spk = "--cluster-speakers requires speaker labels: use MOSS or pass --diarize";
+    assert_eq!(error("run parakeet-v3 Cargo.toml --cluster-speakers"), need_spk);
     let one = "--segment 0 runs one pass, and --vad cuts the audio: drop one of them";
     assert_eq!(error("run gigaam-v3 Cargo.toml --vad --segment 0"), one);
     assert_eq!(

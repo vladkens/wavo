@@ -171,13 +171,17 @@ impl ModelInfo {
     if self.family == "Translation" {
       return format!("{}/{}-GGUF", self.owner, self.full_name);
     }
+    if self.family == "ReDimNet" {
+      return format!("{}/{}", self.owner, self.full_name);
+    }
     let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
     format!("{}/{}-{suffix}", self.owner, self.full_name)
   }
 
   /// The file name in [`repo`](Self::repo), such as `parakeet-tdt-0.6b-v3-Q8_0.gguf`; lowercase
   /// for `mudler`, `nemotron-3-diarization-q8_0.gguf`; F16 for the [voice activity
-  /// detector](Self::vad), `gigaam-vad-F16.gguf`.
+  /// detector](Self::vad), `gigaam-vad-F16.gguf`; F32 for [`speaker_embedding`](Self::speaker_embedding),
+  /// `redimnet2-plus-F32.gguf`.
   ///
   /// A custom model's file is its path in its repository, such as `GigaAM-Dev-Q8_0.gguf`.
   pub fn file(&self) -> String {
@@ -187,6 +191,9 @@ impl ModelInfo {
     if self.family == "Translation" {
       let sep = if self.name == "index-translate-2b" { '.' } else { '-' };
       return format!("{}{sep}Q8_0.gguf", self.full_name);
+    }
+    if self.family == "ReDimNet" {
+      return format!("{}-F32.gguf", self.full_name);
     }
     let quant = if self.vad() { "F16" } else { "Q8_0" };
     let file = format!("{}-{quant}.gguf", self.full_name);
@@ -229,6 +236,17 @@ impl ModelInfo {
     self.name == "gigaam-vad"
   }
 
+  /// Whether it is a speaker-embedding model, for [`SpeakerEmbedder::load`](crate::SpeakerEmbedder::load)
+  /// rather than [`Model::load`](crate::Model::load): `redimnet2-plus`.
+  ///
+  /// ```
+  /// let emb = wavo::hub::MODELS.iter().filter(|m| m.speaker_embedding());
+  /// assert_eq!(emb.map(|m| m.name).collect::<Vec<_>>(), ["redimnet2-plus"]);
+  /// ```
+  pub fn speaker_embedding(&self) -> bool {
+    self.family == "ReDimNet"
+  }
+
   /// Whether the model runs on the Neural Engine: Parakeet, GigaAM and Cohere Transcribe 2 nano,
   /// but not GigaAM's voice activity detector nor Cohere Transcribe 2's 2B (its program is too big
   /// for an M2's Neural Engine).
@@ -238,6 +256,7 @@ impl ModelInfo {
     }
     !self.vad()
       && !self.translation()
+      && !self.speaker_embedding()
       && self.name != "cohere-v2"
       && crate::program(&self.arch()).is_some()
   }
@@ -392,6 +411,8 @@ const IT: &str = "IndexTeam";
 const TC: &str = "tencent";
 /// Unsloth's account, for Qwen3-4B-Instruct-2507.
 const US: &str = "unsloth";
+/// Soothsayer-CK's account, for the ReDimNet2+ speaker-embedding GGUF.
+const SC: &str = "Soothsayer-CK";
 
 static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
@@ -482,6 +503,7 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "qwen3-4b-translate", owner: US, full_name: "Qwen3-4B-Instruct-2507", size: 4_280_405_600, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "Qwen", card: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF", commit: "a06e946bb6b655725eafa393f4a9745d460374c9", sha256: "391c1e410fd9f4cf2de2b510273b56a84c19ce18f4fa3bfb3774031dac4ef068", custom: None },
   ModelInfo { name: "gigaam-vad", owner: VK, full_name: "gigaam-vad", size: 2_914_848, languages: "any language", langs: &[], punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "769dae2a30fed42d2a4c396536b3f9b591964da9", sha256: "4560f2cd7289f2edcd62f9b0dfa93ffff9f71c17e4f87f37f81744e4472a5e00", custom: None },
   ModelInfo { name: "nemotron-diarization", owner: MU, full_name: "Nemotron-3-Diarization", size: 108_674_112, languages: "any language", langs: &[], punctuated: false, family: "Sortformer", maker: "NVIDIA", card: "https://huggingface.co/nvidia/Nemotron-3-Diarization", commit: "4ff894d7390caf5833f7d5520494847a7b377797", sha256: "5fc242eae535d7b4ab59fd019b6fff2731b9772508b235cec89f44b1b1cc66d9", custom: None },
+  ModelInfo { name: "redimnet2-plus", owner: SC, full_name: "redimnet2-plus", size: 54_320_416, languages: "any language", langs: &[], punctuated: false, family: "ReDimNet", maker: "lab260", card: "https://huggingface.co/lab260/redimnet2-plus", commit: "387b035792d573e32a44a0666f059bdf888d6b0c", sha256: "15dcb02da6290b17fdaad51551cd4dfe843ac2659637960d232cf034bbc75331", custom: None },
 ];
 
 /// The model a short or full name stands for.
@@ -1107,6 +1129,10 @@ mod tests {
     let m = lookup("nemotron-diarization").unwrap();
     assert_eq!(m.repo(), "mudler/Nemotron-3-Diarization-GGUF");
     assert_eq!(m.file(), "nemotron-3-diarization-q8_0.gguf");
+    let m = lookup("redimnet2-plus").unwrap();
+    assert_eq!(m.repo(), "Soothsayer-CK/redimnet2-plus");
+    assert_eq!(m.file(), "redimnet2-plus-F32.gguf");
+    assert!(m.speaker_embedding());
     let m = lookup("moss-transcribe").unwrap();
     assert_eq!(m.repo(), "mudler/moss-transcribe.cpp-gguf");
     assert_eq!(m.file(), "moss-transcribe-q8_0.gguf");
@@ -1144,7 +1170,12 @@ mod tests {
   fn langs() {
     for m in MODELS {
       let codes = m.langs;
-      assert_eq!(codes.is_empty(), m.diarization() || m.vad() || m.translation(), "{}", m.name);
+      assert_eq!(
+        codes.is_empty(),
+        m.diarization() || m.vad() || m.translation() || m.speaker_embedding(),
+        "{}",
+        m.name
+      );
       for c in codes {
         let ok = (2..=3).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase());
         assert!(ok, "{}: {c:?}", m.name);
@@ -1172,6 +1203,7 @@ mod tests {
         "MOSS",
         "Sortformer",
         "Translation",
+        "ReDimNet",
       ];
       assert!(families.contains(&m.family), "{}", m.name);
       assert!(!m.maker.is_empty() && !m.languages.is_empty(), "{}", m.name);
@@ -1265,13 +1297,15 @@ mod tests {
   fn model_lists_match() {
     let read = |path: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
     let row = |m: &ModelInfo| {
-      let output = match (m.diarization(), m.vad(), m.translation(), m.punctuated) {
-        (true, ..) => "speaker turns",
-        (_, true, ..) => "speech segments",
-        (_, _, true, _) => "text translation",
-        (.., true) => "cased, punctuated",
-        _ => "lowercase, no punctuation",
-      };
+      let output =
+        match (m.diarization(), m.vad(), m.translation(), m.speaker_embedding(), m.punctuated) {
+          (true, ..) => "speaker turns",
+          (_, true, ..) => "speech segments",
+          (_, _, true, ..) => "text translation",
+          (_, _, _, true, _) => "speaker embeddings",
+          (.., true) => "cased, punctuated",
+          _ => "lowercase, no punctuation",
+        };
       let size = match m.size {
         ..10_000_000 => format!("{:.2} MB", m.size as f64 / 1e6),
         _ => format!("{:.2} GB", m.size as f64 / 1e9),
@@ -1292,8 +1326,11 @@ mod tests {
       Err(e) => panic!("tests/models.rs: {e}"),
     };
 
-    let mut full: Vec<&str> =
-      MODELS.iter().filter(|m| !m.translation()).map(|m| m.full_name).collect();
+    let mut full: Vec<&str> = MODELS
+      .iter()
+      .filter(|m| !m.translation() && !m.speaker_embedding())
+      .map(|m| m.full_name)
+      .collect();
     full.sort();
     let mut tested: Vec<&str> = (tests.lines())
       .filter_map(|l| l.trim_start().strip_prefix("check(\"")?.split('"').next())

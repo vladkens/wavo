@@ -361,7 +361,7 @@ fn run_single_clip(clip: ClipJob) -> Res<Reply> {
 
 fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
   catch_unwind(AssertUnwindSafe(|| {
-    reply(&clip.model, &clip.pcm, &clip.options, None, &clip.format, clip.diarize, None)
+    reply(&clip.model, &clip.pcm, &clip.options, None, &clip.format, clip.diarize, None, None)
   }))
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
 }
@@ -471,12 +471,16 @@ struct Server {
   speakers: Slot<wavo::Diarizer>,
   /// The voice activity detector, loaded at start with `--vad` or on demand for `vad=true`.
   detector: Slot<wavo::Vad>,
+  /// The speaker-embedding model for `--cluster-speakers` (CPU only, zero GPU VRAM).
+  clusterer: Slot<wavo::SpeakerEmbedder>,
   /// The translation model, loaded on demand for `POST /asr?task=translate`.
   translator: Slot<wavo::Translator>,
   /// Model name or `.gguf` path for `translator`.
   translate_model: String,
   /// `--vad`: default VAD setting for requests without a `vad` field.
   vad_default: bool,
+  /// `--cluster-speakers`: merge returning speaker IDs across scenes on diarized requests.
+  cluster_default: bool,
   /// Where every model runs.
   backend: Backend,
   /// The first model's device, for `/health` also while it is freed.
@@ -534,7 +538,8 @@ pub fn serve(args: &[&str]) -> Result<()> {
   wavo::cli_user_initiated_qos();
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
-  let (mut given, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
+  let (mut given, mut hotwords, mut vad, mut cluster_speakers, mut clean) =
+    (Vec::new(), Vec::new(), false, false, false);
   let mut translate_model = models::DEFAULT_TRANSLATOR.to_string();
 
   let mut args = args.iter().copied();
@@ -556,6 +561,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
       }
       "-y" | "--yes" => download = Download::Yes,
       "--vad" => vad = true,
+      "--cluster-speakers" => cluster_speakers = true,
       "--clean" => clean = true,
       _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
       _ => given.push(arg),
@@ -572,6 +578,12 @@ pub fn serve(args: &[&str]) -> Result<()> {
 
   if let Some((m, _)) = names.iter().find(|(m, _)| m.vad()) {
     bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
+  }
+  if let Some((m, _)) = names.iter().find(|(m, _)| m.speaker_embedding()) {
+    bail!(
+      "{} is a speaker embedding model, used by --cluster-speakers: wavo serve --cluster-speakers",
+      m.name
+    );
   }
   if let Some((m, _)) = names.iter().find(|(m, _)| m.translation()) {
     bail!("{} is a text translation model: pass it with --translate-model {}", m.name, m.name);
@@ -614,6 +626,14 @@ pub fn serve(args: &[&str]) -> Result<()> {
     )?)),
     false => None,
   };
+  let clusterer = match cluster_speakers {
+    true => Some(Arc::new(crate::load_clusterer(&crate::model_path(
+      crate::CLUSTERER,
+      download,
+      Backend::Cpu,
+    )?)?)),
+    false => None,
+  };
   let device = models[0].model.device().clone();
   if let Some(warning) = device.warning() {
     eprintln!("warning: {warning}");
@@ -631,6 +651,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
   if detector.is_some() {
     names.push(crate::DETECTOR);
   }
+  if clusterer.is_some() {
+    names.push(crate::CLUSTERER);
+  }
   eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
 
   let models = models.into_iter().zip(paths).map(|(m, path)| {
@@ -642,6 +665,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let extra = Mutex::new(Extra { last: None, used: Vec::new() });
   let speakers = Slot::new(crate::DIARIZER, speakers);
   let detector = Slot::new(crate::DETECTOR, detector);
+  let clusterer = Slot::new(crate::CLUSTERER, clusterer);
   let tr_name: &'static str = match hub::lookup(&translate_model) {
     Ok(m) => m.name,
     Err(_) => Box::leak(translate_model.clone().into_boxed_str()),
@@ -658,9 +682,11 @@ pub fn serve(args: &[&str]) -> Result<()> {
     extra,
     speakers,
     detector,
+    clusterer,
     translator,
     translate_model,
     vad_default: vad,
+    cluster_default: cluster_speakers,
     backend: on,
     device,
     hotwords,
@@ -688,6 +714,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
           drop(extra);
           server.speakers.free_idle(after);
           server.detector.free_idle(after);
+          server.clusterer.free_idle(after);
           server.translator.free_idle(after);
         }
       });
@@ -879,9 +906,15 @@ impl Server {
     let extra_names = extra.iter().map(|m| m.info.name);
     let speakers = self.speakers.loaded_name();
     let detector = self.detector.loaded_name();
+    let clusterer = self.clusterer.loaded_name();
     let translator = self.translator.loaded_name();
-    let names: Vec<&str> =
-      given.chain(extra_names).chain(speakers).chain(detector).chain(translator).collect();
+    let names: Vec<&str> = given
+      .chain(extra_names)
+      .chain(speakers)
+      .chain(detector)
+      .chain(clusterer)
+      .chain(translator)
+      .collect();
     let warning = device.warning();
     health(&device.to_string(), &names, warning.as_deref())
   }
@@ -1137,7 +1170,8 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    self.run_short(model, pcm, options, segment_ms, &format, diarize, turns)
+    let clusterer = if diarize && self.cluster_default { Some(self.clusterer()?) } else { None };
+    self.run_short(model, pcm, options, segment_ms, &format, diarize, turns, clusterer)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1150,6 +1184,7 @@ impl Server {
     format: &str,
     diarize: bool,
     turns: Option<Vec<wavo::Turn>>,
+    clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
   ) -> Res<Reply> {
     let samples = pcm.len();
     let single_window =
@@ -1159,6 +1194,7 @@ impl Server {
       && model.model._supports_batch()
       && options.vad.is_none()
       && turns.is_none()
+      && clusterer.is_none()
       && single_window
     {
       return self.batch.run_clip(ClipJob {
@@ -1171,7 +1207,16 @@ impl Server {
     }
     let format = format.to_string();
     self.batch.run(model.info, samples, move |_| {
-      reply(&model, &pcm, &options, segment_ms, &format, diarize, turns.as_deref())
+      reply(
+        &model,
+        &pcm,
+        &options,
+        segment_ms,
+        &format,
+        diarize,
+        turns.as_deref(),
+        clusterer.as_deref(),
+      )
     })
   }
 
@@ -1246,7 +1291,7 @@ impl Server {
     // rolling window of audio.
     let streamable = channel == audio::ChannelMode::Mix
       && !use_vad
-      && (!diarize || model.model.has_speakers())
+      && (!diarize || (model.model.has_speakers() && !self.cluster_default))
       && !matches!(segment_ms, Some(0 | u32::MAX));
     if streamable {
       let stream_opts = stream_options(&model, &options, segment_ms);
@@ -1293,6 +1338,7 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
+    let clusterer = if diarize && self.cluster_default { Some(self.clusterer()?) } else { None };
     match translate_to.as_deref() {
       Some(target) => reply_translate(
         &model,
@@ -1302,11 +1348,12 @@ impl Server {
         format,
         diarize,
         turns.as_deref(),
+        clusterer.as_deref(),
         || self.translator(),
         target,
         &glossary,
       ),
-      None => self.run_short(model, pcm, options, segment_ms, format, diarize, turns),
+      None => self.run_short(model, pcm, options, segment_ms, format, diarize, turns, clusterer),
     }
   }
 
@@ -1701,6 +1748,9 @@ impl Server {
     let format = field("response_format")?.filter(|f| !f.is_empty()).unwrap_or("json".into());
     let diarize = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false)
       || format == "diarized_json";
+    if diarize && self.cluster_default {
+      return Ok(None);
+    }
 
     let mut options = wavo::Options::default();
     options.language = field("language")?.filter(|l| !l.is_empty());
@@ -1775,6 +1825,11 @@ impl Server {
       .detector
       .get_or_load(|| load_cached(crate::DETECTOR, |p| crate::load_vad(p, self.backend)))
       .map(Some)
+  }
+
+  /// The speaker-embedding model, loaded from the cache when freed; 404 when not downloaded.
+  fn clusterer(&self) -> Res<Arc<wavo::SpeakerEmbedder>> {
+    self.clusterer.get_or_load(|| load_cached(crate::CLUSTERER, crate::load_clusterer))
   }
 
   /// Loads the translation model on demand; 404 when it is not downloaded.
@@ -2232,6 +2287,24 @@ fn parse_window(window_ms: Option<&str>, segment: Option<&str>) -> Res<Option<u3
 /// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
 /// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
 /// only once.
+fn cluster_transcript<'a>(
+  t: &mut wavo::Transcript,
+  pcm: &[f32],
+  turns: Option<&'a [wavo::Turn]>,
+  clusterer: Option<&wavo::SpeakerEmbedder>,
+) -> Res<Option<&'a [wavo::Turn]>> {
+  let Some(c) = clusterer else { return Ok(turns) };
+  let mut utterances = t.utterances(turns.unwrap_or_default());
+  if utterances.is_empty() {
+    return Ok(turns);
+  }
+  c.relink_slice(pcm, &mut utterances, &mut t.events)
+    .map_err(|e| fail(500, format!("clustering speakers: {e}")))?;
+  t.utterances = utterances;
+  Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reply(
   m: &Loaded,
   pcm: &[f32],
@@ -2240,8 +2313,10 @@ fn reply(
   format: &str,
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
+  clusterer: Option<&wavo::SpeakerEmbedder>,
 ) -> Res<Reply> {
-  let (t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
+  let (mut t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
+  let turns = cluster_transcript(&mut t, pcm, turns, clusterer)?;
   Ok(reply_transcript(m, &t, &starts, (pcm.len() / 16) as u32, format, diarize, turns, o))
 }
 
@@ -2339,13 +2414,15 @@ fn reply_translate(
   format: &str,
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
+  clusterer: Option<&wavo::SpeakerEmbedder>,
   load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
   target: &str,
   glossary: &[(String, String)],
 ) -> Res<Reply> {
   let t_asr = Instant::now();
-  let (t, starts) = transcribe_pcm(m, &pcm, o, segment_ms)?;
+  let (mut t, starts) = transcribe_pcm(m, &pcm, o, segment_ms)?;
   let asr_ms = t_asr.elapsed().as_millis();
+  let turns = cluster_transcript(&mut t, &pcm, turns, clusterer)?;
   let ms = (pcm.len() / 16) as u32;
   // The audio is no longer needed: free it before the translation model loads.
   drop(pcm);

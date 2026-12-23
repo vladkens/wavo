@@ -80,6 +80,7 @@
 //! | `qwen3-4b-translate` | `Qwen3-4B-Instruct-2507` | 4.28 GB | multilingual text translation | text translation |
 //! | `gigaam-vad` | `gigaam-vad` | 2.91 MB | any language | speech segments |
 //! | `nemotron-diarization` | `Nemotron-3-Diarization` | 0.11 GB | any language | speaker turns |
+//! | `redimnet2-plus` | `redimnet2-plus` | 0.05 GB | any language | speaker embeddings |
 //!
 //! A model `<full name>` lives in the Hugging Face repository `<owner>/<full name>-gguf` as
 //! `<full name>-Q8_0.gguf`. The owner is `handy-computer`, transcribe.cpp's account, except for the
@@ -347,6 +348,7 @@ pub use error::{Error, Result};
 #[doc(hidden)]
 pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
+pub use redimnet::SpeakerEmbedder;
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use translate::{TranslateOptions, Translator};
