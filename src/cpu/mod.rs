@@ -134,14 +134,6 @@ mod macos {
       newlen: usize,
     ) -> c_int;
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    #[cfg(test)]
-    fn pthread_self() -> *mut c_void;
-    #[cfg(test)]
-    fn pthread_get_qos_class_np(
-      pthread: *mut c_void,
-      qos_class: *mut u32,
-      relative_priority: *mut i32,
-    ) -> c_int;
   }
 
   fn set_user_initiated_qos() {
@@ -167,14 +159,6 @@ mod macos {
       set_user_initiated_qos();
       *qos = WorkerQos::UserInitiated;
     }
-  }
-
-  #[cfg(test)]
-  pub fn current_qos() -> u32 {
-    let (mut qos, mut rel) = (0u32, 0i32);
-    // SAFETY: `pthread_self()` returns the calling thread handle and output pointers are valid.
-    let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel) };
-    if rc == 0 { qos } else { 0 }
   }
 
   fn sysctl_pos_u32(name: &CStr) -> Option<u32> {
@@ -845,6 +829,7 @@ impl Q8 {
     Ok(Self { k, q, d })
   }
 
+  #[cfg(any(not(target_arch = "aarch64"), test))]
   fn row(&self, r: usize) -> Vec<f32> {
     let mut out = vec![0.0; self.k];
     self.row_into(r, &mut out);
