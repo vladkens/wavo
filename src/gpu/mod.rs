@@ -1607,15 +1607,12 @@ impl Gpu {
     tier.supports(head_dim, relative).then_some((*tier, pipe))
   }
 
-  /// Whether the portable path has a flash kernel for heads of `head_dim`.
-  fn portable_flash(head_dim: usize, relative: bool) -> bool {
-    head_dim <= if relative { 128 } else { 64 } && head_dim.is_multiple_of(4)
-  }
-
   /// Floats of attention scratch for `t` frames: the portable path without flash attention keeps
   /// all scores.
   pub fn scores_len(&self, t: usize, heads: usize, head_dim: usize, relative: bool) -> usize {
-    match self.flash(head_dim, relative).is_some() || Self::portable_flash(head_dim, relative) {
+    match self.flash(head_dim, relative).is_some()
+      || self.kernels.portable_flash(head_dim, relative).is_some()
+    {
       true => 1,
       false => heads * t * t,
     }
