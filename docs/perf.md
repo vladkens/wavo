@@ -1490,3 +1490,23 @@ controls varying 2–3×), so their verdicts are not reliable and they may be re
   `2× gemv_b8` at the same 14 lanes (`+13.45 s`, `+27.2%` slower). Also kept 8 GiB cards at 8
   lanes: `14` lanes with `2× gemv_b8` (`49.512 s`) tied `8` lanes (`49.663 s`, `49.3× RT`) while
   using `~2.3 GiB` KV instead of `~1.4 GiB`.
+
+### ReDimNet2+ CPU encoder (2026-12-23)
+
+Measured on Ryzen 5 8600G (6 cores / 12 threads, AVX-512F, contended with an external `ffmpeg`
+job using ~8.7 cores), `redimnet2-plus-F32.gguf`, `real_model_separates_speakers` (4 s clip,
+12 embeddings total, all cosines unchanged to 4 decimals):
+
+- Baseline (`af9aced`): `1834.0 ms` (`21.43 s` total, `load 160 ms`). Breakdown: `stem 40–56`,
+  `down 71–95`, `blk 1076–1367`, `tc 204–272`, `pool 45–86 ms`.
+- Pass 1 (dropped): removed `mul_add` libm `fmaf` calls in `dwconv2d_3x3`/`stem`/`tc`, chunked
+  `dwconv2d_3x3` and `conv2d_same_1_to_c` by frame bands instead of per-pixel `par_each` mutexes,
+  folded `bn2`/`proj` affines at load, reordered `down_w` for `im2col`, parallelized `astp_pool`,
+  and added an AVX2 `matmul_bias_into` using `cpu::tile::<2, 2>`: `660.4 ms` (`8.94 s` total,
+  2.8× faster).
+- Kept: replaced `matmul_bias_into` with `cpu::gemm::product_bias` over prepacked
+  `cpu::gemm::panels` (reusing `tile_f32_avx512_x2` 6×32 on AVX-512, 6×16 on AVX2/NEON), fused
+  `pw1` (`relu + bn1`) and `pw2` (per-worker scratch + `residual + relu`) inside each worker
+  chunk, and reused `scratch`/`mid` across blocks: `404.6 ms` (`5.16 s` total, `load 179.5 ms`,
+  4.5× faster than baseline; profiled stages: `blk 188–270`, `tc 51–82`, `down 17–34`,
+  `pool 11–27`, `stem 4.5–10.4 ms`).

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::error::{Result, bail};
 use crate::gguf::{Gguf, Type};
+use crate::gpu::Epilogue;
 use crate::speakers::apply_speaker_map_slice;
 use crate::{AcousticEvent, Transcript, Utterance, cpu};
 
@@ -68,7 +69,7 @@ pub struct SpeakerEmbedder {
 struct Linear {
   in_dim: usize,
   out_dim: usize,
-  /// `[out_dim_pad4][in_dim]`, padded to a multiple of 4 rows for `cpu::matmul`.
+  /// Prepacked `cpu::gemm::panels` (`[ceil(out_dim/16)][in_dim][16]`).
   w: Vec<f32>,
   b: Vec<f32>, // [out_dim]
 }
@@ -91,9 +92,7 @@ struct ResBlock {
   bn1_scale: Vec<f32>,
   bn1_shift: Vec<f32>,
   dw2: Vec<f32>, // [9][hc]
-  pw2: Linear,
-  bn2_scale: Vec<f32>,
-  bn2_shift: Vec<f32>,
+  pw2: Linear,   // bn2 folded in at load
 }
 
 struct ConvNeXt1d {
@@ -128,16 +127,37 @@ struct Stage {
   agg: Vec<f32>, // [si+1][cf]
   in_c: usize,
   in_f: usize,
-  out_c: usize,
   out_f: usize,
   hc: usize,
   kf: usize,
   kt: usize,
-  down_w: Vec<f32>, // [kf * kt][hc][in_c]
+  down_w: Vec<f32>, // prepacked `cpu::gemm::panels` for [hc][kf * kt * in_c]
   down_b: Vec<f32>,
   blocks: Vec<ResBlock>,
-  proj: Option<(Linear, Vec<f32>, Vec<f32>)>,
+  proj: Option<Linear>, // affine folded in at load
   tc: TimeContext,
+}
+
+fn fold_raw_affine(w: &mut [f32], b: &mut [f32], in_dim: usize, scale: &[f32], shift: &[f32]) {
+  for o in 0..b.len() {
+    let s = scale[o];
+    for v in &mut w[o * in_dim..(o + 1) * in_dim] {
+      *v *= s;
+    }
+    b[o] = b[o] * s + shift[o];
+  }
+}
+
+fn pack_down_w(raw: &[f32], in_c: usize, out_c: usize, taps: usize) -> Vec<f32> {
+  let k = taps * in_c;
+  let mut dense = vec![0.0f32; out_c * k];
+  for tap in 0..taps {
+    let src_tap = &raw[tap * out_c * in_c..(tap + 1) * out_c * in_c];
+    for o in 0..out_c {
+      dense[o * k + tap * in_c..][..in_c].copy_from_slice(&src_tap[o * in_c..(o + 1) * in_c]);
+    }
+  }
+  cpu::gemm::panels(&dense, k, out_c, k, k, false)
 }
 
 fn read_f32(g: &Gguf, name: &str, expect_dims: &[usize]) -> Result<Vec<f32>> {
@@ -148,10 +168,24 @@ fn read_f32(g: &Gguf, name: &str, expect_dims: &[usize]) -> Result<Vec<f32>> {
   t.to_f32()
 }
 
-fn read_linear(g: &Gguf, prefix: &str, in_dim: usize, out_dim: usize) -> Result<Linear> {
-  let w = cpu::rows4(read_f32(g, &format!("{prefix}.w"), &[in_dim, out_dim])?, in_dim);
-  let b = read_f32(g, &format!("{prefix}.b"), &[out_dim])?;
+fn read_linear_affine(
+  g: &Gguf,
+  prefix: &str,
+  in_dim: usize,
+  out_dim: usize,
+  affine: Option<(&[f32], &[f32])>,
+) -> Result<Linear> {
+  let mut raw = read_f32(g, &format!("{prefix}.w"), &[in_dim, out_dim])?;
+  let mut b = read_f32(g, &format!("{prefix}.b"), &[out_dim])?;
+  if let Some((scale, shift)) = affine {
+    fold_raw_affine(&mut raw, &mut b, in_dim, scale, shift);
+  }
+  let w = cpu::gemm::panels(&raw, in_dim, out_dim, in_dim, in_dim, false);
   Ok(Linear { in_dim, out_dim, w, b })
+}
+
+fn read_linear(g: &Gguf, prefix: &str, in_dim: usize, out_dim: usize) -> Result<Linear> {
+  read_linear_affine(g, prefix, in_dim, out_dim, None)
 }
 
 fn read_ln(g: &Gguf, prefix: &str, dim: usize) -> Result<LayerNorm> {
@@ -234,12 +268,15 @@ impl SpeakerEmbedder {
         bail!("redimnet: {sp} hc is 0");
       }
       let agg = read_f32(&g, &format!("{sp}.agg"), &[cf, si + 1])?;
-      let down_w = read_f32(&g, &format!("{sp}.down.w"), &[cur_c, hc, kf * kt])?;
+      let down_raw = read_f32(&g, &format!("{sp}.down.w"), &[cur_c, hc, kf * kt])?;
+      let down_w = pack_down_w(&down_raw, cur_c, hc, kf * kt);
       let down_b = read_f32(&g, &format!("{sp}.down.b"), &[hc])?;
 
       let mut blocks = Vec::with_capacity(blocks_list[si]);
       for bi in 0..blocks_list[si] {
         let bp = format!("{sp}.b{bi}");
+        let bn2_scale = read_f32(&g, &format!("{bp}.bn2.scale"), &[hc])?;
+        let bn2_shift = read_f32(&g, &format!("{bp}.bn2.shift"), &[hc])?;
         blocks.push(ResBlock {
           hc,
           dw1: read_f32(&g, &format!("{bp}.dw1"), &[hc, 9])?,
@@ -247,18 +284,20 @@ impl SpeakerEmbedder {
           bn1_scale: read_f32(&g, &format!("{bp}.bn1.scale"), &[hc])?,
           bn1_shift: read_f32(&g, &format!("{bp}.bn1.shift"), &[hc])?,
           dw2: read_f32(&g, &format!("{bp}.dw2"), &[hc, 9])?,
-          pw2: read_linear(&g, &format!("{bp}.pw2"), hc, hc)?,
-          bn2_scale: read_f32(&g, &format!("{bp}.bn2.scale"), &[hc])?,
-          bn2_shift: read_f32(&g, &format!("{bp}.bn2.shift"), &[hc])?,
+          pw2: read_linear_affine(
+            &g,
+            &format!("{bp}.pw2"),
+            hc,
+            hc,
+            Some((&bn2_scale, &bn2_shift)),
+          )?,
         });
       }
 
       let proj = if g.dims(&format!("{sp}.proj.w")).is_ok() {
-        Some((
-          read_linear(&g, &format!("{sp}.proj"), hc, out_c)?,
-          read_f32(&g, &format!("{sp}.proj.scale"), &[out_c])?,
-          read_f32(&g, &format!("{sp}.proj.shift"), &[out_c])?,
-        ))
+        let sc = read_f32(&g, &format!("{sp}.proj.scale"), &[out_c])?;
+        let sh = read_f32(&g, &format!("{sp}.proj.shift"), &[out_c])?;
+        Some(read_linear_affine(&g, &format!("{sp}.proj"), hc, out_c, Some((&sc, &sh)))?)
       } else if hc == out_c {
         None
       } else {
@@ -303,7 +342,6 @@ impl SpeakerEmbedder {
         agg,
         in_c: cur_c,
         in_f: cur_f,
-        out_c,
         out_f,
         hc,
         kf,
@@ -381,15 +419,12 @@ impl SpeakerEmbedder {
         &agg, t, st.in_f, st.in_c, st.out_f, t_out, st.hc, st.kf, st.kt, &st.down_w, &st.down_b,
       );
       let mut scratch = vec![0.0f32; h.len()];
+      let mut mid = vec![0.0f32; h.len()];
       for blk in &st.blocks {
-        run_resblock(&mut h, &mut scratch, t_out, st.out_f, blk);
+        run_resblock(&mut h, &mut scratch, &mut mid, t_out, st.out_f, blk);
       }
       let mut y1d = match &st.proj {
-        Some((lin, sc, sh)) => {
-          let mut y = linear_seq(&h, lin);
-          affine_last(&mut y, st.out_c, sc, sh);
-          y
-        }
+        Some(lin) => linear_seq(&h, lin),
         None => h,
       };
       run_tc(&mut y1d, t_out, &st.tc);
@@ -577,30 +612,54 @@ fn affine_last(x: &mut [f32], dim: usize, scale: &[f32], shift: &[f32]) {
 
 fn linear_one(x: &[f32], lin: &Linear) -> Vec<f32> {
   let mut out = vec![0.0f32; lin.out_dim];
-  for o in 0..lin.out_dim {
-    let row = &lin.w[o * lin.in_dim..(o + 1) * lin.in_dim];
-    out[o] = cpu::dot(row, x) + lin.b[o];
-  }
+  cpu::gemm::product_bias(
+    x,
+    lin.in_dim,
+    1,
+    &lin.w,
+    lin.out_dim,
+    lin.in_dim,
+    &lin.b,
+    &mut out,
+    lin.out_dim,
+    Epilogue::Bias,
+  );
   out
+}
+
+fn linear_chunk(n: usize) -> usize {
+  let mr = cpu::gemm::MR;
+  (n / (cpu::threads() * 2)).next_multiple_of(mr).clamp(mr * 2, mr * 16)
+}
+
+fn linear_seq_into(x: &[f32], lin: &Linear, out: &mut [f32]) {
+  let n = x.len() / lin.in_dim;
+  let chunk = linear_chunk(n);
+  cpu::par_each(
+    x.chunks(chunk * lin.in_dim).zip(out.chunks_mut(chunk * lin.out_dim)),
+    || (),
+    |_, (xc, oc)| {
+      let rows = xc.len() / lin.in_dim;
+      cpu::gemm::product_bias(
+        xc,
+        lin.in_dim,
+        rows,
+        &lin.w,
+        lin.out_dim,
+        lin.in_dim,
+        &lin.b,
+        oc,
+        lin.out_dim,
+        Epilogue::Bias,
+      );
+    },
+  );
 }
 
 fn linear_seq(x: &[f32], lin: &Linear) -> Vec<f32> {
   let n = x.len() / lin.in_dim;
-  let rows_pad = lin.w.len() / lin.in_dim;
   let mut out = vec![0.0f32; n * lin.out_dim];
-  const CHUNK: usize = 32;
-  cpu::par_each(
-    x.chunks(CHUNK * lin.in_dim).zip(out.chunks_mut(CHUNK * lin.out_dim)),
-    || (),
-    |_, (xc, oc)| {
-      let y = cpu::matmul(&lin.w, xc, lin.in_dim);
-      for (src, dst) in y.chunks_exact(rows_pad).zip(oc.chunks_exact_mut(lin.out_dim)) {
-        for ((d, &s), &b) in dst.iter_mut().zip(&src[..lin.out_dim]).zip(&lin.b) {
-          *d = s + b;
-        }
-      }
-    },
-  );
+  linear_seq_into(x, lin, &mut out);
   out
 }
 
@@ -612,37 +671,53 @@ fn conv2d_same_1_to_c(
   b: &[f32],
   out_c: usize,
 ) -> Vec<f32> {
-  let mut out = vec![0.0f32; t * f * out_c];
-  for fr in 0..t {
-    for fi in 0..f {
-      let dst = &mut out[(fr * f + fi) * out_c..][..out_c];
-      dst.copy_from_slice(b);
-      for kf in 0..3usize {
-        let sf = fi as isize + kf as isize - 1;
-        if sf < 0 || sf >= f as isize {
-          continue;
+  let fc = f * out_c;
+  let mut out = vec![0.0f32; t * fc];
+  let band = (t / (cpu::threads() * 2)).clamp(4, 32);
+  cpu::par_each(
+    out.chunks_mut(band * fc).enumerate(),
+    || (),
+    |_, (bi, dst_band)| {
+      let fr0 = bi * band;
+      let rows = dst_band.len() / fc;
+      for r in 0..rows {
+        let fr = fr0 + r;
+        let dst_row = &mut dst_band[r * fc..(r + 1) * fc];
+        for dst in dst_row.chunks_exact_mut(out_c) {
+          dst.copy_from_slice(b);
         }
         for kt in 0..3usize {
           let st = fr as isize + kt as isize - 1;
           if st < 0 || st >= t as isize {
             continue;
           }
-          let v = spec[st as usize * f + sf as usize];
-          let wk = &w[(kf * 3 + kt) * out_c..][..out_c];
-          for (d, &wv) in dst.iter_mut().zip(wk) {
-            *d = v.mul_add(wv, *d);
+          let spec_row = &spec[st as usize * f..][..f];
+          for kf in 0..3usize {
+            let (f_start, s_start, len) = match kf {
+              0 => (1, 0, f.saturating_sub(1)),
+              1 => (0, 0, f),
+              _ => (0, 1, f.saturating_sub(1)),
+            };
+            let wk = &w[(kf * 3 + kt) * out_c..][..out_c];
+            for i in 0..len {
+              let v = spec_row[s_start + i];
+              let dst = &mut dst_row[(f_start + i) * out_c..][..out_c];
+              for (d, &wv) in dst.iter_mut().zip(wk) {
+                *d += v * wv;
+              }
+            }
           }
         }
       }
-    }
-  }
+    },
+  );
   out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn conv2d_down(
   x: &[f32],
-  t_in: usize,
+  _t_in: usize,
   f_in: usize,
   in_c: usize,
   f_out: usize,
@@ -650,57 +725,81 @@ fn conv2d_down(
   out_c: usize,
   kf: usize,
   kt: usize,
-  w: &[f32],
+  w_packed: &[f32],
   b: &[f32],
 ) -> Vec<f32> {
-  let mut out = vec![0.0f32; t_out * f_out * out_c];
-  let tap_stride = out_c * in_c;
-  let _ = t_in;
-  cpu::par_each(
-    out.chunks_exact_mut(out_c).enumerate(),
-    || (),
-    |_, (idx, dst)| {
+  let n_out = t_out * f_out;
+  let k_total = kf * kt * in_c;
+  let mut out = vec![0.0f32; n_out * out_c];
+  let chunk = linear_chunk(n_out);
+  cpu::par_each(out.chunks_mut(chunk * out_c).enumerate(), Vec::<f32>::new, |patch, (ci, dst)| {
+    let idx0 = ci * chunk;
+    let count = dst.len() / out_c;
+    patch.resize(count * k_total, 0.0);
+    for i in 0..count {
+      let idx = idx0 + i;
       let ot = idx / f_out;
       let of = idx % f_out;
-      dst.copy_from_slice(b);
+      let prow = &mut patch[i * k_total..(i + 1) * k_total];
       for df in 0..kf {
         let sf = of * kf + df;
         for dt in 0..kt {
           let st = ot * kt + dt;
           let src = &x[(st * f_in + sf) * in_c..][..in_c];
-          let wk = &w[(df * kt + dt) * tap_stride..][..tap_stride];
-          for (o, d) in dst.iter_mut().enumerate() {
-            *d += cpu::dot(&wk[o * in_c..(o + 1) * in_c], src);
-          }
+          let tap = df * kt + dt;
+          prow[tap * in_c..(tap + 1) * in_c].copy_from_slice(src);
         }
       }
-    },
-  );
+    }
+    cpu::gemm::product_bias(
+      patch,
+      k_total,
+      count,
+      w_packed,
+      out_c,
+      k_total,
+      b,
+      dst,
+      out_c,
+      Epilogue::Bias,
+    );
+  });
   out
 }
 
 fn dwconv2d_3x3(x: &[f32], out: &mut [f32], t: usize, f: usize, c: usize, w: &[f32]) {
+  let fc = f * c;
+  let band = (t / (cpu::threads() * 2)).clamp(2, 16);
   cpu::par_each(
-    out.chunks_exact_mut(c).enumerate(),
+    out.chunks_mut(band * fc).enumerate(),
     || (),
-    |_, (idx, dst)| {
-      let fr = idx / f;
-      let fi = idx % f;
-      dst.fill(0.0);
-      for df in 0..3usize {
-        let sf = fi as isize + df as isize - 1;
-        if sf < 0 || sf >= f as isize {
-          continue;
-        }
+    |_, (bi, dst_band)| {
+      let fr0 = bi * band;
+      let rows = dst_band.len() / fc;
+      for r in 0..rows {
+        let fr = fr0 + r;
+        let dst_row = &mut dst_band[r * fc..(r + 1) * fc];
+        dst_row.fill(0.0);
         for dt in 0..3usize {
           let st = fr as isize + dt as isize - 1;
           if st < 0 || st >= t as isize {
             continue;
           }
-          let src = &x[(st as usize * f + sf as usize) * c..][..c];
-          let wk = &w[(df * 3 + dt) * c..][..c];
-          for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
-            *d = sv.mul_add(wv, *d);
+          let src_t = &x[st as usize * fc..][..fc];
+          for df in 0..3usize {
+            let wk = &w[(df * 3 + dt) * c..][..c];
+            let (f_start, s_start, len) = match df {
+              0 => (1, 0, f.saturating_sub(1)),
+              1 => (0, 0, f),
+              _ => (0, 1, f.saturating_sub(1)),
+            };
+            for i in 0..len {
+              let dst = &mut dst_row[(f_start + i) * c..][..c];
+              let src = &src_t[(s_start + i) * c..][..c];
+              for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
+                *d += sv * wv;
+              }
+            }
           }
         }
       }
@@ -708,23 +807,44 @@ fn dwconv2d_3x3(x: &[f32], out: &mut [f32], t: usize, f: usize, c: usize, w: &[f
   );
 }
 
-fn run_resblock(h: &mut [f32], scratch: &mut [f32], t: usize, f: usize, blk: &ResBlock) {
+fn run_resblock(
+  h: &mut [f32],
+  scratch: &mut [f32],
+  mid: &mut [f32],
+  t: usize,
+  f: usize,
+  blk: &ResBlock,
+) {
   let c = blk.hc;
+  let n = t * f;
+  let chunk = linear_chunk(n);
   dwconv2d_3x3(h, scratch, t, f, c, &blk.dw1);
-  let mut mid = linear_seq(scratch, &blk.pw1);
-  for v in &mut mid {
-    if *v < 0.0 {
-      *v = 0.0;
-    }
-  }
-  affine_last(&mut mid, c, &blk.bn1_scale, &blk.bn1_shift);
-  dwconv2d_3x3(&mid, scratch, t, f, c, &blk.dw2);
-  let mut out = linear_seq(scratch, &blk.pw2);
-  affine_last(&mut out, c, &blk.bn2_scale, &blk.bn2_shift);
-  for (dst, &v) in h.iter_mut().zip(&out) {
-    let s = *dst + v;
-    *dst = if s > 0.0 { s } else { 0.0 };
-  }
+  cpu::par_each(
+    scratch.chunks(chunk * c).zip(mid.chunks_mut(chunk * c)),
+    || (),
+    |_, (xc, oc)| {
+      let rows = xc.len() / c;
+      cpu::gemm::product_bias(xc, c, rows, &blk.pw1.w, c, c, &blk.pw1.b, oc, c, Epilogue::Relu);
+      for row in oc.chunks_exact_mut(c) {
+        for ((v, &sc), &sh) in row.iter_mut().zip(&blk.bn1_scale).zip(&blk.bn1_shift) {
+          *v = *v * sc + sh;
+        }
+      }
+    },
+  );
+  dwconv2d_3x3(mid, scratch, t, f, c, &blk.dw2);
+  cpu::par_each(
+    scratch.chunks(chunk * c).zip(h.chunks_mut(chunk * c)),
+    Vec::<f32>::new,
+    |tmp, (xc, hc)| {
+      let rows = xc.len() / c;
+      tmp.resize(rows * c, 0.0);
+      cpu::gemm::product_bias(xc, c, rows, &blk.pw2.w, c, c, &blk.pw2.b, tmp, c, Epilogue::Bias);
+      for (dst, &v) in hc.iter_mut().zip(tmp.iter()) {
+        *dst = (*dst + v).max(0.0);
+      }
+    },
+  );
 }
 
 fn gelu_exact(x: f32) -> f32 {
@@ -751,6 +871,7 @@ fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext) {
   layernorm_last(&mut h, dim, &tc.ln);
 
   let mut dw = vec![0.0f32; t * dim];
+  let mut pw = vec![0.0f32; t * dim];
   for cx in &tc.cx {
     let half = cx.k / 2;
     for fr in 0..t {
@@ -764,14 +885,14 @@ fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext) {
         let src = &h[st as usize * dim..][..dim];
         let wk = &cx.dw[ki * dim..][..dim];
         for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
-          *d = sv.mul_add(wv, *d);
+          *d += sv * wv;
         }
       }
       for ((d, &sc), &sh) in dst.iter_mut().zip(&cx.scale).zip(&cx.shift) {
         *d = gelu_exact(*d * sc + sh);
       }
     }
-    let pw = linear_seq(&dw, &cx.pw);
+    linear_seq_into(&dw, &cx.pw, &mut pw);
     for (hv, &pv) in h.iter_mut().zip(&pw) {
       *hv += pv;
     }
@@ -811,28 +932,29 @@ fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext) {
         let p = sc * inv;
         let vh = &v[kt * dim + off..][..hd];
         for (d, &vv) in dst.iter_mut().zip(vh) {
-          *d = p.mul_add(vv, *d);
+          *d += p * vv;
         }
       }
     }
   }
-  let ao = linear_seq(&ctx, &att.o);
-  for (hv, &av) in h.iter_mut().zip(&ao) {
+  linear_seq_into(&ctx, &att.o, &mut pw);
+  for (hv, &av) in h.iter_mut().zip(&pw) {
     *hv += av;
   }
   layernorm_last(&mut h, dim, &att.ln1);
 
-  let mut ff = linear_seq(&h, &att.ff1);
-  for fv in &mut ff {
+  linear_seq_into(&h, &att.ff1, &mut dw);
+  for fv in &mut dw {
     *fv = gelu_new(*fv);
   }
-  let ff2 = linear_seq(&ff, &att.ff2);
-  for (hv, &fv) in h.iter_mut().zip(&ff2) {
+  linear_seq_into(&dw, &att.ff2, &mut pw);
+  for (hv, &fv) in h.iter_mut().zip(&pw) {
     *hv += fv;
   }
   layernorm_last(&mut h, dim, &att.ln2);
 
-  let exp = linear_seq(&h, &tc.exp);
+  let mut exp = vec![0.0f32; x.len()];
+  linear_seq_into(&h, &tc.exp, &mut exp);
   for (xv, &ev) in x.iter_mut().zip(&exp) {
     *xv += ev;
   }
@@ -862,19 +984,50 @@ fn astp_pool(x: &[f32], t: usize, dim: usize, l1: &Linear, l2: &Linear) -> Vec<f
     ctx_std[d] = (var as f32 + POOL_EPS).sqrt();
   }
 
+  let chunk = linear_chunk(t);
+  let in_dim = dim * 3;
   let mut logits = vec![0.0f32; t * dim];
-  let mut x_in = vec![0.0f32; dim * 3];
-  for fr in 0..t {
-    x_in[..dim].copy_from_slice(&x[fr * dim..(fr + 1) * dim]);
-    x_in[dim..2 * dim].copy_from_slice(&ctx_mean);
-    x_in[2 * dim..].copy_from_slice(&ctx_std);
-    let mut h = linear_one(&x_in, l1);
-    for hv in &mut h {
-      *hv = hv.tanh();
-    }
-    let out = linear_one(&h, l2);
-    logits[fr * dim..(fr + 1) * dim].copy_from_slice(&out);
-  }
+  cpu::par_each(
+    x.chunks(chunk * dim).zip(logits.chunks_mut(chunk * dim)),
+    || (Vec::<f32>::new(), Vec::<f32>::new()),
+    |(x_chunk, h_chunk), (src, dst)| {
+      let n = src.len() / dim;
+      x_chunk.resize(n * in_dim, 0.0);
+      for (fr, row) in x_chunk.chunks_exact_mut(in_dim).enumerate() {
+        row[..dim].copy_from_slice(&src[fr * dim..(fr + 1) * dim]);
+        row[dim..2 * dim].copy_from_slice(&ctx_mean);
+        row[2 * dim..].copy_from_slice(&ctx_std);
+      }
+      h_chunk.resize(n * l1.out_dim, 0.0);
+      cpu::gemm::product_bias(
+        x_chunk,
+        l1.in_dim,
+        n,
+        &l1.w,
+        l1.out_dim,
+        l1.in_dim,
+        &l1.b,
+        h_chunk,
+        l1.out_dim,
+        Epilogue::Bias,
+      );
+      for hv in h_chunk.iter_mut() {
+        *hv = hv.tanh();
+      }
+      cpu::gemm::product_bias(
+        h_chunk,
+        l2.in_dim,
+        n,
+        &l2.w,
+        l2.out_dim,
+        l2.in_dim,
+        &l2.b,
+        dst,
+        l2.out_dim,
+        Epilogue::Bias,
+      );
+    },
+  );
 
   let mut stats = vec![0.0f32; dim * 2];
   for d in 0..dim {

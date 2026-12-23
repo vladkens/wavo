@@ -36,7 +36,7 @@ thread_local! {
 /// Panel width: output columns per tile.
 pub const NR: usize = 16;
 /// Rows of `a` per tile.
-const MR: usize = 6;
+pub const MR: usize = 6;
 /// Bytes of the panels a job unpacks.
 const GROUP: usize = 384 << 10;
 
@@ -839,9 +839,107 @@ fn store_tile(
   ld: usize,
   epilogue: Epilogue,
 ) {
+  let len = cols.len();
+  store_tile_bias(c, acc, rows, cols, &ZEROS[..len], ld, epilogue);
+}
+
+fn store_tile_bias(
+  c: &mut [f32],
+  acc: &[[f32; NR]; MR],
+  rows: std::ops::Range<usize>,
+  cols: std::ops::Range<usize>,
+  bias: &[f32],
+  ld: usize,
+  epilogue: Epilogue,
+) {
   for (r, acc) in rows.zip(acc) {
     let c = &mut c[r * ld + cols.start..][..cols.len()];
-    finish(c, &acc[..cols.len()], &ZEROS, epilogue);
+    finish(c, &acc[..cols.len()], bias, epilogue);
+  }
+}
+
+/// `c = epilogue(a·b + bias)` for `m` rows of `a` (row stride `lda`, `k` long) and `b` as
+/// `panels` covering `n` output columns, on this thread. `bias` has at least `n` entries.
+#[allow(clippy::too_many_arguments)]
+pub fn product_bias(
+  a: &[f32],
+  lda: usize,
+  m: usize,
+  b: &[f32],
+  n: usize,
+  k: usize,
+  bias: &[f32],
+  c: &mut [f32],
+  ldc: usize,
+  epilogue: Epilogue,
+) {
+  if m == 0 || n == 0 || k == 0 {
+    return;
+  }
+  let panels = n.div_ceil(NR);
+  assert!(
+    b.len() >= panels * k * NR && bias.len() >= n,
+    "product_bias: b={} need={}, bias={} need={n}",
+    b.len(),
+    panels * k * NR,
+    bias.len()
+  );
+  let need = (m - 1)
+    .checked_mul(ldc)
+    .and_then(|rows| rows.checked_add(n))
+    .expect("product_bias: the output size overflows usize");
+  assert!(n <= ldc && c.len() >= need, "product_bias: c has {} values, needs {need}", c.len());
+  let stride = k * NR;
+  #[cfg(target_arch = "x86_64")]
+  let use_avx512 = super::x86::avx512f();
+  for i in (0..m).step_by(MR) {
+    let rows = i..(i + MR).min(m);
+    let a = std::array::from_fn(|r| &a[(i + r).min(m - 1) * lda..][..k]);
+    let mut p = 0;
+    #[cfg(target_arch = "x86_64")]
+    if use_avx512 {
+      while p + 1 < panels {
+        // SAFETY: CPU has AVX-512F and both panels are in bounds.
+        let (acc0, acc1) = unsafe {
+          x86::tile_f32_avx512_x2(
+            a,
+            &b[p * stride..][..stride],
+            &b[(p + 1) * stride..][..stride],
+            k,
+          )
+        };
+        let col0 = NR * p;
+        let len0 = NR.min(n - col0);
+        store_tile_bias(
+          c,
+          &acc0,
+          rows.clone(),
+          col0..col0 + len0,
+          &bias[col0..][..len0],
+          ldc,
+          epilogue,
+        );
+        let col1 = NR * (p + 1);
+        let len1 = NR.min(n - col1);
+        store_tile_bias(
+          c,
+          &acc1,
+          rows.clone(),
+          col1..col1 + len1,
+          &bias[col1..][..len1],
+          ldc,
+          epilogue,
+        );
+        p += 2;
+      }
+    }
+    while p < panels {
+      let acc = tile(a, &b[p * stride..][..stride], k);
+      let col = NR * p;
+      let len = NR.min(n - col);
+      store_tile_bias(c, &acc, rows.clone(), col..col + len, &bias[col..][..len], ldc, epilogue);
+      p += 1;
+    }
   }
 }
 

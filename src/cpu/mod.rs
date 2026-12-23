@@ -1811,6 +1811,42 @@ mod tests {
   }
 
   #[test]
+  fn product_bias_handles_partial_panels_and_epilogues() {
+    let (m, k, n) = (7, 19, 21); // partial MR=6 tail and partial NR=16 tail
+    let a: Vec<f32> = (0..m * k).map(|i| (i * 13 % 29) as f32 / 10.0 - 1.4).collect();
+    let b_raw: Vec<f32> = (0..n * k).map(|i| (i * 17 % 23) as f32 / 10.0 - 1.1).collect();
+    let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.1 - 1.0).collect();
+    let panels = super::gemm::panels(&b_raw, k, n, k, k, false);
+    let mut got = vec![-99.0; m * n];
+    super::gemm::product_bias(
+      &a,
+      k,
+      m,
+      &panels,
+      n,
+      k,
+      &bias,
+      &mut got,
+      n,
+      crate::gpu::Epilogue::Relu,
+    );
+    for r in 0..m {
+      for col in 0..n {
+        let mut s = bias[col];
+        for kk in 0..k {
+          s += a[r * k + kk] * b_raw[col * k + kk];
+        }
+        let want = s.max(0.0);
+        assert!(
+          (got[r * n + col] - want).abs() < 1e-4,
+          "r={r} col={col}: {} vs {want}",
+          got[r * n + col]
+        );
+      }
+    }
+  }
+
+  #[test]
   fn matmul_matches_dot() {
     let (k, rows, frames) = (333, 8, 5);
     let v: Vec<f32> =
