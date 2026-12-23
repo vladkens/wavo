@@ -1917,7 +1917,7 @@ impl GpuModel {
   /// Generates tokens for independent prompts with per-prompt caps and continuous slot refill.
   ///
   /// Prompts are scheduled longest-first (tie-break by original index). Up to `max_lanes`
-  /// physical lanes run in parallel: `max_lanes` is a hard ceiling, further capped by the
+  /// physical lanes run in parallel: `max_lanes` is clamped to `1..=32` and further capped by the
   /// adapter's dedicated VRAM tier ([`batch_lanes`]) and storage-buffer binding limit
   /// ([`cap_lanes_for_binding`]). When a lane finishes (EOS, cap, or repetition loop) its slot is
   /// refilled with the next pending prompt in one packed prefill pass without touching active

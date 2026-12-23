@@ -100,16 +100,28 @@ impl HunyuanTokenizer {
       }
       DenseTokFlavor::Tekken { bos, eos } => {
         let marks = [("</s>", eos), ("<s>", bos)];
+        let mut next: [Option<usize>; 2] = marks.map(|(m, _)| text.find(m));
         let mut out = Vec::new();
-        let mut rest = text;
-        while let Some((at, mark, id)) =
-          marks.iter().filter_map(|&(m, id)| rest.find(m).map(|at| (at, m, id))).min_by_key(|x| x.0)
+        let mut pos = 0;
+        while let Some((idx, at)) = next
+          .iter()
+          .enumerate()
+          .filter_map(|(idx, &opt)| opt.map(|at| (idx, at)))
+          .min_by_key(|&(_, at)| at)
         {
-          self.encode_tekken(&rest[..at], &mut out);
+          let (mark, id) = marks[idx];
+          self.encode_tekken(&text[pos..at], &mut out);
           out.push(id);
-          rest = &rest[at + mark.len()..];
+          pos = at + mark.len();
+          for (i, slot) in next.iter_mut().enumerate() {
+            if let Some(prev) = *slot
+              && prev < pos
+            {
+              *slot = text[pos..].find(marks[i].0).map(|rel| pos + rel);
+            }
+          }
         }
-        self.encode_tekken(rest, &mut out);
+        self.encode_tekken(&text[pos..], &mut out);
         out
       }
     }
