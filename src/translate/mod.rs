@@ -1447,10 +1447,14 @@ impl Engine {
     }
     let limit = max_new.min(cols - ids.len());
     // `Qwen35` mixes Gated DeltaNet recurrence into its state: its cache is not an append-only
-    // KV prefix, so a reused prefix would carry the wrong recurrent state. It always runs from
-    // token 0 with fresh state, and its state is never stored. Gemma 3/4 run without prefix reuse
-    // for now.
-    let key = if matches!(self.family, FamilyTok::Dense(..)) { key } else { None };
+    // KV prefix, so it always runs from token 0. Dense supports prefix reuse on both GPU and CPU;
+    // Gemma 3 and Gemma 4 support it on GPU.
+    let key = if prefix_reuse_supported(matches!(self.backend, DeviceBackend::Gpu(_)), &self.family)
+    {
+      key
+    } else {
+      None
+    };
     let out_ids = match &self.backend {
       DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit, key)?,
       DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit, key),
@@ -2089,15 +2093,16 @@ impl Engine {
         )
       }
       // Sliding-window KV is an append-only cache: older rows stay valid while attention masks
-      // each layer's window, so exact common-prefix reuse works the same as `OnGpu::Dense`.
+      // each layer's window, so exact common-prefix reuse works the same as `OnGpu::Dense`. Always
+      // lock `prefix_state()` so keyless calls keep reusing buffers and clear stale prefix state.
       OnGpu::Gemma3(lm) => {
-        let mut state = key.map(|_| self.prefix_state());
-        let plan = match (state.as_ref(), key) {
-          (Some(s), Some(k)) => s.session.plan(k, prompt),
-          _ => prefix::PrefixReusePlan::default(),
+        let mut state = self.prefix_state();
+        let plan = match key {
+          Some(k) => state.session.plan(k, prompt),
+          None => prefix::PrefixReusePlan::default(),
         };
         let mut reuse = plan.prefill_from.min(last_slot);
-        let cached = state.as_mut().and_then(|s| s.gpu_gemma3.take());
+        let cached = state.gpu_gemma3.take();
         let bufs = match cached {
           Some(b) if b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit => b,
           _ => {
@@ -2105,9 +2110,7 @@ impl Engine {
             lm.buffers(gpu, prefill.max(1), cols, self.rope())
           }
         };
-        if let Some(s) = state.as_mut() {
-          s.session.rollback(reuse);
-        }
+        state.session.rollback(reuse);
         let prefill_rows = last_slot - reuse;
         let out = decode(
           &|pass| {
@@ -2121,19 +2124,13 @@ impl Engine {
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           },
         );
-        if let Some(s) = state.as_mut() {
-          match &out {
-            Ok(_) => {
-              if let Some(k) = key {
-                s.session.commit(k.clone(), prompt);
-              }
-            }
-            Err(_) => s.session.clear(),
-          }
-          // A failed run may leave partial rows in the cache, but `clear()` prevents reading them:
-          // keep the buffers either way.
-          s.gpu_gemma3 = Some(bufs);
+        match (&out, key) {
+          (Ok(_), Some(k)) => state.session.commit(k.clone(), prompt),
+          _ => state.session.clear(),
         }
+        // A failed run may leave partial rows in the cache, but `clear()` prevents reading them:
+        // keep the buffers either way.
+        state.gpu_gemma3 = Some(bufs);
         out
       }
       // Sliding-window KV is append-only; lock `prefix_state()` before `lm.cache` so even a
@@ -2253,6 +2250,13 @@ thread_local! {
     let n = NEXT_CLIENT_SCOPE.fetch_add(1, Ordering::Relaxed);
     format!("thread-{n}")
   };
+}
+
+fn prefix_reuse_supported(is_gpu: bool, family: &FamilyTok) -> bool {
+  matches!(
+    (is_gpu, family),
+    (_, FamilyTok::Dense(..)) | (true, FamilyTok::Gemma3(..) | FamilyTok::Gemma4(..))
+  )
 }
 
 fn client_scope() -> String {
