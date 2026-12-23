@@ -126,9 +126,22 @@ impl Config {
     {
       bail!("zapformer: stage arrays of different lengths");
     }
+    if n == 0 {
+      bail!("zapformer: no stages");
+    }
     let d = g.get::<u32>(&key("d_model"))? as usize;
     let mels = g.get::<u32>("stt.frontend.num_mels")? as usize;
     g.check(&key("feat_in"), &[mels as u32])?;
+    if d == 0 {
+      bail!("zapformer: d_model is 0");
+    }
+    // The frontend has two stride-2 3×3 convs: its output bands would underflow below 7.
+    if mels < 7 {
+      bail!("zapformer: {mels} mel bands, the frontend needs at least 7");
+    }
+    if ch.contains(&0) {
+      bail!("zapformer: frontend channels {ch:?} include 0");
+    }
     let ds_max = ds.iter().copied().max().unwrap_or(1);
     let mut stages = Vec::new();
     for s in 0..n {
@@ -136,6 +149,11 @@ impl Config {
       // One rotary table serves every stack, and frames padded to a multiple of `ds_max` split
       // evenly at each stack's rate.
       if residual.len() != layers[s] + 1
+        || layers[s] == 0
+        || dims[s] == 0
+        || heads[s] == 0
+        || qd[s] == 0
+        || ff[s] == 0
         || kernel[s] % 2 == 0 && kernel[s] != 0
         || qd[s] % 2 != 0
         || qd[s] != vd[s]
@@ -195,16 +213,26 @@ impl Config {
 /// off.
 pub fn rope(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
   let f16 = |x: f64| f16::from_f32(x as f32).to_f32();
+  // The frequencies once, and one angle row reused per position: the same f32 product, then
+  // f64 cosines and sines, as computing them per position.
   let inv: Vec<f32> = (0..qdim / 2)
     .map(|i| 1.0 / base.powf(f64::from((2 * i) as f32 / qdim as f32)) as f32)
     .collect();
-  (0..frames)
-    .flat_map(|t| {
-      let a: Vec<f64> = inv.iter().map(|f| f64::from(t as f32 * f)).collect();
-      let cos = a.iter().map(|a| f16(a.cos()));
-      cos.chain(a.iter().map(|a| f16(a.sin()))).collect::<Vec<_>>()
-    })
-    .collect()
+  let mut angles = vec![0.0f64; inv.len()];
+  let mut out = Vec::with_capacity(frames * qdim);
+  for t in 0..frames {
+    angles.iter_mut().zip(&inv).for_each(|(a, f)| *a = f64::from(t as f32 * f));
+    out.extend(angles.iter().map(|a| f16(a.cos())));
+    out.extend(angles.iter().map(|a| f16(a.sin())));
+  }
+  out
+}
+
+/// The arena's frames for `frames` encoder frames: padded to 64, then to a multiple of the widest
+/// stack's `ds`, since a stack reads its last frame rounded up to its rate
+/// (`t.next_multiple_of(ds)`) and `ds` need not divide 64.
+fn arena_frames(frames: usize, ds_max: usize) -> usize {
+  frames.next_multiple_of(64).next_multiple_of(ds_max)
 }
 
 /// A FiLM of the language conditioning after the layer of global index `layer`:
@@ -343,6 +371,47 @@ struct Stack {
   layers: Vec<Layer>,
 }
 
+/// A layer's work buffers, grown for the largest stack and reused by every layer of `Encoder::run`.
+struct Scratch {
+  res: Vec<f32>,
+  h: Vec<f32>,
+  n: Vec<f32>,
+  qk: Vec<f32>,
+  vg: Vec<f32>,
+  o: Vec<f32>,
+  ag: Vec<f32>,
+  mean: Vec<f32>,
+  z: Vec<f32>,
+  y: Vec<f32>,
+}
+
+/// `v[..n]`, grown with zeros if shorter: every GEMM here writes all of its outputs.
+fn buf(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
+  if v.len() < n {
+    v.resize(n, 0.0);
+  }
+  &mut v[..n]
+}
+
+impl Scratch {
+  fn new(c: &Config, t: usize) -> Self {
+    let max = |f: &dyn Fn(&Stage) -> usize| c.stages.iter().map(f).max().unwrap_or(0);
+    let (e, hq, hv) = (max(&|s| s.dim), max(&|s| s.heads * s.qdim), max(&|s| s.heads * s.vdim));
+    Self {
+      res: vec![0.0; t * e],
+      h: vec![0.0; t * max(&|s| s.ff)],
+      n: vec![0.0; t * e],
+      qk: vec![0.0; t * 2 * hq],
+      vg: vec![0.0; t * 3 * hv],
+      o: vec![0.0; t * hv],
+      ag: vec![0.0; t * 2 * e],
+      mean: vec![0.0; e],
+      z: vec![0.0; t * e],
+      y: vec![0.0; t * e],
+    }
+  }
+}
+
 pub struct Encoder {
   cfg: Config,
   front: Front,
@@ -387,21 +456,22 @@ impl Layer {
     })
   }
 
-  /// The layer over `x` `[t][e]` in place.
-  fn run(&self, st: &Stage, act: Act, x: &mut Vec<f32>, t: usize, table: &[f32]) {
+  /// The layer over `x` `[t][e]` in place, on `s`'s reusable buffers.
+  fn run(&self, st: &Stage, act: Act, x: &mut Vec<f32>, t: usize, table: &[f32], s: &mut Scratch) {
     let e = st.dim;
-    let res = x.clone();
+    let res = buf(&mut s.res, t * e);
+    res.copy_from_slice(x);
     // x += ff1(x)
-    let mut h = vec![0.0; t * st.ff];
-    gemm(x, &self.ff1[0], &mut h, t, act.epilogue());
-    gemm(&h, &self.ff1[1], x, t, Epilogue::Residual(1.0));
+    let h = buf(&mut s.h, t * st.ff);
+    gemm(x, &self.ff1[0], h, t, act.epilogue());
+    gemm(h, &self.ff1[1], x, t, Epilogue::Residual(1.0));
 
     // Attention: q and k from the normalized layer input, v and the gates from x.
     let (hq, hv) = (st.heads * st.qdim, st.heads * st.vdim);
-    let mut n = vec![0.0; t * e];
-    rms_norm(&res, &self.in_norm, &mut n);
-    let mut qk = vec![0.0; t * 2 * hq];
-    gemm(&n, &self.qk, &mut qk, t, Epilogue::Bias);
+    let n = buf(&mut s.n, t * e);
+    rms_norm(&*res, &self.in_norm, n);
+    let qk = buf(&mut s.qk, t * 2 * hq);
+    gemm(n, &self.qk, qk, t, Epilogue::Bias);
     let half = st.qdim / 2;
     for (row, tab) in qk.chunks_exact_mut(2 * hq).zip(table.chunks_exact(st.qdim)) {
       let (cos, sin) = tab.split_at(half);
@@ -414,8 +484,8 @@ impl Layer {
       }
     }
 
-    let mut vg = vec![0.0; t * 3 * hv];
-    gemm(x, &self.vg, &mut vg, t, Epilogue::Bias);
+    let vg = buf(&mut s.vg, t * 3 * hv);
+    gemm(x, &self.vg, vg, t, Epilogue::Bias);
     for row in vg.chunks_exact_mut(3 * hv) {
       let (v, rest) = row.split_at_mut(hv);
       for (v, g) in v.iter_mut().zip(&rest[..hv]) {
@@ -423,19 +493,20 @@ impl Layer {
       }
     }
 
-    let mut o = vec![0.0; t * hv];
-    ops::attention(&qk, 2 * hq, &vg, 3 * hv, &mut o, t, st.heads);
+    let o = buf(&mut s.o, t * hv);
+    ops::attention(qk, 2 * hq, vg, 3 * hv, o, t, st.heads);
     for (row, g) in o.chunks_exact_mut(hv).zip(vg.chunks_exact(3 * hv)) {
       row.iter_mut().zip(&g[2 * hv..]).for_each(|(o, g)| *o *= sigmoid(*g));
     }
 
-    gemm(&o, &self.out, x, t, Epilogue::Residual(1.0));
+    gemm(o, &self.out, x, t, Epilogue::Residual(1.0));
 
     if let Some(c) = &self.conv {
-      let mut ag = vec![0.0; t * 2 * e];
-      gemm(x, &c.inp, &mut ag, t, Epilogue::Bias);
+      let ag = buf(&mut s.ag, t * 2 * e);
+      gemm(x, &c.inp, ag, t, Epilogue::Bias);
       // The global branch: the mean over frames, weighted per channel.
-      let mut mean = vec![0.0; e];
+      let mean = buf(&mut s.mean, e);
+      mean.fill(0.0);
       for row in ag.chunks_exact(2 * e) {
         mean.iter_mut().zip(&row[..e]).for_each(|(m, v)| *m += v);
       }
@@ -443,7 +514,7 @@ impl Layer {
       mean.iter_mut().zip(&c.mean).for_each(|(m, w)| *m = *m / t as f32 * w);
       let k = st.kernel;
       let ctx = (k - 1) / 2;
-      let mut z = vec![0.0; t * e];
+      let z = buf(&mut s.z, t * e);
       for (i, z) in z.chunks_exact_mut(e).enumerate() {
         z.copy_from_slice(&c.bias);
         for tap in 0..k {
@@ -459,26 +530,30 @@ impl Layer {
         }
 
         let gate = &ag[i * 2 * e + e..][..e];
-        for ((z, m), g) in z.iter_mut().zip(&mean).zip(gate) {
+        for ((z, m), g) in z.iter_mut().zip(&*mean).zip(gate) {
           *z = act.apply((*z + m) * sigmoid(*g));
         }
       }
 
-      gemm(&z, &c.out, x, t, Epilogue::Residual(1.0));
+      gemm(z, &c.out, x, t, Epilogue::Residual(1.0));
     }
 
     if let Some(ff2) = &self.ff2 {
-      gemm(x, &ff2[0], &mut h, t, act.epilogue());
-      gemm(&h, &ff2[1], x, t, Epilogue::Residual(1.0));
+      let h = buf(&mut s.h, t * st.ff);
+      gemm(x, &ff2[0], h, t, act.epilogue());
+      gemm(h, &ff2[1], x, t, Epilogue::Residual(1.0));
     }
 
-    for (x, r) in x.iter_mut().zip(&res) {
+    for (x, r) in x.iter_mut().zip(&*res) {
       *x = r + 0.25 * (*x - r);
     }
 
-    let mut y = vec![0.0; t * e];
-    rms_norm(x, &self.norm, &mut y);
-    *x = y;
+    // The FiLM stays a separate pass: folding it into the norm would change its rounding
+    // (`(x·r·w)·s + b` here, `x·r·(w·s) + b` folded).
+    let y = buf(&mut s.y, t * e);
+    rms_norm(x, &self.norm, y);
+    s.y.truncate(t * e);
+    std::mem::swap(x, &mut s.y);
   }
 }
 
@@ -593,6 +668,7 @@ impl Encoder {
     gemm(&flat, &fr.out, &mut x[..t * d], t, Epilogue::Bias);
 
     let table = rope(t, c.stages[0].qdim, c.rope_base);
+    let mut scratch = Scratch::new(c, t);
     let mut global = 0;
     for (st, stack) in c.stages.iter().zip(&self.stacks) {
       if st.ds > 1 {
@@ -606,7 +682,7 @@ impl Encoder {
       let mut bypass: Vec<f32> = hcur.iter().map(|v| v * st.residual[0]).collect();
       hcur.iter_mut().for_each(|v| *v *= st.input_scale);
       for (i, layer) in stack.layers.iter().enumerate() {
-        layer.run(st, act, &mut hcur, ts, &table);
+        layer.run(st, act, &mut hcur, ts, &table, &mut scratch);
         if let Some(film) = self.film.iter().find(|f| f.layer == global) {
           for row in hcur.chunks_exact_mut(st.dim) {
             for ((v, s), b) in row.iter_mut().zip(&film.scale).zip(&film.shift) {
@@ -828,12 +904,13 @@ impl Gpu {
   pub fn run(&self, gpu: &gpu::Gpu, mel: &[f32]) -> Result<Vec<f32>> {
     let mel_frames = mel.len() / self.cfg.mels;
     let (frames, width) = (half(half(mel_frames)), self.head.width());
+    let need = arena_frames(frames, self.cfg.ds_max());
     let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
     let a = match arena.take() {
-      Some(a) if a.frames >= frames => arena.insert(a),
+      Some(a) if a.frames >= need => arena.insert(a),
       old => {
         drop(old);
-        arena.insert(self.arena(gpu, frames.next_multiple_of(64))?)
+        arena.insert(self.arena(gpu, need)?)
       }
     };
     gpu.write(&a.mel, mel);
@@ -1036,5 +1113,213 @@ mod tests {
     assert_eq!(row(100, 0), [0.862_304_7, 0.951_171_9, 0.978_515_6, 0.482_910_16]);
     assert_eq!(row(100, 16), [-0.506_347_66, -0.309_326_17, 0.205_322_27, -0.875_488_3]);
     assert_eq!((table[624 * 32 + 15], table[624 * 32 + 31]), (0.993_652_34, 0.110_717_77));
+  }
+
+  /// The reused angle row gives the table of computing each position's angles afresh, exactly.
+  #[test]
+  fn rope_reuses_angles_exactly() {
+    fn once(frames: usize, qdim: usize, base: f64) -> Vec<f32> {
+      let f16 = |x: f64| half::f16::from_f32(x as f32).to_f32();
+      let inv: Vec<f32> = (0..qdim / 2)
+        .map(|i| 1.0 / base.powf(f64::from((2 * i) as f32 / qdim as f32)) as f32)
+        .collect();
+      (0..frames)
+        .flat_map(|t| {
+          let a: Vec<f64> = inv.iter().map(|f| f64::from(t as f32 * f)).collect();
+          let cos = a.iter().map(|a| f16(a.cos()));
+          cos.chain(a.iter().map(|a| f16(a.sin()))).collect::<Vec<_>>()
+        })
+        .collect()
+    }
+    for (frames, qdim, base) in [(0, 8, 10000.0), (1, 2, 10.0), (17, 32, 10000.0), (5, 6, 500.0)] {
+      assert_eq!(super::rope(frames, qdim, base), once(frames, qdim, base), "{frames} {qdim}");
+    }
+  }
+
+  /// The arena covers the last stack frame rounded up to its rate, even when `ds` doesn't divide
+  /// 64.
+  #[test]
+  fn arena_frames_cover_the_stacks() {
+    assert_eq!(super::arena_frames(64, 2), 64);
+    assert_eq!(super::arena_frames(1, 4), 64);
+    // 64 rounded to 3 is 66: a multiple of 3 that a 64-frame arena would miss.
+    assert_eq!(super::arena_frames(64, 3), 66);
+    for ds in [1, 2, 3, 5, 7, 12] {
+      let frames = super::arena_frames(97, ds);
+      assert!(frames >= 97usize.next_multiple_of(ds), "{ds}");
+      assert_eq!(frames % ds, 0, "{ds}");
+    }
+  }
+
+  /// GGUF metadata alone: `Builder` has no f32 arrays, and the Zapformer's scales are f32 arrays.
+  #[derive(Default)]
+  struct Meta {
+    bytes: Vec<u8>,
+    keys: u64,
+  }
+
+  impl Meta {
+    fn key(&mut self, k: &str, ty: u32) {
+      self.keys += 1;
+      self.bytes.extend((k.len() as u64).to_le_bytes());
+      self.bytes.extend(k.as_bytes());
+      self.bytes.extend(ty.to_le_bytes());
+    }
+
+    fn str(mut self, k: &str, v: &str) -> Self {
+      self.key(k, 8);
+      self.bytes.extend((v.len() as u64).to_le_bytes());
+      self.bytes.extend(v.as_bytes());
+      self
+    }
+
+    fn bool(mut self, k: &str, v: bool) -> Self {
+      self.key(k, 7);
+      self.bytes.push(v as u8);
+      self
+    }
+
+    fn u32(mut self, k: &str, v: u32) -> Self {
+      self.key(k, 4);
+      self.bytes.extend(v.to_le_bytes());
+      self
+    }
+
+    fn f32(mut self, k: &str, v: f32) -> Self {
+      self.key(k, 6);
+      self.bytes.extend(v.to_le_bytes());
+      self
+    }
+
+    fn u32s(mut self, k: &str, v: &[u32]) -> Self {
+      self.key(k, 9);
+      self.bytes.extend(4u32.to_le_bytes());
+      self.bytes.extend((v.len() as u64).to_le_bytes());
+      v.iter().for_each(|x| self.bytes.extend(x.to_le_bytes()));
+      self
+    }
+
+    fn f32s(mut self, k: &str, v: &[f32]) -> Self {
+      self.key(k, 9);
+      self.bytes.extend(6u32.to_le_bytes());
+      self.bytes.extend((v.len() as u64).to_le_bytes());
+      v.iter().for_each(|x| self.bytes.extend(x.to_le_bytes()));
+      self
+    }
+
+    fn gguf(self) -> crate::gguf::Gguf {
+      let mut f = b"GGUF".to_vec();
+      f.extend(3u32.to_le_bytes());
+      f.extend(0u64.to_le_bytes());
+      f.extend(self.keys.to_le_bytes());
+      f.extend(self.bytes);
+      parse(f).unwrap()
+    }
+  }
+
+  /// The Zapformer's config keys, a valid two-stack file by default.
+  #[derive(Clone)]
+  struct Zap {
+    d: u32,
+    mels: u32,
+    channels: [u32; 3],
+    layers: Vec<u32>,
+    dims: Vec<u32>,
+    heads: Vec<u32>,
+    qdim: Vec<u32>,
+    vdim: Vec<u32>,
+    ff: Vec<u32>,
+    kernel: Vec<u32>,
+    ds: Vec<u32>,
+  }
+
+  impl Default for Zap {
+    fn default() -> Self {
+      Self {
+        d: 8,
+        mels: 16,
+        channels: [2, 4, 8],
+        layers: vec![1, 1],
+        dims: vec![8, 4],
+        heads: vec![2, 1],
+        qdim: vec![4, 4],
+        vdim: vec![4, 4],
+        ff: vec![2, 2],
+        kernel: vec![0, 0],
+        ds: vec![1, 2],
+      }
+    }
+  }
+
+  impl Zap {
+    fn gguf(&self) -> crate::gguf::Gguf {
+      let n = self.layers.len();
+      let mut m = Meta::default()
+        .str("stt.gigaam.encoder.type", "zapformer")
+        .bool("stt.gigaam.encoder.causal_frontend", true)
+        .u32s("stt.gigaam.encoder.frontend_channels", &self.channels)
+        .u32s("stt.gigaam.encoder.stage_layers", &self.layers)
+        .u32s("stt.gigaam.encoder.stage_dims", &self.dims)
+        .u32s("stt.gigaam.encoder.stage_heads", &self.heads)
+        .u32s("stt.gigaam.encoder.stage_qdim", &self.qdim)
+        .u32s("stt.gigaam.encoder.stage_vdim", &self.vdim)
+        .u32s("stt.gigaam.encoder.stage_ff_mult", &self.ff)
+        .u32s("stt.gigaam.encoder.stage_conv_kernel", &self.kernel)
+        .u32s("stt.gigaam.encoder.stage_downsampling", &self.ds)
+        .f32s("stt.gigaam.encoder.stage_input_scales", &vec![1.0; n])
+        .u32("stt.gigaam.encoder.d_model", self.d)
+        .u32("stt.frontend.num_mels", self.mels)
+        .u32("stt.gigaam.encoder.feat_in", self.mels)
+        .f32("stt.gigaam.encoder.out_norm.scale", 1.0)
+        .f32("stt.gigaam.encoder.out_norm.eps", 1e-5)
+        .f32("stt.gigaam.encoder.rope_base", 10000.0);
+      for (s, &layers) in self.layers.iter().enumerate() {
+        let scales = vec![0.5; layers as usize + 1];
+        m = m.f32s(&format!("stt.gigaam.encoder.stage_{s}.residual_scales"), &scales);
+      }
+      m.gguf()
+    }
+
+    fn error(&self) -> String {
+      super::Config::load(&self.gguf()).err().unwrap().to_string()
+    }
+  }
+
+  /// Crafted metadata is an error at load, not a panic in `run` or the arena.
+  #[test]
+  fn crafted_configs_are_errors() {
+    assert!(super::Config::load(&Zap::default().gguf()).is_ok(), "the base config loads");
+    // A stack's rate that doesn't divide 64 is fine, and the arena rounds for it.
+    let z = Zap { ds: vec![3, 1], ..Default::default() };
+    assert!(super::Config::load(&z.gguf()).is_ok());
+    assert_eq!(super::arena_frames(64, 3), 66);
+
+    let empty = Zap {
+      layers: Vec::new(),
+      dims: Vec::new(),
+      heads: Vec::new(),
+      qdim: Vec::new(),
+      vdim: Vec::new(),
+      ff: Vec::new(),
+      kernel: Vec::new(),
+      ds: Vec::new(),
+      ..Default::default()
+    };
+    assert_eq!(empty.error(), "invalid model: zapformer: no stages");
+
+    let z = Zap { heads: vec![0, 1], ..Default::default() };
+    assert_eq!(z.error(), "invalid model: zapformer: stage 0 has an unsupported shape");
+
+    let z = Zap { mels: 6, ..Default::default() };
+    assert_eq!(z.error(), "invalid model: zapformer: 6 mel bands, the frontend needs at least 7");
+
+    let z = Zap { d: 0, ..Default::default() };
+    assert_eq!(z.error(), "invalid model: zapformer: d_model is 0");
+
+    let z = Zap { qdim: vec![0, 0], vdim: vec![0, 0], ..Default::default() };
+    assert_eq!(z.error(), "invalid model: zapformer: stage 0 has an unsupported shape");
+
+    let z = Zap { layers: vec![0, 1], ..Default::default() };
+    assert_eq!(z.error(), "invalid model: zapformer: stage 0 has an unsupported shape");
   }
 }

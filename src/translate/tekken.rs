@@ -115,16 +115,34 @@ const MARKS: &[u32] = &[
 ];
 
 /// Whether `c` has a case, by its case mappings: caseless letters (`Lm`, `Lo`) and marks are in
-/// both the upper and the lower class. `char::is_lowercase` also counts `Other_Lowercase`
-/// letters such as `ʰ`, which is `Lm`.
+/// both the upper and the lower class.
 fn is_cased(c: char) -> bool {
   c.to_lowercase().ne(std::iter::once(c)) || c.to_uppercase().ne(std::iter::once(c))
 }
 
-/// `\p{Ll}` among letters: a cased letter that lowercases to itself (titlecase does not).
+/// `\p{Ll}`: `char::is_lowercase` without the `Other_Lowercase` characters, which are `Lm`, `Lo`
+/// and a few others that the regex puts in both classes. Unlike a case-mapping check, this keeps
+/// lowercase letters that have no uppercase mapping (`ĸ`, `ɕ`) in the lower class only.
 fn is_lowercase_letter(c: char) -> bool {
-  is_cased(c) && c.to_lowercase().eq(std::iter::once(c))
+  c.is_lowercase() && !is_other_lowercase(c)
 }
+
+/// `Other_Lowercase`: the characters with the Lowercase property that are not `\p{Ll}` (mostly
+/// `Lm`), so they belong to both word classes. First and last code point of each run, from
+/// Python's `unicodedata` 16.0.0.
+fn is_other_lowercase(c: char) -> bool {
+  let runs = OTHER_LOWERCASE.as_chunks::<2>().0;
+  let i = runs.partition_point(|r| r[1] < c as u32);
+  runs.get(i).is_some_and(|r| r[0] <= c as u32)
+}
+
+const OTHER_LOWERCASE: &[u32] = &[
+  0xAA, 0xAA, 0xBA, 0xBA, 0x2B0, 0x2B8, 0x2C0, 0x2C1, 0x2E0, 0x2E4, 0x345, 0x345, 0x37A, 0x37A,
+  0x10FC, 0x10FC, 0x1D2C, 0x1D6A, 0x1D78, 0x1D78, 0x1D9B, 0x1DBF, 0x2071, 0x2071, 0x207F, 0x207F,
+  0x2090, 0x209C, 0x2170, 0x217F, 0x24D0, 0x24E9, 0x2C7C, 0x2C7D, 0xA69C, 0xA69D, 0xA770, 0xA770,
+  0xA7F2, 0xA7F4, 0xA7F8, 0xA7F9, 0xAB5C, 0xAB5F, 0xAB69, 0xAB69, 0x10780, 0x10780, 0x10783,
+  0x10785, 0x10787, 0x107B0, 0x107B2, 0x107BA, 0x1E030, 0x1E06D,
+];
 
 /// `[\p{Lu}\p{Lt}]` among letters: `char::is_uppercase` catches `Lu` letters without a lowercase
 /// mapping (such as `ℂ`), and the case-mapping check catches titlecase (`ǅ`).
@@ -312,6 +330,15 @@ mod tests {
     assert!(is_upper('\u{0e48}') && is_lower('\u{0e48}'));
     // Digits are neither.
     assert!(!is_upper('1') && !is_lower('1'));
+  }
+
+  #[test]
+  fn lowercase_letters_without_an_uppercase_mapping_are_lower_only() {
+    // ĸ and ɕ are Ll, but `to_uppercase` leaves them unchanged.
+    assert!(!is_upper('ĸ') && is_lower('ĸ'));
+    assert!(!is_upper('ɕ') && is_lower('ɕ'));
+    // So an uppercase run ends before them instead of swallowing them.
+    assert_eq!(pieces("ĸAa"), ["ĸ", "Aa"]);
   }
 
   #[test]

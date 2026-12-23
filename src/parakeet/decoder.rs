@@ -21,9 +21,8 @@ pub struct Decoder {
   classes: usize,
   blank: usize,
   durations: Vec<usize>,
-  max_symbols: usize,
-  /// Parakeet Ultra's `max_symbols` decisions per frame for the whole clip, not per frame.
-  global: bool,
+  /// How many symbols the search may emit: per frame, or over the whole clip.
+  budget: SymbolBudget,
   /// `[classes][hidden]`
   embed: Matrix,
   lstm: Vec<Lstm>,
@@ -43,6 +42,14 @@ struct Lstm {
   bias: Vec<f32>,
 }
 
+/// How many symbols the search may emit: `PerFrame` resets on each frame advance, `Global`
+/// counts every decision of the clip (Parakeet Ultra's `max_symbols` per frame overall).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymbolBudget {
+  PerFrame(usize),
+  Global(usize),
+}
+
 impl Decoder {
   pub fn new(g: &Gguf, classes: usize, blank: usize) -> Result<Self> {
     let u = |key: &str| g.get::<u32>(&format!("stt.parakeet.{key}")).map(|v| v as usize);
@@ -54,6 +61,9 @@ impl Decoder {
     if u("joint.num_extra_outputs")? != durations.len() || durations.iter().any(|&d| d < 0) {
       bail!("TDT durations {durations:?} don't match the joint's extra outputs");
     }
+    if durations.is_empty() {
+      bail!("TDT durations are empty");
+    }
     let global = match g.optional::<&str>("stt.parakeet.tdt.symbol_budget")? {
       None | Some("per_frame") => false,
       Some("global") => true,
@@ -62,6 +72,14 @@ impl Decoder {
     if max_symbols == 0 {
       bail!("stt.parakeet.tdt.max_symbols is 0");
     }
+    if hidden == 0 || joint == 0 {
+      bail!("parakeet: predictor.hidden {hidden} or joint.hidden {joint} is 0");
+    }
+    if classes == 0 || blank >= classes {
+      bail!("parakeet: {classes} token classes, blank {blank}");
+    }
+    let budget =
+      if global { SymbolBudget::Global(max_symbols) } else { SymbolBudget::PerFrame(max_symbols) };
     let t = |name: &str, dims: &[usize]| g.tensor(name, dims).and_then(|t| t.to_f32());
     let q = |name: &str, dims: &[usize]| g.tensor(name, dims).and_then(|t| Matrix::new(&t));
     let lstm = (0..u("predictor.n_layers")?)
@@ -80,8 +98,7 @@ impl Decoder {
       classes,
       blank,
       durations: durations.into_iter().map(|d| d as usize).collect(),
-      max_symbols,
-      global,
+      budget,
       embed: q("pred.embed.weight", &[hidden, classes])?,
       lstm,
       pred_w: q("joint.pred.weight", &[hidden, joint])?,
@@ -95,6 +112,9 @@ impl Decoder {
   /// (with bias), biased by `boost`. Returns `(token, frame)` pairs. The first predictor input and
   /// state are zeros.
   pub fn decode(&self, enc: &[f32], width: usize, boost: Option<&Boost>) -> Vec<(u32, u32)> {
+    if width == 0 {
+      return Vec::new();
+    }
     let j = self.joint;
     let state_len = 2 * self.lstm.len() * self.hidden;
     let mut sc = DecoderScratch {
@@ -109,8 +129,7 @@ impl Decoder {
     };
     self.predict(None, &mut sc);
     let mut at = boost.map_or(0, Boost::start);
-    let budget = (self.max_symbols, self.global);
-    greedy(enc.len() / width, self.blank, &self.durations, budget, |t, emitted| {
+    greedy(enc.len() / width, self.blank, &self.durations, self.budget, |t, emitted| {
       if let Some(token) = emitted {
         std::mem::swap(&mut sc.state, &mut sc.next);
         self.predict(Some(token), &mut sc);
@@ -210,19 +229,22 @@ fn argmax(v: &[f32]) -> usize {
 /// `src/arch/parakeet/decoder.cpp`. `joint(t, emitted)` scores frame t and returns the token and
 /// duration index; `emitted` is the token of the previous decision if it emitted one, for the
 /// predictor to step on. A token is emitted at the current frame; then the frame advances by the
-/// duration, and a blank of duration 0 moves on one frame. `budget` is `(max_symbols, global)`:
-/// decisions on one frame are capped at `max_symbols`, or with `global` all decisions at
-/// `max_symbols` times the frames.
+/// duration, and a blank of duration 0 moves on one frame. `budget`: decisions on one frame are
+/// capped at `SymbolBudget::PerFrame`'s count, or `SymbolBudget::Global`'s over the whole clip,
+/// `max_symbols` times the frames (saturating, so a crafted value can't overflow).
 fn greedy(
   frames: usize,
   blank: usize,
   durations: &[usize],
-  budget: (usize, bool),
+  budget: SymbolBudget,
   mut joint: impl FnMut(usize, Option<usize>) -> (usize, usize),
 ) -> Vec<(u32, u32)> {
-  let (max_symbols, global) = budget;
+  let (max_symbols, global) = match budget {
+    SymbolBudget::PerFrame(n) => (n, false),
+    SymbolBudget::Global(n) => (n, true),
+  };
   let (mut out, mut t, mut symbols, mut emitted) = (Vec::new(), 0, 0, None);
-  let mut left = if global { max_symbols * frames } else { usize::MAX };
+  let mut left = if global { max_symbols.saturating_mul(frames) } else { usize::MAX };
   while t < frames && left > 0 {
     let (token, d) = joint(t, emitted.take());
     if token != blank {
@@ -263,13 +285,13 @@ mod tests {
     durations: &[usize],
     script: &[(usize, usize)],
   ) -> (Vec<(u32, u32)>, Calls) {
-    run_budget(frames, durations, (10, false), script)
+    run_budget(frames, durations, super::SymbolBudget::PerFrame(10), script)
   }
 
   fn run_budget(
     frames: usize,
     durations: &[usize],
-    budget: (usize, bool),
+    budget: super::SymbolBudget,
     script: &[(usize, usize)],
   ) -> (Vec<(u32, u32)>, Calls) {
     let mut calls = Vec::new();
@@ -310,10 +332,23 @@ mod tests {
     let mut script = vec![(5, 0); 12];
     script.push((BLANK, 0));
     script.extend([(6, 0); 7]);
-    let (out, calls) = run_budget(2, &[0, 1], (10, true), &script);
+    let (out, calls) = run_budget(2, &[0, 1], super::SymbolBudget::Global(10), &script);
     let frames: Vec<u32> = out.iter().map(|&(_, t)| t).collect();
     assert_eq!(frames, [vec![0; 12], vec![1; 7]].concat());
     assert_eq!(calls.len(), 20);
+  }
+
+  #[test]
+  fn global_budget_saturates() {
+    // `usize::MAX` symbols over two frames would overflow `max_symbols * frames`; the search
+    // runs its script instead of panicking.
+    let mut script = vec![(5, 0); 3];
+    script.extend([(BLANK, 1); 2]);
+    let (out, calls) = run_budget(2, &[0, 1], super::SymbolBudget::Global(usize::MAX), &script);
+    assert_eq!(out, [(5, 0), (5, 0), (5, 0)]);
+    assert_eq!(calls.len(), 5);
+    assert_eq!(super::SymbolBudget::Global(usize::MAX), super::SymbolBudget::Global(usize::MAX));
+    assert_ne!(super::SymbolBudget::Global(1), super::SymbolBudget::PerFrame(1));
   }
 
   #[test]

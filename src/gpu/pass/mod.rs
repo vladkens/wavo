@@ -8,7 +8,7 @@ use super::pipelines::{BatchCap, GemvOp};
 use super::tiers::{MatrixSize, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
-  Linear, Pipeline, StackedLinear, attend_len, half,
+  Linear, Pipeline, SIMD_WEIGHTS, StackedLinear, attend_len, half,
 };
 
 mod cohere;
@@ -352,11 +352,13 @@ impl<'a> Pass<'a> {
         let k = t.gemm.get(l.weight.kind());
         return self.run(k, &[&h, &l.bias, c, weight, scales], &params, size);
       }
-      Some(MetalGemm::Simd(k)) => {
+      Some(MetalGemm::Simd(k)) if SIMD_WEIGHTS.contains(&l.weight.kind()) => {
         let buffers = [a, &l.bias, c, weight, scales];
-        return self.run(k.get(l.weight.kind()), &buffers, &params, [m.div_ceil(32), l.n / 64, 1]);
+        let size = [m.div_ceil(32), l.n / 64, 1];
+        return self.run(k.get(l.weight.kind()), &buffers, &params, size);
       }
-      None => {}
+      // `gemm_simd.metal` reads only F32, F16 and Q8_0: packed weights take the path below.
+      Some(MetalGemm::Simd(_)) | None => {}
     }
     let buffers = [a, &l.bias, c, weight, scales];
     if let Some((k, grid)) = gpu.fast_gemm(l, m) {

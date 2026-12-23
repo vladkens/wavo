@@ -66,10 +66,19 @@ impl Linear {
       bail!("stacked weights differ in type or shape");
     }
 
+    // A header alone (`Hub::inspect`, `crate::check`) has no data to hold: the shape and type
+    // checks above and the bias check below are all there is to validate, so skip the weights.
+    let any_data = ws.iter().any(|t| t.has_data());
     let w = match ws[0].ty {
-      Type::Q8_0 => Weights::Q8(Q8::new(&ws.iter().collect::<Vec<_>>())?),
+      Type::Q8_0 => {
+        let q8 = Q8::new(&ws.iter().collect::<Vec<_>>())?;
+        if q8.k != k {
+          bail!("linear layer: Q8_0 rows are {} wide, not {k}", q8.k);
+        }
+        Weights::Q8(q8)
+      }
       Type::F16 => {
-        let mut w = Vec::with_capacity(n * k);
+        let mut w = if any_data { Vec::with_capacity(n * k) } else { Vec::new() };
         for t in ws {
           t.read(2 << 20, |_, piece| {
             w.extend(piece.as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b)));
@@ -78,7 +87,14 @@ impl Linear {
 
         Weights::F16(w)
       }
-      _ => Weights::F32(ws.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?.concat()),
+      _ => {
+        let w = if any_data {
+          ws.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?.concat()
+        } else {
+          Vec::new()
+        };
+        Weights::F32(w)
+      }
     };
     if !bias.is_empty() && bias.len() != n {
       bail!("linear layer {k}→{n}: bias has {} values", bias.len());
@@ -157,6 +173,12 @@ impl Linear {
 /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`.
 pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) {
   let k = l.k;
+  let out = m.checked_mul(l.n).expect("gemm: m * n overflows usize");
+  assert!(c.len() >= out, "gemm: c has {} values, needs {out}", c.len());
+  // No rows, columns or summed dimension: nothing to compute (and no `Out` to write).
+  if m == 0 || k == 0 || l.n == 0 {
+    return;
+  }
   // Transformer `fc2` down-projections (`k > 2n` into `Residual(1.0)`) follow GELU with large
   // activation outliers, where per-32 i16 quantization pushes `ivrit he-long` across its
   // near-tie; leave them to the f16-rounded f32 tile while keeping Conformer `Residual(0.5)`
@@ -758,9 +780,17 @@ pub fn product_strided(
   c: &mut [f32],
   ldc: usize,
 ) {
+  // No rows or no summed dimension: nothing to write (and `b_rows` may then be 0).
+  if m == 0 || k == 0 {
+    return;
+  }
   let panels = b.len() / (b_rows * NR);
-  assert!(panels * NR <= ldc && c.len() >= (m - 1) * ldc + panels * NR);
-  let out = Out(c.as_mut_ptr());
+  let width = panels * NR;
+  let need = (m - 1)
+    .checked_mul(ldc)
+    .and_then(|rows| rows.checked_add(width))
+    .expect("product: the output size overflows usize");
+  assert!(width <= ldc && c.len() >= need, "product: c has {} values, needs {need}", c.len());
   let stride = b_rows * NR;
   #[cfg(target_arch = "x86_64")]
   let use_avx512 = super::x86::avx512f();
@@ -779,29 +809,39 @@ pub fn product_strided(
             k,
           )
         };
-        // SAFETY: rows below m of `c`, columns below the panels' width ≤ ldc (asserted).
-        unsafe {
-          out.store(&acc0, i..(i + MR).min(m), NR * p..NR * p + NR, ldc, &ZEROS, Epilogue::Bias);
-          out.store(
-            &acc1,
-            i..(i + MR).min(m),
-            NR * (p + 1)..NR * (p + 1) + NR,
-            ldc,
-            &ZEROS,
-            Epilogue::Bias,
-          );
-        }
+        store_tile(c, &acc0, i..(i + MR).min(m), NR * p..NR * p + NR, ldc, Epilogue::Bias);
+        store_tile(
+          c,
+          &acc1,
+          i..(i + MR).min(m),
+          NR * (p + 1)..NR * (p + 1) + NR,
+          ldc,
+          Epilogue::Bias,
+        );
         p += 2;
       }
     }
     while p < panels {
       let acc = tile(a, &b[p * stride..][..k * NR], k);
-      // SAFETY: rows below m of `c`, columns below the panels' width ≤ ldc (asserted).
-      unsafe {
-        out.store(&acc, i..(i + MR).min(m), NR * p..NR * p + NR, ldc, &ZEROS, Epilogue::Bias)
-      };
+      store_tile(c, &acc, i..(i + MR).min(m), NR * p..NR * p + NR, ldc, Epilogue::Bias);
       p += 1;
     }
+  }
+}
+
+/// `epilogue(acc + 0)` into the rows `rows` and columns `cols` of `c` (row stride `ld`), with
+/// safe slice writes: `c` holds at least the last row's `cols.end`.
+fn store_tile(
+  c: &mut [f32],
+  acc: &[[f32; NR]; MR],
+  rows: std::ops::Range<usize>,
+  cols: std::ops::Range<usize>,
+  ld: usize,
+  epilogue: Epilogue,
+) {
+  for (r, acc) in rows.zip(acc) {
+    let c = &mut c[r * ld + cols.start..][..cols.len()];
+    finish(c, &acc[..cols.len()], &ZEROS, epilogue);
   }
 }
 
@@ -1097,6 +1137,8 @@ mod x86 {
         d: &[f32],
         k: usize,
       ) -> [[f32; NR]; MR] {
+        let a = a.map(|s| &s[..k]);
+        let ad = ad.map(|s| &s[..k / 32]);
         let (q, d) = (&q[..k * NR], &d[..k / 32 * NR]);
         let mut acc = [[_mm256_setzero_ps(); 2]; MR];
         for blk in 0..k / 32 {
@@ -1451,6 +1493,80 @@ mod tests {
       let want_idx = (0..n).fold(0, |best, i| if raw[i] > raw[best] { i } else { best }) as u32;
       assert_eq!(super::gemv_argmax(&x, &l), want_idx, "{ty:?} argmax");
     }
+  }
+
+  fn f32_linear(dims: &[usize], values: &[f32], bias: Vec<f32>) -> super::Linear {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let g = Gguf::with_tensors(&[("w", dims, Type::F32, &bytes)]);
+    super::Linear::new(&[g.tensor("w", dims).unwrap()], bias).unwrap()
+  }
+
+  #[test]
+  fn gemm_without_rows_or_summed_dimension() {
+    let (k, n) = (64, 8);
+    let l = f32_linear(&[k, n], &vec![1.0; k * n], vec![]);
+    // m == 0: no rows, and c keeps its values.
+    let mut c = vec![7.0; n];
+    super::gemm(&[], &l, &mut c, 0, Epilogue::Bias);
+    assert_eq!(c, vec![7.0; n]);
+
+    // k == 0: nothing is summed, so nothing is written either.
+    let l = f32_linear(&[0, n], &[], vec![1.0; n]);
+    let mut c = vec![7.0; n];
+    super::gemm(&[], &l, &mut c, 1, Epilogue::Bias);
+    assert_eq!(c, vec![7.0; n]);
+  }
+
+  #[test]
+  #[should_panic(expected = "needs 8")]
+  fn gemm_short_output_panics() {
+    let (k, n, m) = (32, 4, 2);
+    let l = f32_linear(&[k, n], &vec![1.0; k * n], vec![]);
+    let mut c = vec![0.0; m * n - 1];
+    super::gemm(&vec![1.0; m * k], &l, &mut c, m, Epilogue::Bias);
+  }
+
+  #[test]
+  fn linear_q8_rows_agree_with_its_width() {
+    // [64, 2, 2] flattens to rows of 128 for Linear, but Q8_0's rows are 64 wide.
+    let bytes = vec![0u8; 8 * 34];
+    let g = Gguf::with_tensors(&[("w", &[64, 2, 2], Type::Q8_0, &bytes)]);
+    let t = g.tensor("w", &[64, 2, 2]).unwrap();
+    assert_eq!(super::Q8::new(&[&t]).unwrap().k, 64);
+    let err = match super::Linear::new(&[t], vec![]) {
+      Ok(_) => panic!("a 3D Q8_0 weight was accepted"),
+      Err(err) => err.to_string(),
+    };
+    assert!(err.contains("Q8_0 rows are 64 wide, not 128"), "{err}");
+  }
+
+  #[test]
+  fn header_only_linear_validates_without_buffers() {
+    let (k, n) = (32, 2);
+    let q8 = vec![0u8; 2 * 34];
+    let f16s = vec![0u8; k * n * 2];
+    let f32s = vec![0u8; k * n * 4];
+    let g = Gguf::with_tensors(&[
+      ("q8", &[k, n], Type::Q8_0, &q8),
+      ("f16", &[k, n], Type::F16, &f16s),
+      ("f32", &[k, n], Type::F32, &f32s),
+    ])
+    .without_data();
+    for name in ["q8", "f16", "f32"] {
+      let t = g.tensor(name, &[k, n]).unwrap();
+      assert!(!t.has_data(), "{name}");
+      let l = super::Linear::new(&[t], vec![0.0; n]).unwrap();
+      assert_eq!((l.n, l.k), (n, k), "{name}");
+      match &l.w {
+        super::Weights::Q8(q) => assert_eq!((q.q.capacity(), q.d.capacity()), (0, 0), "{name}"),
+        super::Weights::F16(w) => assert_eq!(w.capacity(), 0, "{name}"),
+        super::Weights::F32(w) => assert_eq!(w.capacity(), 0, "{name}"),
+      }
+    }
+
+    // The bias is still validated without data.
+    let t = g.tensor("f32", &[k, n]).unwrap();
+    assert!(super::Linear::new(&[t], vec![0.0; n - 1]).is_err());
   }
 
   #[test]

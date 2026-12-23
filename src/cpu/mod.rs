@@ -633,8 +633,11 @@ impl Matrix {
       bail!("quantized rows of {k} weights are not a multiple of 32");
     }
     let n = t.len();
+    // A header alone has no data to hold: the type and shape checks above are all there is to
+    // validate, so skip the weight buffers.
+    let data = |t: &Tensor| if t.has_data() { t.to_f32() } else { Ok(Vec::new()) };
     Ok(match t.ty {
-      Type::F32 | Type::F16 => Self::F32 { k, w: t.to_f32()? },
+      Type::F32 | Type::F16 => Self::F32 { k, w: data(t)? },
       Type::Q4_K => Self::Q4K(Q4K::new(t)?),
       Type::Q8_0 => Self::Q8(Q8::new(&[t])?),
       Type::Q5_0 => {
@@ -665,7 +668,7 @@ impl Matrix {
         if elems > 1 && !n.is_multiple_of(elems) {
           bail!("quantized weights of {n} are not a whole number of blocks");
         }
-        Self::F32 { k, w: t.to_f32()? }
+        Self::F32 { k, w: data(t)? }
       }
     })
   }
@@ -726,8 +729,12 @@ impl Q4K {
     if !n.is_multiple_of(256) {
       bail!("Q4_K weights of {n} are not a whole number of blocks");
     }
-    let (mut q, mut d, mut m) =
-      (Vec::with_capacity(n / 2), Vec::with_capacity(n / 32), Vec::with_capacity(n / 32));
+    // A header alone has no data to hold: skip the weight buffers.
+    let (mut q, mut d, mut m) = if t.has_data() {
+      (Vec::with_capacity(n / 2), Vec::with_capacity(n / 32), Vec::with_capacity(n / 32))
+    } else {
+      (Vec::new(), Vec::new(), Vec::new())
+    };
     // Pieces of whole 144-byte blocks.
     t.read(144 << 13, |_, piece| {
       for block in piece.as_chunks::<144>().0 {
@@ -794,8 +801,23 @@ pub struct Q8 {
 impl Q8 {
   /// The Q8_0 tensors `ts`, of rows of the same length, stacked.
   pub fn new(ts: &[&Tensor]) -> Result<Self> {
+    let k = ts[0].dims[0];
+    if !k.is_multiple_of(32) {
+      bail!("Q8_0 rows of {k} weights are not a multiple of 32");
+    }
+    if ts.iter().any(|t| t.dims[0] != k) {
+      bail!("stacked Q8_0 weights differ in row length");
+    }
+
     let len = ts.iter().map(|t| t.len()).sum::<usize>();
-    let (mut q, mut d) = (Vec::with_capacity(len), Vec::with_capacity(len / 32));
+    // A header alone (`Hub::inspect`, `crate::check`) has no data to hold: the shape checks above
+    // are all there is to validate, so skip the weight buffers.
+    let any_data = ts.iter().any(|t| t.has_data());
+    let (mut q, mut d) = if any_data {
+      (Vec::with_capacity(len), Vec::with_capacity(len / 32))
+    } else {
+      (Vec::new(), Vec::new())
+    };
     for t in ts {
       // Pieces of whole 34-byte blocks.
       t.read(34 << 15, |_, piece| {
@@ -806,7 +828,7 @@ impl Q8 {
       })?;
     }
 
-    Ok(Self { k: ts[0].dims[0], q, d })
+    Ok(Self { k, q, d })
   }
 
   fn row(&self, r: usize) -> Vec<f32> {
@@ -1642,7 +1664,8 @@ pub fn attend_head_f16(
 /// fewer.
 pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]) {
   struct OutPtr(*mut f32);
-  // SAFETY: each atomic block index maps to a unique disjoint 64-row slice of one job's `out`.
+  // SAFETY: each block index is handed to one thread and maps to a unique disjoint 64-row slice
+  // of one job's `out`.
   unsafe impl Sync for OutPtr {}
 
   struct Job<'a> {
@@ -1660,16 +1683,13 @@ pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]
     total += blocks;
     Job { w, x, out: OutPtr(out.as_mut_ptr()), len: out.len(), blocks }
   });
-  if total == 0 {
-    return;
-  }
-  let next = AtomicUsize::new(0);
-  Pool::global().run(p_cores().min(4).min(total), |_| {
-    loop {
-      let mut idx = next.fetch_add(1, Ordering::Relaxed);
-      if idx >= total {
-        break;
-      }
+  let jobs = &jobs;
+  // Up to four threads (an M1/M2 has four performance cores), one block of 64 rows each.
+  par_each_n(
+    p_cores().min(4),
+    0..total,
+    || (),
+    |_, mut idx| {
       let mut j = 0;
       while j + 1 < N && idx >= jobs[j].blocks {
         idx -= jobs[j].blocks;
@@ -1678,11 +1698,11 @@ pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]
       let job = &jobs[j];
       let r0 = 64 * idx;
       let take = 64.min(job.len - r0);
-      // SAFETY: `(j, idx)` is claimed by at most one thread and `r0 + take <= job.len`.
+      // SAFETY: each block index is claimed by one thread only, and `r0 + take <= job.len`.
       let slice = unsafe { std::slice::from_raw_parts_mut(job.out.0.add(r0), take) };
       job.w.rows(r0, job.x, slice);
-    }
-  });
+    },
+  );
 }
 
 /// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has
@@ -1740,6 +1760,42 @@ mod tests {
       let w = super::Matrix::new(&g.tensor("w", &[40, 4]).unwrap()).unwrap();
       assert_eq!(w.row(3), vec![0.0; 40], "{ty:?}");
     }
+  }
+
+  #[test]
+  fn header_only_matrices_allocate_nothing() {
+    let (k, rows) = (32, 2);
+    let q8 = vec![0u8; rows * 34];
+    let f32s = vec![0u8; k * rows * 4];
+    let q4k = vec![0u8; 144];
+    let g = Gguf::with_tensors(&[
+      ("q8", &[k, rows], Type::Q8_0, &q8),
+      ("f32", &[k, rows], Type::F32, &f32s),
+      ("q4k", &[256, 1], Type::Q4_K, &q4k),
+    ])
+    .without_data();
+    for (name, dims) in [("q8", [k, rows]), ("f32", [k, rows]), ("q4k", [256, 1])] {
+      let t = g.tensor(name, &dims).unwrap();
+      assert!(!t.has_data(), "{name}");
+      match super::Matrix::new(&t).unwrap() {
+        super::Matrix::Q8(q) => assert_eq!((q.q.capacity(), q.d.capacity()), (0, 0), "{name}"),
+        super::Matrix::Q4K(q) => {
+          assert_eq!((q.q.capacity(), q.d.capacity(), q.m.capacity()), (0, 0, 0), "{name}")
+        }
+        super::Matrix::F32 { w, .. } => assert_eq!(w.capacity(), 0, "{name}"),
+      }
+    }
+  }
+
+  #[test]
+  fn product_without_rows_or_summed_dimension() {
+    let mut c = vec![1.0; 8];
+    // k == 0: b_rows is 0 too, but nothing is read or written.
+    super::gemm::product(&[], 0, 4, &[], 0, &mut c, 8);
+    assert_eq!(c, vec![1.0; 8]);
+    // m == 0.
+    super::gemm::product(&[], 0, 0, &[], 4, &mut c, 8);
+    assert_eq!(c, vec![1.0; 8]);
   }
 
   #[test]

@@ -148,6 +148,8 @@ kernel void gemm(constant Params &p [[buffer(0)]], device const float *a [[buffe
   }
 }
 
+// Only the three weight types this file implements (F32, F16, Q8_0) are exported: packed
+// formats fall back to the portable GEMM (see `compile_simd`).
 template [[host_name("gemm_f32")]] kernel void gemm<0>(constant Params &, device const float *,
   device const float *, device float *, device const char *, device const half *, uint3, ushort,
   ushort);

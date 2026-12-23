@@ -31,31 +31,84 @@ pub struct State {
   /// Embedding size and speakers.
   d: usize,
   n: usize,
-  cache: Vec<f32>,
-  /// Predictions of the cache's frames, kept from the first compression on.
-  cache_preds: Option<Vec<f32>>,
+  cache: Cache,
   fifo: Vec<f32>,
   fifo_preds: Vec<f32>,
   /// The embedding of an empty slot.
   silence: Vec<f32>,
 }
 
+/// The speaker cache: the frames moved in from the FIFO, with their predictions once compressed.
+enum Cache {
+  /// Before the first compression, whose forward gives the frames' predictions.
+  Fresh(Vec<f32>),
+  /// The compressed frames and their predictions.
+  Ready(Ready),
+}
+
+/// A compressed speaker cache.
+struct Ready {
+  /// `[frames][d]`.
+  embs: Vec<f32>,
+  /// `[frames][n]`.
+  preds: Vec<f32>,
+}
+
+impl Default for Cache {
+  fn default() -> Self {
+    Self::Fresh(Vec::new())
+  }
+}
+
+impl Cache {
+  /// The cache's embeddings `[frames][d]`.
+  fn embs(&self) -> &[f32] {
+    match self {
+      Self::Fresh(embs) => embs,
+      Self::Ready(ready) => &ready.embs,
+    }
+  }
+
+  fn frames(&self, d: usize) -> usize {
+    self.embs().len() / d
+  }
+
+  /// Adds frames, and their predictions once the cache keeps them.
+  fn push(&mut self, embs: &[f32], preds: &[f32]) {
+    match self {
+      Self::Fresh(cache) => cache.extend_from_slice(embs),
+      Self::Ready(ready) => {
+        ready.embs.extend_from_slice(embs);
+        ready.preds.extend_from_slice(preds);
+      }
+    }
+  }
+
+  /// The cache with its predictions, `first` giving them before the first compression.
+  fn into_ready(self, first: impl FnOnce() -> Vec<f32>) -> Ready {
+    match self {
+      Self::Fresh(embs) => Ready { embs, preds: first() },
+      Self::Ready(ready) => ready,
+    }
+  }
+}
+
 impl State {
   pub fn new(n: usize, silence: Vec<f32>) -> Self {
-    let (cache, fifo, fifo_preds) = (Vec::new(), Vec::new(), Vec::new());
-    Self { d: silence.len(), n, cache, cache_preds: None, fifo, fifo_preds, silence }
+    let (cache, fifo, fifo_preds) = (Cache::default(), Vec::new(), Vec::new());
+    Self { d: silence.len(), n, cache, fifo, fifo_preds, silence }
   }
 
   /// The speaker cache then the FIFO, `[frames][d]`: the rows before a chunk's.
   pub fn context(&self) -> impl Iterator<Item = &f32> {
-    self.cache.iter().chain(&self.fifo)
+    self.cache.embs().iter().chain(&self.fifo)
   }
 
   /// Takes a chunk's embeddings `[c][d]` and the predictions `[context + c][n]` of the forward
   /// over the context and them: `streaming_update` (sync).
   pub fn update(&mut self, p: &Params, embs: &[f32], preds: &[f32]) {
     let (d, n) = (self.d, self.n);
-    let (s, f) = (self.cache.len() / d, self.fifo.len() / d);
+    let (s, f) = (self.cache.frames(d), self.fifo.len() / d);
     let c = embs.len() / d;
     self.fifo_preds = preds[s * n..].to_vec();
     self.fifo.extend_from_slice(embs);
@@ -64,24 +117,23 @@ impl State {
       let pop = p.period.max(f + c - p.fifo).min(f + c);
       let pop_embs: Vec<f32> = self.fifo.drain(..pop * d).collect();
       let pop_preds: Vec<f32> = self.fifo_preds.drain(..pop * n).collect();
-      self.cache.extend_from_slice(&pop_embs);
-      if let Some(cache_preds) = &mut self.cache_preds {
-        cache_preds.extend_from_slice(&pop_preds);
-      }
+      self.cache.push(&pop_embs, &pop_preds);
 
-      if self.cache.len() / d > p.cache {
+      if self.cache.frames(d) > p.cache {
         // The first compression takes the cache's predictions from this forward.
-        self.cache_preds.get_or_insert_with(|| [&preds[..s * n], &pop_preds].concat());
-        self.compress(p.cache, p.silence);
+        let first = || [&preds[..s * n], &pop_preds].concat();
+        let ready = std::mem::take(&mut self.cache).into_ready(first);
+        self.cache = Cache::Ready(ready.compress(d, n, p.cache, p.silence, &self.silence));
       }
     }
   }
+}
 
+impl Ready {
   /// `_compress_spkcache`: the cache down to `len` frames, per speaker its best-scored ones and
   /// `silence` of silence, in time order.
-  fn compress(&mut self, len: usize, silence: usize) {
-    let (d, n) = (self.d, self.n);
-    let preds = self.cache_preds.take().unwrap();
+  fn compress(self, d: usize, n: usize, len: usize, silence: usize, silence_emb: &[f32]) -> Self {
+    let Self { embs: cache, preds } = self;
     let frames = preds.len() / n;
     let per_speaker = (len / n - silence) as f32;
     let [strong, weak, min_pos] = [STRONG_BOOST_RATE, WEAK_BOOST_RATE, MIN_POS_SCORES_RATE]
@@ -102,7 +154,7 @@ impl State {
       _ => f32::INFINITY,
     };
     let mut flat: Vec<usize> = (0..n * padded).collect();
-    flat.sort_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b)));
+    flat.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
     let mut picks: Vec<Option<usize>> = (flat.iter().take(len))
       .map(|&f| (score(f) != f32::NEG_INFINITY).then_some(f))
       .chain(std::iter::repeat(None))
@@ -110,22 +162,21 @@ impl State {
       .collect();
     picks.sort_by_key(|p| p.unwrap_or(usize::MAX));
 
-    let (mut cache, mut kept) = (Vec::with_capacity(len * d), Vec::with_capacity(len * n));
+    let (mut embs, mut kept) = (Vec::with_capacity(len * d), Vec::with_capacity(len * n));
     for pick in picks {
       match pick.map(|f| f % padded).filter(|&i| i < frames) {
         Some(i) => {
-          cache.extend_from_slice(&self.cache[i * d..(i + 1) * d]);
+          embs.extend_from_slice(&cache[i * d..(i + 1) * d]);
           kept.extend_from_slice(&preds[i * n..(i + 1) * n]);
         }
         None => {
-          cache.extend_from_slice(&self.silence);
+          embs.extend_from_slice(silence_emb);
           kept.extend(std::iter::repeat_n(0.0, n));
         }
       }
     }
 
-    self.cache = cache;
-    self.cache_preds = Some(kept);
+    Self { embs, preds: kept }
   }
 }
 
@@ -172,7 +223,7 @@ fn boost_top(scores: &mut [f32], n: usize, k: usize, scale: f32) {
   for s in 0..n {
     let mut order: Vec<usize> = (0..frames).collect();
     let score = |i: usize| scores[i * n + s];
-    order.sort_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b)));
+    order.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
     for i in order.into_iter().take(k) {
       scores[i * n + s] -= delta;
     }
@@ -221,14 +272,29 @@ mod tests {
 
     // Past the FIFO's 2 frames, 4 move to the cache.
     st.update(&p, &embs(0..4), &preds(0..4));
-    assert_eq!((st.cache.clone(), st.fifo.len()), (vec![0.0, 1.0, 2.0, 3.0], 0));
-    assert!(st.cache_preds.is_none());
+    assert_eq!((st.cache.embs(), st.fifo.len()), (&[0.0, 1.0, 2.0, 3.0][..], 0));
+    assert!(matches!(st.cache, Cache::Fresh(_)));
 
     // The forward saw [cache | chunk]. 8 frames pass the cache's 5: per speaker 5 − 3 = 2 frames
     // stay, the best after boosts (6, the latest, then 0 of the equal 0, 2, 4), then 3 of silence.
     assert_eq!(st.context().count(), 4);
     st.update(&p, &embs(4..8), &preds(0..8));
-    assert_eq!(st.cache, [0.0, 6.0, 9.0, 9.0, 9.0]);
-    assert_eq!(st.cache_preds.as_deref(), Some(&[0.9, 0.9, 0.0, 0.0, 0.0][..]));
+    let Cache::Ready(ready) = &st.cache else { panic!("the cache wasn't compressed") };
+    assert_eq!(ready.embs, [0.0, 6.0, 9.0, 9.0, 9.0]);
+    assert_eq!(ready.preds, [0.9, 0.9, 0.0, 0.0, 0.0]);
+  }
+
+  #[test]
+  fn nan_inputs_do_not_panic() {
+    // `total_cmp` orders a NaN score instead of the `partial_cmp` panic.
+    let mut scores = [f32::NAN, 1.0, f32::NEG_INFINITY, 2.0];
+    boost_top(&mut scores, 2, 2, 1.0);
+    assert!(scores[0].is_nan());
+
+    let p = Params { chunk: 4, right: 0, fifo: 2, cache: 5, period: 4, silence: 3 };
+    let mut st = State::new(1, vec![9.0]);
+    st.update(&p, &[0.0; 4], &[f32::NAN; 4]);
+    st.update(&p, &[0.0; 4], &[f32::NAN; 8]);
+    assert!(matches!(st.cache, Cache::Ready(_)));
   }
 }

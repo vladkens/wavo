@@ -77,23 +77,8 @@ impl Sortformer {
 
     let u = |key: &str| g.get::<u32>(&format!("parakeet.{key}")).map(|v| v as usize);
     let speakers = u("diar.n_speakers")?;
-    let (d, heads) = (u("encoder.d_model")?, u("encoder.n_heads")?);
-    let cfg = transformer::Config {
-      d,
-      heads,
-      layers: u("encoder.n_layers")?,
-      d_ff: u("encoder.ff_dim")?,
-      bias: true,
-      rot: d / heads,
-      neox: true,
-      gated: false,
-      kv_heads: heads,
-      rms: None,
-    };
-    // Kernels keep a row of up to 1024 channels in shared memory, and heads in steps of 4.
-    if d > 1024 || !d.is_multiple_of(heads) || !cfg.head_dim().is_multiple_of(4) {
-      bail!("unsupported transformer shape: d_model {d}, {heads} heads");
-    }
+    let cfg = config(g)?;
+    let d = cfg.d;
     if speakers == 0 || PARAMS.cache / speakers <= PARAMS.silence {
       bail!("unsupported speaker cache for {speakers} speakers");
     }
@@ -159,12 +144,42 @@ impl Sortformer {
   }
 }
 
+/// The encoder's transformer config from `g`: `d_model` split into `n_heads`.
+fn config(g: &Gguf) -> Result<transformer::Config> {
+  let u = |key: &str| g.get::<u32>(&format!("parakeet.{key}")).map(|v| v as usize);
+  let (d, heads) = (u("encoder.d_model")?, u("encoder.n_heads")?);
+  if d == 0 || heads == 0 || !d.is_multiple_of(heads) {
+    bail!("unsupported transformer shape: d_model {d}, {heads} heads");
+  }
+
+  let cfg = transformer::Config {
+    d,
+    heads,
+    layers: u("encoder.n_layers")?,
+    d_ff: u("encoder.ff_dim")?,
+    bias: true,
+    rot: d / heads,
+    neox: true,
+    gated: false,
+    kv_heads: heads,
+    rms: None,
+  };
+  // Kernels keep a row of up to 1024 channels in shared memory, and heads in steps of 4.
+  if d > 1024 || !cfg.head_dim().is_multiple_of(4) {
+    bail!("unsupported transformer shape: d_model {d}, {heads} heads");
+  }
+
+  Ok(cfg)
+}
+
 /// The rotary table from position 0 for `frames` positions: per position `hd` / 2 cosines of
 /// `pos · theta^(−2i / hd)`, then as many sines.
 fn rope(frames: usize, hd: usize, theta: f32) -> Vec<f32> {
+  // Each pair's frequency, `theta^(−2i / hd)`, once: the angle is the position times it.
+  let inv: Vec<f32> = (0..hd / 2).map(|i| theta.powf(-((2 * i) as f32) / hd as f32)).collect();
   let mut table = Vec::with_capacity(frames * hd);
   for pos in 0..frames {
-    let angles = (0..hd / 2).map(|i| pos as f32 * theta.powf(-((2 * i) as f32) / hd as f32));
+    let angles = inv.iter().map(|&inv| pos as f32 * inv);
     table.extend(angles.clone().map(f32::cos).chain(angles.map(f32::sin)));
   }
 
@@ -266,6 +281,46 @@ fn nearest(probs: &[f32], active: &[bool], n: usize, run: std::ops::Range<usize>
 
 #[cfg(test)]
 mod tests {
+  use super::*;
+  use crate::gguf::TestValue;
+
+  #[test]
+  fn rope_matches_a_frequency_per_angle() {
+    let (frames, hd, theta) = (7, 8, 10000.0f32);
+    let got = rope(frames, hd, theta);
+    let mut want = Vec::new();
+    for pos in 0..frames {
+      let angles: Vec<f32> =
+        (0..hd / 2).map(|i| pos as f32 * theta.powf(-((2 * i) as f32) / hd as f32)).collect();
+      want.extend(angles.iter().copied().map(f32::cos));
+      want.extend(angles.iter().copied().map(f32::sin));
+    }
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn crafted_heads_are_an_error() {
+    let meta = |d: u32, heads: u32| {
+      [
+        ("parakeet.encoder.d_model", TestValue::U32(d)),
+        ("parakeet.encoder.n_heads", TestValue::U32(heads)),
+        ("parakeet.encoder.n_layers", TestValue::U32(1)),
+        ("parakeet.encoder.ff_dim", TestValue::U32(32)),
+      ]
+    };
+    let err = |d, heads| match config(&Gguf::with_meta(&meta(d, heads))) {
+      Ok(_) => panic!("d_model {d}, {heads} heads was accepted"),
+      Err(err) => err.to_string(),
+    };
+
+    let shape = "unsupported transformer shape";
+    assert!(err(8, 0).contains(shape));
+    assert!(err(0, 1).contains(shape));
+    assert!(err(8, 3).contains(shape));
+    assert!(err(6, 1).contains(shape));
+    assert!(config(&Gguf::with_meta(&meta(8, 2))).is_ok());
+  }
+
   #[test]
   fn turns() {
     // Four frames of two speakers: 0 talks in frames 0–2, 1 in frames 1 and 3.

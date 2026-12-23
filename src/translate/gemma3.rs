@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use half::f16;
 
 use super::lanes::refill_slots;
+use super::{DecodePiece, decode_pieces, gelu_tanh};
 use crate::cpu::gemm::{Linear as CpuLinear, Out, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm_order, rms_norm as cpu_rms_norm, softmax_row};
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
@@ -176,11 +177,6 @@ impl Config {
 }
 
 /// GELU, tanh approximation (`gelu_pytorch_tanh`), as Gemma 3's activation.
-pub(crate) fn gelu_tanh(x: f32) -> f32 {
-  let k = (2.0 / std::f32::consts::PI).sqrt();
-  0.5 * x * (1.0 + (k * (x + 0.044_715 * x * x * x)).tanh())
-}
-
 /// GeGLU: `gelu(gate) · up`.
 pub(crate) fn geglu(up: f32, gate: f32) -> f32 {
   up * gelu_tanh(gate)
@@ -198,13 +194,6 @@ struct Best {
   id: u32,
   from: usize,
   unknown: bool,
-}
-
-/// Precomputed decoding action for one vocabulary id.
-enum DecodePiece {
-  Text(Box<str>),
-  Byte(u8),
-  Ignore,
 }
 
 /// A `tokenizer.ggml.model == "llama"` vocabulary: unigram Viterbi over normalized text, with
@@ -325,16 +314,7 @@ impl Tokenizer {
   /// The text of `ids`: normal and user-defined pieces (`▁` as a space), byte tokens as their
   /// byte; control, unused and unknown tokens print nothing.
   pub fn decode(&self, ids: &[u32]) -> String {
-    let mut bytes = Vec::new();
-    for &id in ids {
-      let Some(piece) = self.decode_pieces.get(id as usize) else { continue };
-      match piece {
-        DecodePiece::Text(text) => bytes.extend_from_slice(text.as_bytes()),
-        DecodePiece::Byte(b) => bytes.push(*b),
-        DecodePiece::Ignore => {}
-      }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+    decode_pieces(&self.decode_pieces, ids)
   }
 
   /// The ids of the Gemma turn template: `bos start "user\n" prompt end "\n" start "model\n"`.

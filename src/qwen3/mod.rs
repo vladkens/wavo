@@ -564,13 +564,13 @@ pub(crate) const TRIM: Bar =
   Bar { max_block: 256, copies: 3, min_tokens: 32, max_tokens: 768, min_copies: 3 };
 
 /// The length of the shortest block repeating at the end of `ids` under `bar`.
-pub(crate) fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
+pub(crate) fn repeating<T: PartialEq>(ids: &[T], bar: Bar) -> Option<usize> {
   let n = ids.len();
-  let last = *ids.last()?;
+  let last = ids.last()?;
   let max_block = bar.max_block.min(n / bar.min_copies.max(1));
   (1..=max_block).find(|&block| {
     // Reject on the final token first so non-repeating decode steps skip the span scan.
-    if ids[n - 1 - block] != last {
+    if &ids[n - 1 - block] != last {
       return false;
     }
     let span = (bar.copies * block).max(bar.min_tokens).min(bar.max_tokens);
@@ -581,7 +581,7 @@ pub(crate) fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
 }
 
 /// The length of `ids` with every copy of its tail `block` but the first dropped.
-pub(crate) fn trim(ids: &[u32], block: usize) -> usize {
+pub(crate) fn trim<T: PartialEq>(ids: &[T], block: usize) -> usize {
   let mut n = ids.len();
   while n >= 2 * block && ids[n - block..n] == ids[n - 2 * block..n - block] {
     n -= block;
@@ -615,6 +615,23 @@ mod tests {
     (0..3).for_each(|_| ids.extend(&block));
     assert_eq!(repeating(&ids, STOP), None);
     assert_eq!(repeating(&ids, TRIM), Some(11));
+  }
+
+  #[test]
+  fn repeating_edges() {
+    // Nothing repeats in an empty or single-token tail.
+    assert_eq!(repeating::<u32>(&[], STOP), None);
+    assert_eq!(repeating(&[7], STOP), None);
+    assert_eq!(trim::<u32>(&[], 1), 0);
+    // A one-token block at exactly its bar: 64 copies stop, and trim keeps one.
+    let ids = vec![7u32; 64];
+    assert_eq!(repeating(&ids, STOP), Some(1));
+    assert_eq!(trim(&ids, 1), 1);
+    // A span exactly the length of `ids` counts.
+    let block: Vec<u32> = (0..8).collect();
+    let ids = block.repeat(8);
+    assert_eq!(repeating(&ids, STOP), Some(8));
+    assert_eq!(trim(&ids, 8), 8);
   }
 
   #[test]
