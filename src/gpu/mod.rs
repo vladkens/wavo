@@ -113,15 +113,31 @@ impl Hasher for FxHasher {
   }
 }
 
-#[derive(Clone, PartialEq, Eq)]
 enum GroupKey {
   Pipeline(Pipeline),
   Shared(wgpu::BindGroupLayout),
 }
 
+/// A borrowed [`GroupKey`], for cache lookups: a hit touches no reference count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupKeyRef<'a> {
+  Pipeline(&'a Pipeline),
+  Shared(&'a wgpu::BindGroupLayout),
+}
+
 impl GroupKey {
   #[inline]
-  fn hash_into(&self, hasher: &mut FxHasher) {
+  fn as_ref(&self) -> GroupKeyRef<'_> {
+    match self {
+      Self::Pipeline(p) => GroupKeyRef::Pipeline(p),
+      Self::Shared(l) => GroupKeyRef::Shared(l),
+    }
+  }
+}
+
+impl GroupKeyRef<'_> {
+  #[inline]
+  fn hash_into(self, hasher: &mut FxHasher) {
     match self {
       Self::Pipeline(p) => {
         hasher.write_u8(0);
@@ -131,6 +147,14 @@ impl GroupKey {
         hasher.write_u8(1);
         l.hash(hasher);
       }
+    }
+  }
+
+  /// The owning key, for a cache miss only.
+  fn into_owned(self) -> GroupKey {
+    match self {
+      Self::Pipeline(p) => GroupKey::Pipeline(p.clone()),
+      Self::Shared(l) => GroupKey::Shared(l.clone()),
     }
   }
 }
@@ -157,7 +181,7 @@ impl Groups {
   }
 
   #[inline]
-  fn hash_key(key: &GroupKey, buffers: &[&Buffer]) -> u64 {
+  fn hash_key(key: GroupKeyRef<'_>, buffers: &[&Buffer]) -> u64 {
     let mut h = FxHasher::default();
     key.hash_into(&mut h);
     h.write_usize(buffers.len());
@@ -167,12 +191,12 @@ impl Groups {
     h.finish()
   }
 
-  fn get(&self, key: &GroupKey, buffers: &[&Buffer]) -> Option<&BindGroup> {
+  fn get(&self, key: GroupKeyRef<'_>, buffers: &[&Buffer]) -> Option<&BindGroup> {
     let hash = Self::hash_key(key, buffers);
     let bucket = self.map.get(&hash)?;
     bucket
       .iter()
-      .find(|(k, b, _)| k == key && b.iter().eq(buffers.iter().copied()))
+      .find(|(k, b, _)| k.as_ref() == key && b.iter().eq(buffers.iter().copied()))
       .map(|(_, _, bg)| bg)
   }
 
@@ -180,7 +204,7 @@ impl Groups {
     if self.entries >= 2048 {
       self.clear();
     }
-    let hash = Self::hash_key(&key, buffers);
+    let hash = Self::hash_key(key.as_ref(), buffers);
     let owned = buffers.iter().map(|&b| b.clone()).collect();
     let bucket = self.map.entry(hash).or_default();
     bucket.push((key, owned, bg));
@@ -1785,25 +1809,8 @@ fn compile_msl(
     let module = unsafe { device.create_shader_module_passthrough(desc) };
     // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
     let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
-      let entries: Vec<_> = (0..bindings)
-        .map(|binding| wgpu::BindGroupLayoutEntry {
-          binding,
-          visibility: wgpu::ShaderStages::COMPUTE,
-          ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: binding != out },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-          },
-          count: None,
-        })
-        .collect();
-      let desc = wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries };
-      let group = device.create_bind_group_layout(&desc);
-      let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&group)],
-        immediate_size: immediates,
-      });
+      let read_only: Vec<_> = (0..bindings).map(|binding| binding != out).collect();
+      let (_, layout) = shared_pipeline_layout(device, entry, &read_only, immediates);
       device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(&layout),
@@ -1825,6 +1832,44 @@ fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
     wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) };
   // SAFETY: the bundled kernels only index inside the buffers their callers size for them.
   unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+}
+
+/// An explicit bind-group layout and matching pipeline layout for storage buffers at bindings
+/// `0..read_only.len()`, writable where `read_only` is false, with `immediates` bytes of push
+/// constants.
+///
+/// Pipelines that share one layout also share `wgpu-core`'s binder, so their bind groups stay
+/// valid across transitions.
+pub(super) fn shared_pipeline_layout(
+  device: &wgpu::Device,
+  label: &str,
+  read_only: &[bool],
+  immediates: u32,
+) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+  let entries: Vec<_> = read_only
+    .iter()
+    .enumerate()
+    .map(|(binding, &read_only)| wgpu::BindGroupLayoutEntry {
+      binding: binding as u32,
+      visibility: wgpu::ShaderStages::COMPUTE,
+      ty: wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+      },
+      count: None,
+    })
+    .collect();
+  let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    label: Some(label),
+    entries: &entries,
+  });
+  let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    label: Some(label),
+    bind_group_layouts: &[Some(&group)],
+    immediate_size: immediates,
+  });
+  (group, layout)
 }
 
 fn pipeline(
