@@ -113,6 +113,15 @@ impl Timing {
       _ => Self::Word,
     }
   }
+
+  /// The timing of a catalog `ModelInfo::family` name.
+  pub fn of_family(family: &str) -> Self {
+    match family {
+      "Whisper" | "MOSS" => Self::Segment,
+      "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen" => Self::None,
+      _ => Self::Word,
+    }
+  }
 }
 
 /// Whether the model times its tokens: not Whisper or MOSS, which time segments, nor Moonshine,
