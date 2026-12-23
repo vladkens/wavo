@@ -2830,25 +2830,32 @@ impl Moss {
   }
 }
 
-/// Chooses a safe KV-cache budget from OS-reported dedicated VRAM (or a conservative 2 GiB
-/// fallback when unknown).
-fn kv_budget_for_vram(vram_bytes: Option<u64>) -> usize {
-  let Some(total) = vram_bytes else {
-    return BATCH_KV_BUDGET;
+/// Chooses a safe KV-cache budget from OS-reported usable GPU memory (or a conservative 2 GiB
+/// fallback when unknown). [`crate::gpu::Vram::AtMost`] never raises the budget above that
+/// fallback, while keeping a lower bound from a smaller card (such as 4 GiB -> 768 MiB).
+fn kv_budget_for_vram(vram: crate::gpu::Vram) -> usize {
+  let budget_for = |total: u64| {
+    let avail = total.saturating_sub(VRAM_RESERVE) / 2;
+    let max = if total >= 16 << 30 { MAX_DISCRETE_KV_BUDGET } else { EIGHT_LANE_KV_BUDGET };
+    (avail as usize).clamp(MIN_KV_BUDGET, max)
   };
-  let avail = total.saturating_sub(VRAM_RESERVE) / 2;
-  let max = if total >= 16 << 30 { MAX_DISCRETE_KV_BUDGET } else { EIGHT_LANE_KV_BUDGET };
-  (avail as usize).clamp(MIN_KV_BUDGET, max)
+  match vram {
+    crate::gpu::Vram::Known(total) => budget_for(total),
+    crate::gpu::Vram::AtMost(total) => budget_for(total).min(BATCH_KV_BUDGET),
+    crate::gpu::Vram::Unknown => BATCH_KV_BUDGET,
+  }
 }
 
 /// Lane ceiling from OS-reported usable GPU memory (dedicated VRAM on Linux, or the unified/shared
 /// memory estimate on macOS/Windows): 8 up to 8 GiB, then one more lane per 2 GiB up to
-/// [`MAX_LANES`] at 24 GiB. Unknown memory keeps 8.
-fn max_lanes_for_vram(vram_bytes: Option<u64>) -> usize {
-  let Some(total) = vram_bytes else {
-    return 8;
-  };
-  (8 + ((total >> 30) as usize).saturating_sub(8) / 2).min(MAX_LANES)
+/// [`MAX_LANES`] at 24 GiB. Unknown or uncertain memory keeps 8.
+fn max_lanes_for_vram(vram: crate::gpu::Vram) -> usize {
+  match vram {
+    crate::gpu::Vram::Known(total) => {
+      (8 + ((total >> 30) as usize).saturating_sub(8) / 2).min(MAX_LANES)
+    }
+    crate::gpu::Vram::AtMost(_) | crate::gpu::Vram::Unknown => 8,
+  }
 }
 
 /// Periodic Hann window of length `n` (matches PyTorch `torch.hann_window(n, periodic=True)`).
@@ -3265,21 +3272,26 @@ mod tests {
 
   #[test]
   fn kv_budget_scales_safely_with_vram() {
-    assert_eq!(kv_budget_for_vram(None), 2 << 30);
-    assert_eq!(kv_budget_for_vram(Some(4 << 30)), 768 << 20);
-    assert_eq!(kv_budget_for_vram(Some(6 << 30)), 1792 << 20);
-    assert_eq!(kv_budget_for_vram(Some(8 << 30)), 2560 << 20);
-    assert_eq!(kv_budget_for_vram(Some(16 << 30)), 5 << 30);
-    assert_eq!(kv_budget_for_vram(Some(24 << 30)), 5 << 30);
-    assert_eq!(kv_budget_for_vram(Some(2 << 30)), 512 << 20);
+    use crate::gpu::Vram;
+
+    assert_eq!(kv_budget_for_vram(Vram::Unknown), 2 << 30);
+    assert_eq!(kv_budget_for_vram(Vram::Known(4 << 30)), 768 << 20);
+    assert_eq!(kv_budget_for_vram(Vram::AtMost(4 << 30)), 768 << 20);
+    assert_eq!(kv_budget_for_vram(Vram::AtMost(16 << 30)), 2 << 30);
+    assert_eq!(kv_budget_for_vram(Vram::Known(6 << 30)), 1792 << 20);
+    assert_eq!(kv_budget_for_vram(Vram::Known(8 << 30)), 2560 << 20);
+    assert_eq!(kv_budget_for_vram(Vram::Known(16 << 30)), 5 << 30);
+    assert_eq!(kv_budget_for_vram(Vram::Known(24 << 30)), 5 << 30);
+    assert_eq!(kv_budget_for_vram(Vram::Known(2 << 30)), 512 << 20);
 
     // 8 GiB cards (RX 5700 XT) keep the old 8-lane ceiling; 16–24 GiB scale up to 12–16.
-    assert!(max_lanes_for_vram(Some(4 << 30)) <= 8);
-    assert_eq!(max_lanes_for_vram(Some(8 << 30)), 8);
-    assert_eq!(max_lanes_for_vram(None), 8);
-    assert!((12..=16).contains(&max_lanes_for_vram(Some(16 << 30))));
-    assert_eq!(max_lanes_for_vram(Some(24 << 30)), 16);
-    assert_eq!(max_lanes_for_vram(Some(64 << 30)), MAX_LANES);
+    assert!(max_lanes_for_vram(Vram::Known(4 << 30)) <= 8);
+    assert_eq!(max_lanes_for_vram(Vram::Known(8 << 30)), 8);
+    assert_eq!(max_lanes_for_vram(Vram::Unknown), 8);
+    assert_eq!(max_lanes_for_vram(Vram::AtMost(16 << 30)), 8);
+    assert!((12..=16).contains(&max_lanes_for_vram(Vram::Known(16 << 30))));
+    assert_eq!(max_lanes_for_vram(Vram::Known(24 << 30)), 16);
+    assert_eq!(max_lanes_for_vram(Vram::Known(64 << 30)), MAX_LANES);
   }
 
   #[test]

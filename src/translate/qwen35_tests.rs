@@ -756,8 +756,11 @@ fn lane_map_packs_up_to_32_lanes() {
 
 #[test]
 fn batch_lanes_scale_with_vram_and_keep_8_gib_safe() {
-  let gib = |n: u64| Some(n << 30);
-  assert_eq!(batch_lanes(None, 32), 8);
+  use crate::gpu::Vram;
+
+  let gib = |n: u64| Vram::Known(n << 30);
+  assert_eq!(batch_lanes(Vram::Unknown, 32), 8);
+  assert_eq!(batch_lanes(Vram::AtMost(16 << 30), 32), 8);
   assert_eq!(batch_lanes(gib(4), 32), 8);
   assert_eq!(batch_lanes(gib(8), 32), 8);
   assert_eq!(batch_lanes(gib(11), 32), 8);

@@ -1050,10 +1050,14 @@ impl LaneMask {
 }
 
 /// Lanes batched decode may run: capped by both `max_lanes` (clamped to `1..=MAX_LANES`) and the
-/// adapter's dedicated VRAM tier (8 lanes up to 11 GiB or unknown, then 12/16/24/32 at
+/// adapter's dedicated VRAM tier (8 lanes up to 11 GiB, unknown, or uncertain, then 12/16/24/32 at
 /// 12/16/24/32 GiB).
-fn batch_lanes(vram: Option<u64>, max_lanes: usize) -> usize {
-  let vram_cap = match vram.map_or(0, |b| b >> 30) {
+fn batch_lanes(vram: crate::gpu::Vram, max_lanes: usize) -> usize {
+  let gib = match vram {
+    crate::gpu::Vram::Known(b) => b >> 30,
+    crate::gpu::Vram::AtMost(_) | crate::gpu::Vram::Unknown => 0,
+  };
+  let vram_cap = match gib {
     12..=15 => 12,
     16..=23 => 16,
     24..=31 => 24,

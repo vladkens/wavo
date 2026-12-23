@@ -11,6 +11,7 @@ mod formats;
 mod pipelines;
 mod shader;
 
+pub(crate) use device::Vram;
 pub use device::debug_kernels;
 use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
 use formats::{PackedWeight, WeightClass};
@@ -248,7 +249,7 @@ pub struct Gpu {
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
   subgroups: [u32; 2],
   /// Dedicated VRAM reported by the OS for this adapter, when available (Linux DRM sysfs).
-  vram_bytes: Option<u64>,
+  vram_bytes: Vram,
   /// Linear uploads, when a test asked for them before this device was created.
   #[cfg(all(test, feature = "hub"))]
   packed: Option<Arc<Mutex<Vec<WeightBytes>>>>,
@@ -617,7 +618,7 @@ impl Gpu {
   }
 
   /// Dedicated VRAM in bytes when reported by the OS for this adapter.
-  pub(crate) fn vram_bytes(&self) -> Option<u64> {
+  pub(crate) fn vram_bytes(&self) -> Vram {
     self.vram_bytes
   }
 
