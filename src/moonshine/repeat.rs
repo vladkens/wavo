@@ -1,34 +1,16 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! The stop rule for a greedy decoder stuck repeating itself, as transcribe.cpp's
 //! `src/transcribe-repetition-guard.h`: a block of tokens repeating at the tail counts as a loop
-//! once it has enough copies, many more for short blocks, so emphatic repetition survives.
+//! once it has enough copies, many more for short blocks, so emphatic repetition survives. The
+//! guard itself is [`crate::qwen3`]'s, shared with the other greedy decoders.
 
-/// When a block repeating at the tail counts as a loop: `copies` copies spanning at least
-/// `min_tokens`, but once that span passes `max_tokens` it only has to cover `max_tokens`, with at
-/// least `min_copies` copies. As `[max_block, copies, min_tokens, max_tokens, min_copies]`: on
-/// every token (a 1-token block needs 64 copies, an 8-token block 8), and once at a stop on the
-/// token budget (3 copies spanning at least 32 tokens).
-const STOP: [usize; 5] = [128, 8, 64, 192, 4];
-const TRIM: [usize; 5] = [256, 3, 32, 768, 3];
+use crate::qwen3::{Bar, STOP, TRIM, repeating, trim as keep};
 
 /// Drops every copy but the first of a block repeating at the end of `ids` under `bar`; whether
 /// there was one.
-fn trim(
-  ids: &mut Vec<usize>,
-  [max_block, copies, min_tokens, max_tokens, min_copies]: [usize; 5],
-) -> bool {
-  let n = ids.len();
-  let looped = (1..=max_block).find(|&block| {
-    let span = (copies * block).clamp(min_tokens, max_tokens);
-    let span = block * min_copies.max(span.div_ceil(block));
-    span <= n && (n - span + block..n).all(|i| ids[i] == ids[i - block])
-  });
-  let Some(block) = looped else { return false };
-  while ids.len() >= 2 * block
-    && ids[ids.len() - block..] == ids[ids.len() - 2 * block..ids.len() - block]
-  {
-    ids.truncate(ids.len() - block);
-  }
+fn trim(ids: &mut Vec<usize>, bar: Bar) -> bool {
+  let Some(block) = repeating(ids, bar) else { return false };
+  ids.truncate(keep(ids, block));
   true
 }
 
@@ -76,5 +58,17 @@ mod tests {
     let mut ids = (20..30).collect::<Vec<_>>().repeat(3);
     trim_at_budget(&mut ids);
     assert_eq!(ids.len(), 30);
+  }
+
+  #[test]
+  fn edges() {
+    // Nothing to trim in an empty or single-token tail.
+    let mut ids = Vec::new();
+    assert!(!stop(&mut ids));
+    trim_at_budget(&mut ids);
+    assert!(ids.is_empty());
+    let mut ids = vec![1];
+    assert!(!stop(&mut ids));
+    assert_eq!(ids, [1]);
   }
 }
