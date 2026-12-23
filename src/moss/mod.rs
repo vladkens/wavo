@@ -28,7 +28,7 @@ use crate::{Device, Piece, Transcript};
 
 pub mod ane;
 mod cpu;
-mod long;
+pub(crate) mod long;
 pub(crate) mod parse;
 
 fn lm_layer_name(i: usize, n: &str) -> String {

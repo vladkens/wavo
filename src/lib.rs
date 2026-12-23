@@ -592,6 +592,142 @@ pub struct Token {
 /// ms: Parakeet, whose time per second of audio grows past a minute (its attention is quadratic).
 const WINDOW_MS: u32 = 60_000;
 
+/// A long-audio transcription fed as samples arrive, for `wavo serve`: [`Stream::push`] takes
+/// 16 kHz mono PCM in [-1, 1] of any length and runs the pieces it completes, keeping only a
+/// rolling window of audio in memory, and [`Stream::finish`] transcribes what is left. It is the
+/// streaming form of [`Model::transcribe_long`] without a VAD: same pieces, same text, same
+/// token times. Create it with `Model::_stream`.
+///
+/// This is not part of wavo's public API: it may change in any release.
+#[doc(hidden)]
+pub struct Stream {
+  inner: StreamInner,
+  /// Samples pushed so far.
+  total: usize,
+}
+
+enum StreamInner {
+  Moss(moss::long::Stream),
+  Pieces(PieceStream),
+  /// A VAD was given: the audio is kept and `transcribe_long` runs at the end.
+  Buffered { options: Options, pcm: Vec<f32> },
+}
+
+/// The rolling stream of every family but MOSS: pieces cut by [`split`], transcribed one by one.
+struct PieceStream {
+  options: Options,
+  boost: Option<hotwords::Boost>,
+  window: u32,
+  chars: bool,
+  buf: Vec<f32>,
+  /// The whole-audio sample where `buf` starts.
+  offset: usize,
+  out: Transcript,
+  first_language: Option<String>,
+  /// The samples of each language among the pieces with text.
+  heard: Vec<(String, usize)>,
+  pieces: usize,
+  starts: Vec<usize>,
+  tokens: usize,
+}
+
+impl Stream {
+  /// Transcribes the pieces `samples` complete; `samples` are appended to the audio so far.
+  ///
+  /// # Errors
+  ///
+  /// As [`Model::transcribe_long`].
+  pub fn push(&mut self, model: &Model, samples: &[f32]) -> Result<()> {
+    self.total += samples.len();
+    match (&mut self.inner, &model.family) {
+      (StreamInner::Moss(s), Family::Moss(m)) => s.push(m, samples),
+      (StreamInner::Moss(_), _) => unreachable!("a MOSS stream on another family"),
+      (StreamInner::Pieces(p), _) => p.push(model, samples),
+      (StreamInner::Buffered { pcm, .. }, _) => {
+        pcm.extend_from_slice(samples);
+        Ok(())
+      }
+    }
+  }
+
+  /// The samples pushed so far, cut or not.
+  pub fn total_samples(&self) -> usize {
+    self.total
+  }
+
+  /// Transcribes what is left and returns the transcript with the first token index of each
+  /// piece, as [`Model::transcribe_long`]'s pieces in order.
+  ///
+  /// # Errors
+  ///
+  /// As [`Model::transcribe_long`].
+  pub fn finish(self, model: &Model) -> Result<(Transcript, Vec<usize>)> {
+    match (self.inner, &model.family) {
+      (StreamInner::Moss(s), Family::Moss(m)) => s.finish(m),
+      (StreamInner::Moss(_), _) => unreachable!("a MOSS stream on another family"),
+      (StreamInner::Pieces(p), _) => p.finish(model),
+      (StreamInner::Buffered { options, pcm }, _) => {
+        let (mut starts, mut tokens) = (Vec::new(), 0);
+        let transcript = model.transcribe_long(&pcm, &options, |piece| {
+          starts.push(tokens);
+          tokens += piece.transcript.tokens.len();
+          ControlFlow::Continue(())
+        })?;
+        Ok((transcript, starts))
+      }
+    }
+  }
+}
+
+impl PieceStream {
+  fn push(&mut self, model: &Model, samples: &[f32]) -> Result<()> {
+    self.buf.extend_from_slice(samples);
+    while let Some(cut) = split::cut_one(&self.buf, self.window) {
+      self.piece(model, cut)?;
+    }
+    Ok(())
+  }
+
+  /// Transcribes and appends the first `cut` samples of the buffer.
+  fn piece(&mut self, model: &Model, cut: usize) -> Result<()> {
+    let ranges = [self.offset..self.offset + cut];
+    let mut t = model.transcribe_one(&self.buf[..cut], &self.options, self.boost.as_ref())?;
+    shift(&mut t.tokens, &ranges);
+    shift_utterances(&mut t.utterances, &ranges);
+    shift_events(&mut t.events, &ranges);
+
+    self.starts.push(self.tokens);
+    self.tokens += t.tokens.len();
+    self.pieces += 1;
+    if self.pieces == 1 {
+      self.first_language.clone_from(&t.language);
+    }
+    if let (Some(code), false) = (&t.language, t.text.is_empty()) {
+      match self.heard.iter_mut().find(|h| &h.0 == code) {
+        Some(h) => h.1 += cut,
+        None => self.heard.push((code.clone(), cut)),
+      }
+    }
+
+    split::append(&mut self.out, t, self.chars);
+    self.buf.drain(..cut);
+    self.offset += cut;
+    Ok(())
+  }
+
+  fn finish(mut self, model: &Model) -> Result<(Transcript, Vec<usize>)> {
+    let cut = self.buf.len();
+    self.piece(model, cut)?;
+    let mut out = self.out;
+    out.language = self.first_language;
+    let most = self.heard.into_iter().reduce(|best, h| if h.1 > best.1 { h } else { best });
+    if let Some((code, _)) = most {
+      out.language = Some(code);
+    }
+    Ok((out, self.starts))
+  }
+}
+
 /// The 30 s windows [`Model::detect_language`] hears at most, spread over the audio.
 const DETECT_WINDOWS: usize = 5;
 
@@ -1094,6 +1230,48 @@ impl Model {
       }
     };
     self.pieces(pcm, pieces, options, self.boost(&options.hotwords).as_ref(), on_piece)
+  }
+
+  /// [`Stream`] for `wavo serve`: [`Model::transcribe_long`]'s pieces run as 16 kHz mono PCM is
+  /// pushed, without keeping the whole audio. Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _stream(&self, options: &Options) -> Result<Stream> {
+    if options.vad.is_some() {
+      let inner = StreamInner::Buffered { options: options.clone(), pcm: Vec::new() };
+      return Ok(Stream { inner, total: 0 });
+    }
+
+    let mut window = options.window_ms.or(self.max_audio_ms()).unwrap_or(WINDOW_MS);
+    if self.ane_window_clamped() {
+      window = window.min((ane::WINDOW / 16) as u32);
+    }
+
+    if let Family::Moss(m) = &self.family {
+      let lang = match &options.language {
+        Some(code) => language(code, &self.languages, self.language_tokens())?
+          .map(|i| self.languages[i].as_str()),
+        None => None,
+      };
+      let auto = options.window_ms.is_none() && m.gpu_batched();
+      let s = moss::long::Stream::new(m, window, lang, &options.hotwords, auto);
+      return Ok(Stream { inner: StreamInner::Moss(s), total: 0 });
+    }
+
+    let p = PieceStream {
+      options: options.clone(),
+      boost: self.boost(&options.hotwords),
+      window,
+      chars: matches!(&self.family, Family::Gigaam(m) if m.chars()),
+      buf: Vec::new(),
+      offset: 0,
+      out: Transcript::default(),
+      first_language: None,
+      heard: Vec::new(),
+      pieces: 0,
+      starts: Vec::new(),
+      tokens: 0,
+    };
+    Ok(Stream { inner: StreamInner::Pieces(p), total: 0 })
   }
 
   /// Each piece, the audio of its ranges of `pcm` joined, through `transcribe_with` and

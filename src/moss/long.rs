@@ -7,6 +7,7 @@ use std::ops::{ControlFlow, Range};
 use super::Moss;
 use super::parse::{Segment, SpeakerId, to_transcript};
 use crate::error::{Error, Result};
+use crate::split::{MIN_MS, MIN_TAIL};
 use crate::whisper::frontend::HOP;
 use crate::{Piece, Transcript, Utterance};
 
@@ -75,6 +76,63 @@ fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
       let cut_left_ms = (i > 0).then_some((r.start / 16) as u32);
       let cut_right_ms = (i < last).then_some((r.end / 16) as u32);
       WindowPlan { samples: start..end, cut_left_ms, cut_right_ms }
+    })
+    .collect()
+}
+
+/// The windows `buf` holds enough audio for, cutting one base piece after another from `lead`
+/// samples into it (`base_start` is where the base piece starts in the whole audio, `first` for
+/// the first window).
+fn cut_ready(
+  buf: &[f32],
+  lead: usize,
+  base_max: usize,
+  half: usize,
+  base_start: usize,
+  first: bool,
+) -> Vec<WindowPlan> {
+  let mut plans = Vec::new();
+  let (mut lead, mut base, mut first) = (lead, base_start, first);
+  // Enough for the cut to be unclamped and for its right overlap to be in the buffer.
+  let need = base_max + MIN_TAIL.max(half);
+  while buf.len() - lead >= need {
+    let cut = crate::split::cut_one(&buf[lead..], (base_max / 16) as u32)
+      .expect("the buffer is past the base window");
+    plans.push(WindowPlan {
+      samples: (lead).saturating_sub(half)..lead + cut + half,
+      cut_left_ms: (!first).then_some((base / 16) as u32),
+      cut_right_ms: Some(((base + cut) / 16) as u32),
+    });
+    first = false;
+    lead += cut;
+    base += cut;
+  }
+  plans
+}
+
+/// The windows left when `buf` ends, planned from `lead`/`base_start` as [`plan_windows`] would
+/// from here on.
+fn cut_rest(
+  buf: &[f32],
+  lead: usize,
+  base_max: usize,
+  half: usize,
+  base_start: usize,
+  first: bool,
+) -> Vec<WindowPlan> {
+  let ranges = crate::split(&buf[lead..], (base_max / 16) as u32);
+  let last = ranges.len() - 1;
+  ranges
+    .iter()
+    .enumerate()
+    .map(|(i, r)| WindowPlan {
+      samples: (lead + r.start).saturating_sub(half)
+        ..match i == last {
+          true => buf.len(),
+          false => (lead + r.end + half).min(buf.len()),
+        },
+      cut_left_ms: (!(first && i == 0)).then_some(((base_start + r.start) / 16) as u32),
+      cut_right_ms: (i < last).then_some(((base_start + r.end) / 16) as u32),
     })
     .collect()
 }
@@ -641,6 +699,101 @@ fn sort_transcript(t: &mut Transcript) {
   *t = rebuilt;
 }
 
+/// Cross-window state of MOSS long transcription, shared by the batch and streaming paths:
+/// speaker tracking, boundary selection and the transcript built so far.
+struct Stitcher {
+  tracker: SpeakerTracker,
+  prev_all_global: Vec<Segment>,
+  prev_emitted: Vec<Segment>,
+  prev_deferred: Vec<Segment>,
+  prev_win_end_ms: u32,
+  last_fallback: Option<String>,
+  out: Transcript,
+  language: Option<String>,
+}
+
+impl Stitcher {
+  fn new(mels: usize, language: Option<String>) -> Self {
+    Self {
+      tracker: SpeakerTracker::new(mels),
+      prev_all_global: Vec::new(),
+      prev_emitted: Vec::new(),
+      prev_deferred: Vec::new(),
+      prev_win_end_ms: 0,
+      last_fallback: None,
+      out: Transcript { language: language.clone(), ..Default::default() },
+      language,
+    }
+  }
+
+  /// Reconciles one window's raw output into the running transcript, returning the piece's
+  /// transcript. `win_start_ms` and `win_end_ms` are the window's span of the whole audio.
+  fn window(
+    &mut self,
+    win_start_ms: u32,
+    win_end_ms: u32,
+    cut_left_ms: Option<u32>,
+    cut_right_ms: Option<u32>,
+    raw: String,
+    raw_segs: Vec<Segment>,
+    profiles: WindowProfiles,
+  ) -> Transcript {
+    let (local_profiles, win_speech) = profiles.into_parts();
+
+    // Shift segment timestamps into global audio time.
+    let mut shifted = raw_segs;
+    for seg in &mut shifted {
+      seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
+      seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
+    }
+
+    let overlap_range =
+      (self.prev_win_end_ms > win_start_ms).then_some((win_start_ms, self.prev_win_end_ms));
+    let mapping =
+      self.tracker.reconcile(&self.prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
+
+    let global_segs: Vec<Segment> = shifted
+      .into_iter()
+      .map(|mut seg| {
+        if let Some(&g_spk) = mapping.get(&seg.speaker) {
+          seg.speaker = g_spk;
+        }
+        seg
+      })
+      .collect();
+
+    let (kept, next_deferred) = select_kept_segments(
+      &global_segs,
+      &self.prev_emitted,
+      &self.prev_deferred,
+      cut_left_ms,
+      cut_right_ms,
+    );
+    let piece_start_ms = cut_left_ms.unwrap_or(0);
+    let piece_transcript = finish_window_transcript(
+      &kept,
+      global_segs.is_empty(),
+      &raw,
+      &mut self.last_fallback,
+      self.language.clone(),
+      piece_start_ms,
+      win_end_ms,
+    );
+
+    crate::split::append(&mut self.out, piece_transcript.clone(), true);
+    self.prev_all_global = global_segs;
+    self.prev_emitted = kept;
+    self.prev_deferred = next_deferred;
+    self.prev_win_end_ms = win_end_ms;
+    piece_transcript
+  }
+
+  fn finish(mut self) -> Transcript {
+    sort_transcript(&mut self.out);
+    self.out
+  }
+}
+
 /// Runs overlapping windowed MOSS inference with cross-window speaker stitching.
 pub(super) fn transcribe_long(
   moss: &Moss,
@@ -665,13 +818,7 @@ pub(super) fn transcribe_long(
   }
 
   let mels = moss.cfg.audio.mel_bins;
-  let mut tracker = SpeakerTracker::new(mels);
-  let mut prev_all_global: Vec<Segment> = Vec::new();
-  let mut prev_emitted: Vec<Segment> = Vec::new();
-  let mut prev_deferred: Vec<Segment> = Vec::new();
-  let mut prev_win_end_ms: u32 = 0;
-  let mut last_fallback: Option<String> = None;
-  let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
+  let mut stitch = Stitcher::new(mels, lang_owned);
 
   let mut index = 0;
   while index < count {
@@ -687,64 +834,163 @@ pub(super) fn transcribe_long(
       let win = &windows[index];
       let win_start_ms = (win.samples.start / 16) as u32;
       let win_end_ms = (win.samples.end / 16) as u32;
-      let (local_profiles, win_speech) = profiles.into_parts();
-
-      // Shift segment timestamps into global audio time.
-      let mut shifted = raw_segs;
-      for seg in &mut shifted {
-        seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
-        seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
-      }
-
-      let overlap_range =
-        (index > 0 && prev_win_end_ms > win_start_ms).then_some((win_start_ms, prev_win_end_ms));
-      let mapping =
-        tracker.reconcile(&prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
-
-      let global_segs: Vec<Segment> = shifted
-        .into_iter()
-        .map(|mut seg| {
-          if let Some(&g_spk) = mapping.get(&seg.speaker) {
-            seg.speaker = g_spk;
-          }
-          seg
-        })
-        .collect();
-
-      let (kept, next_deferred) = select_kept_segments(
-        &global_segs,
-        &prev_emitted,
-        &prev_deferred,
+      let piece_transcript = stitch.window(
+        win_start_ms,
+        win_end_ms,
         win.cut_left_ms,
         win.cut_right_ms,
+        raw,
+        raw_segs,
+        profiles,
       );
       let piece_start_ms = win.cut_left_ms.unwrap_or(0);
-      let piece_transcript = finish_window_transcript(
-        &kept,
-        global_segs.is_empty(),
-        &raw,
-        &mut last_fallback,
-        lang_owned.clone(),
-        piece_start_ms,
-        win_end_ms,
-      );
       if on_piece(Piece { index, count, start_ms: piece_start_ms, transcript: &piece_transcript })
         .is_break()
       {
         return Err(Error::Cancelled);
       }
-
-      crate::split::append(&mut out, piece_transcript, true);
-      prev_all_global = global_segs;
-      prev_emitted = kept;
-      prev_deferred = next_deferred;
-      prev_win_end_ms = win_end_ms;
     }
     index = end;
   }
 
-  sort_transcript(&mut out);
-  Ok(out)
+  Ok(stitch.finish())
+}
+
+/// A rolling long-audio MOSS transcription: samples are pushed as they arrive, and overlapping
+/// windows are cut at pauses and stitched as [`transcribe_long`] does, keeping only a couple of
+/// windows of audio in memory. Created by `Model::_stream`.
+pub struct Stream {
+  /// The longest base piece between overlaps, in samples.
+  base_max: usize,
+  /// Overlap kept on each side of a cut, in samples.
+  half: usize,
+  /// The whole-audio sample of `buf[0]`.
+  buf_start: usize,
+  /// The whole-audio sample where the base piece being cut starts.
+  base_start: usize,
+  buf: Vec<f32>,
+  stitcher: Stitcher,
+  language: Option<String>,
+  hotwords: Vec<String>,
+  window_ms: u32,
+  /// On a batched GPU with no window asked for: hold the model's window until the audio passes
+  /// it, then use the shorter long-audio window, as `transcribe_long` does.
+  auto: bool,
+  /// The first token of each piece, for subtitles.
+  starts: Vec<usize>,
+  tokens: usize,
+  windows: usize,
+}
+
+impl Stream {
+  pub(crate) fn new(
+    moss: &Moss,
+    window_ms: u32,
+    language: Option<&str>,
+    hotwords: &[String],
+    auto: bool,
+  ) -> Self {
+    let overlap_ms = OVERLAP_MS.min(window_ms / 4);
+    let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
+    let base_max = (window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
+    let lang = language.map(str::to_string);
+    let cap = 2usize.saturating_mul(window_ms as usize).saturating_mul(16);
+    let mut buf = Vec::new();
+    buf.reserve(cap.min(2 * super::WINDOW_MS as usize * 16));
+    Self {
+      base_max,
+      half,
+      buf_start: 0,
+      base_start: 0,
+      buf,
+      stitcher: Stitcher::new(moss.cfg.audio.mel_bins, lang.clone()),
+      language: lang,
+      hotwords: hotwords.to_vec(),
+      window_ms,
+      auto,
+      starts: Vec::new(),
+      tokens: 0,
+      windows: 0,
+    }
+  }
+
+  /// Samples of `buf` before the base piece.
+  fn lead(&self) -> usize {
+    self.base_start - self.buf_start
+  }
+
+  fn window_samples(&self) -> usize {
+    self.window_ms as usize * 16
+  }
+
+  /// Appends samples, running every window they complete.
+  pub fn push(&mut self, moss: &Moss, samples: &[f32]) -> Result<()> {
+    self.buf.extend_from_slice(samples);
+    if self.auto {
+      if self.buf.len() <= super::WINDOW_MS as usize * 16 {
+        return Ok(());
+      }
+      self.window_ms = super::GPU_LONG_WINDOW_MS;
+      let overlap_ms = OVERLAP_MS.min(self.window_ms / 4);
+      self.base_max = (self.window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
+      self.auto = false;
+    }
+
+    let plans = self.ready_plans();
+    let Some(last) = plans.last() else { return Ok(()) };
+    let drain = last.samples.end - 2 * self.half;
+    let base = last.cut_right_ms.unwrap_or_default() as usize * 16;
+    self.run(moss, &plans)?;
+    self.buf.drain(..drain);
+    self.buf_start += drain;
+    self.base_start = base;
+    Ok(())
+  }
+
+  /// The windows the buffer holds enough audio for, in buffer coordinates.
+  fn ready_plans(&self) -> Vec<WindowPlan> {
+    cut_ready(&self.buf, self.lead(), self.base_max, self.half, self.base_start, self.windows == 0)
+  }
+
+  /// The windows left when the audio ends, planned as [`plan_windows`] would from here on.
+  fn remaining_plans(&self) -> Vec<WindowPlan> {
+    cut_rest(&self.buf, self.lead(), self.base_max, self.half, self.base_start, self.windows == 0)
+  }
+
+  fn run(&mut self, moss: &Moss, plans: &[WindowPlan]) -> Result<()> {
+    let slices: Vec<&[f32]> = plans.iter().map(|w| &self.buf[w.samples.clone()]).collect();
+    let results = moss.infer_windows(&slices, self.language.as_deref(), &self.hotwords)?;
+    drop(slices);
+    for (plan, (raw, segs, profiles)) in plans.iter().zip(results) {
+      let start = (self.buf_start + plan.samples.start) / 16;
+      let end = (self.buf_start + plan.samples.end) / 16;
+      let piece = self.stitcher.window(
+        start as u32,
+        end as u32,
+        plan.cut_left_ms,
+        plan.cut_right_ms,
+        raw,
+        segs,
+        profiles,
+      );
+      self.starts.push(self.tokens);
+      self.tokens += piece.tokens.len();
+      self.windows += 1;
+    }
+    Ok(())
+  }
+
+  /// Transcribes what is left and returns the transcript and the first token of each piece.
+  pub fn finish(mut self, moss: &Moss) -> Result<(Transcript, Vec<usize>)> {
+    if self.windows == 0 && self.buf.len() <= self.window_samples() {
+      let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
+      self.starts.push(0);
+      return Ok((t, self.starts));
+    }
+    let plans = self.remaining_plans();
+    self.run(moss, &plans)?;
+    Ok((self.stitcher.finish(), self.starts))
+  }
 }
 
 /// Transcribes pre-segmented VAD pieces while reconciling speaker IDs across pieces and mapping
@@ -881,6 +1127,105 @@ mod tests {
       one,
       [WindowPlan { samples: 0..short.len(), cut_left_ms: None, cut_right_ms: None }]
     );
+  }
+
+  #[test]
+  fn streaming_windows_match_plan_windows() {
+    let pauses = [(8_000, 600), (21_000, 500), (45_000, 400), (77_000, 700)];
+    for ms in [12_000, 47_400, 100_000, 130_000, 300_000] {
+      let pcm = audio(ms, &pauses);
+      for window in [5_000, 15_000, 25_000, 45_000, 60_000, 120_000] {
+        let expected = plan_windows(&pcm, window);
+        for chunk in [4_096, 16_000, 100_000] {
+          let got = streamed(&pcm, window, chunk, false);
+          assert_eq!(got, expected, "{ms} ms, {window} ms window, {chunk} chunks");
+        }
+      }
+    }
+
+    // On a batched GPU with no window asked for, the model's window is held until the audio
+    // passes it, then the long-audio window is used.
+    for ms in [100_000, 130_000, 300_000] {
+      let pcm = audio(ms, &pauses);
+      let window = match pcm.len() > super::super::WINDOW_MS as usize * 16 {
+        true => super::super::GPU_LONG_WINDOW_MS,
+        false => super::super::WINDOW_MS,
+      };
+      let got = streamed(&pcm, super::super::WINDOW_MS, 16_000, true);
+      assert_eq!(got, plan_windows(&pcm, window), "{ms} ms");
+    }
+  }
+
+  /// A tone whose level swings like syllables, with `pauses` filled by a low noise floor.
+  fn audio(ms: usize, pauses: &[(usize, usize)]) -> Vec<f32> {
+    use std::f32::consts::TAU;
+    let mut x = 1u32;
+    (0..ms * 16)
+      .map(|i| {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = 0.001 * ((x >> 8) as f32 / (1 << 23) as f32 - 1.0);
+        let t = i / 16;
+        if pauses.iter().any(|&(s, n)| (s..s + n).contains(&t)) {
+          noise
+        } else {
+          let level = 0.3 + 0.2 * (TAU * 4.0 * i as f32 / 16000.0).sin();
+          level * (TAU * 180.0 * i as f32 / 16000.0).sin() + noise
+        }
+      })
+      .collect()
+  }
+
+  /// The windows the rolling planner makes for `pcm`, pushed in `chunk`-sample pieces, as the
+  /// whole audio's ranges: the same as `Stream::push` and `Stream::finish`, without inference.
+  fn streamed(pcm: &[f32], window: u32, chunk: usize, auto: bool) -> Vec<WindowPlan> {
+    let effective = |w: u32| {
+      let overlap = OVERLAP_MS.min(w / 4);
+      let half = ((overlap as usize / 2) * 16 / HOP) * HOP;
+      (half, (w.saturating_sub(overlap).max(MIN_MS) as usize) * 16)
+    };
+    let mut window = window;
+    let mut auto = auto;
+    let (mut half, mut base_max) = effective(window);
+    let mut buf: Vec<f32> = Vec::new();
+    let (mut buf_start, mut base_start, mut windows) = (0, 0, 0);
+    let mut out = Vec::new();
+    let whole = |p: WindowPlan, buf_start: usize| WindowPlan {
+      samples: buf_start + p.samples.start..buf_start + p.samples.end,
+      cut_left_ms: p.cut_left_ms,
+      cut_right_ms: p.cut_right_ms,
+    };
+    for c in pcm.chunks(chunk) {
+      buf.extend_from_slice(c);
+      if auto && buf.len() > super::super::WINDOW_MS as usize * 16 {
+        window = super::super::GPU_LONG_WINDOW_MS;
+        (half, base_max) = effective(window);
+        auto = false;
+      }
+      if auto {
+        continue;
+      }
+      loop {
+        let lead = base_start - buf_start;
+        let plans = cut_ready(&buf, lead, base_max, half, base_start, windows == 0);
+        let Some(last) = plans.last() else { break };
+        let drain = last.samples.end - 2 * half;
+        let base = last.cut_right_ms.unwrap() as usize * 16;
+        windows += plans.len();
+        out.extend(plans.into_iter().map(|p| whole(p, buf_start)));
+        buf.drain(..drain);
+        buf_start += drain;
+        base_start = base;
+      }
+    }
+    let lead = base_start - buf_start;
+    if windows == 0 && buf.len() <= window as usize * 16 {
+      // `Stream::finish` transcribes short audio in one pass, without planning.
+      out.push(WindowPlan { samples: 0..buf.len(), cut_left_ms: None, cut_right_ms: None });
+      return out;
+    }
+    let rest = cut_rest(&buf, lead, base_max, half, base_start, windows == 0);
+    out.extend(rest.into_iter().map(|p| whole(p, buf_start)));
+    out
   }
 
   #[test]

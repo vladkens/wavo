@@ -171,6 +171,31 @@ struct Reply {
   note: String,
 }
 
+/// What a rolling transcription was started with, to reject trailing form fields that would
+/// change it.
+struct Used {
+  language: Option<String>,
+  /// The raw `hotwords` field, `None` when it wasn't sent.
+  hotwords: Option<String>,
+  segment_ms: Option<u32>,
+}
+
+/// A transcription computed while its upload streamed.
+struct Rolled {
+  model: Arc<Loaded>,
+  transcript: wavo::Transcript,
+  starts: Vec<usize>,
+  total: usize,
+  used: Used,
+}
+
+/// The model and options a rolling transcription starts with.
+struct StreamStart {
+  model: Arc<Loaded>,
+  options: wavo::Options,
+  used: Used,
+}
+
 pub fn serve(args: &[&str]) -> Result<()> {
   wavo::cli_user_initiated_qos();
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
@@ -551,7 +576,111 @@ impl Server {
     let query_channel = http::query(&head.query, "channel").filter(|v| !v.is_empty());
     let channel = parse_channel(query_channel)?;
     let mut fields = Vec::new();
-    let pcm = stream_form_audio(r, w, head, "file", false, channel, &mut fields)?;
+
+    // What streaming the file decided while the upload arrived.
+    let mut buffered: Option<Vec<f32>> = None;
+    let mut rolled: Option<Rolled> = None;
+    let mut failure: Option<Fail> = None;
+
+    let found = http::multipart_stream_with(
+      r,
+      w,
+      head,
+      MAX_BODY,
+      "file",
+      &mut fields,
+      |filename, reader, seen| {
+        let ext = extension(filename);
+        if channel != audio::ChannelMode::Mix {
+          // Channel selection needs the whole interleaved track.
+          let mut pcm = Vec::new();
+          stream_audio(reader, ext, false, channel, &mut pcm)?;
+          buffered = Some(pcm);
+          return Ok(());
+        }
+
+        let cap = self.buffer_cap(seen)?;
+        let mut pending: Vec<f32> = Vec::new();
+        let mut rolling_model: Option<Arc<Loaded>> = None;
+        let mut rolling: Option<wavo::Stream> = None;
+        let mut used: Option<Used> = None;
+        let mut give_up = cap.is_none();
+
+        stream_audio_into(reader, ext, false, channel, &mut |samples| {
+          if let Some(st) = rolling.as_mut() {
+            if let Err(e) = st.push(&rolling_model.as_ref().unwrap().model, samples) {
+              failure = Some(transcribe_error(e));
+              return ControlFlow::Break(());
+            }
+            return ControlFlow::Continue(());
+          }
+          pending.extend_from_slice(samples);
+          let Some(limit) = cap else { return ControlFlow::Continue(()) };
+          if give_up || pending.len() <= limit {
+            return ControlFlow::Continue(());
+          }
+
+          // Past two windows: transcribe as it arrives, with the fields sent before the file.
+          match self.stream_start(seen) {
+            Ok(Some(start)) => {
+              rolling_model = Some(start.model);
+              let model = &rolling_model.as_ref().unwrap().model;
+              let mut stream = match model._stream(&start.options) {
+                Ok(stream) => stream,
+                Err(e) => {
+                  failure = Some(transcribe_error(e));
+                  return ControlFlow::Break(());
+                }
+              };
+              if let Err(e) = stream.push(model, &pending) {
+                failure = Some(transcribe_error(e));
+                return ControlFlow::Break(());
+              }
+              // Drop the staging buffer immediately once rolling mode takes over.
+              pending = Vec::new();
+              rolling = Some(stream);
+              used = Some(start.used);
+            }
+            Ok(None) => give_up = true,
+            Err(e) => {
+              failure = Some(e);
+              return ControlFlow::Break(());
+            }
+          }
+          ControlFlow::Continue(())
+        })?;
+
+        if failure.is_some() {
+          return Ok(());
+        }
+        match rolling.take() {
+          Some(stream) => {
+            let model = rolling_model.take().expect("a started stream has its model");
+            let total = stream.total_samples();
+            match stream.finish(&model.model) {
+              Ok((transcript, starts)) => {
+                rolled = Some(Rolled {
+                  model,
+                  transcript,
+                  starts,
+                  total,
+                  used: used.expect("a started stream has its settings"),
+                });
+              }
+              Err(e) => failure = Some(transcribe_error(e)),
+            }
+          }
+          None => buffered = Some(pending),
+        }
+        Ok(())
+      },
+    )?;
+    if found.is_none() {
+      return Err(fail(400, "send the audio in the form field file"));
+    }
+    if let Some(e) = failure {
+      return Err(e);
+    }
 
     let field = |name| form_field(&fields, name);
     let form_channel = field("channel")?;
@@ -568,7 +697,35 @@ impl Server {
       let formats = FORMATS.join(", ");
       return Err(fail(400, format!("response_format {format:?} is not one of {formats}")));
     }
+    let diarize_flag = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false);
+    let diarize = diarize_flag || format == "diarized_json";
 
+    // The audio streamed through: only the fields after the file still wait to be applied.
+    if let Some(rolled) = rolled {
+      let speakers = rolled.model.model.has_speakers();
+      check_streamed(
+        &rolled.used,
+        rolled.model.info,
+        speakers,
+        self.vad_default,
+        &fields,
+        diarize,
+      )?;
+      let mut options = wavo::Options::default();
+      options.language = field("language")?.filter(|l| !l.is_empty());
+      return Ok(reply_transcript(
+        &rolled.model,
+        &rolled.transcript,
+        &rolled.starts,
+        (rolled.total / 16) as u32,
+        &format,
+        diarize,
+        None,
+        &options,
+      ));
+    }
+
+    let pcm = buffered.unwrap_or_default();
     let mut options = wavo::Options::default();
     options.language = field("language")?.filter(|l| !l.is_empty());
     options.hotwords = match form_text(&fields, HOTWORDS_FIELD, MAX_HOTWORDS)? {
@@ -588,8 +745,6 @@ impl Server {
         "window_ms=0 runs one pass, and vad=true cuts the audio: drop one of them",
       ));
     }
-    let diarize_flag = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false);
-    let diarize = diarize_flag || format == "diarized_json";
 
     let name = field("model")?.unwrap_or_default();
     let model = self.select(&name, options.language.as_deref(), diarize)?;
@@ -669,6 +824,43 @@ impl Server {
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
     let raw = query("encode").as_deref() == Some("false");
     let mut fields = Vec::new();
+
+    // Everything here is known before the body: stream the pieces as they arrive, keeping only a
+    // rolling window of audio.
+    let streamable = channel == audio::ChannelMode::Mix
+      && !use_vad
+      && (!diarize || model.model.has_speakers())
+      && !matches!(segment_ms, Some(0 | u32::MAX));
+    if streamable {
+      let mut stream_options = options.clone();
+      stream_options.window_ms = segment_ms;
+      let t_asr = Instant::now();
+      let mut stream = model.model._stream(&stream_options).map_err(transcribe_error)?;
+      let mut failure = None;
+      stream_form_audio_into(r, w, head, "audio_file", raw, channel, &mut fields, |samples| {
+        match stream.push(&model.model, samples) {
+          Ok(()) => ControlFlow::Continue(()),
+          Err(e) => {
+            failure = Some(e);
+            ControlFlow::Break(())
+          }
+        }
+      })?;
+      if let Some(e) = failure {
+        return Err(transcribe_error(e));
+      }
+      let ms = (stream.total_samples() / 16) as u32;
+      let (t, starts) = stream.finish(&model.model).map_err(transcribe_error)?;
+      let asr_ms = t_asr.elapsed().as_millis();
+      return match translate_to.as_deref() {
+        Some(target) => reply_translate_transcript(
+          &model, t, &starts, ms, format, diarize, None, &options, || self.translator(), target,
+          &glossary, asr_ms,
+        ),
+        None => Ok(reply_transcript(&model, &t, &starts, ms, format, diarize, None, &options)),
+      };
+    }
+
     let pcm = stream_form_audio(r, w, head, "audio_file", raw, channel, &mut fields)?;
     options.vad = self.vad(use_vad)?;
     let turns = match speakers {
@@ -961,6 +1153,64 @@ impl Server {
     }
   }
 
+  /// How much audio the file callback buffers before it starts transcribing as it streams: two
+  /// windows of the model, or `None` when the request asks for one pass.
+  fn buffer_cap(&self, seen: &[(String, Vec<u8>)]) -> Res<Option<usize>> {
+    let field = |name| form_field(seen, name);
+    let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
+    let window = match segment_ms {
+      Some(0 | u32::MAX) => return Ok(None),
+      Some(ms) => ms,
+      None => self.given(0)?.model.max_audio_ms().unwrap_or(60_000),
+    };
+    Ok(Some(2 * (window as usize).saturating_mul(16)))
+  }
+
+  /// The model and options to transcribe the file as it streams with, from the fields sent
+  /// before it; `None` when this request needs the whole audio (a VAD, another channel, or
+  /// diarization by a model without native speakers).
+  fn stream_start(&self, seen: &[(String, Vec<u8>)]) -> Res<Option<StreamStart>> {
+    let field = |name| form_field(seen, name);
+    let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
+    if matches!(segment_ms, Some(0 | u32::MAX)) {
+      return Ok(None);
+    }
+    let use_vad = parse_bool("vad", field("vad")?.as_deref())?.unwrap_or(self.vad_default);
+    if use_vad {
+      return Ok(None);
+    }
+    if parse_channel(field("channel")?.as_deref())? != audio::ChannelMode::Mix {
+      return Ok(None);
+    }
+
+    let format = field("response_format")?.filter(|f| !f.is_empty()).unwrap_or("json".into());
+    let diarize = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false)
+      || format == "diarized_json";
+
+    let mut options = wavo::Options::default();
+    options.language = field("language")?.filter(|l| !l.is_empty());
+    let hotwords = form_text(seen, HOTWORDS_FIELD, MAX_HOTWORDS)?;
+    options.hotwords = match &hotwords {
+      Some(terms) => {
+        let mut list = Vec::new();
+        crate::add_terms(&mut list, &terms.replace(',', "\n"));
+        list
+      }
+      None => self.hotwords.clone(),
+    };
+    options.clean = parse_bool("clean", field("clean")?.as_deref())?.unwrap_or(self.clean);
+    options.window_ms = segment_ms;
+
+    let name = field("model")?.unwrap_or_default();
+    let model = self.select(&name, options.language.as_deref(), diarize)?;
+    if diarize && !model.model.has_speakers() {
+      return Ok(None);
+    }
+
+    let used = Used { language: options.language.clone(), hotwords, segment_ms };
+    Ok(Some(StreamStart { model, options, used }))
+  }
+
   /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
   /// downloaded.
   fn pick_info(&self, m: &'static ModelInfo, name: &str) -> Res<Arc<Loaded>> {
@@ -1072,6 +1322,91 @@ fn wanted(name: &str) -> Option<&'static ModelInfo> {
     Err(_) => return None,
   };
   (!m.diarization() && !m.vad() && !m.translation()).then_some(m)
+}
+
+/// Whether a request's `model` name is no different from the model `used` a stream already
+/// started with: an explicit model of the same name, or a default/alias whose routing is decided
+/// by the language the stream also checks.
+fn same_model(used: &ModelInfo, name: &str) -> bool {
+  wanted(name).is_none_or(|m| m.name == used.name)
+}
+
+/// Rejects form fields after the file that would change what a started stream already used:
+/// `used` is what it ran with, `model` its model, `speakers` whether that model has native
+/// speakers, and `vad_default` the server's.
+fn check_streamed(
+  used: &Used,
+  model: &ModelInfo,
+  speakers: bool,
+  vad_default: bool,
+  fields: &[(String, Vec<u8>)],
+  diarize: bool,
+) -> Res<()> {
+  let check_len = |name: &str, value: &[u8], max: usize| -> Res<String> {
+    if value.len() > max {
+      return Err(fail(400, format!("the form field {name} is over {max} bytes")));
+    }
+    Ok(String::from_utf8_lossy(value).trim().to_string())
+  };
+  let change = |what: &str| {
+    fail(
+      400,
+      format!(
+        "{what} came after the audio: send form fields before file, or use POST /asr query params"
+      ),
+    )
+  };
+  // Check every occurrence (not only the first) so a conflicting duplicate field after `file`
+  // cannot slip past a matching one sent before it.
+  for (name, value) in fields {
+    match name.as_str() {
+      "vad" => {
+        let raw = check_len(name, value, MAX_FIELD)?;
+        if parse_bool("vad", Some(&raw))?.unwrap_or(vad_default) {
+          return Err(change("vad=true"));
+        }
+      }
+      "window_ms" => {
+        let raw = check_len(name, value, MAX_FIELD)?;
+        if let Some(ms) = parse_window(Some(&raw), None)?
+          && Some(ms) != used.segment_ms
+        {
+          return Err(change("window_ms/segment"));
+        }
+      }
+      "segment" => {
+        let raw = check_len(name, value, MAX_FIELD)?;
+        if let Some(ms) = parse_window(None, Some(&raw))?
+          && Some(ms) != used.segment_ms
+        {
+          return Err(change("window_ms/segment"));
+        }
+      }
+      "model" => {
+        let raw = check_len(name, value, MAX_FIELD)?;
+        if !raw.is_empty() && !same_model(model, &raw) {
+          return Err(change("model"));
+        }
+      }
+      "language" => {
+        let raw = check_len(name, value, MAX_FIELD)?;
+        if !raw.is_empty() && used.language.as_deref() != Some(raw.as_str()) {
+          return Err(change("language"));
+        }
+      }
+      HOTWORDS_FIELD => {
+        let raw = check_len(name, value, MAX_HOTWORDS)?;
+        if used.hotwords.as_deref() != Some(raw.as_str()) {
+          return Err(change("hotwords"));
+        }
+      }
+      _ => {}
+    }
+  }
+  if diarize && !speakers {
+    return Err(change("diarize"));
+  }
+  Ok(())
 }
 
 /// Parses the optional `channel` query parameter (`mix`, `center`, or `auto-center`).
@@ -1265,6 +1600,27 @@ fn stream_form_audio<R: BufRead + Send + Sync>(
   Ok(pcm)
 }
 
+/// Streams the multipart form's audio field `field` into `out` as it decodes, collecting small
+/// fields; `out` returning [`ControlFlow::Break`] stops decoding and drains the rest.
+fn stream_form_audio_into<R: BufRead + Send + Sync>(
+  r: &mut R,
+  w: &mut impl Write,
+  head: &Head,
+  field: &str,
+  raw: bool,
+  channel: audio::ChannelMode,
+  fields: &mut Vec<(String, Vec<u8>)>,
+  mut out: impl FnMut(&[f32]) -> ControlFlow<()>,
+) -> Res<()> {
+  let found = http::multipart_stream(r, w, head, MAX_BODY, field, fields, |filename, reader| {
+    stream_audio_into(reader, extension(filename), raw, channel, &mut out)
+  })?;
+  if found.is_none() {
+    return Err(fail(400, format!("send the audio in the form field {field}")));
+  }
+  Ok(())
+}
+
 /// Reads a request's audio part into `pcm`, streaming it: `raw` 16 kHz mono 16-bit PCM, or a
 /// file `ext` names the format of.
 fn stream_audio<R: BufRead + Send + Sync>(
@@ -1362,6 +1718,17 @@ fn reply(
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
 ) -> Res<Reply> {
+  let (t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
+  Ok(reply_transcript(m, &t, &starts, (pcm.len() / 16) as u32, format, diarize, turns, o))
+}
+
+/// `pcm` through [`split::transcribe`], with `segment_ms` as the piece length.
+fn transcribe_pcm(
+  m: &Loaded,
+  pcm: &[f32],
+  o: &wavo::Options,
+  segment_ms: Option<u32>,
+) -> Res<(wavo::Transcript, Vec<usize>)> {
   let transcript = if o.language.is_some() && !m.model.takes_language() {
     let mut o = o.clone();
     o.language = None;
@@ -1369,12 +1736,28 @@ fn reply(
   } else {
     split::transcribe(&m.model, pcm, segment_ms, o, |_, _| ())
   };
-  let (t, starts) = transcript.map_err(|e| match e {
+  transcript.map_err(transcribe_error)
+}
+
+/// A transcription error as an HTTP failure: 400 for a bad request, else 500.
+fn transcribe_error(e: wavo::Error) -> Fail {
+  match e {
     wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
     e => fail(500, format!("transcribing: {e}")),
-  })?;
+  }
+}
 
-  let ms = (pcm.len() / 16) as u32;
+#[allow(clippy::too_many_arguments)]
+fn reply_transcript(
+  m: &Loaded,
+  t: &wavo::Transcript,
+  starts: &[usize],
+  ms: u32,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  o: &wavo::Options,
+) -> Reply {
   let speaker_utterances = || {
     let mut utterances = t.utterances(turns.unwrap_or_default());
     if !m.timed && !m.model.has_speakers() {
@@ -1421,7 +1804,7 @@ fn reply(
     }
   };
   let note = format!("{}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
-  Ok(Reply { content_type, body, note })
+  Reply { content_type, body, note }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1438,21 +1821,32 @@ fn reply_translate(
   glossary: &[(String, String)],
 ) -> Res<Reply> {
   let t_asr = Instant::now();
-  let transcript = if o.language.is_some() && !m.model.takes_language() {
-    let mut o = o.clone();
-    o.language = None;
-    split::transcribe(&m.model, &pcm, segment_ms, &o, |_, _| ())
-  } else {
-    split::transcribe(&m.model, &pcm, segment_ms, o, |_, _| ())
-  };
-  let (t, starts) = transcript.map_err(|e| match e {
-    wavo::Error::Language(_) | wavo::Error::AudioTooLong { .. } => fail(400, e.to_string()),
-    e => fail(500, format!("transcribing: {e}")),
-  })?;
+  let (t, starts) = transcribe_pcm(m, &pcm, o, segment_ms)?;
   let asr_ms = t_asr.elapsed().as_millis();
   let ms = (pcm.len() / 16) as u32;
   // The audio is no longer needed: free it before the translation model loads.
   drop(pcm);
+  reply_translate_transcript(
+    m, t, &starts, ms, format, diarize, turns, o, load, target, glossary, asr_ms,
+  )
+}
+
+/// The translation of an already transcribed `t`, with `starts` and `ms` as in [`reply`].
+#[allow(clippy::too_many_arguments)]
+fn reply_translate_transcript(
+  m: &Loaded,
+  t: wavo::Transcript,
+  starts: &[usize],
+  ms: u32,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  o: &wavo::Options,
+  load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
+  target: &str,
+  glossary: &[(String, String)],
+  asr_ms: u128,
+) -> Res<Reply> {
   let translator = load()?;
   let mut t_in = t.clone();
   if t_in.utterances.is_empty() && diarize {
@@ -1911,6 +2305,41 @@ mod tests {
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
     assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
     assert_eq!(wanted("index-translate-2b"), None, "not a speech-to-text model");
+  }
+
+  /// Trailing form fields are fine when they match what the stream started with, and a 400 when
+  /// they would change it.
+  #[test]
+  fn streamed_fields_match_or_reject() {
+    let whisper = hub::lookup("whisper-tiny").unwrap();
+    let used = Used { language: Some("en".into()), hotwords: None, segment_ms: None };
+    let fields = |pairs: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+      pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
+    };
+    let check = |fields: &[(String, Vec<u8>)], diarize: bool| {
+      check_streamed(&used, whisper, false, false, fields, diarize)
+    };
+
+    // The same fields, sent before or after the file, are fine.
+    assert_eq!(check(&fields(&[("model", "whisper-tiny"), ("language", "en")]), false), Ok(()));
+    // A default model name or an alias is no contradiction.
+    assert_eq!(check(&fields(&[("model", "whisper-1")]), false), Ok(()));
+
+    for bad in [
+      fields(&[("model", "moonshine-tiny")]),
+      fields(&[("language", "ja")]),
+      fields(&[("window_ms", "15000")]),
+      fields(&[("vad", "true")]),
+      fields(&[("hotwords", "QuirkQuid")]),
+    ] {
+      let e = check(&bad, false).unwrap_err();
+      assert_eq!(e.status, 400, "{bad:?}");
+      assert!(e.message.contains("after the audio"), "{}", e.message);
+    }
+
+    // Diarization after the file needs native speakers.
+    assert!(check(&[], true).is_err());
+    assert_eq!(check_streamed(&used, whisper, true, false, &[], true), Ok(()));
   }
 
   #[test]

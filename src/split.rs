@@ -13,9 +13,9 @@ const FRAME: usize = 160;
 /// sentences to gaps between words.
 const WINDOW: usize = 30;
 /// The last piece is at least this many samples (1 s).
-const MIN_TAIL: usize = 16000;
+pub(crate) const MIN_TAIL: usize = 16000;
 /// The shortest piece `split` makes, in ms.
-const MIN_MS: u32 = 5000;
+pub(crate) const MIN_MS: u32 = 5000;
 
 /// Splits 16 kHz audio at its quietest moments into pieces of at most `max_ms` milliseconds, and
 /// returns their sample ranges: contiguous, covering all of `pcm`, one range when it fits.
@@ -42,28 +42,57 @@ const MIN_MS: u32 = 5000;
 /// assert_eq!((pieces[0].start, pieces[2].end), (0, pcm.len()));
 /// ```
 pub fn split(pcm: &[f32], max_ms: u32) -> Vec<Range<usize>> {
-  let max = (max_ms.max(MIN_MS) as usize).saturating_mul(16);
+  let max = max_samples(max_ms);
   // Audio that fits takes no energy pass.
   let fits = pcm.len() <= max;
-  let frames = pcm.chunks(FRAME).take(if fits { 0 } else { usize::MAX });
-  let energy: Vec<f32> = frames.map(|f| f.iter().map(|x| x * x).sum()).collect();
+  let energy: Vec<f32> = match fits {
+    true => Vec::new(),
+    false => frame_energy(pcm),
+  };
   let (mut out, mut start) = (Vec::new(), 0);
   while pcm.len() - start > max {
-    let first = (start + max / 2) / FRAME;
-    let end = (start + max).min(pcm.len() - MIN_TAIL) / FRAME;
-    let sums: Vec<f32> =
-      (first..=end - WINDOW).map(|f| energy[f..f + WINDOW].iter().sum()).collect();
-    let least = sums.iter().copied().fold(f32::INFINITY, f32::min);
-    // None only when every sum is NaN: then the latest window.
-    let quiet = sums.iter().rposition(|&s| s <= 2.0 * least);
-    let window = first + quiet.unwrap_or(sums.len() - 1);
-    let frames = (window..window + WINDOW).rev();
-    let cut = frames.min_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap() * FRAME;
+    let cut = next_cut(pcm.len(), &energy, start, max);
     out.push(start..cut);
     start = cut;
   }
   out.push(start..pcm.len());
   out
+}
+
+/// `max_ms` as samples: below [`MIN_MS`] counts as it.
+fn max_samples(max_ms: u32) -> usize {
+  (max_ms.max(MIN_MS) as usize).saturating_mul(16)
+}
+
+/// The energy of each 10 ms frame of `pcm`: the sum of its squared samples.
+fn frame_energy(pcm: &[f32]) -> Vec<f32> {
+  pcm.chunks(FRAME).map(|f| f.iter().map(|x| x * x).sum()).collect()
+}
+
+/// The cut ending the piece of `pcm` that starts at `start` (a frame start) and may run `max`
+/// samples, in the audio of `len` samples whose frame energies are `energy`: what [`split`] cuts
+/// at there. `len - start` must be past `max`.
+fn next_cut(len: usize, energy: &[f32], start: usize, max: usize) -> usize {
+  let first = (start + max / 2) / FRAME;
+  let end = (start + max).min(len - MIN_TAIL) / FRAME;
+  let sums: Vec<f32> =
+    (first..=end - WINDOW).map(|f| energy[f..f + WINDOW].iter().sum()).collect();
+  let least = sums.iter().copied().fold(f32::INFINITY, f32::min);
+  // None only when every sum is NaN: then the latest window.
+  let quiet = sums.iter().rposition(|&s| s <= 2.0 * least);
+  let window = first + quiet.unwrap_or(sums.len() - 1);
+  let frames = (window..window + WINDOW).rev();
+  frames.min_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap() * FRAME
+}
+
+/// The cut [`split`] would make in `pcm` at its first piece (`max_ms` below 5000 counts as 5000):
+/// `None` when it fits in one piece.
+pub(crate) fn cut_one(pcm: &[f32], max_ms: u32) -> Option<usize> {
+  let max = max_samples(max_ms);
+  if pcm.len() <= max {
+    return None;
+  }
+  Some(next_cut(pcm.len(), &frame_energy(pcm), 0, max))
 }
 
 /// Appends the transcript of the next piece, its token times already from the start of the
@@ -205,6 +234,34 @@ mod tests {
     assert_eq!(split(&pcm, 1_000), ranges, "under 5 s counts as 5 s");
     let nan = vec![f32::NAN; 12 * SEC];
     check_ranges(&split(&nan, 5_000), nan.len(), 5 * SEC);
+  }
+
+  /// Cutting one piece at a time off the front is the same as splitting the whole.
+  #[test]
+  fn cut_one_matches_split() {
+    let pauses = [(8_000, 600), (21_000, 500), (45_000, 400)];
+    for (ms, floor) in [(47_400, 0.0), (130_000, 0.001), (12_000, 0.0)] {
+      let pcm = audio(ms, &pauses, floor);
+      for max in [5_000, 15_000, 25_000, u32::MAX] {
+        let mut cuts = Vec::new();
+        let mut rest = &pcm[..];
+        while let Some(cut) = cut_one(rest, max) {
+          cuts.push(pcm.len() - rest.len() + cut);
+          rest = &rest[cut..];
+        }
+        let expected: Vec<usize> = split(&pcm, max).iter().skip(1).map(|r| r.start).collect();
+        assert_eq!(cuts, expected, "{ms} ms at {max}");
+      }
+    }
+
+    // Exact fit, an empty tail and an empty audio cut nothing.
+    let exact = vec![0.5f32; 5_000 * 16];
+    assert_eq!(cut_one(&exact, 5_000), None);
+    assert_eq!(cut_one(&[], 25_000), None);
+    let past = [&exact[..], &[0.0; 16]].concat();
+    let cut = cut_one(&past, 5_000).unwrap();
+    assert!((5_000 * 16 / 2..=5_000 * 16).contains(&cut), "{cut}");
+    assert!(past.len() - cut >= MIN_TAIL, "the tail stays");
   }
 
   #[test]
