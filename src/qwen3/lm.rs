@@ -136,6 +136,16 @@ impl Buffers {
   }
 }
 
+/// One lane of a batched prefill for [`record_prefill`](Lm::record_prefill): its rows, cache
+/// position, physical lane, and residual stream (in place of `Buffers::x`).
+#[derive(Clone, Copy)]
+pub(crate) struct PrefillLane<'a> {
+  pub rows: usize,
+  pub pos: usize,
+  pub lane: usize,
+  pub x: &'a Buffer,
+}
+
 /// Packs the physical lanes of the active rows into the 16-bit mask the batched kernels decode
 /// (via [`crate::gpu::pack_lane_mask`]): compact row `ci` maps to the `ci`-th set bit.
 fn pack_lane_map(active_lanes: &[usize]) -> u32 {
@@ -344,91 +354,131 @@ impl Lm {
 
   /// [`record_rows`](Self::record_rows) into lane `lane`'s KV cache, for a batch's prefill.
   pub fn record_rows_at(&self, p: &mut Pass, b: &Buffers, rows: usize, pos: usize, lane: usize) {
-    assert!(
-      lane < b.lanes && pos + rows <= b.cols && rows <= b.rows,
-      "record_rows_at: lane {lane} ({} lanes), pos {pos} + rows {rows} (cols {}, rows {})",
-      b.lanes,
-      b.cols,
-      b.rows
-    );
-    let c = &self.cfg;
-    let (d, q, kv, stride) = (c.d, c.q(), c.kv(), c.qkv());
-    let rope = Some((&b.rope, pos));
-    let kv_off = lane * b.cols * kv;
-    if b.q8_scales.is_some() {
-      assert_eq!(pos, 0, "record_rows_at with Q8_0 KV requires pos == 0");
+    self.record_prefill(p, b, &[PrefillLane { rows, pos, lane, x: &b.x }]);
+  }
+
+  /// Records several lanes' [`record_rows_at`](Self::record_rows_at) in one sweep of the layers,
+  /// each over its own residual stream: a batch pays one flush per layer
+  /// (`Pass::layers_range`) instead of one per lane per layer. Every lane's kernels, their order
+  /// and their numbers are exactly the ones it gets alone.
+  ///
+  /// `b.x` holds one lane's rows, so the caller keeps the others' residual streams and passes
+  /// them in `lanes`. To use it from `src/moss/mod.rs`'s grouped prefill, embed each lane's
+  /// prompt into its own residual buffer (today `lm_prefill` writes them all to `b.x` through
+  /// `record_embed`) and replace the per-lane `record_rows_at` calls with one `record_prefill`.
+  pub(crate) fn record_prefill(&self, p: &mut Pass, b: &Buffers, lanes: &[PrefillLane<'_>]) {
+    assert!(!lanes.is_empty(), "record_prefill needs at least one lane");
+    for l in lanes {
+      assert!(
+        l.lane < b.lanes && l.pos + l.rows <= b.cols && l.rows <= b.rows,
+        "record_rows_at: lane {} ({} lanes), pos {} + rows {} (cols {}, rows {})",
+        l.lane,
+        b.lanes,
+        l.pos,
+        l.rows,
+        b.cols,
+        b.rows
+      );
+      if b.q8_scales.is_some() {
+        assert_eq!(l.pos, 0, "record_rows_at with Q8_0 KV requires pos == 0");
+      }
     }
+    let c = &self.cfg;
+    let dims = [c.d, c.q(), c.kv(), c.qkv()];
+    let group = c.heads / c.kv_heads;
     p.layers_range(self.layers.len(), |p, i| {
       let l = &self.layers[i];
       let cache = &b.cache[i];
       let scales = b.q8_scales.as_ref().map(|s| &s[i]);
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
-      p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
-      match (&l.heads, rope) {
-        (Some(heads), rope) => p.qk_norm_order(
-          &b.qkv,
-          heads,
-          rows,
-          [stride, c.heads, c.kv_heads, c.hd],
-          c.eps,
-          rope,
-          c.rope_first,
-        ),
-        // No learned head norm: rotate q and k in place, each over its own heads.
-        (None, Some((table, pos))) => {
-          p.rope_heads(&b.qkv, rows, [stride, 0, c.heads, c.hd], (table, pos));
-          p.rope_heads(&b.qkv, rows, [stride, c.q(), c.kv_heads, c.hd], (table, pos));
-        }
-        (None, None) => {}
+      for lane in lanes {
+        self.record_layer_at(p, b, *lane, l, cache, scales, group, dims);
       }
-      let group = c.heads / c.kv_heads;
-      if let (Some(scales), Some(prefill_kv)) = (scales, b.prefill_kv.as_ref()) {
-        p.pack_at(&b.qkv, [q, stride], prefill_kv, 0, rows, kv, [rows, 0]);
-        p.attend_rows_at(
-          &b.qkv,
-          prefill_kv,
-          0,
-          (&b.part, b.part_len),
-          &b.att,
-          [rows, rows],
-          [rows, stride],
-          c.heads,
-          c.hd,
-          group,
-        );
-        p.q3b_pack_q8(
-          &b.qkv,
-          [q, stride],
-          cache,
-          scales,
-          lane,
-          rows,
-          [b.cols, 0],
-          [c.kv_heads, c.hd],
-        );
-      } else {
-        p.pack_at(&b.qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
-        let (n, at) = ([pos + rows, b.cols], [rows, stride]);
-        p.attend_rows_at(
-          &b.qkv,
-          cache,
-          kv_off,
-          (&b.part, b.part_len),
-          &b.att,
-          n,
-          at,
-          c.heads,
-          c.hd,
-          group,
-        );
-      }
-      p.gemm(&b.att, &l.out, &b.x, rows, Epilogue::Residual(1.0));
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
-      p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
-      p.swiglu_rows_layout(&b.h, &b.f, rows, c.d_ff, true);
-      p.gemm(&b.f, &l.down, &b.x, rows, Epilogue::Residual(1.0));
-      &b.x
+      lanes[lanes.len() - 1].x
     });
+  }
+
+  /// One layer of [`record_prefill`](Self::record_prefill) for one lane, over `lane.x` instead
+  /// of `b.x`; `dims` is `[d, q, kv, qkv]`.
+  #[allow(clippy::too_many_arguments)]
+  fn record_layer_at(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    lane: PrefillLane<'_>,
+    l: &Layer,
+    cache: &Buffer,
+    scales: Option<&Buffer>,
+    group: usize,
+    [d, q, kv, stride]: [usize; 4],
+  ) {
+    let c = &self.cfg;
+    let (rows, pos, x) = (lane.rows, lane.pos, lane.x);
+    let rope = Some((&b.rope, pos));
+    let kv_off = lane.lane * b.cols * kv;
+    p.rms_norm(x, &l.norm_attn, &b.y, None, rows, d, c.eps);
+    p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
+    match (&l.heads, rope) {
+      (Some(heads), rope) => p.qk_norm_order(
+        &b.qkv,
+        heads,
+        rows,
+        [stride, c.heads, c.kv_heads, c.hd],
+        c.eps,
+        rope,
+        c.rope_first,
+      ),
+      // No learned head norm: rotate q and k in place, each over its own heads.
+      (None, Some((table, pos))) => {
+        p.rope_heads(&b.qkv, rows, [stride, 0, c.heads, c.hd], (table, pos));
+        p.rope_heads(&b.qkv, rows, [stride, c.q(), c.kv_heads, c.hd], (table, pos));
+      }
+      (None, None) => {}
+    }
+    if let (Some(scales), Some(prefill_kv)) = (scales, b.prefill_kv.as_ref()) {
+      p.pack_at(&b.qkv, [q, stride], prefill_kv, 0, rows, kv, [rows, 0]);
+      p.attend_rows_at(
+        &b.qkv,
+        prefill_kv,
+        0,
+        (&b.part, b.part_len),
+        &b.att,
+        [rows, rows],
+        [rows, stride],
+        c.heads,
+        c.hd,
+        group,
+      );
+      p.q3b_pack_q8(
+        &b.qkv,
+        [q, stride],
+        cache,
+        scales,
+        lane.lane,
+        rows,
+        [b.cols, 0],
+        [c.kv_heads, c.hd],
+      );
+    } else {
+      p.pack_at(&b.qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
+      let (n, at) = ([pos + rows, b.cols], [rows, stride]);
+      p.attend_rows_at(
+        &b.qkv,
+        cache,
+        kv_off,
+        (&b.part, b.part_len),
+        &b.att,
+        n,
+        at,
+        c.heads,
+        c.hd,
+        group,
+      );
+    }
+    p.gemm(&b.att, &l.out, x, rows, Epilogue::Residual(1.0));
+    p.rms_norm(x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
+    p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
+    p.swiglu_rows_layout(&b.h, &b.f, rows, c.d_ff, true);
+    p.gemm(&b.f, &l.down, x, rows, Epilogue::Residual(1.0));
   }
 
   /// Records a step on the token `ids[i]` (u32 bits) at position `pos`, its logits into
@@ -1083,6 +1133,61 @@ mod tests {
         }
       }
       assert!(max_err < 0.08, "hd={hd}: Q8_0 KV max logit diff {max_err} too large");
+    }
+  }
+
+  /// A batched prefill (`record_prefill`: several lanes in one layer sweep, each over its own
+  /// residual stream) leaves every lane's residual stream exactly as that lane's own
+  /// `record_rows_at` does, for F16 and Q8_0 KV caches.
+  #[test]
+  fn prefill_lanes_match_record_rows_at() {
+    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let lm = tiny(&gpu);
+    let cols = 64;
+    let table = rope_table(10_000.0, lm.cfg.hd, cols);
+    let prompts: [&[u32]; 3] = [&[1, 5, 7, 9], &[2, 3, 9, 11, 13], &[4, 6, 8]];
+    for q8 in [false, true] {
+      let lanes = prompts.len();
+      let max_pre = prompts.iter().map(|p| p.len()).max().unwrap();
+      let bb = if q8 {
+        lm.batch_buffers_q8(&gpu, max_pre, cols, lanes, &table)
+      } else {
+        lm.batch_buffers(&gpu, max_pre, cols, lanes, &table)
+      };
+      let elems = bb.x.size() as usize / 4;
+      let x: Vec<Vec<f32>> = (0..lanes).map(|l| random(elems, 30 + l as u32)).collect();
+      let xb: Vec<Buffer> = x.iter().map(|v| gpu.buffer(v.len())).collect();
+      for l in 0..lanes {
+        gpu.write(&xb[l], &x[l]);
+      }
+      let prefill: Vec<PrefillLane<'_>> = prompts
+        .iter()
+        .enumerate()
+        .map(|(l, prompt)| PrefillLane { rows: prompt.len() - 1, pos: 0, lane: l, x: &xb[l] })
+        .collect();
+
+      // One sweep for all lanes, then each lane's residual stream read back.
+      let read = gpu.readback(elems);
+      let mut got = Vec::with_capacity(lanes);
+      got.push(
+        gpu
+          .run(&mut Groups::new(), &xb[0], &read, elems, |p| lm.record_prefill(p, &bb, &prefill))
+          .unwrap(),
+      );
+      for xl in xb.iter().skip(1) {
+        got.push(gpu.run(&mut Groups::new(), xl, &read, elems, |_p| {}).unwrap());
+      }
+
+      for l in 0..lanes {
+        gpu.write(&bb.x, &x[l]);
+        let want = gpu
+          .run(&mut Groups::new(), &bb.x, &gpu.readback(elems), elems, |p| {
+            lm.record_rows_at(p, &bb, prompts[l].len() - 1, 0, l);
+          })
+          .unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(bits(&got[l]), bits(&want), "q8={q8} lane {l}");
+      }
     }
   }
 
