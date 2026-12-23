@@ -26,8 +26,8 @@ use crate::qwen3::lm::{Buffers as LmBuffers, Config as LmConfig, Lm, PrefillLane
 use crate::qwen3::{STOP, TRIM, repeating, trim};
 use crate::transformer::{self, Block, Encoder as Blocks, parallel, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
-use crate::whisper::tokenizer::{self, Merges, Tokenizer};
-use crate::{Device, Piece, Transcript};
+use crate::whisper::tokenizer::{Merges, Tokenizer};
+use crate::{Device, Piece, Transcript, text};
 
 pub mod ane;
 mod cpu;
@@ -1741,7 +1741,7 @@ impl Moss {
   ) -> (String, Vec<parse::Segment>) {
     let tok_ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
     let pieces =
-      tokenizer::pieces(|id| if id < self.tok.len() { self.tok.bytes(id) } else { &[] }, &tok_ids);
+      text::pieces(|id| if id < self.tok.len() { self.tok.bytes(id) } else { &[] }, &tok_ids);
     let raw = pieces.concat();
     let mut segments = parse_window_output(&raw, Some(max_duration_ms));
     for seg in &mut segments {

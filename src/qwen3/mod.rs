@@ -25,7 +25,7 @@ use crate::gpu::{ArenaSlot, Buffer, Gpu, Groups};
 use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, text};
 
 const ARCH: &str = "qwen3_asr";
 /// Decoder steps in the first GPU pass, each on the token the one before chose.
@@ -407,7 +407,7 @@ impl Qwen3 {
       NAMES.iter().find(|n| n.1 == name).map(|n| n.0.to_string())
     });
     let ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-    let pieces = tokenizer::pieces(|id| self.tok.bytes(id), &ids);
+    let pieces = text::pieces(|id| self.tok.bytes(id), &ids);
     let text = tokenizer::trim(&pieces.concat()).to_string();
     if text.is_empty() {
       return Transcript { language, ..Default::default() };

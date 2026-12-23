@@ -24,7 +24,7 @@ use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, Groups, Recorded};
 use crate::transformer::{self, Decoder, Steps};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, text};
 
 /// The no-speech skip: a window is dropped when the no-speech probability is above this and the
 /// average log-probability of its tokens below `LOGPROB`.
@@ -291,7 +291,7 @@ impl Whisper {
       }
       let (segments, advance) = search::retrieve(&self.ids, &generated, frames);
       for s in segments {
-        let pieces = tokenizer::pieces(|id| self.tok.bytes(id), &s.text);
+        let pieces = text::pieces(|id| self.tok.bytes(id), &s.text);
         if tokenizer::trim(&pieces.concat()).is_empty() {
           continue;
         }

@@ -328,6 +328,7 @@ mod sentencepiece;
 mod sortformer;
 mod speakers;
 mod split;
+mod text;
 mod transformer;
 mod translate;
 mod vad;

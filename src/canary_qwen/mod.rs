@@ -24,7 +24,7 @@ use crate::qwen3::cpu as on_cpu;
 use crate::qwen3::lm::{self, Lm};
 use crate::transformer::rope_table;
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, text};
 
 /// Decoder steps in one GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
@@ -246,7 +246,7 @@ impl CanaryQwen {
   /// The transcript of the generated `ids`.
   fn text(&self, ids: &[u32]) -> Transcript {
     let ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-    let pieces = tokenizer::pieces(|id| self.tok.bytes(id), &ids);
+    let pieces = text::pieces(|id| self.tok.bytes(id), &ids);
     let text = tokenizer::trim(&pieces.concat()).to_string();
     if text.is_empty() {
       return Transcript::default();
