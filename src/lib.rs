@@ -1456,6 +1456,47 @@ impl Model {
     }
   }
 
+  /// Whether [`Self::_transcribe_batch`] runs multiple single-window clips together on the GPU.
+  /// For `wavo serve`; not part of the API.
+  #[doc(hidden)]
+  pub fn _supports_batch(&self) -> bool {
+    matches!(&self.family, Family::Moss(m) if m.gpu_batched())
+  }
+
+  /// Transcribes several single-window 16 kHz mono clips with shared `options` in one GPU batch
+  /// where supported (currently MOSS on GPU without ANE), else sequentially. Returns one result
+  /// per input clip in the same order so silent clips and per-clip errors stay isolated.
+  /// For `wavo serve`; not part of the API.
+  #[doc(hidden)]
+  pub fn _transcribe_batch(
+    &self,
+    clips: &[&[f32]],
+    options: &Options,
+  ) -> Result<Vec<Result<Transcript>>> {
+    if clips.is_empty() {
+      return Ok(Vec::new());
+    }
+    match &self.family {
+      Family::Moss(m) => {
+        let lang = match &options.language {
+          Some(code) => language(code, &self.languages, self.language_tokens())?
+            .map(|i| self.languages[i].as_str()),
+          None => None,
+        };
+        let mut out = m.transcribe_batch(clips, lang, &options.hotwords);
+        if let [only] = &self.languages[..] {
+          for t in out.iter_mut().flatten() {
+            if t.language.is_none() {
+              t.language = Some(only.clone());
+            }
+          }
+        }
+        Ok(out)
+      }
+      _ => Ok(clips.iter().map(|pcm| self.transcribe_with(pcm, options)).collect()),
+    }
+  }
+
   /// Whether the model has a token or prompt hint per language to be told one with.
   fn language_tokens(&self) -> bool {
     match &self.family {

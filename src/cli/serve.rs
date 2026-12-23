@@ -139,13 +139,37 @@ impl<T> Slot<T> {
 /// A request's work in a [`ShortBatcher`]: it runs in the batch numbered by its argument.
 type Task = Box<dyn FnOnce(usize) -> Res<Reply> + Send>;
 
+/// Options that must match for two queued short clips to run in one GPU batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatchKey {
+  language: Option<String>,
+  hotwords: Vec<String>,
+}
+
+/// A single-window clip eligible for multi-input GPU batching (`_transcribe_batch`).
+struct ClipJob {
+  model: Arc<Loaded>,
+  pcm: Vec<f32>,
+  options: wavo::Options,
+  format: String,
+  diarize: bool,
+}
+
+/// Work queued inside a [`ShortBatcher`]: a generic request closure, or a batchable short clip.
+enum JobWork {
+  Task(Task),
+  Clip(Box<ClipJob>),
+}
+
 /// A request waiting in a [`ShortBatcher`]'s lane.
 struct ShortJob {
   /// The model it runs, which batching groups by: its whole identity, not just its name.
   model: &'static ModelInfo,
+  /// Compatibility key for multi-input GPU batching (`None` for single-request tasks).
+  key: Option<BatchKey>,
   /// Its audio length in samples, which batching groups by.
   samples: usize,
-  task: Task,
+  work: JobWork,
   /// Where its reply goes.
   done: mpsc::SyncSender<Res<Reply>>,
 }
@@ -159,11 +183,11 @@ struct Lane {
   queue: VecDeque<ShortJob>,
 }
 
-/// Opt-in short-clip batching (`WAVO_BATCH_SHORT`): the grouping and dispatch layer for requests
-/// of the same model and a similar length. A request that finds the lane free runs at once, so a
-/// lone clip never waits for a partner; the ones queued behind it are grouped by a worker thread,
-/// never on the thread whose reply is already due. Execution of a batch's members is still one at
-/// a time until the model families take several inputs at once.
+/// Opt-in short-clip batching (`WAVO_BATCH_SHORT`): groups queued requests of the same model,
+/// similar length, and compatible options. A request that finds the lane free runs at once, so a
+/// lone clip never waits for a partner; queued requests are grouped by a worker thread, never on
+/// the thread whose reply is already due. Compatible short MOSS clips run together in one GPU wave
+/// via `_transcribe_batch`; other models still run one at a time on the lane thread.
 struct ShortBatcher {
   enabled: bool,
   lane: Mutex<Lane>,
@@ -188,19 +212,47 @@ impl ShortBatcher {
       let id = self.batches.fetch_add(1, Ordering::Relaxed);
       return call(task, id);
     }
+    self.enqueue_or_run(model, None, samples, JobWork::Task(Box::new(task)))
+  }
 
+  /// Runs a batchable single-window clip immediately when the lane is free, else queues it so
+  /// compatible clips run together in one `_transcribe_batch` call.
+  fn run_clip(self: &Arc<Self>, clip: ClipJob) -> Res<Reply> {
+    let samples = clip.pcm.len();
+    if !self.enabled || samples > SHORT_MAX {
+      let _id = self.batches.fetch_add(1, Ordering::Relaxed);
+      return run_single_clip(clip);
+    }
+    let model = clip.model.info;
+    let key = Some(BatchKey {
+      language: clip.options.language.clone(),
+      hotwords: clip.options.hotwords.clone(),
+    });
+    self.enqueue_or_run(model, key, samples, JobWork::Clip(Box::new(clip)))
+  }
+
+  fn enqueue_or_run(
+    self: &Arc<Self>,
+    model: &'static ModelInfo,
+    key: Option<BatchKey>,
+    samples: usize,
+    work: JobWork,
+  ) -> Res<Reply> {
     let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
     if !lane.running && lane.queue.is_empty() {
       lane.running = true;
       drop(lane);
       let id = self.batches.fetch_add(1, Ordering::Relaxed);
-      let reply = call(task, id);
+      let reply = match work {
+        JobWork::Task(task) => call(task, id),
+        JobWork::Clip(clip) => run_single_clip(*clip),
+      };
       self.finish(); // hands the queue to the worker, never runs it here
       return reply;
     }
 
     let (done, reply) = mpsc::sync_channel(1);
-    lane.queue.push_back(ShortJob { model, samples, task: Box::new(task), done });
+    lane.queue.push_back(ShortJob { model, key, samples, work, done });
     drop(lane);
     reply.recv().unwrap_or_else(|_| Err(fail(500, "the batch running it is gone")))
   }
@@ -217,35 +269,147 @@ impl ShortBatcher {
     let thread = std::thread::Builder::new().name("wavo-batch".into());
     if let Err(e) = thread.spawn(move || batcher.work()) {
       let msg = format!("starting the batch worker: {e}");
-      let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
-      let pending = std::mem::take(&mut lane.queue);
-      lane.running = false;
-      drop(lane);
-      for job in pending {
-        let _ = job.done.send(Err(fail(503, msg.clone())));
-      }
+      self.fail_queued(503, &msg);
+    }
+  }
+
+  /// Releases the lane and wakes every queued request with an error.
+  fn fail_queued(&self, status: u16, msg: &str) {
+    let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+    let pending = std::mem::take(&mut lane.queue);
+    lane.running = false;
+    drop(lane);
+    for job in pending {
+      let _ = job.done.send(Err(fail(status, msg.to_string())));
     }
   }
 
   /// Runs the queued requests, one batch at a time, until none are left.
   fn work(self: Arc<Self>) {
+    let mut guard = WorkerGuard { batcher: &self, active: true };
     loop {
       let batch = {
         let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         let batch = take_batch(&mut lane.queue);
         if batch.is_empty() {
           lane.running = false;
+          guard.active = false;
           return;
         }
         lane.running = true;
         batch
       };
       let id = self.batches.fetch_add(1, Ordering::Relaxed);
-      for ShortJob { task, done, .. } in batch {
-        let reply = call(task, id);
-        let _ = done.send(reply); // the request may be gone
+      if batch.iter().all(|job| matches!(job.work, JobWork::Clip(_))) {
+        let clips = batch
+          .into_iter()
+          .map(|job| match job.work {
+            JobWork::Clip(clip) => (*clip, job.done),
+            JobWork::Task(_) => unreachable!("checked all clips"),
+          })
+          .collect();
+        run_group(clips, run_single_clip, run_batch_clips);
+      } else {
+        for ShortJob { work, done, .. } in batch {
+          let reply = match work {
+            JobWork::Task(task) => call(task, id),
+            JobWork::Clip(clip) => run_single_clip(*clip),
+          };
+          let _ = done.send(reply); // the request may be gone
+        }
       }
     }
+  }
+}
+
+/// Releases the lane and fails queued callers if the batch worker unwinds unexpectedly.
+struct WorkerGuard<'a> {
+  batcher: &'a ShortBatcher,
+  active: bool,
+}
+
+impl Drop for WorkerGuard<'_> {
+  fn drop(&mut self) {
+    if self.active {
+      self.batcher.fail_queued(500, "the batch worker panicked");
+    }
+  }
+}
+
+/// Dispatches a homogeneous group: one item uses `run_single`, two or more call `run_batch` once
+/// and deliver each reply to its sender.
+fn run_group<T>(
+  mut group: Vec<(T, mpsc::SyncSender<Res<Reply>>)>,
+  run_single: impl FnOnce(T) -> Res<Reply>,
+  run_batch: impl FnOnce(&[T]) -> Vec<Res<Reply>>,
+) {
+  if group.len() == 1 {
+    let (item, done) = group.pop().expect("len is 1");
+    let _ = done.send(run_single(item));
+    return;
+  }
+  let (items, senders): (Vec<T>, Vec<_>) = group.into_iter().unzip();
+  let replies = run_batch(&items);
+  for (done, reply) in senders.into_iter().zip(replies) {
+    let _ = done.send(reply); // the request may be gone
+  }
+}
+
+fn run_single_clip(clip: ClipJob) -> Res<Reply> {
+  run_single_clip_ref(&clip)
+}
+
+fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
+  catch_unwind(AssertUnwindSafe(|| {
+    reply(&clip.model, &clip.pcm, &clip.options, None, &clip.format, clip.diarize, None)
+  }))
+  .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
+}
+
+/// Runs a batch of compatible clips in one `_transcribe_batch` call. Silent clips and per-clip
+/// preparation errors stay isolated in the returned `Vec<Result<Transcript>>`; each reply
+/// formatter is guarded against panics independently.
+fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
+  let Some(first) = batch.first() else { return Vec::new() };
+  let clips: Vec<&[f32]> = batch.iter().map(|c| c.pcm.as_slice()).collect();
+  let transcripts =
+    catch_unwind(AssertUnwindSafe(|| first.model.model._transcribe_batch(&clips, &first.options)));
+  match transcripts {
+    Ok(Ok(list)) if list.len() == batch.len() => batch
+      .iter()
+      .zip(list)
+      .map(|(job, res)| {
+        let t = res.map_err(transcribe_error)?;
+        catch_unwind(AssertUnwindSafe(|| {
+          reply_transcript(
+            &job.model,
+            &t,
+            &[0],
+            (job.pcm.len() / 16) as u32,
+            &job.format,
+            job.diarize,
+            None,
+            &job.options,
+          )
+        }))
+        .map_err(|_| fail(500, "wavo panicked"))
+      })
+      .collect(),
+    Ok(Ok(list)) => {
+      let msg = format!("batch returned {} transcripts for {} clips", list.len(), batch.len());
+      (0..batch.len()).map(|_| Err(fail(500, msg.clone()))).collect()
+    }
+    Ok(Err(e)) => {
+      let err = transcribe_error(e);
+      if err.status == 400 {
+        batch.iter().map(run_single_clip_ref).collect()
+      } else {
+        (0..batch.len())
+          .map(|_| Err(Fail { status: err.status, message: err.message.clone() }))
+          .collect()
+      }
+    }
+    Err(_) => (0..batch.len()).map(|_| Err(fail(500, "wavo panicked"))).collect(),
   }
 }
 
@@ -275,8 +439,10 @@ fn take_batch(queue: &mut VecDeque<ShortJob>) -> Vec<ShortJob> {
     let job = &queue[i];
     let next_min = min_samples.min(job.samples);
     let next_max = max_samples.max(job.samples);
-    let fits =
-      job.model == model && job.samples <= SHORT_MAX && next_max - next_min <= SHORT_SPREAD;
+    let fits = job.model == model
+      && job.key == batch[0].key
+      && job.samples <= SHORT_MAX
+      && next_max - next_min <= SHORT_SPREAD;
     if fits {
       min_samples = next_min;
       max_samples = next_max;
@@ -971,7 +1137,39 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
+    self.run_short(model, pcm, options, segment_ms, &format, diarize, turns)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn run_short(
+    &self,
+    model: Arc<Loaded>,
+    pcm: Vec<f32>,
+    options: wavo::Options,
+    segment_ms: Option<u32>,
+    format: &str,
+    diarize: bool,
+    turns: Option<Vec<wavo::Turn>>,
+  ) -> Res<Reply> {
     let samples = pcm.len();
+    let single_window =
+      segment_ms.is_none_or(|ms| ms == 0 || (ms as usize).saturating_mul(16) >= samples);
+    if self.batch.enabled
+      && samples <= SHORT_MAX
+      && model.model._supports_batch()
+      && options.vad.is_none()
+      && turns.is_none()
+      && single_window
+    {
+      return self.batch.run_clip(ClipJob {
+        model,
+        pcm,
+        options,
+        format: format.to_string(),
+        diarize,
+      });
+    }
+    let format = format.to_string();
     self.batch.run(model.info, samples, move |_| {
       reply(&model, &pcm, &options, segment_ms, &format, diarize, turns.as_deref())
     })
@@ -1108,12 +1306,7 @@ impl Server {
         target,
         &glossary,
       ),
-      None => {
-        let samples = pcm.len();
-        self.batch.run(model.info, samples, move |_| {
-          reply(&model, &pcm, &options, segment_ms, format, diarize, turns.as_deref())
-        })
-      }
+      None => self.run_short(model, pcm, options, segment_ms, format, diarize, turns),
     }
   }
 
@@ -3288,8 +3481,21 @@ mod tests {
     samples: usize,
   ) -> (ShortJob, mpsc::Receiver<Res<Reply>>) {
     let (done, reply) = mpsc::sync_channel(1);
-    let job = ShortJob { model, samples, task: Box::new(|_| Ok(short_reply(""))), done };
+    let job = ShortJob {
+      model,
+      key: None,
+      samples,
+      work: JobWork::Task(Box::new(|_| Ok(short_reply("")))),
+      done,
+    };
     (job, reply)
+  }
+
+  fn clip_key(language: Option<&str>, hotwords: &[&str]) -> Option<BatchKey> {
+    Some(BatchKey {
+      language: language.map(str::to_string),
+      hotwords: hotwords.iter().map(|s| s.to_string()).collect(),
+    })
   }
 
   /// Two short requests queued for the same model and a similar length run as one batch.
@@ -3376,7 +3582,13 @@ mod tests {
           seen.lock().unwrap().push(id);
           Ok(short_reply(""))
         });
-        lane.queue.push_back(ShortJob { model: short_model(), samples, task, done });
+        lane.queue.push_back(ShortJob {
+          model: short_model(),
+          key: None,
+          samples,
+          work: JobWork::Task(task),
+          done,
+        });
       }
     }
     Arc::clone(&batcher).work();
@@ -3434,7 +3646,13 @@ mod tests {
     let mut queue = VecDeque::new();
     for samples in [3 * 16_000, 16_000, 5 * 16_000] {
       let (done, _) = std::sync::mpsc::sync_channel(1);
-      queue.push_back(ShortJob { model, samples, task: Box::new(|_| Ok(short_reply("ok"))), done });
+      queue.push_back(ShortJob {
+        model,
+        key: None,
+        samples,
+        work: JobWork::Task(Box::new(|_| Ok(short_reply("ok")))),
+        done,
+      });
     }
     let batch = take_batch(&mut queue);
     let lens: Vec<usize> = batch.iter().map(|j| j.samples).collect();
@@ -3480,5 +3698,94 @@ mod tests {
       assert!(!batch_short(Some(off)), "{off}");
     }
     assert!(!batch_short(None));
+  }
+
+  /// Clips with different language hints or hotwords never share one GPU batch.
+  #[test]
+  fn batch_separates_mismatched_language_or_hotwords() {
+    let model = hub::lookup("moss-transcribe").unwrap();
+    let mk = |key, samples| {
+      let (done, _) = mpsc::sync_channel(1);
+      ShortJob { model, key, samples, work: JobWork::Task(Box::new(|_| Ok(short_reply("")))), done }
+    };
+    let mut queue: VecDeque<_> = [
+      mk(clip_key(Some("en"), &[]), 16_000),
+      mk(clip_key(Some("ru"), &[]), 16_000),
+      mk(clip_key(Some("en"), &["wavo"]), 16_000),
+      mk(None, 16_000),
+      mk(clip_key(Some("en"), &[]), 17_000),
+    ]
+    .into();
+    let batch = take_batch(&mut queue);
+    let lens: Vec<usize> = batch.iter().map(|j| j.samples).collect();
+    assert_eq!(lens, vec![16_000, 17_000]);
+    assert_eq!(queue.len(), 3, "mismatched lang, hotwords, and untagged task wait");
+  }
+
+  /// `run_group` calls the batch executor once for 2+ items and uses the single path for 1 item.
+  #[test]
+  fn run_group_batches_multiple_and_skips_for_single() {
+    let batch_calls = AtomicUsize::new(0);
+    let single_calls = AtomicUsize::new(0);
+
+    let (tx0, rx0) = mpsc::sync_channel(1);
+    run_group(
+      vec![("solo", tx0)],
+      |item| {
+        single_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(short_reply(item))
+      },
+      |_| {
+        batch_calls.fetch_add(1, Ordering::Relaxed);
+        vec![]
+      },
+    );
+    assert_eq!(rx0.recv().unwrap().unwrap().note, "solo");
+    assert_eq!(single_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(batch_calls.load(Ordering::Relaxed), 0);
+
+    let (tx1, rx1) = mpsc::sync_channel(1);
+    let (tx2, rx2) = mpsc::sync_channel(1);
+    let (tx3, rx3) = mpsc::sync_channel(1);
+    run_group(
+      vec![("a", tx1), ("b", tx2), ("c", tx3)],
+      |_| {
+        single_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(short_reply("bad"))
+      },
+      |items| {
+        batch_calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(items.len(), 3);
+        items.iter().map(|s| Ok(short_reply(s))).collect()
+      },
+    );
+    assert_eq!(rx1.recv().unwrap().unwrap().note, "a");
+    assert_eq!(rx2.recv().unwrap().unwrap().note, "b");
+    assert_eq!(rx3.recv().unwrap().unwrap().note, "c");
+    assert_eq!(single_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+  }
+
+  /// If the worker exits via panic, `WorkerGuard` frees the lane and fails every queued caller.
+  #[test]
+  fn worker_guard_releases_lane_and_drains_queue_on_unwind() {
+    let batcher = Arc::new(ShortBatcher::new(true));
+    let (job, rx) = short_job(short_model(), 16_000);
+    {
+      let mut lane = batcher.lane.lock().unwrap();
+      lane.running = true;
+      lane.queue.push_back(job);
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+      let _guard = WorkerGuard { batcher: &batcher, active: true };
+      panic!("simulated worker panic");
+    }));
+    assert!(res.is_err());
+    let lane = batcher.lane.lock().unwrap();
+    assert!(!lane.running, "lane must be released on unwind");
+    assert!(lane.queue.is_empty(), "queued callers must be drained");
+    drop(lane);
+    let Err(err) = rx.recv().unwrap() else { panic!("expected 500 error") };
+    assert_eq!(err.status, 500);
   }
 }

@@ -1159,6 +1159,94 @@ impl Moss {
     Ok(self.transcript_from_window(raw, segments, (pcm.len() / 16) as u32, language))
   }
 
+  /// Transcribes several single-window 16 kHz mono clips together in one GPU wave when the
+  /// backend batches, returning one result per clip in input order. Silent clips and per-clip
+  /// preparation errors (e.g. `AudioTooLong`) stay isolated from GPU errors in sibling clips.
+  pub(crate) fn transcribe_batch(
+    &self,
+    clips: &[&[f32]],
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> Vec<Result<Transcript>> {
+    if clips.is_empty() {
+      return Vec::new();
+    }
+    let mut results: Vec<Option<Result<Transcript>>> = (0..clips.len()).map(|_| None).collect();
+    let mut active = Vec::new();
+    for (idx, pcm) in clips.iter().enumerate() {
+      match self.prepare(pcm, language, hotwords) {
+        Ok(Some(prep)) => active.push((idx, prep)),
+        Ok(None) => {
+          results[idx] = Some(Ok(self.transcript_from_window(
+            String::new(),
+            Vec::new(),
+            (pcm.len() / 16) as u32,
+            language,
+          )));
+        }
+        Err(e) => results[idx] = Some(Err(e)),
+      }
+    }
+
+    let gpu = match &self.backend {
+      Backend::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
+      _ => None,
+    };
+    const MAX_WAVE: usize = 64;
+    if let Some((gpu, on)) = gpu {
+      let mut rest = active;
+      while !rest.is_empty() {
+        let take = rest.len().min(MAX_WAVE);
+        let tail = rest.split_off(take);
+        let mut indices = Vec::with_capacity(rest.len());
+        let mut preps = Vec::with_capacity(rest.len());
+        for (idx, prep) in rest {
+          indices.push(idx);
+          preps.push(prep);
+        }
+        rest = tail;
+        if preps.len() == 1 {
+          let idx = indices[0];
+          let prep = preps.pop().expect("len is 1");
+          results[idx] = Some(self.decode_prepared(prep).map(|decoded| {
+            let (raw, segments) =
+              self.window_text(decoded.clip_ms, decoded.max_duration_ms, &decoded.out);
+            self.transcript_from_window(raw, segments, decoded.clip_ms, language)
+          }));
+          continue;
+        }
+        match self.on_gpu_group(gpu, on, preps) {
+          Ok(outputs) => {
+            for (idx, (raw, segments, _)) in indices.into_iter().zip(outputs) {
+              results[idx] = Some(Ok(self.transcript_from_window(
+                raw,
+                segments,
+                (clips[idx].len() / 16) as u32,
+                language,
+              )));
+            }
+          }
+          Err(e) => {
+            let msg = e.to_string();
+            for idx in indices {
+              results[idx] = Some(Err(Error::Model(msg.clone())));
+            }
+          }
+        }
+      }
+    } else {
+      for (idx, prep) in active {
+        results[idx] = Some(self.decode_prepared(prep).map(|decoded| {
+          let (raw, segments) =
+            self.window_text(decoded.clip_ms, decoded.max_duration_ms, &decoded.out);
+          self.transcript_from_window(raw, segments, decoded.clip_ms, language)
+        }));
+      }
+    }
+
+    results.into_iter().map(|r| r.expect("every clip receives a result")).collect()
+  }
+
   /// Transcribes a short language-detection probe window, piggybacking on an open lane of an
   /// active [`on_gpu_group`](Self::on_gpu_group) wave instead of waiting behind the whole wave.
   /// Computes mel frames once on the caller thread so no PCM copy is queued and the GPU-feeding
@@ -1588,7 +1676,7 @@ impl Moss {
   ) -> Result<Vec<WindowOutput>> {
     let mut out = Vec::with_capacity(windows.len());
     let gpu = match &self.backend {
-      Backend::Gpu(b) if self.ane.is_none() => Some((&b.0, &b.1)),
+      Backend::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
       _ => None,
     };
     let Some((gpu, on)) = gpu else {
@@ -1655,9 +1743,13 @@ impl Moss {
     Ok(out)
   }
 
-  /// Whether this model runs batched GPU window decoding (GPU without ANE).
+  /// Whether this model runs batched GPU window decoding (GPU without ANE, and a head dim
+  /// accepted by `batch_buffers_q8`).
   pub(crate) fn gpu_batched(&self) -> bool {
-    matches!(self.backend, Backend::Gpu(_)) && self.ane.is_none()
+    matches!(self.backend, Backend::Gpu(_))
+      && self.ane.is_none()
+      && self.cfg.text.head_dim.is_multiple_of(32)
+      && self.cfg.text.head_dim <= 128
   }
 
   /// KV-cache budget for batched decoding on the active backend, sized from reported dedicated
