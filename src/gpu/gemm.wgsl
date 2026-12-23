@@ -601,8 +601,10 @@ fn load_w8(row: u32, j: u32) -> W8 {
 // adjacent lanes read contiguous blocks through `w2`, unpacking each weight once and reusing
 // across `m` rows.
 // Grid: (min(ceil(n / 8), 65535), ceil(ceil(n / 8) / 65535), 1).
-// Split into even (`a_lds_lo`) and odd (`a_lds_hi`) vec4 planes (8,192 B total) so each
-// subgroup's `lane`-indexed reads hit stride-1 vec4s with zero 2×/8-way bank conflicts.
-var<workgroup> a_lds_lo: array<vec4<f32>, 256>;
-var<workgroup> a_lds_hi: array<vec4<f32>, 256>;
+// Staged activations: `M_MAX` rows of 32 k-quads, the low quad of each 8-weight chunk first and
+// the high quad a further `32 * M_MAX` entries in. One array indexed by plane (rather than two
+// arrays picked by a branch) keeps the staging store uniform, and sizing it by `M_MAX` halves
+// the shared memory of the `M_MAX = 4` pipeline and quarters it at `M_MAX = 2`, where the
+// vocabulary head runs. Each subgroup's `lane`-indexed reads stay stride-1 vec4s.
+var<workgroup> a_lds: array<vec4<f32>, 64u * M_MAX>;
 

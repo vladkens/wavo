@@ -1454,3 +1454,13 @@ controls varying 2–3×), so their verdicts are not reliable and they may be re
    −28% peak memory, +12.6% time on ru-long. Rejected. A larger query tile was not tried.
 5. Whisper: compensated (Neumaier) summation in GEMM/LayerNorm to bit-match the CPU reference.
    Correct but several times slower. Never do this; see AGENTS.md → Correctness.
+
+### Portable `gemm_f16` (2026-12-22)
+
+- Rejected: K-tile F16 inner accumulation (`KTILE=8` / `KS=32` and `KTILE=1` / `KS=4`). Verified on
+  `llvmpipe` with forced `PortableGemmMode::F16` + `SHADER_F16`: `gemm` and `gemm_padded_k` failed
+  at `Δ = 2.5e-3` (`KTILE=8`) and `Δ = 1.25e-3` (`KTILE=1`) against the `2e-5 · max|want|`
+  (`≈3e-4`) tolerance; F16's 11-bit significand rounds every product at `~2^-11` regardless of
+  tile depth. `gemm_preserves_exponent` passed only because its non-finite guard falls back to
+  `exact_acc_*`. Note: default `llvmpipe` tests use `gemm_cpu.wgsl` without `SHADER_F16`, so F16
+  kernel changes require forcing `PortableGemmMode::F16` + `SHADER_F16` to test there.

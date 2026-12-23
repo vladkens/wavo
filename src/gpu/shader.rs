@@ -404,8 +404,12 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   let r1w = min(row1, p.n - 1u);"
     );
   }
-  let _ =
-    writeln!(out, "  let m = min(p.m, 8u);\n  let r0 = p.offset;\n  let a_stride = p.k / 4u;");
+  let _ = writeln!(
+    out,
+    "  let m = min(p.m, 8u);\n  let r0 = p.offset;\n  let a_stride = p.k / 4u;\n\
+  // The high plane of `a_lds` starts after all `M_MAX` low rows.\n\
+  let hi_off = 32u * M_MAX;"
+  );
   if !swiglu {
     let _ = writeln!(out, "  let c_stride = p.n + p.dual;");
   }
@@ -428,8 +432,8 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 {pad}let {base_b} = {row_b} * nj;\n\
 {pad}let l_row = lid >> 6u;\n\
 {pad}let l_col = lid & 63u;\n\
-{pad}let is_hi = (l_col & 1u) != 0u;\n\
 {pad}let col_h = l_col >> 1u;\n\
+{pad}let plane = (l_col & 1u) * hi_off;\n\
 {pad}for (var base = 0u; base < nj; base += 32u) {{\n\
 {pad}  let tile_q = 2u * base;\n\
 {pad}  let load_ok = (tile_q + l_col) < a_stride;"
@@ -454,7 +458,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 {pad}    let rr = {rr};\n\
 {pad}    let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];\n\
 {pad}    q{slot} += dot(xv, xv);\n\
-{pad}    if (is_hi) {{ a_lds_hi[rr * 32u + col_h] = xv * nw; }} else {{ a_lds_lo[rr * 32u + col_h] = xv * nw; }}\n\
+{pad}    a_lds[plane + rr * 32u + col_h] = xv * nw;\n\
 {pad}  }}"
         );
       }
@@ -465,7 +469,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 {pad}    let rr = mr + l_row;\n\
 {pad}    if (rr < m && load_ok) {{\n\
 {pad}      let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];\n\
-{pad}      if (is_hi) {{ a_lds_hi[rr * 32u + col_h] = xv; }} else {{ a_lds_lo[rr * 32u + col_h] = xv; }}\n\
+{pad}      a_lds[plane + rr * 32u + col_h] = xv;\n\
 {pad}    }}\n\
 {pad}  }}"
       );
@@ -494,7 +498,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 {pad}      {w0a} = ww0.a; {w0b} = ww0.b;\n\
 {pad}      {w1a} = ww1.a; {w1b} = ww1.b;\n\
 {pad}    }}\n\
-{pad}    let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];\n\
+{pad}    let va0 = a_lds[lane]; let vb0 = a_lds[hi_off + lane];\n\
 {pad}    {acc0}0 += dot({w0a}, va0) + dot({w0b}, vb0);\n\
 {pad}    {acc1}0 += dot({w1a}, va0) + dot({w1b}, vb0);"
     );
@@ -503,7 +507,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       let _ = writeln!(
         out,
         "{pad}    if (M_MAX > {i}u && m > {i}u) {{\n\
-{pad}      let va = a_lds_lo[{off}u + lane]; let vb = a_lds_hi[{off}u + lane];\n\
+{pad}      let va = a_lds[{off}u + lane]; let vb = a_lds[hi_off + {off}u + lane];\n\
 {pad}      {acc0}{i} += dot({w0a}, va) + dot({w0b}, vb);\n\
 {pad}      {acc1}{i} += dot({w1a}, va) + dot({w1b}, vb);\n\
 {pad}    }}"
@@ -546,7 +550,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
     let _ = writeln!(
       out,
       "  let gq0 = group_sum(q0, lid);\n\
-  if (lane == 0u) {{ a_lds_lo[0u][grp] = gq0; }}"
+  if (lane == 0u) {{ a_lds[0u][grp] = gq0; }}"
     );
     for slot in 1..4usize {
       let guard = slot * 2;
@@ -554,7 +558,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
         out,
         "  if (M_MAX > {guard}u) {{\n\
     let gq{slot} = group_sum(q{slot}, lid);\n\
-    if (lane == 0u) {{ a_lds_lo[{slot}u][grp] = gq{slot}; }}\n\
+    if (lane == 0u) {{ a_lds[{slot}u][grp] = gq{slot}; }}\n\
   }}"
       );
     }
@@ -563,9 +567,9 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       "  workgroupBarrier();\n\
   let inv_k = 1.0 / f32(p.k);\n\
   if (lid < M_MAX) {{\n\
-    let qv = a_lds_lo[lid >> 1u];\n\
+    let qv = a_lds[lid >> 1u];\n\
     let ss = select(qv.x + qv.y, qv.z + qv.w, (lid & 1u) != 0u);\n\
-    a_lds_hi[lid >> 2u][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);\n\
+    a_lds[hi_off + (lid >> 2u)][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);\n\
   }}\n\
   workgroupBarrier();"
     );
@@ -576,7 +580,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   const COMPS: [&str; 4] = ["x", "y", "z", "w"];
   for i in 0..8usize {
     let rr = if i == 0 { "r0".to_string() } else { format!("(r0 + {i}u)") };
-    let iv_expr = format!("a_lds_hi[{}u].{}", i / 4, COMPS[i % 4]);
+    let iv_expr = format!("a_lds[hi_off + {}u].{}", i / 4, COMPS[i % 4]);
     let emit_store = |out: &mut String, pad: &str| match kind {
       B8Kind::Plain => {
         let _ = writeln!(

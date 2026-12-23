@@ -294,8 +294,43 @@ fn param(value: &str, key: &str) -> Option<String> {
   })
 }
 
-/// Finds `needle` in `haystack[from..]`, prefiltering on the first (and second/last) byte so
-/// LLVM auto-vectorizes the scan instead of calling `memcmp` at every byte offset.
+/// Finds the first occurrence of `needle` in `hay`, scanning 32 bytes at a time with AVX2 on
+/// x86_64.
+#[inline]
+fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+  #[cfg(target_arch = "x86_64")]
+  {
+    if hay.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+      // SAFETY: AVX2 support was just checked, and every load stays within `hay`.
+      return unsafe { find_byte_avx2(hay, needle) };
+    }
+  }
+  hay.iter().position(|&b| b == needle)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_byte_avx2(hay: &[u8], needle: u8) -> Option<usize> {
+  use std::arch::x86_64::{
+    _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+  };
+  let target = _mm256_set1_epi8(needle as i8);
+  let mut i = 0usize;
+  let ptr = hay.as_ptr();
+  while i + 32 <= hay.len() {
+    // SAFETY: `i + 32 <= hay.len()`.
+    let chunk = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
+    let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, target)) as u32;
+    if mask != 0 {
+      return Some(i + mask.trailing_zeros() as usize);
+    }
+    i += 32;
+  }
+  hay[i..].iter().position(|&b| b == needle).map(|rel| i + rel)
+}
+
+/// Finds `needle` in `haystack[from..]`, prefiltering on the first (and second/last) byte with
+/// vectorized byte scanning instead of calling `memcmp` at every byte offset.
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
   if needle.is_empty() {
     return (from <= haystack.len()).then_some(from);
@@ -311,7 +346,7 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
   let limit = hay.len() - last_idx;
   let mut i = 0;
   while i < limit {
-    let rel = hay[i..limit].iter().position(|&b| b == first)?;
+    let rel = find_byte(&hay[i..limit], first)?;
     let pos = i + rel;
     if hay[pos + last_idx] == last
       && second.is_none_or(|b| hay[pos + 1] == b)

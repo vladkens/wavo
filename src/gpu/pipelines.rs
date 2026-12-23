@@ -125,31 +125,12 @@ pub(super) struct GemvCache {
 
 impl GemvCache {
   pub(super) fn new(device: &wgpu::Device, module: wgpu::ShaderModule) -> Self {
-    let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-      binding,
-      visibility: wgpu::ShaderStages::COMPUTE,
-      ty: wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-      },
-      count: None,
-    };
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-      label: Some("gemv_shared_bgl"),
-      entries: &[
-        storage(0, true),
-        storage(1, true),
-        storage(2, false),
-        storage(3, true),
-        storage(4, true),
-      ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-      label: Some("gemv_shared_layout"),
-      bind_group_layouts: &[Some(&bgl)],
-      immediate_size: 32,
-    });
+    let (bgl, layout) = super::shared_pipeline_layout(
+      device,
+      "gemv_shared_layout",
+      &[true, true, false, true, true],
+      32,
+    );
     Self { module, bgl, layout, slots: [const { LazyByWeight::new() }; GemvOp::COUNT] }
   }
 

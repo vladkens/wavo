@@ -141,6 +141,46 @@ fn cut_rest(
     .collect()
 }
 
+/// Sub-waves of ready windows a rolling stream queues before blocking on inference, so
+/// `on_gpu_group` refills lanes as they finish instead of draining 8->1 at every wave's tail.
+const REFILL_WAVES: usize = 2;
+
+/// The rolling buffer's cap in samples for `target_lanes` lanes: [`REFILL_WAVES`] waves of base
+/// pieces plus one window of overlap, never under two default windows.
+fn stream_batch_cap(target_lanes: usize, base_max: usize, window_samples: usize) -> usize {
+  let waves = target_lanes
+    .saturating_mul(REFILL_WAVES)
+    .saturating_mul(base_max)
+    .saturating_add(window_samples);
+  (2 * super::WINDOW_MS as usize * 16).max(window_samples).max(waves)
+}
+
+/// Whether a rolling stream blocks on a wave now: enough queued windows to keep lanes fed across
+/// sub-waves, or the buffer at its cap (so memory stays bounded when lanes are slower).
+fn stream_ready_to_run(
+  ready: usize,
+  buf_len: usize,
+  refill_lanes: usize,
+  batch_cap: usize,
+) -> bool {
+  ready >= refill_lanes || buf_len >= batch_cap
+}
+
+/// Reserves the full buffer cap once the buffer is near one wave, so a long upload allocates and
+/// copies once instead of doubling (29 MiB -> 58 MiB) right before draining; short clips never
+/// reach one wave and keep their small buffer.
+fn reserve_stream_buf(
+  buf: &mut Vec<f32>,
+  one_wave: usize,
+  batch_cap: usize,
+  window_samples: usize,
+) {
+  let want = batch_cap.saturating_add(window_samples);
+  if buf.len() >= one_wave && buf.capacity() < want {
+    buf.reserve_exact(want - buf.len());
+  }
+}
+
 /// Running mean of 80-bin (or `mels`-bin) log-mel frames for one speaker.
 #[derive(Debug, Clone)]
 struct MelProfile {
@@ -867,8 +907,8 @@ pub(super) fn transcribe_long(
 }
 
 /// A rolling long-audio MOSS transcription: samples are pushed as they arrive, and overlapping
-/// windows are cut at pauses and stitched as [`transcribe_long`] does, keeping only a couple of
-/// windows of audio in memory. Created by `Model::_stream`.
+/// windows are cut at pauses and stitched as [`transcribe_long`] does, keeping a bounded buffer
+/// of a few waves of audio in memory. Created by `Model::_stream`.
 pub struct Stream {
   /// The longest base piece between overlaps, in samples.
   base_max: usize,
@@ -947,7 +987,8 @@ impl Stream {
 
   /// As [`Self::push`], moving `samples` into the buffer when empty to avoid a double copy.
   pub fn push_owned(&mut self, moss: &Moss, samples: Vec<f32>) -> Result<()> {
-    if self.buf.is_empty() {
+    // Move `samples` in only when it beats the buffer we keep, so a pre-sized buffer survives.
+    if self.buf.is_empty() && self.buf.capacity() < samples.len() {
       self.buf = samples;
     } else {
       self.buf.extend_from_slice(&samples);
@@ -994,10 +1035,15 @@ impl Stream {
         n
       }
     };
-    let target_cap =
-      target_lanes.saturating_mul(self.base_max).saturating_add(self.window_samples());
-    let batch_cap = (2 * super::WINDOW_MS as usize * 16).max(self.window_samples()).max(target_cap);
-    if self.ready.len() < target_lanes && self.buf.len() < batch_cap {
+    // Queue several waves so the GPU's lane refill has windows to pull as lanes finish, and
+    // reserve their buffer up front: near one wave the Vec would otherwise double right before
+    // the wave drains it.
+    let window_samples = self.window_samples();
+    let batch_cap = stream_batch_cap(target_lanes, self.base_max, window_samples);
+    let one_wave = target_lanes.saturating_mul(self.base_max).saturating_add(window_samples);
+    reserve_stream_buf(&mut self.buf, one_wave, batch_cap, window_samples);
+    let refill_lanes = target_lanes.saturating_mul(REFILL_WAVES);
+    if !stream_ready_to_run(self.ready.len(), self.buf.len(), refill_lanes, batch_cap) {
       return Ok(());
     }
     let drain = last.samples.end - 2 * self.half;
@@ -1248,6 +1294,38 @@ mod tests {
       plan_windows(&fit_57s, 60_000),
       "57 s upload with window_ms=60000"
     );
+  }
+
+  #[test]
+  fn stream_queues_refill_waves_and_presizes_its_buffer() {
+    let (base, window, lanes) = (800_000usize, 960_000usize, 8usize);
+    let cap = stream_batch_cap(lanes, base, window);
+    let one = lanes * base + window;
+    assert!(cap > one, "refill queues more than one wave");
+    assert!(cap <= REFILL_WAVES * one, "and no more than the waves it waits for");
+    // Short windows keep the old 2x default-window floor.
+    assert_eq!(stream_batch_cap(2, 1_000, window), 2 * super::super::WINDOW_MS as usize * 16);
+
+    // A wave runs only once the refill queue is full or the buffer hits its cap.
+    let refill = lanes * REFILL_WAVES;
+    assert!(!stream_ready_to_run(lanes, one, refill, cap));
+    assert!(stream_ready_to_run(refill, 0, refill, cap));
+    assert!(stream_ready_to_run(0, cap, refill, cap));
+
+    // A short clip keeps its buffer; near one wave the multi-wave cap is reserved once.
+    let mut short = Vec::with_capacity(4_096);
+    short.extend(std::iter::repeat_n(0.0, window));
+    let small = short.capacity();
+    reserve_stream_buf(&mut short, one, cap, window);
+    assert_eq!(short.capacity(), small);
+
+    let mut long = Vec::new();
+    long.extend(std::iter::repeat_n(0.0, one));
+    reserve_stream_buf(&mut long, one, cap, window);
+    let reserved = long.capacity();
+    assert!(reserved >= cap + window);
+    reserve_stream_buf(&mut long, one, cap, window);
+    assert_eq!(long.capacity(), reserved, "the reserve is a no-op once sized");
   }
 
   /// A tone whose level swings like syllables, with `pauses` filled by a low noise floor.

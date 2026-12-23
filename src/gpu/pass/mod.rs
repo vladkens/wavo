@@ -7,7 +7,7 @@ use wgpu::BindGroup;
 use super::pipelines::{BatchCap, GemvOp};
 use super::tiers::{MatrixSize, MetalGemm};
 use super::{
-  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKey, Groups, Kernels,
+  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
   Linear, Pipeline, StackedLinear, attend_len, half,
 };
 
@@ -264,17 +264,17 @@ impl<'a> Pass<'a> {
     size: [usize; 3],
   ) {
     let key = match shared {
-      Some(l) => GroupKey::Shared(l.clone()),
-      None => GroupKey::Pipeline(kernel.clone()),
+      Some(l) => GroupKeyRef::Shared(l),
+      None => GroupKeyRef::Pipeline(kernel),
     };
-    let group = if let Some(bg) = self.groups.get(&key, buffers) {
+    let group = if let Some(bg) = self.groups.get(key, buffers) {
       bg
     } else {
       let bg = match shared {
         Some(l) => self.bind_group_with_layout(l, buffers),
         None => self.bind_group(kernel, buffers),
       };
-      self.groups.insert(key, buffers, bg)
+      self.groups.insert(key.into_owned(), buffers, bg)
     };
     let set_pipe = self.last_pipeline.as_ref() != Some(kernel);
     if set_pipe {

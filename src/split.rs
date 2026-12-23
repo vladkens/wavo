@@ -66,7 +66,23 @@ pub(crate) fn max_samples(max_ms: u32) -> usize {
 
 /// The energy of each 10 ms frame of `pcm`: the sum of its squared samples.
 fn frame_energy(pcm: &[f32]) -> Vec<f32> {
-  pcm.chunks(FRAME).map(|f| f.iter().map(|x| x * x).sum()).collect()
+  pcm
+    .chunks(FRAME)
+    .map(|f| {
+      // Eight independent accumulators break the serial FP add chain so LLVM vectorizes it.
+      let mut acc = [0.0f32; 8];
+      let (chunks, tail) = f.as_chunks::<8>();
+      for c in chunks {
+        for i in 0..8 {
+          acc[i] += c[i] * c[i];
+        }
+      }
+      for (i, &x) in tail.iter().enumerate() {
+        acc[i] += x * x;
+      }
+      ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    })
+    .collect()
 }
 
 /// Quietest cut frame inside `energy` (`energy[0]` corresponds to frame `first`).
