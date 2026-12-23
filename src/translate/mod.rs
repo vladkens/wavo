@@ -992,6 +992,35 @@ fn split_word_punct_ws<'a>(text: &'a str, out: &mut Vec<&'a str>) {
   }
 }
 
+/// GELU in the tanh form (`gelu_pytorch_tanh`), as the Gemma kernels compute it.
+pub(super) fn gelu_tanh(x: f32) -> f32 {
+  let k = (2.0 / std::f32::consts::PI).sqrt();
+  0.5 * x * (1.0 + (k * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+/// The decode action of one vocabulary entry, shared by the Gemma tokenizers: text (with `▁`
+/// already a space), a byte-fallback token, or nothing to print.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DecodePiece {
+  Text(Box<str>),
+  Byte(u8),
+  Ignore,
+}
+
+/// The text of `ids`: text pieces as their bytes, byte tokens as their byte; control, unused
+/// and unknown tokens print nothing, and ids past the vocabulary are skipped.
+pub(super) fn decode_pieces(pieces: &[DecodePiece], ids: &[u32]) -> String {
+  let mut bytes = Vec::new();
+  for &id in ids {
+    match pieces.get(id as usize) {
+      Some(DecodePiece::Text(text)) => bytes.extend_from_slice(text.as_bytes()),
+      Some(DecodePiece::Byte(b)) => bytes.push(*b),
+      Some(DecodePiece::Ignore) | None => {}
+    }
+  }
+  String::from_utf8_lossy(&bytes).into_owned()
+}
+
 mod tokenizer;
 use tokenizer::*;
 

@@ -7,7 +7,7 @@
 
 use half::f16;
 
-use super::FormattedPrompt;
+use super::{DecodePiece, FormattedPrompt, decode_pieces, gelu_tanh};
 use crate::cpu::gemm::{Linear as CpuLinear, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm as cpu_head_norm, rms_norm as cpu_rms_norm};
 use crate::error::{Result, bail};
@@ -343,15 +343,8 @@ pub(crate) fn format_prompt(
 // Tokenizer
 // ============================================================================
 
-/// Precomputed decode action for one vocabulary entry so decoding avoids per-token string
-/// allocation and repeated `<0xXX>` hex parsing.
-#[derive(Debug, PartialEq, Eq)]
-enum DecodePiece {
-  Text(Box<str>),
-  Byte(u8),
-  Ignore,
-}
-
+/// Precomputed decode action for one vocabulary entry, so decoding avoids per-token string
+/// allocation and repeated `<0xXX>` hex parsing (the type is shared with Gemma 3).
 fn parse_byte_token(piece: &str) -> Option<u8> {
   let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
   (hex.len() == 2).then(|| u8::from_str_radix(hex, 16).ok()).flatten()
@@ -446,15 +439,7 @@ impl Tokenizer {
   }
 
   pub fn decode(&self, ids: &[u32]) -> String {
-    let mut bytes = Vec::new();
-    for &id in ids {
-      match self.decode.get(id as usize) {
-        Some(DecodePiece::Text(s)) => bytes.extend_from_slice(s.as_bytes()),
-        Some(DecodePiece::Byte(b)) => bytes.push(*b),
-        Some(DecodePiece::Ignore) | None => {}
-      }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+    decode_pieces(&self.decode, ids)
   }
 
   /// The chat template: `<bos><|turn>system\n…<turn|>\n<|turn>user\n…<turn|>\n<|turn>model\n`,
@@ -483,12 +468,6 @@ impl Tokenizer {
 // ============================================================================
 // Numeric helpers
 // ============================================================================
-
-/// GELU in the tanh form (`gelu_pytorch_tanh`), as `gemma4.wgsl` computes it.
-fn gelu_tanh(x: f32) -> f32 {
-  let k = 0.797_884_6;
-  0.5 * x * (1.0 + (k * (x + 0.044715 * x * x * x)).tanh())
-}
 
 /// The final logit softcap: `cap · tanh(x / cap)`, or `x` without one.
 pub(crate) fn softcap(x: f32, cap: f32) -> f32 {
