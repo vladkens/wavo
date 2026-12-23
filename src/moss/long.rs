@@ -888,6 +888,9 @@ pub struct Stream {
   /// On a batched GPU with no window asked for: hold the model's window until the audio passes
   /// it, then use the shorter long-audio window, as `transcribe_long` does.
   auto: bool,
+  /// Cached `batch_limit` target lanes for the resolved `window_ms`, so `flush_ready` does not
+  /// re-encode the prompt suffix on every decoded audio chunk.
+  target_lanes: Option<usize>,
   /// The first token of each piece, for subtitles.
   starts: Vec<usize>,
   tokens: usize,
@@ -920,6 +923,7 @@ impl Stream {
       hotwords: hotwords.to_vec(),
       window_ms,
       auto,
+      target_lanes: None,
       starts: Vec::new(),
       tokens: 0,
       windows: 0,
@@ -960,6 +964,7 @@ impl Stream {
       let overlap_ms = OVERLAP_MS.min(self.window_ms / 4);
       self.base_max = (self.window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
       self.auto = false;
+      self.target_lanes = None;
     }
 
     // Hold the first cut until the audio exceeds the effective outer window, matching
@@ -977,11 +982,18 @@ impl Stream {
     // Accumulate multiple ready windows up to the 2x default-window buffer cap (15.36 MB) so
     // MOSS keeps using multi-lane GPU batching instead of flushing one window per call.
     let batch_cap = (2 * super::WINDOW_MS as usize * 16).max(self.window_samples());
-    let target_lanes = match moss.gpu_batched() {
-      true => {
-        moss.batch_limit(self.window_samples(), self.language.as_deref(), &self.hotwords).max(2)
+    let target_lanes = match self.target_lanes {
+      Some(n) => n,
+      None => {
+        let n = match moss.gpu_batched() {
+          true => {
+            moss.batch_limit(self.window_samples(), self.language.as_deref(), &self.hotwords).max(2)
+          }
+          false => 1,
+        };
+        self.target_lanes = Some(n);
+        n
       }
-      false => 1,
     };
     if self.ready.len() < target_lanes && self.buf.len() < batch_cap {
       return Ok(());
