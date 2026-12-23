@@ -12,15 +12,17 @@
 //! `hotwords`, `clean` or `vad`; `window_ms` (or `segment` in seconds; `0` for one pass) overrides
 //! the window length. `POST /asr` also accepts `output=verbose_json|diarized_json` and query
 //! params `model`, `hotwords`, `clean`, `vad`, `diarize`, `window_ms` and `segment`.
+//! `WAVO_BATCH_SHORT` lets short requests that queue behind a running one run as one batch;
+//! without it they run one at a time.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -43,6 +45,12 @@ const MAX_HOTWORDS: usize = 64 << 10;
 const MAX_CONNECTIONS: usize = 16;
 /// Inference requests executed at once per GPU/model until GPU batching lands.
 const MAX_CONCURRENCY: usize = 1;
+/// The most short requests one batch runs.
+const SHORT_BATCH: usize = 4;
+/// The longest audio, in samples at 16 kHz, that batches: longer clips hold the lane too long.
+const SHORT_MAX: usize = 30 * 16_000;
+/// How far apart, in samples at 16 kHz, two requests' lengths may be to batch: 2 s.
+const SHORT_SPREAD: usize = 2 * 16_000;
 /// The largest request body: some 4.5 hours of 16 kHz 16-bit WAV.
 const MAX_BODY: usize = 512 << 20;
 /// The longest audio, in seconds, whatever its compression.
@@ -128,6 +136,158 @@ impl<T> Slot<T> {
   }
 }
 
+/// A request's work in a [`ShortBatcher`]: it runs in the batch numbered by its argument.
+type Task = Box<dyn FnOnce(usize) -> Res<Reply> + Send>;
+
+/// A request waiting in a [`ShortBatcher`]'s lane.
+struct ShortJob {
+  /// The model it runs, which batching groups by: its whole identity, not just its name.
+  model: &'static ModelInfo,
+  /// Its audio length in samples, which batching groups by.
+  samples: usize,
+  task: Task,
+  /// Where its reply goes.
+  done: mpsc::SyncSender<Res<Reply>>,
+}
+
+/// The lane of a [`ShortBatcher`].
+#[derive(Default)]
+struct Lane {
+  /// Whether a request or the worker holds the lane.
+  running: bool,
+  /// The requests waiting, oldest first.
+  queue: VecDeque<ShortJob>,
+}
+
+/// Opt-in short-clip batching (`WAVO_BATCH_SHORT`): the grouping and dispatch layer for requests
+/// of the same model and a similar length. A request that finds the lane free runs at once, so a
+/// lone clip never waits for a partner; the ones queued behind it are grouped by a worker thread,
+/// never on the thread whose reply is already due. Execution of a batch's members is still one at
+/// a time until the model families take several inputs at once.
+struct ShortBatcher {
+  enabled: bool,
+  lane: Mutex<Lane>,
+  /// The number of batches run, given to each request's task.
+  batches: AtomicUsize,
+}
+
+impl ShortBatcher {
+  fn new(enabled: bool) -> Self {
+    Self { enabled, lane: Mutex::new(Lane::default()), batches: AtomicUsize::new(0) }
+  }
+
+  /// Runs `task` at once when the lane is free, else queues it and waits for the batch that
+  /// takes it. Off, or for audio past `SHORT_MAX`, it runs on the caller's thread, as before.
+  fn run(
+    self: &Arc<Self>,
+    model: &'static ModelInfo,
+    samples: usize,
+    task: impl FnOnce(usize) -> Res<Reply> + Send + 'static,
+  ) -> Res<Reply> {
+    if !self.enabled || samples > SHORT_MAX {
+      let id = self.batches.fetch_add(1, Ordering::Relaxed);
+      return call(task, id);
+    }
+
+    let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+    if !lane.running && lane.queue.is_empty() {
+      lane.running = true;
+      drop(lane);
+      let id = self.batches.fetch_add(1, Ordering::Relaxed);
+      let reply = call(task, id);
+      self.finish(); // hands the queue to the worker, never runs it here
+      return reply;
+    }
+
+    let (done, reply) = mpsc::sync_channel(1);
+    lane.queue.push_back(ShortJob { model, samples, task: Box::new(task), done });
+    drop(lane);
+    reply.recv().unwrap_or_else(|_| Err(fail(500, "the batch running it is gone")))
+  }
+
+  /// Frees the lane and starts the worker for the requests that queued behind it.
+  fn finish(self: &Arc<Self>) {
+    let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+    if lane.queue.is_empty() {
+      lane.running = false;
+      return;
+    }
+    drop(lane);
+    let batcher = Arc::clone(self);
+    let thread = std::thread::Builder::new().name("wavo-batch".into());
+    if let Err(e) = thread.spawn(move || batcher.work()) {
+      let msg = format!("starting the batch worker: {e}");
+      let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+      let pending = std::mem::take(&mut lane.queue);
+      lane.running = false;
+      drop(lane);
+      for job in pending {
+        let _ = job.done.send(Err(fail(503, msg.clone())));
+      }
+    }
+  }
+
+  /// Runs the queued requests, one batch at a time, until none are left.
+  fn work(self: Arc<Self>) {
+    loop {
+      let batch = {
+        let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+        let batch = take_batch(&mut lane.queue);
+        if batch.is_empty() {
+          lane.running = false;
+          return;
+        }
+        lane.running = true;
+        batch
+      };
+      let id = self.batches.fetch_add(1, Ordering::Relaxed);
+      for ShortJob { task, done, .. } in batch {
+        let reply = call(task, id);
+        let _ = done.send(reply); // the request may be gone
+      }
+    }
+  }
+}
+
+/// Runs a request's `task` for batch `id`, turning a panic into a 500 as the connection does.
+fn call(task: impl FnOnce(usize) -> Res<Reply>, id: usize) -> Res<Reply> {
+  catch_unwind(AssertUnwindSafe(|| task(id))).unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
+}
+
+/// Whether `WAVO_BATCH_SHORT`'s value turns batching on: only `1`, `true` or `yes`, any case.
+fn batch_short(value: Option<&str>) -> bool {
+  let Some(value) = value else { return false };
+  matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
+/// Takes the oldest queued request and the ones after it of the same model and a similar length,
+/// up to `SHORT_BATCH`; long audio runs alone.
+fn take_batch(queue: &mut VecDeque<ShortJob>) -> Vec<ShortJob> {
+  let Some(first) = queue.pop_front() else { return Vec::new() };
+  let mut batch = vec![first];
+  if batch[0].samples > SHORT_MAX {
+    return batch;
+  }
+  let model = batch[0].model;
+  let (mut min_samples, mut max_samples) = (batch[0].samples, batch[0].samples);
+  let mut i = 0;
+  while i < queue.len() && batch.len() < SHORT_BATCH {
+    let job = &queue[i];
+    let next_min = min_samples.min(job.samples);
+    let next_max = max_samples.max(job.samples);
+    let fits =
+      job.model == model && job.samples <= SHORT_MAX && next_max - next_min <= SHORT_SPREAD;
+    if fits {
+      min_samples = next_min;
+      max_samples = next_max;
+      batch.push(queue.remove(i).expect("i is in the queue"));
+    } else {
+      i += 1;
+    }
+  }
+  batch
+}
+
 /// A model given on the command line, its file, its GGUF's `general.languages`, and its slot.
 struct Given {
   info: &'static ModelInfo,
@@ -162,6 +322,8 @@ struct Server {
   key: Option<String>,
   /// Open connections.
   open: AtomicUsize,
+  /// The short-clip batching of `WAVO_BATCH_SHORT`, always off unless asked for.
+  batch: Arc<ShortBatcher>,
 }
 
 /// A successful response, and a note for the log.
@@ -317,6 +479,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
   };
   let translator = Slot::new(tr_name, None);
   let open = AtomicUsize::new(0);
+  // Opt-in and internal until the batched kernels land: an environment variable keeps it out of
+  // `wavo --help`.
+  let batching = batch_short(std::env::var("WAVO_BATCH_SHORT").ok().as_deref());
+  let batch = Arc::new(ShortBatcher::new(batching));
   let server = Server {
     models,
     extra,
@@ -331,6 +497,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
     clean,
     key,
     open,
+    batch,
   };
 
   std::thread::scope(|s| {
@@ -760,7 +927,10 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    reply(&model, &pcm, &options, segment_ms, &format, diarize, turns.as_deref())
+    let samples = pcm.len();
+    self.batch.run(model.info, samples, move |_| {
+      reply(&model, &pcm, &options, segment_ms, &format, diarize, turns.as_deref())
+    })
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
@@ -3052,5 +3222,186 @@ mod tests {
     assert_eq!(translate_mode("application/json", Some("srt"), br#"{}"#), TranslateHttpMode::Srt);
     assert_eq!(translate_mode("application/json", Some("vtt"), br#"{}"#), TranslateHttpMode::Vtt);
     assert_eq!(translate_mode("application/json", Some("txt"), br#"{}"#), TranslateHttpMode::Text);
+  }
+
+  fn short_reply(note: &str) -> Reply {
+    Reply { content_type: TEXT, body: String::new(), note: note.to_string() }
+  }
+
+  fn short_model() -> &'static ModelInfo {
+    hub::lookup("gigaam-v3").unwrap()
+  }
+
+  /// A queued job, and the receiver of the reply it will send.
+  fn short_job(
+    model: &'static ModelInfo,
+    samples: usize,
+  ) -> (ShortJob, mpsc::Receiver<Res<Reply>>) {
+    let (done, reply) = mpsc::sync_channel(1);
+    let job = ShortJob { model, samples, task: Box::new(|_| Ok(short_reply(""))), done };
+    (job, reply)
+  }
+
+  /// Two short requests queued for the same model and a similar length run as one batch.
+  #[test]
+  fn queued_short_requests_batch() {
+    let (a, _a) = short_job(short_model(), 16_000);
+    let (b, _b) = short_job(short_model(), 17_000);
+    let mut queue: VecDeque<_> = [a, b].into();
+    let batch = take_batch(&mut queue);
+    assert_eq!(batch.len(), 2);
+    assert!(queue.is_empty(), "both were taken");
+  }
+
+  /// A request that arrives alone runs immediately: no partner is waited for.
+  #[test]
+  fn a_lone_request_runs_at_once() {
+    let batcher = Arc::new(ShortBatcher::new(true));
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    let reply = batcher.run(short_model(), 16_000, move |_| {
+      flag.store(true, Ordering::Relaxed);
+      Ok(short_reply("lone"))
+    });
+    assert_eq!(reply.unwrap().note, "lone");
+    assert!(ran.load(Ordering::Relaxed), "it runs before `run` returns");
+  }
+
+  /// Without the opt-in, or for long audio, a request runs on its own thread and takes no lane.
+  #[test]
+  fn off_or_long_audio_bypasses_the_lane() {
+    for (enabled, samples) in [(false, 16_000), (true, SHORT_MAX + 1)] {
+      let batcher = Arc::new(ShortBatcher::new(enabled));
+      let probe = batcher.clone();
+      let seen = Arc::new(Mutex::new(None));
+      let record = seen.clone();
+      let reply = batcher.run(short_model(), samples, move |_| {
+        let lane = probe.lane.lock().unwrap();
+        *record.lock().unwrap() = Some((lane.running, lane.queue.len()));
+        Ok(short_reply("direct"))
+      });
+      assert_eq!(reply.unwrap().note, "direct");
+      assert_eq!(*seen.lock().unwrap(), Some((false, 0)), "no lane was taken");
+    }
+  }
+
+  /// Only the same model and a similar length combine; others wait for their own batch.
+  #[test]
+  fn only_matching_model_and_length_batch() {
+    let gigaam = short_model();
+    let whisper = hub::lookup("whisper-tiny").unwrap();
+    let jobs = [
+      short_job(gigaam, 16_000),
+      short_job(whisper, 16_000),
+      short_job(gigaam, 16_000 + SHORT_SPREAD + 1),
+      short_job(gigaam, 17_000),
+    ];
+    let mut queue: VecDeque<_> = jobs.into_iter().map(|(job, _)| job).collect();
+    let batch = take_batch(&mut queue);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[1].samples, 17_000);
+    assert_eq!(queue.len(), 2, "the other model and the far longer clip wait");
+
+    // A clip past `SHORT_MAX` runs alone even when others are queued.
+    let (a, _a) = short_job(gigaam, SHORT_MAX + 1);
+    let (b, _b) = short_job(gigaam, SHORT_MAX + 1);
+    let mut queue: VecDeque<_> = [a, b].into();
+    assert_eq!(take_batch(&mut queue).len(), 1);
+  }
+
+  /// Every request of a batch gets the same batch number.
+  #[test]
+  fn a_batch_shares_its_number() {
+    let batcher = Arc::new(ShortBatcher::new(true));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut replies = Vec::new();
+    {
+      let mut lane = batcher.lane.lock().unwrap();
+      lane.running = true;
+      for samples in [16_000, 17_000] {
+        let seen = seen.clone();
+        let (done, reply) = mpsc::sync_channel(1);
+        replies.push(reply);
+        let task = Box::new(move |id| {
+          seen.lock().unwrap().push(id);
+          Ok(short_reply(""))
+        });
+        lane.queue.push_back(ShortJob { model: short_model(), samples, task, done });
+      }
+    }
+    Arc::clone(&batcher).work();
+    let ids = seen.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "one batch");
+    assert!(!batcher.lane.lock().unwrap().running, "the lane is freed");
+    for reply in replies {
+      assert!(reply.recv().unwrap().is_ok());
+    }
+  }
+
+  /// The request whose reply is ready returns it without running the queued ones on its thread.
+  #[test]
+  fn a_queued_request_does_not_run_on_the_first_requests_thread() {
+    let batcher = Arc::new(ShortBatcher::new(true));
+    let model = short_model();
+    let (first_thread, second_thread) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+    let (ran, first, second) = (batcher.clone(), first_thread.clone(), second_thread.clone());
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let queued = Arc::new(Mutex::new(None));
+    let wait = queued.clone();
+    let reply = batcher.run(model, 16_000, move |_| {
+      *first.lock().unwrap() = Some(std::thread::current().id());
+      let batcher = ran.clone();
+      let second = second.clone();
+      let spawned = std::thread::spawn(move || {
+        batcher.run(model, 17_000, move |_| {
+          *second.lock().unwrap() = Some(std::thread::current().id());
+          ran_tx.send(()).unwrap();
+          Ok(short_reply("second"))
+        })
+      });
+      // Wait until the second request is queued, so it cannot take the lane itself.
+      let deadline = std::time::Instant::now() + Duration::from_secs(5);
+      while ran.lane.lock().unwrap().queue.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "second request never queued");
+        std::thread::yield_now();
+      }
+      *wait.lock().unwrap() = Some(spawned);
+      Ok(short_reply("first"))
+    });
+    assert_eq!(reply.unwrap().note, "first");
+    ran_rx.recv_timeout(Duration::from_secs(10)).expect("the queued request runs");
+    let first = first_thread.lock().unwrap().unwrap();
+    let second = second_thread.lock().unwrap().unwrap();
+    assert_ne!(first, second, "the worker ran the queued request");
+    queued.lock().unwrap().take().unwrap().join().unwrap().unwrap();
+  }
+
+  /// Spread is bounded across the whole batch (min to max), not just from the oldest request.
+  #[test]
+  fn batch_spread_checks_min_to_max() {
+    let model = &crate::hub::MODELS[0];
+    let mut queue = VecDeque::new();
+    for samples in [3 * 16_000, 16_000, 5 * 16_000] {
+      let (done, _) = std::sync::mpsc::sync_channel(1);
+      queue.push_back(ShortJob { model, samples, task: Box::new(|_| Ok(short_reply("ok"))), done });
+    }
+    let batch = take_batch(&mut queue);
+    let lens: Vec<usize> = batch.iter().map(|j| j.samples).collect();
+    assert_eq!(lens, vec![3 * 16_000, 16_000]);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].samples, 5 * 16_000);
+  }
+
+  /// Only `1`, `true` or `yes`, any case, turn the opt-in on.
+  #[test]
+  fn batch_short_opt_in_is_strict() {
+    for on in ["1", "true", "TRUE", " yes "] {
+      assert!(batch_short(Some(on)), "{on}");
+    }
+    for off in ["", "0", "false", "off", "no", "on", "y", "2", "truee"] {
+      assert!(!batch_short(Some(off)), "{off}");
+    }
+    assert!(!batch_short(None));
   }
 }
