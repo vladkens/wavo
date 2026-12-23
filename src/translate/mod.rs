@@ -2088,56 +2088,100 @@ impl Engine {
           },
         )
       }
-      // Sliding-window KV is a plain append-only cache, but it runs without prefix reuse for now;
-      // its buffers (34 layers of KV and the RoPE tables) are still reused across calls.
+      // Sliding-window KV is an append-only cache: older rows stay valid while attention masks
+      // each layer's window, so exact common-prefix reuse works the same as `OnGpu::Dense`.
       OnGpu::Gemma3(lm) => {
-        let cached = self.prefix_state().gpu_gemma3.take();
-        let bufs = match cached {
-          Some(b) if b.rows >= prefill.max(1) && b.cols >= cols => b,
-          _ => lm.buffers(gpu, prefill.max(1), cols, self.rope()),
+        let mut state = key.map(|_| self.prefix_state());
+        let plan = match (state.as_ref(), key) {
+          (Some(s), Some(k)) => s.session.plan(k, prompt),
+          _ => prefix::PrefixReusePlan::default(),
         };
+        let mut reuse = plan.prefill_from.min(last_slot);
+        let cached = state.as_mut().and_then(|s| s.gpu_gemma3.take());
+        let bufs = match cached {
+          Some(b) if b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit => b,
+          _ => {
+            reuse = 0;
+            lm.buffers(gpu, prefill.max(1), cols, self.rope())
+          }
+        };
+        if let Some(s) = state.as_mut() {
+          s.session.rollback(reuse);
+        }
+        let prefill_rows = last_slot - reuse;
         let out = decode(
           &|pass| {
-            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
-            lm.record_rows(pass, &bufs, last_slot, 0);
+            if prefill_rows > 0 {
+              lm.record_embed(pass, &bufs, (&id_buf, reuse), prefill_rows, 0);
+              lm.record_rows(pass, &bufs, prefill_rows, reuse);
+            }
           },
           &|pass, slot| {
             lm.record_step(pass, &bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           },
         );
-        // A failed run may leave partial rows in the cache, but stale positions are never read:
-        // keep the buffers either way.
-        self.prefix_state().gpu_gemma3 = Some(bufs);
+        if let Some(s) = state.as_mut() {
+          match &out {
+            Ok(_) => {
+              if let Some(k) = key {
+                s.session.commit(k.clone(), prompt);
+              }
+            }
+            Err(_) => s.session.clear(),
+          }
+          // A failed run may leave partial rows in the cache, but `clear()` prevents reading them:
+          // keep the buffers either way.
+          s.gpu_gemma3 = Some(bufs);
+        }
         out
       }
+      // Sliding-window KV is append-only; lock `prefix_state()` before `lm.cache` so even a
+      // direction-less call clears stale session bookkeeping when it overwrites the shared cache.
       OnGpu::Gemma4(lm) => {
-        let mut guard = lm.cache(gpu, prefill.max(1), cols);
+        let mut state = self.prefix_state();
+        let plan = match key {
+          Some(k) => state.session.plan(k, prompt),
+          None => prefix::PrefixReusePlan::default(),
+        };
+        let requested_reuse = plan.prefill_from.min(last_slot);
+        let (mut guard, reused) =
+          lm.cache_reused(gpu, (last_slot - requested_reuse).max(1), prefill.max(1), cols);
+        let reuse = if reused { requested_reuse } else { 0 };
+        state.session.rollback(reuse);
         let gemma4::GpuCache { buffers, pre_groups, step_groups, ple } = guard.as_mut().unwrap();
         let bufs: &gemma4::GpuBuffers = buffers;
-        let mut tokens = Vec::with_capacity(limit);
-        if last_slot > 0 {
-          lm.fill_ple_tok(gpu, bufs, &prompt[..last_slot], ple);
-          let _ = gpu.run(pre_groups, &id_buf, &read_buf, 1, |pass| {
-            lm.record_rows(pass, bufs, (&id_buf, 0), last_slot, 0);
-          })?;
-        }
-        let mut cur = prompt[last_slot];
-        for i in 0..limit {
-          let slot = last_slot + i;
-          lm.fill_ple_tok(gpu, bufs, &[cur], ple);
-          let got = gpu.run(step_groups, &id_buf, &read_buf, slot + 2, |pass| {
-            lm.record_step(pass, bufs, (&id_buf, slot), slot);
-            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-          })?;
-          let next = got[slot + 1].to_bits();
-          if self.family.is_stop(next) {
-            break;
+        let run = (|| -> Result<Vec<u32>> {
+          let mut tokens = Vec::with_capacity(limit);
+          let prefill_rows = last_slot - reuse;
+          if prefill_rows > 0 {
+            lm.fill_ple_tok(gpu, bufs, &prompt[reuse..last_slot], ple);
+            let _ = gpu.run(pre_groups, &id_buf, &read_buf, 1, |pass| {
+              lm.record_rows(pass, bufs, (&id_buf, reuse), prefill_rows, reuse);
+            })?;
           }
-          tokens.push(next);
-          cur = next;
+          let mut cur = prompt[last_slot];
+          for i in 0..limit {
+            let slot = last_slot + i;
+            lm.fill_ple_tok(gpu, bufs, &[cur], ple);
+            let got = gpu.run(step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+              lm.record_step(pass, bufs, (&id_buf, slot), slot);
+              pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+            })?;
+            let next = got[slot + 1].to_bits();
+            if self.family.is_stop(next) {
+              break;
+            }
+            tokens.push(next);
+            cur = next;
+          }
+          Ok(tokens)
+        })();
+        match (&run, key) {
+          (Ok(_), Some(k)) => state.session.commit(k.clone(), prompt),
+          _ => state.session.clear(),
         }
-        Ok(tokens)
+        run
       }
     }
   }
