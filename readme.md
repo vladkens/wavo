@@ -121,6 +121,8 @@ wavo run talk.wav --json              # text, its language and every token with 
 wavo run talk.wav --diarize           # Speaker 1: ... lines, also with --json and --srt
 wavo run meeting.m4a --vad            # only the speech, cut by a voice activity detector
 wavo talk.wav --hotwords @names.txt   # names and jargon as you spell them, one per line
+wavo translate "Hello" --to ru        # text translation with a local model
+wavo run talk.wav --translate-to en   # transcribe, then translate the transcript
 wavo pull gigaam-v3 whisper-turbo     # download models
 wavo pull OWNER/REPO/FILE.gguf        # a GGUF on Hugging Face, by link: a custom model
 wavo list                             # downloaded models
@@ -135,6 +137,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `--vad` transcribes only the speech GigaAM's VAD finds (2.9MB): for meetings.
 - Whisper detects the language; `--language CODE` sets it.
 - `--hotwords QuirkQuid,Kubernetes` leans Parakeet and GigaAM toward these spellings.
+- `wavo translate` and `--translate-to CODE` translate text or a transcript offline with a local GGUF model (`index-translate-2b` by default, `--translate-model` for another).
 - Subtitles follow Netflix's style: two lines of up to 42 characters, 5/6s to 7s a cue.
 - `--diarize` tells up to 8 speakers apart with NVIDIA's Nemotron 3 Diarization (0.11GB).
 - `--device NAME` picks another GPU by part of its name or its number in `wavo devices`.
@@ -157,6 +160,7 @@ wavo serve whisper-turbo gigaam-v3 --port 9000   # these models, loaded up front
 wavo serve --host 0.0.0.0 --api-key KEY          # on the network, with a key
 wavo serve --unload-after 10m                    # free the memory after 10 idle minutes
 wavo serve parakeet-ultra nemotron-diarization   # also who speaks: diarized_json
+wavo serve parakeet-ultra --translate-model index-translate-2b  # English subtitles for any language
 wavo serve --vad                                 # every request cut as wavo run --vad does
 
 curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcriptions
@@ -194,7 +198,7 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
 
 2. In Bazarr's providers, turn on Whisper with `http://wavo:9000` as its endpoint. The name `wavo` works only on Bazarr's compose network: for wavo in another compose file, join that network, or publish port 9000 and use the host's IP.
 3. Lower Bazarr's minimum scores below Whisper's fixed 61% for episodes and 33% for movies.
-4. Keep the audio's own language in the language profile: wavo doesn't translate, so English subtitles for audio in another language fail, with `Invalid subtitle` in Bazarr's log.
+4. English subtitles for audio in another language need a translation model: start wavo with `--translate-model index-translate-2b` and it answers Bazarr's `task=translate` requests with English. Without one, keep the audio's own language in the language profile, or the request fails with `Invalid subtitle` in Bazarr's log.
 
 - On first start wavo downloads `parakeet-ultra` (0.74GB) and answers Bazarr only after that.
 - `docker compose logs wavo` then says where it runs: `parakeet-ultra on Intel(R) Graphics (…)` on the GPU, `parakeet-ultra on CPU (…)` without it; so does `device` in `GET /health`.

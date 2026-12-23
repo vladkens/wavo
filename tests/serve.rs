@@ -308,6 +308,28 @@ fn transcribes_like_run() {
   assert_eq!(status, format!("{{\"version\": \"wavo {}\"}}\n", env!("CARGO_PKG_VERSION")));
 }
 
+/// Bazarr's translation call, as its Whisper provider sends it: a multipart `audio_file` of raw
+/// 16 kHz mono PCM with `encode=false`, `task=translate`, a source `language` and a target `to`.
+/// With no translation model the server answers 404 before reading the upload, and keeps
+/// serving; the successful translation, also with `encode=false`, is in `serve_translate`.
+#[test]
+fn bazarr_translate_raw_audio() {
+  let missing = "/no/such/translator.gguf";
+  let (_server, url) = serve(&["whisper-tiny", "--translate-model", missing]);
+  let pcm = headerless(&sample("jfk"));
+  let audio_file = format!("audio_file=@{}", pcm.display());
+  let query = "task=translate&to=en&language=en&output=srt&encode=false&video_file=%2Fa.mkv";
+  let mut curl = Command::new("curl");
+  curl.args(["-sS", "-w", "\n%{http_code}", "-F", &audio_file]);
+  let out = output(curl.arg(format!("{url}/asr?{query}")));
+  std::fs::remove_file(&pcm).unwrap();
+  let (body, code) = out.rsplit_once('\n').unwrap();
+  assert_eq!(code, "404", "{body}");
+  assert!(body.contains("not downloaded"), "{body}");
+  let health = output(Command::new("curl").args(["-sS", &format!("{url}/health")]));
+  assert!(health.contains("whisper-tiny"), "the server must keep serving: {health}");
+}
+
 #[test]
 fn frees_idle_models() {
   let (_server, url) = serve(&["whisper-tiny", "--unload-after", "0"]);

@@ -96,6 +96,34 @@ pub struct ChannelSelection {
   pub whole_track_fallback: bool,
 }
 
+impl ChannelSelection {
+  /// A short log note when `AutoCenter` recovered anything from `Mix`, with its retry counts;
+  /// `None` when nothing fell back or the mode wasn't `AutoCenter`. Internal: it changes no
+  /// response body.
+  pub fn fallback_note(&self) -> Option<String> {
+    if self.mode != ChannelMode::AutoCenter {
+      return None;
+    }
+    let reason = self.fallback_reason?;
+    Some(format!(
+      "auto-center fallback ({reason}): {} window(s) in {} span(s), whole track: {}",
+      self.fallback_windows, self.fallback_spans, self.whole_track_fallback
+    ))
+  }
+}
+
+impl std::fmt::Display for FallbackReason {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    f.write_str(match self {
+      FallbackReason::NoFrontCenter => "no front center",
+      FallbackReason::UnknownLayout => "unknown layout",
+      FallbackReason::SilentCenter => "silent center",
+      FallbackReason::OffAxisDialogue => "off-axis dialogue",
+      FallbackReason::ShortReplyMissing => "short reply missing",
+    })
+  }
+}
+
 /// Selected mono PCM, optional `Mix` PCM for comparison, and structured selection metadata.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -183,15 +211,14 @@ pub fn decode_bytes_with_mode(
 }
 
 /// Decodes `bytes` to 16 kHz mono using `mode`, without retaining a separate comparison `Mix`
-/// track: the server uses the selected PCM alone.
+/// track: the server uses the selected PCM alone, and its [`ChannelSelection`] for the log.
 pub fn decode_bytes_channel(
   bytes: Vec<u8>,
   ext: Option<&str>,
   max_secs: usize,
   mode: ChannelMode,
-) -> Result<Vec<f32>> {
+) -> Result<SelectedAudio> {
   pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, MixTrack::Drop)
-    .map(|selected| selected.pcm)
 }
 
 /// Wraps caller-prepared 16 kHz mono samples without modifying any sample value.
@@ -1903,6 +1930,34 @@ mod tests {
     .unwrap();
     assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
     assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+  }
+
+  #[test]
+  fn channel_fallback_note_reports_retries() {
+    let selection = |mode, reason, windows, spans, whole| ChannelSelection {
+      mode,
+      selected_source: SelectedSource::HybridCenterMix,
+      fallback_reason: reason,
+      layout: "[FL,FR,FC]".into(),
+      channel_count: 3,
+      sample_rate: 16_000,
+      fallback_windows: windows,
+      fallback_spans: spans,
+      whole_track_fallback: whole,
+    };
+    assert_eq!(
+      selection(ChannelMode::AutoCenter, Some(FallbackReason::OffAxisDialogue), 30, 2, false)
+        .fallback_note()
+        .unwrap(),
+      "auto-center fallback (off-axis dialogue): 30 window(s) in 2 span(s), whole track: false"
+    );
+    assert_eq!(selection(ChannelMode::AutoCenter, None, 0, 0, false).fallback_note(), None);
+    assert_eq!(
+      selection(ChannelMode::Center, Some(FallbackReason::SilentCenter), 5, 1, true)
+        .fallback_note(),
+      None,
+      "only auto-center is reported"
+    );
   }
 
   #[test]

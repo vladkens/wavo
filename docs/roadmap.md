@@ -47,8 +47,9 @@ Open:
 - **Other kinds of models,** each its own type beside `Model`, `Diarizer` and `Vad`, not a mode
   of a speech model; `ModelInfo` gains the kind later, additively (`diarization()` and `vad()`
   stay):
-  - translation (#83): a separate model from the text, for every speech model; candidates
-    `Hy-MT3-1.8B`, `Index-Translate-2B`, `Riva-Translate-4B-v2`, Qwen3, MADLAD-400 and NLLB;
+  - translation: shipped as a separate model kind beside speech (`Hy-MT3-1.8B`,
+    `Index-Translate-2B`, `Qwen3-4B-Instruct-2507`) for text, transcripts and timed subtitles;
+    open: Metal and Windows/DX12 verification and the live Bazarr check;
     [plan](plans/20261221-translation.md).
   - text cleanup, text to text: punctuation, numbers as digits (#78; wavo-app's Russian rules),
     filler words;
