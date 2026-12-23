@@ -92,20 +92,33 @@ fn header(path: &Path) -> ModelHeader {
   header
 }
 
+/// How a model times its output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+  /// Each token has its own time.
+  Word,
+  /// Only segments have times.
+  Segment,
+  /// Neither: pieces of audio, no times.
+  None,
+}
+
+impl Timing {
+  /// The timing of `arch`: Whisper and MOSS time segments; Moonshine, Cohere Transcribe,
+  /// Qwen3-ASR and Canary-Qwen time none; the rest, and an unknown file, time words.
+  pub fn of(arch: Option<&str>) -> Self {
+    match arch {
+      Some("whisper" | "moss_transcribe_diarize") => Self::Segment,
+      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary_qwen") => Self::None,
+      _ => Self::Word,
+    }
+  }
+}
+
 /// Whether the model times its tokens: not Whisper or MOSS, which time segments, nor Moonshine,
-/// Cohere Transcribe and Qwen3-ASR, which time pieces.
+/// Cohere Transcribe, Qwen3-ASR and Canary-Qwen, which time none.
 pub fn timed(path: &Path) -> bool {
-  !matches!(
-    architecture(path).as_deref(),
-    Some(
-      "whisper"
-        | "moonshine"
-        | "cohere_v2"
-        | "qwen3_asr"
-        | "moss_transcribe_diarize"
-        | "canary_qwen"
-    )
-  )
+  Timing::of(architecture(path).as_deref()) == Timing::Word
 }
 
 /// A size as `0.27 GB`, or `2.91 MB` under 10 MB.
