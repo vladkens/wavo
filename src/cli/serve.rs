@@ -1063,7 +1063,12 @@ impl Server {
         target,
         &glossary,
       ),
-      None => reply(&model, &pcm, &options, segment_ms, format, diarize, turns.as_deref()),
+      None => {
+        let samples = pcm.len();
+        self.batch.run(model.info, samples, move |_| {
+          reply(&model, &pcm, &options, segment_ms, format, diarize, turns.as_deref())
+        })
+      }
     }
   }
 
