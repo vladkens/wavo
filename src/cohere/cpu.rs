@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! The encoder on the CPU, as `encoder.rs` runs it on the GPU.
 
-use crate::conformer;
+use crate::conformer::{self, SubsamplingKind};
 use crate::cpu::conformer::{Conformer, Subsampling};
 use crate::cpu::gemm::{Linear, gemm};
 use crate::cpu::ops::rms_norm;
@@ -22,7 +22,7 @@ impl Encoder {
   pub fn load(g: &Gguf, cfg: conformer::Config, ch: usize, out: usize) -> Result<Self> {
     let d = cfg.d;
     Ok(Self {
-      subsampling: Subsampling::load(g, [ch, MELS, d], true)?,
+      subsampling: Subsampling::load(g, [ch, MELS, d], SubsamplingKind::Cohere)?,
       conformer: Conformer::load(g, cfg)?,
       norm: g.tensor("enc.final_norm.weight", &[d])?.to_f32()?,
       proj: Linear::new(&[g.tensor("enc_dec_proj.weight", &[d, out])?], Vec::new())?,

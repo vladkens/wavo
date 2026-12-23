@@ -525,11 +525,10 @@ impl AudioEncoder {
       layers: cfg.layers,
       d_ff: f,
       bias: true,
-      rot: 0,
-      neox: false,
-      gated: false,
+      position: transformer::Position::Learned,
+      ffn: transformer::Ffn::Gelu,
       kv_heads: cfg.heads,
-      rms: None,
+      norm: transformer::Norm::Layer,
     };
     let blocks = parallel(cfg.layers, |i| {
       let p = |n: &str| format!("enc.blk.{i}.{n}");

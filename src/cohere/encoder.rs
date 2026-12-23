@@ -3,7 +3,7 @@
 //! norms, SwiGLU FFNs and normed rotary attention, a final RMS norm, and the projection to the
 //! decoder's width (`enc_dec_proj`).
 
-use crate::conformer::{self, Buffers, Conformer, Subsampling};
+use crate::conformer::{self, Buffers, Conformer, Subsampling, SubsamplingKind};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass};
@@ -21,7 +21,7 @@ impl Encoder {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: conformer::Config, ch: usize, out: usize) -> Result<Self> {
     let d = cfg.d;
     Ok(Self {
-      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], true)?,
+      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], SubsamplingKind::Cohere)?,
       conformer: Conformer::load(gpu, g, cfg)?,
       norm: gpu.channels(&g.tensor("enc.final_norm.weight", &[d])?.to_f32()?, &vec![0.0; d])?,
       proj: conformer::linear(gpu, g, &["enc_dec_proj".into()], &[d, out], false)?,

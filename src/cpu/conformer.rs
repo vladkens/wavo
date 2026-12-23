@@ -5,7 +5,7 @@
 use super::gemm::{Linear, NR, gemm};
 use super::ops::{attention, conv_glu, head_norm, layer_norm, relative_attention, rms_norm, silu};
 use super::par_each;
-use crate::conformer::{Attention, Config, batch_norm};
+use crate::conformer::{Attention, Config, SubsamplingKind, batch_norm};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{ConvNorm, Epilogue, half, pos_rows};
@@ -274,12 +274,11 @@ pub struct Subsampling {
   conv5: Taps,
   conv6: Linear,
   out: Linear,
-  /// Cohere's: SiLU, and conv3's outputs past their valid rows are zero, as the others'.
-  cohere: bool,
+  kind: SubsamplingKind,
 }
 
 impl Subsampling {
-  pub fn load(g: &Gguf, [ch, mels, d]: [usize; 3], cohere: bool) -> Result<Self> {
+  pub fn load(g: &Gguf, [ch, mels, d]: [usize; 3], kind: SubsamplingKind) -> Result<Self> {
     let f32s = |name: String, dims: &[usize]| g.tensor(&name, dims)?.to_f32();
     // Weights from [ch][time tap][frequency tap] to [tap][ch].
     let conv = |i: usize| {
@@ -301,7 +300,7 @@ impl Subsampling {
       conv5: conv(5)?,
       conv6: linear("enc.pre_encode.conv.6", &[1, 1, ch, ch])?,
       out: linear("enc.pre_encode.out", &[ch * half(half(half(mels))), d])?,
-      cohere,
+      kind,
     })
   }
 
@@ -309,9 +308,10 @@ impl Subsampling {
   /// than the mel frames, the frames past it are padding, masked as the GPU masks them.
   pub fn run(&self, mel: &[f32], valid: usize, t: usize) -> Vec<f32> {
     let (ch, mels) = (self.ch, self.mels);
-    let t2 = half(half(if self.cohere { valid } else { mel.len() / mels }));
+    let cohere = self.kind == SubsamplingKind::Cohere;
+    let t2 = half(half(if cohere { valid } else { mel.len() / mels }));
     let (f2, f) = (half(half(mels)), half(half(half(mels))));
-    let act = if self.cohere { Epilogue::Silu } else { Epilogue::Relu };
+    let act = if cohere { Epilogue::Silu } else { Epilogue::Relu };
     // A chunk of conv2's output rows from 2·t0 − 1 on, then conv3's.
     let mut a = vec![0.0; (2 * CHUNK + 1) * f2 * ch];
     let mut b = vec![0.0; a.len()];
@@ -367,9 +367,9 @@ impl Subsampling {
               px.iter_mut().zip(w).for_each(|(p, w)| *p += w * x);
             }
 
-            match self.cohere {
-              true => px.iter_mut().for_each(|p| *p = silu(*p)),
-              false => px.iter_mut().for_each(|p| *p = p.max(0.0)),
+            match self.kind {
+              SubsamplingKind::Cohere => px.iter_mut().for_each(|p| *p = silu(*p)),
+              SubsamplingKind::Parakeet => px.iter_mut().for_each(|p| *p = p.max(0.0)),
             }
           }
         }

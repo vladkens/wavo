@@ -63,6 +63,21 @@ pub struct Gigaam {
   bonus: f32,
 }
 
+/// The head a GigaAM file has.
+#[derive(Clone, Copy, PartialEq)]
+enum HeadSpec {
+  /// RNN-T: the encoder outputs the joint's encoder projection.
+  Rnnt,
+  /// CTC (or the VAD): the encoder outputs the logits.
+  Ctc,
+}
+
+impl HeadSpec {
+  fn rnnt(self) -> bool {
+    matches!(self, Self::Rnnt)
+  }
+}
+
 /// The encoder's checked metadata.
 struct Config {
   conformer: conformer::Config,
@@ -71,8 +86,7 @@ struct Config {
   subs: usize,
   /// RoPE base: GigaAM passes `pos_emb_max_len` (5000) as theta.
   theta: f64,
-  /// `rnnt` or `ctc`.
-  rnnt: bool,
+  head_kind: HeadSpec,
   /// The head's last linear layer and its weight's dims.
   head: (&'static str, Vec<usize>),
 }
@@ -106,11 +120,11 @@ fn config(g: &Gguf) -> Result<Config> {
   let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
   let cfg = conformer::Config::load(g, "gigaam", Attention::Rotary, true)?;
   let d = cfg.d;
-  let (rnnt, head) = match kind {
-    "rnnt" => (true, ("joint.enc", vec![d, u("joint.hidden")?])),
+  let (head_kind, head) = match kind {
+    "rnnt" => (HeadSpec::Rnnt, ("joint.enc", vec![d, u("joint.hidden")?])),
     "ctc" | "vad" => {
       g.check("stt.gigaam.head.feat_in", &[d as u32])?;
-      (false, ("head.ctc", vec![1, d, u("head.num_classes")?]))
+      (HeadSpec::Ctc, ("head.ctc", vec![1, d, u("head.num_classes")?]))
     }
     _ => bail!("stt.gigaam.head_kind is {kind:?}, only \"rnnt\" and \"ctc\" are supported"),
   };
@@ -119,7 +133,7 @@ fn config(g: &Gguf) -> Result<Config> {
     mels: g.get::<u32>("stt.frontend.num_mels")? as usize,
     subs,
     theta: u("encoder.pos_emb_max_len")? as f64,
-    rnnt,
+    head_kind,
     head,
   })
 }
@@ -188,12 +202,14 @@ impl Gigaam {
 
     let cfg = config(g)?;
     let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
-    let classes = if cfg.rnnt { u("joint.num_classes")? } else { u("head.num_classes")? };
+    let classes =
+      if cfg.head_kind.rnnt() { u("joint.num_classes")? } else { u("head.num_classes")? };
     let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
     let (tok, blank) = vocabulary(&pieces, g, classes)?;
     let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
     let (letters, bonus) = (chars, if chars { BOOST_SHORT } else { BOOST });
-    let head = if cfg.rnnt { rnnt(g, classes, blank, 0.0)? } else { Head::Ctc { blank } };
+    let head =
+      if cfg.head_kind.rnnt() { rnnt(g, classes, blank, 0.0)? } else { Head::Ctc { blank } };
     let frontend = Frontend::new(g, cfg.mels)?;
     let backend = Backend::new(
       target,

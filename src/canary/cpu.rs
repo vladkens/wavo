@@ -4,7 +4,7 @@
 //! decoder with its caches in f32 rounded to f16 as the GPU keeps them.
 
 use super::{Config, argmax, encoder_config};
-use crate::conformer::rel_positions;
+use crate::conformer::{SubsamplingKind, rel_positions};
 use crate::cpu::conformer::{Conformer, Subsampling};
 use crate::cpu::gemm::{Linear, gemm, gemv};
 use crate::cpu::ops::{attend, layer_norm};
@@ -24,7 +24,7 @@ pub struct Encoder {
 impl Encoder {
   pub fn new(g: &Gguf, cfg: &Config) -> Result<Self> {
     Ok(Self {
-      subsampling: Subsampling::load(g, [cfg.ch, MELS, cfg.d], false)?,
+      subsampling: Subsampling::load(g, [cfg.ch, MELS, cfg.d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(g, encoder_config(cfg))?,
     })
   }

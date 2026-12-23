@@ -158,11 +158,10 @@ fn config(g: &Gguf) -> Result<transformer::Config> {
     layers: u("encoder.n_layers")?,
     d_ff: u("encoder.ff_dim")?,
     bias: true,
-    rot: d / heads,
-    neox: true,
-    gated: false,
+    position: transformer::Position::Rope { dims: d / heads, neox: true },
+    ffn: transformer::Ffn::Gelu,
     kv_heads: heads,
-    rms: None,
+    norm: transformer::Norm::Layer,
   };
   // Kernels keep a row of up to 1024 channels in shared memory, and heads in steps of 4.
   if d > 1024 || !cfg.head_dim().is_multiple_of(4) {

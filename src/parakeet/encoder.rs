@@ -7,7 +7,7 @@
 
 use super::encoder_frames;
 use super::frontend::MELS;
-use crate::conformer::{self, Buffers, Conformer, Subsampling};
+use crate::conformer::{self, Buffers, Conformer, Subsampling, SubsamplingKind};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{ArenaSlot, Buffer, Epilogue, Gpu, Groups, Linear, Pass, half, pos_rows};
@@ -46,7 +46,7 @@ impl Encoder {
   pub fn new(gpu: &Gpu, g: &Gguf, cfg: conformer::Config, ch: usize, joint: usize) -> Result<Self> {
     let d = cfg.d;
     Ok(Self {
-      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], false)?,
+      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(gpu, g, cfg)?,
       joint: conformer::linear(gpu, g, &["joint.enc".into()], &[d, joint], true)?,
       arena: ArenaSlot::new(),

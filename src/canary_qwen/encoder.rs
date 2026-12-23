@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use super::encoder_frames;
 use super::frontend::MELS;
-use crate::conformer::{self, Buffers, Conformer, Subsampling};
+use crate::conformer::{self, Buffers, Conformer, Subsampling, SubsamplingKind};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, pos_rows};
@@ -51,7 +51,7 @@ impl Encoder {
   ) -> Result<Self> {
     let d = cfg.d;
     Ok(Self {
-      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], false)?,
+      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(gpu, g, cfg)?,
       proj: conformer::linear(gpu, g, &["enc.proj".into()], &[d, out], bias)?,
       arena: Mutex::new(None),

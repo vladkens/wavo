@@ -159,11 +159,10 @@ impl Cohere {
       layers: u("decoder.n_layers")?,
       d_ff: u("decoder.d_ff")?,
       bias: false,
-      rot: d / heads.max(1),
-      neox: true,
-      gated: true,
+      position: transformer::Position::Rope { dims: d / heads.max(1), neox: true },
+      ffn: transformer::Ffn::SwiGlu,
       kv_heads: u("decoder.n_kv_heads")?,
-      rms: Some(g.get::<f32>(&key("decoder.rms_norm_eps"))?),
+      norm: transformer::Norm::Rms { eps: g.get::<f32>(&key("decoder.rms_norm_eps"))? },
     };
     // `attend` keeps a head of up to 128; GQA shares each K/V head among as many q heads.
     if heads == 0

@@ -164,11 +164,10 @@ impl Qwen3 {
       layers: u("encoder.n_layers")?,
       d_ff: u("encoder.ffn_dim")?,
       bias: true,
-      rot: 0,
-      neox: false,
-      gated: false,
+      position: transformer::Position::Learned,
+      ffn: transformer::Ffn::Gelu,
       kv_heads: heads,
-      rms: None,
+      norm: transformer::Norm::Layer,
     };
     let width = u("decoder.hidden_size")?;
     let enc = encoder::Config {

@@ -354,6 +354,21 @@ impl Block {
 /// activations) never exist whole.
 const CHUNKS: usize = 8;
 
+/// Whose subsampling it is: Parakeet's or Cohere's.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SubsamplingKind {
+  /// ReLU, and conv3's outputs past the valid rows are the padded ones.
+  Parakeet,
+  /// SiLU, and conv3's outputs past their valid rows are zero, as the others'.
+  Cohere,
+}
+
+impl SubsamplingKind {
+  fn cohere(self) -> bool {
+    matches!(self, Self::Cohere)
+  }
+}
+
 /// NeMo's 8× subsampling of a mel image `[t][mels]` by 3×3 stride-2 convs: conv0 + act, depthwise
 /// conv2, pointwise conv3 + act, depthwise conv5, pointwise conv6 + act, flattened to `[t][channel
 /// · mels / 8 + freq]` and projected to d. The activation is ReLU (Parakeet) or SiLU (Cohere).
@@ -367,12 +382,16 @@ pub struct Subsampling {
   conv5: Channels,
   conv6: Linear,
   out: Linear,
-  /// Cohere's: SiLU, and conv3's outputs past their valid rows are zero, as the others'.
-  cohere: bool,
+  kind: SubsamplingKind,
 }
 
 impl Subsampling {
-  pub fn load(gpu: &Gpu, g: &Gguf, [ch, mels, d]: [usize; 3], cohere: bool) -> Result<Self> {
+  pub fn load(
+    gpu: &Gpu,
+    g: &Gguf,
+    [ch, mels, d]: [usize; 3],
+    kind: SubsamplingKind,
+  ) -> Result<Self> {
     let f32s = |name: String, dims: &[usize]| g.tensor(&name, dims)?.to_f32();
     // Weights from [ch][time tap][frequency tap] to [tap][ch].
     let conv = |i: usize| {
@@ -391,7 +410,7 @@ impl Subsampling {
       conv5: conv(5)?,
       conv6: linear("enc.pre_encode.conv.6", &[1, 1, ch, ch])?,
       out: linear("enc.pre_encode.out", &[ch * half(half(half(mels))), d])?,
-      cohere,
+      kind,
     })
   }
 
@@ -411,15 +430,16 @@ impl Subsampling {
     // The first conv's output past its valid rows is zero, as is the second's: the fused kernel
     // sees the valid mel frames only (the frame past them is zero) and zeroes conv2's rows past
     // its own. conv5 sees conv3's output of those rows (or zeros, Cohere), then zero padding.
-    let t2 = half(half(if self.cohere { valid } else { mel_frames }));
+    let cohere = self.kind.cohere();
+    let t2 = half(half(if cohere { valid } else { mel_frames }));
     let (f2, f) = (half(half(mels)), half(half(half(mels))));
-    let act = if self.cohere { Epilogue::Silu } else { Epilogue::Relu };
+    let act = if cohere { Epilogue::Silu } else { Epilogue::Relu };
     // Always CHUNKS chunks, some maybe empty, so the dispatches match the cached bind groups.
     let c = t.div_ceil(CHUNKS);
     for t0 in (0..CHUNKS).map(|i| i * c) {
       let n = c.min(t.saturating_sub(t0));
       let rows = if n == 0 { 0 } else { 2 * n + 1 };
-      let first = Some((&self.conv0, self.cohere));
+      let first = Some((&self.conv0, cohere));
       p.depthwise(mel, first, &self.conv2, &b.yr, [valid, mels, ch], t0, rows);
       p.gemm(&b.yr, &self.conv3, &b.qk, rows * f2, act);
       p.depthwise(&b.qk, None, &self.conv5, &b.h, [t2, f2, ch], t0, n);

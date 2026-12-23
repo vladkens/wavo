@@ -145,11 +145,10 @@ impl Whisper {
         layers: key("n_layers")?,
         d_ff: key("ffn_dim")?,
         bias: true,
-        rot: 0,
-        neox: false,
-        gated: false,
+        position: transformer::Position::Learned,
+        ffn: transformer::Ffn::Gelu,
         kv_heads: key("n_heads")?,
-        rms: None,
+        norm: transformer::Norm::Layer,
       })
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);

@@ -5,7 +5,7 @@
 //! frontend is [`crate::parakeet::frontend`]'s, which Canary shares.
 
 use super::{Config, encoder_config, encoder_frames};
-use crate::conformer::{self, Buffers, Conformer, Subsampling};
+use crate::conformer::{self, Buffers, Conformer, Subsampling, SubsamplingKind};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{Gpu, Groups, Pass, pos_rows};
@@ -19,7 +19,7 @@ pub struct Encoder {
 impl Encoder {
   pub fn new(gpu: &Gpu, g: &Gguf, cfg: &Config) -> Result<Self> {
     Ok(Self {
-      subsampling: Subsampling::load(gpu, g, [cfg.ch, MELS, cfg.d], false)?,
+      subsampling: Subsampling::load(gpu, g, [cfg.ch, MELS, cfg.d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(gpu, g, encoder_config(cfg))?,
     })
   }

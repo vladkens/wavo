@@ -98,15 +98,14 @@ impl Moonshine {
         layers: key("n_layers")?,
         d_ff: key("ffn_dim")?,
         bias: false,
-        rot,
-        neox: false,
-        gated: part == "decoder",
+        position: transformer::Position::Rope { dims: rot, neox: false },
+        ffn: if part == "decoder" { transformer::Ffn::SwiGlu } else { transformer::Ffn::Gelu },
         kv_heads: heads,
-        rms: None,
+        norm: transformer::Norm::Layer,
       })
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);
-    if dec.d != enc.d || dec.rot != enc.rot {
+    if dec.d != enc.d || dec.position != enc.position {
       bail!("encoder and decoder of different widths or rotary dims");
     }
     let channels = stem("channels")?;
@@ -123,7 +122,10 @@ impl Moonshine {
     if bos >= vocab || eos >= vocab {
       bail!("special token ids {bos} and {eos} out of the vocabulary of {vocab}");
     }
-    let (theta, rot) = (g.get::<f32>("stt.moonshine.rope_theta")?, enc.rot);
+    let transformer::Position::Rope { dims: rot, .. } = enc.position else {
+      bail!("Moonshine without rotary positions");
+    };
+    let theta = g.get::<f32>("stt.moonshine.rope_theta")?;
     let freqs = (0..rot / 2).map(|i| theta.powf(-1.0 / rot as f32 * (2 * i) as f32)).collect();
 
     let eps = g.get::<f32>("stt.moonshine.conv_stem.groupnorm_eps")?;
