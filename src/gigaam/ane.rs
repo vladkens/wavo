@@ -170,7 +170,7 @@ fn build_zap(g: &Gguf, p: &mut Program) -> Result<Vec<Var>> {
     let pos = rotary(&mut gr, &table, t, st.qdim);
     let mut bypass: Option<Var> = None;
     for l in 0..st.layers {
-      let film = lang.as_ref().and_then(|x| x.film.iter().find(|f| f.layer == global));
+      let film = lang.as_ref().and_then(|x| x.film.get(global)).and_then(Option::as_ref);
       h = layer(&mut gr, act, st, &format!("{pre}.layers.{l}"), &h, m, &pos, film)?;
       let y = gr.scale(&h, r[l + 1]);
       bypass = Some(match bypass {
