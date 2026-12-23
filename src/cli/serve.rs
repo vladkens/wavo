@@ -1129,7 +1129,7 @@ impl<'a> Detector<'a> {
   }
 
   fn probe_window(&mut self, len: usize) -> ControlFlow<()> {
-    let result = self.model.model.transcribe(&self.window[..len]);
+    let result = self.model.model.probe_language_window(&self.window[..len]);
     self.window.drain(..len);
     match result {
       Ok(t) => self.text.push_str(&t.text),
