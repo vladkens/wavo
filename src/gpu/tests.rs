@@ -7,6 +7,7 @@ use half::f16;
 use super::device::{
   COOP, Driver, KernelChoice, PortableReason, Silicon, TensorSkip, Vendor, tensor_chip,
 };
+use super::pass::AttentionInput;
 use super::tiers::{Matrix16, PortableGemmMode, RowTiling};
 use super::*;
 use crate::gguf::{
@@ -1430,8 +1431,9 @@ fn attention() {
     for gpu in gpus() {
       let (qb, vb) = (up(gpu, &qk), up(gpu, &v));
       let s = gpu.buffer(gpu.scores_len(t, heads, hd, false));
-      let got =
-        run(gpu, &vec![0.0; t * d], |p, o| p.attention(&qb, Some(&vb), None, &s, o, t, heads, hd));
+      let got = run(gpu, &vec![0.0; t * d], |p, o| {
+        p.attention(&qb, AttentionInput::Split(&vb), &s, o, t, heads, hd)
+      });
       let wide = gpu.flash(hd, false).is_some_and(|(t, _)| t.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
     }
@@ -1468,8 +1470,9 @@ fn relative_attention() {
     for gpu in gpus() {
       let (qb, pb) = (up(gpu, &qkv), up(gpu, &pos));
       let s = gpu.buffer(gpu.scores_len(t, heads, hd, true));
-      let got =
-        run(gpu, &vec![0.0; t * d], |p, o| p.attention(&qb, None, Some(&pb), &s, o, t, heads, hd));
+      let got = run(gpu, &vec![0.0; t * d], |p, o| {
+        p.attention(&qb, AttentionInput::Relative(&pb), &s, o, t, heads, hd)
+      });
       let wide = gpu.flash(hd, true).is_some_and(|(t, _)| t.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
     }

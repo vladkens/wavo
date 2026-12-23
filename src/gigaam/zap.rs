@@ -8,8 +8,6 @@
 //!
 //! Activations are `[frames][channels]`; the frontend's are `[time][freq][channels]`.
 
-use std::sync::{Mutex, PoisonError};
-
 use half::f16;
 
 use crate::cpu::gemm::{Linear, gemm};
@@ -765,7 +763,7 @@ pub struct Gpu {
   fusion: Option<[gpu::Linear; 2]>,
   head: gpu::Linear,
   outputs: usize,
-  arena: Mutex<Option<Arena>>,
+  arena: gpu::ArenaSlot<Arena>,
 }
 
 /// Activations for up to `frames` encoder frames, and the bind groups recorded over them.
@@ -894,7 +892,7 @@ impl Gpu {
       fusion,
       head: lin("joint.enc", &[cfg.d, joint], true)?,
       outputs: joint,
-      arena: Mutex::new(None),
+      arena: gpu::ArenaSlot::new(),
       cfg,
     })
   }
@@ -905,14 +903,8 @@ impl Gpu {
     let mel_frames = mel.len() / self.cfg.mels;
     let (frames, width) = (half(half(mel_frames)), self.head.width());
     let need = arena_frames(frames, self.cfg.ds_max());
-    let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    let a = match arena.take() {
-      Some(a) if a.frames >= need => arena.insert(a),
-      old => {
-        drop(old);
-        arena.insert(self.arena(gpu, need)?)
-      }
-    };
+    let mut arena = self.arena.get_or_rebuild(|a| a.frames >= need, || self.arena(gpu, need));
+    let a = arena.as_mut().expect("get_or_rebuild fills the slot");
     gpu.write(&a.mel, mel);
     let mut groups = std::mem::take(&mut a.groups);
     let ar = &*a;
@@ -999,7 +991,7 @@ impl Gpu {
     p.rope_pairs(&a.pos, &a.qk, ts, 2 * hq, 2 * st.heads, st.qdim);
     p.gemm(&a.y, &k.vg, &a.vg, ts, Epilogue::Bias);
     p.gate((&a.vg, 0), (&a.vg, hv), &a.v, [3 * hv, 3 * hv, hv], ts, hv);
-    p.attention(&a.qk, Some(&a.v), None, &a.s, &a.o, ts, st.heads, st.qdim);
+    p.attention(&a.qk, gpu::Pass::attention_split(&a.v), &a.s, &a.o, ts, st.heads, st.qdim);
     p.gate((&a.o, 0), (&a.vg, 2 * hv), &a.og, [hv, 3 * hv, hv], ts, hv);
     p.gemm(&a.og, &k.out, &a.y, ts, Epilogue::Residual(1.0));
 
@@ -1018,7 +1010,7 @@ impl Gpu {
     p.mix_norm(&a.l, &a.y, &k.norm, &a.byp, alpha, ts, e);
   }
 
-  fn arena(&self, gpu: &gpu::Gpu, frames: usize) -> Result<Arena> {
+  fn arena(&self, gpu: &gpu::Gpu, frames: usize) -> Arena {
     let c = &self.cfg;
     let [c1, c2, c3] = c.channels;
     let f = c.freq_out();
@@ -1053,7 +1045,7 @@ impl Gpu {
     let scores =
       st.iter().map(|s| gpu.scores_len(frames, s.heads, s.qdim, false)).max().unwrap_or(1);
     let width = self.head.width();
-    Ok(Arena {
+    Arena {
       frames,
       mel: gpu.buffer(t0 * c.mels),
       big: gpu.buffer(big),
@@ -1073,11 +1065,15 @@ impl Gpu {
       mean: gpu.buffer(emax),
       z: gpu.buffer(frames * emax),
       s: gpu.buffer(scores),
-      pos: gpu.upload(&rope(frames, st[0].qdim, c.rope_base))?,
+      pos: {
+        let pos = gpu.buffer(frames * st[0].qdim);
+        gpu.write(&pos, &rope(frames, st[0].qdim, c.rope_base));
+        pos
+      },
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
       groups: gpu::Groups::new(),
-    })
+    }
   }
 }
 
