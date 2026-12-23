@@ -105,8 +105,11 @@ pub struct Pass<'a> {
   encoder: wgpu::CommandEncoder,
   pass: Option<wgpu::ComputePass<'static>>,
   groups: &'a mut Groups,
-  /// Last pipeline bound on the active compute pass (reset whenever a new pass begins).
-  last_pipeline: Option<Pipeline>,
+  /// Address of the last pipeline bound on the active compute pass (reset whenever a new pass
+  /// begins). Every pipeline a dispatch uses outlives the pass -- it lives in the `Gpu` or in a
+  /// caller scope around the `Pass` -- so comparing addresses skips `set_pipeline` without a
+  /// reference-count clone, and two live pipelines never share one.
+  last_pipeline: Option<*const Pipeline>,
   /// The call's number and the submissions marked so far (see `Gpu::marks`).
   call: u32,
   marked: u32,
@@ -276,9 +279,10 @@ impl<'a> Pass<'a> {
       };
       self.groups.insert(key.into_owned(), buffers, bg)
     };
-    let set_pipe = self.last_pipeline.as_ref() != Some(kernel);
+    let ptr = std::ptr::from_ref(kernel);
+    let set_pipe = self.last_pipeline != Some(ptr);
     if set_pipe {
-      self.last_pipeline = Some(kernel.clone());
+      self.last_pipeline = Some(ptr);
     }
     Self::dispatch(self.pass.as_mut().unwrap(), kernel, set_pipe, group, params, size);
   }
