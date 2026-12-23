@@ -508,9 +508,7 @@ impl Chunks {
 }
 
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-fn argmax(logits: &[f32]) -> usize {
-  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
-}
+use crate::cpu::argmax;
 
 /// Whether the model has a Neural Engine program: the nano (768 wide), not yet the 2B, whose one
 /// program (1.8 GB with 8-bit weights) is over the ~1 GiB an M2's Neural Engine takes.

@@ -303,9 +303,7 @@ fn consume(ids: &mut Vec<usize>, batch: &[usize], eos: usize, context: usize) ->
 }
 
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-fn argmax(logits: &[f32]) -> usize {
-  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
-}
+use crate::cpu::argmax;
 
 #[cfg(test)]
 mod tests {
