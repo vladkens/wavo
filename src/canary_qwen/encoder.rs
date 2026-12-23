@@ -29,8 +29,6 @@ struct Arena {
   /// `frames + 15 − r`. A call over t frames takes its `pos_rows(t)` rows from row `frames − t`.
   pos_table: Buffer,
   mel: Buffer,
-  out: Buffer,
-  read: Buffer,
   groups: Groups,
 }
 
@@ -60,12 +58,17 @@ impl Encoder {
     })
   }
 
-  /// Encodes `mel` `[mel frames][MELS]` and returns the perception rows, one per encoder frame
-  /// (`encoder_frames`), of the returned width (the decoder's hidden size).
-  pub fn run(&self, gpu: &Gpu, mel: &[f32]) -> Result<(Vec<f32>, usize)> {
+  /// Output width of the perception projection (must match the decoder's hidden size).
+  pub fn width(&self) -> usize {
+    self.proj.width()
+  }
+
+  /// Encodes `mel` `[mel frames][MELS]` and writes the perception rows directly into `dst` on the
+  /// GPU (eliminating an encoder→CPU→decoder round-trip). `dst` must hold at least
+  /// `encoder_frames(mel.len() / MELS) * self.width()` floats and `read` at least one float.
+  pub fn run_into(&self, gpu: &Gpu, mel: &[f32], dst: &Buffer, read: &Buffer) -> Result<()> {
     let mel_frames = mel.len() / MELS;
     let t = encoder_frames(mel_frames);
-    let width = self.proj.width();
     let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
     let a = match arena.take() {
       Some(a) if a.frames >= t => arena.insert(a),
@@ -78,12 +81,11 @@ impl Encoder {
     let start_row = a.frames - t;
     let rows = pos_rows(t);
     debug_assert!(start_row + rows <= pos_rows(a.frames));
-    let Arena { bufs, pos_table, mel, out, read, groups, .. } = a;
+    let Arena { bufs, pos_table, mel, groups, .. } = a;
     let pos = PosSlice { table: pos_table, start_row, rows };
     let frames = [mel_frames, mel_frames];
-    let out =
-      gpu.run(groups, out, read, t * width, |p| self.record(p, bufs, pos, mel, out, frames))?;
-    Ok((out, width))
+    let _ = gpu.run(groups, dst, read, 1, |p| self.record(p, bufs, pos, mel, dst, frames))?;
+    Ok(())
   }
 
   /// `frames` are the mel frames and the valid ones of them; `pos` selects this call's rows from
@@ -121,14 +123,6 @@ impl Encoder {
       yr: gpu.buffer(((n + 64) * d).max(chunk)),
       pos: gpu.buffer(n * d),
     };
-    Ok(Arena {
-      frames,
-      bufs,
-      pos_table,
-      mel: gpu.buffer(8 * frames * MELS),
-      out: gpu.buffer(frames * self.proj.width()),
-      read: gpu.readback(frames * self.proj.width()),
-      groups: Vec::new(),
-    })
+    Ok(Arena { frames, bufs, pos_table, mel: gpu.buffer(8 * frames * MELS), groups: Vec::new() })
   }
 }

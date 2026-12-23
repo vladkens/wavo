@@ -286,7 +286,7 @@ impl CanaryQwen {
     prompt_len: usize,
     budget: usize,
   ) -> Result<Vec<u32>> {
-    let (audio, width) = on.encoder.run(gpu, mel)?;
+    let width = on.encoder.width();
     let (p, s) = (self.prefix.len(), self.suffix.len());
     if width != on.lm.cfg.d {
       bail!("the perception projection is {width} wide, the decoder {}", on.lm.cfg.d);
@@ -334,7 +334,8 @@ impl CanaryQwen {
       })?;
       *prefix_cached = true;
     }
-    gpu.write(&lm.x, &audio);
+    // Write encoder perception rows directly into `lm.x`, avoiding an encoder→CPU→decoder copy.
+    on.encoder.run_into(gpu, mel, &lm.x, read)?;
     let last_pos = prompt_len - 1;
     let last_id = p + s - 1;
     // A pass of `n` steps from `at`, each reading its token from `ids` and leaving the next in the
