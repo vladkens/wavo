@@ -29,7 +29,31 @@ const WEIGHT_TYPES: usize = GemmWeight::ALL.len();
 type Pipeline = wgpu::ComputePipeline;
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// Passes the precomputed `FxHasher` `u64` straight into `HashMap` without `RandomState`
+/// (`SipHasher13`) re-hashing it on every dispatch.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let mut h = FxHasher(self.0);
+    h.write(bytes);
+    self.0 = h.finish();
+  }
+
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = i;
+  }
+}
 
 /// Minimal non-cryptographic hasher for internal `BindGroup` lookups (avoids `SipHasher13`
 /// overhead on every dispatch; collisions are still resolved by full key + buffer comparison).
@@ -114,9 +138,11 @@ impl GroupKey {
 /// Cached `BindGroup`s keyed by `(layout_or_pipeline, buffer handles)` with a zero-allocation
 /// hash lookup on cache hits. Reused across `AHEAD` steps, `M8/M4/M2` transitions, waves, and
 /// `Pass::mark`.
+type GroupBucket = Vec<(GroupKey, Vec<Buffer>, BindGroup)>;
+
 #[derive(Default)]
 pub struct Groups {
-  map: HashMap<u64, Vec<(GroupKey, Vec<Buffer>, BindGroup)>>,
+  map: HashMap<u64, GroupBucket, BuildHasherDefault<IdentityHasher>>,
   entries: usize,
 }
 
