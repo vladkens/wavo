@@ -1462,6 +1462,11 @@ impl Engine {
     self.family.encode_prompt(prompt)
   }
 
+  /// Decodes generated token IDs, trimming each transcript's surrounding whitespace.
+  fn decode_all(&self, outs: &[Vec<u32>]) -> Vec<String> {
+    outs.iter().map(|ids| self.family.decode(ids).trim().to_string()).collect()
+  }
+
   /// [`Engine::translate_prompt`], reusing the KV prefix `key` identifies across calls.
   pub(crate) fn translate_prompt_with_prefix(
     &self,
@@ -1549,7 +1554,7 @@ impl Engine {
             |id| self.family.is_stop(id),
             self.rope(),
           )?;
-          return Ok(outs.iter().map(|ids| self.family.decode(ids).trim().to_string()).collect());
+          return Ok(self.decode_all(&outs));
         }
         OnGpu::Dense(lm) => {
           // The batched step handles a model with or without learned Q/K head norms (the kernel
@@ -1575,7 +1580,7 @@ impl Engine {
             |id| self.family.is_stop(id),
             self.rope(),
           )?;
-          return Ok(outs.iter().map(|ids| self.family.decode(ids).trim().to_string()).collect());
+          return Ok(self.decode_all(&outs));
         }
         OnGpu::Gemma4(lm) => {
           let cols = self.geom.max_pos.min(MAX_CTX);
@@ -1585,9 +1590,7 @@ impl Engine {
           let caps: Vec<usize> = items.iter().map(|(_, cap)| *cap).collect();
           let outs =
             lm.generate_batch_stream(&g.0, &refs, &caps, lanes, |id| self.family.is_stop(id))?;
-          return Ok(
-            outs.into_iter().map(|ids| self.family.decode(&ids).trim().to_string()).collect(),
-          );
+          return Ok(self.decode_all(&outs));
         }
       }
     }
@@ -1689,14 +1692,49 @@ impl Engine {
     let mut pending: Option<Pending> = None;
 
     while let Some(cur_map) = lanes::LaneMap::from_slots(&slots).filter(|m| !m.is_empty()) {
-      let (rec, cur_n, rec_map, cur_ping) = if let Some(p) = pending.take() {
-        (p.rec, p.n, p.map, p.ping)
+      let taken = pending.take();
+      // The pending call, or the fresh one, owns the lanes its steps run on.
+      let rec_map = taken.as_ref().map_or(cur_map, |p| p.map);
+      let na = rec_map.len();
+      let compact_mask = rec_map.compact_mask();
+      let rec_mask = rec_map.physical_mask();
+      let mut active_lanes = [0usize; 8];
+      for (ci, &lane) in rec_map.as_slice().iter().enumerate() {
+        active_lanes[ci] = lane as usize;
+      }
+      // One batched decode step per lane: the step, its argmax into the next column, and the
+      // position bump. Both the fresh and the speculative call record their steps through this.
+      let record_steps = |pass: &mut Pass, n: usize, out: &Buffer, pos: &Buffer, first: usize| {
+        for k in 0..n {
+          lm.record_batch_step_fast(
+            pass,
+            &bufs,
+            &active_lanes[..na],
+            (out, k * na),
+            pos,
+            first + k,
+          );
+          pass.q35_argmax_b(
+            &bufs.logits,
+            &bufs.arg_scratch,
+            out,
+            na,
+            vocab,
+            width,
+            (k + 1) * na,
+            compact_mask,
+          );
+          pass.q35_inc_pos(pos, lanes, rec_mask);
+        }
+      };
+
+      let (rec, cur_n, cur_ping) = if let Some(p) = taken {
+        (p.rec, p.n, p.ping)
       } else {
         let n = batch_len(&slots, &out, 0);
         if n == 0 {
           break;
         }
-        let mut active_lanes = [0usize; 8];
         let mut max_pos = 0usize;
         for (lane, &slot) in slots.iter().enumerate() {
           match slot {
@@ -1708,51 +1746,19 @@ impl Engine {
           }
         }
         for (ci, &lane) in cur_map.as_slice().iter().enumerate() {
-          let lane = lane as usize;
-          active_lanes[ci] = lane;
-          if let Some(st) = slots[lane] {
+          if let Some(st) = slots[lane as usize] {
             tok_bits[ci] = f32::from_bits(st.cur_tok);
           }
         }
-        let na = cur_map.len();
-        let compact_mask = cur_map.compact_mask();
-        let rec_mask = cur_map.physical_mask();
         gpu.write(&out_bufs[ping], &tok_bits[..na]);
         gpu.write(&pos_bufs[ping], &pos_bits);
         let rec =
           gpu.record(&mut fresh_groups[ping], &out_bufs[ping], &read_buf, (n + 1) * na, |pass| {
-            for k in 0..n {
-              lm.record_batch_step_fast(
-                pass,
-                &bufs,
-                &active_lanes[..na],
-                (&out_bufs[ping], k * na),
-                &pos_bufs[ping],
-                max_pos + k,
-              );
-              pass.q35_argmax_b(
-                &bufs.logits,
-                &bufs.arg_scratch,
-                &out_bufs[ping],
-                na,
-                vocab,
-                width,
-                (k + 1) * na,
-                compact_mask,
-              );
-              pass.q35_inc_pos(&pos_bufs[ping], lanes, rec_mask);
-            }
+            record_steps(pass, n, &out_bufs[ping], &pos_bufs[ping], max_pos);
           });
-        (rec, n, cur_map, ping)
+        (rec, n, ping)
       };
 
-      let na = rec_map.len();
-      let compact_mask = rec_map.compact_mask();
-      let rec_mask = rec_map.physical_mask();
-      let mut active_lanes = [0usize; 8];
-      for (ci, &lane) in rec_map.as_slice().iter().enumerate() {
-        active_lanes[ci] = lane as usize;
-      }
       let mut next: Option<Pending> = None;
       let got = gpu.finish(rec, &read_buf, || {
         let next_n = batch_len(&slots, &out, cur_n);
@@ -1782,27 +1788,7 @@ impl Engine {
           (next_n + 1) * na,
           |pass| {
             pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[next_ping], 0, na);
-            for k in 0..next_n {
-              lm.record_batch_step_fast(
-                pass,
-                &bufs,
-                &active_lanes[..na],
-                (&out_bufs[next_ping], k * na),
-                &pos_bufs[next_ping],
-                next_max_pos + k,
-              );
-              pass.q35_argmax_b(
-                &bufs.logits,
-                &bufs.arg_scratch,
-                &out_bufs[next_ping],
-                na,
-                vocab,
-                width,
-                (k + 1) * na,
-                compact_mask,
-              );
-              pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
-            }
+            record_steps(pass, next_n, &out_bufs[next_ping], &pos_bufs[next_ping], next_max_pos);
           },
         );
         next = Some(Pending {
@@ -1890,7 +1876,7 @@ impl Engine {
       }
     }
 
-    Ok(out.into_iter().map(|ids| self.family.decode(&ids).trim().to_string()).collect())
+    Ok(self.decode_all(&out))
   }
 
   fn run_cpu(
