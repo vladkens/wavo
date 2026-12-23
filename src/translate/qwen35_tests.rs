@@ -469,6 +469,7 @@ fn batched_kernels_match_single_lane_gpu() {
   };
   let batch = 3usize;
   let active_mask: u32 = 0b101; // lane 1 inactive: state and outputs must stay untouched
+  let no_map = LaneMask::identity(batch).physical_mask();
 
   // 1. conv_silu_b (k = 4)
   let (conv_dim, conv_k, in_stride) = (32usize, 4usize, 48usize);
@@ -497,7 +498,7 @@ fn batched_kernels_match_single_lane_gpu() {
         conv_k,
         in_stride,
         active_mask,
-        None,
+        no_map,
       );
     })
     .unwrap();
@@ -552,7 +553,7 @@ fn batched_kernels_match_single_lane_gpu() {
         batch,
         [cdim, kh, hd, vh, ba_stride, 0],
         active_mask,
-        None,
+        no_map,
       );
     })
     .unwrap();
@@ -658,7 +659,7 @@ fn batched_kernels_match_single_lane_gpu() {
         [heads, kv_heads, ahd, rope_dim, cols, astride],
         eps,
         active_mask,
-        None,
+        no_map,
       );
       p.q35_attend_gated_b(
         &b_qkv_bat,
@@ -670,7 +671,7 @@ fn batched_kernels_match_single_lane_gpu() {
         [max_n, cols, astride],
         [heads, ahd, group],
         active_mask,
-        None,
+        no_map,
       );
     })
     .unwrap();
@@ -726,6 +727,155 @@ fn repeat_loop_detector_trims_and_ignores_normal_text() {
   assert_eq!(lanes::repeat_loop_trim(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 4, 12, 4), None);
   let normal: Vec<u32> = (0u32..40).collect();
   assert_eq!(lanes::repeat_loop_trim(&normal, 4, 12, 4), None);
+}
+
+#[test]
+fn lane_map_packs_up_to_32_lanes() {
+  let full = LaneMask::identity(32);
+  assert_eq!(full.len(), 32);
+  assert_eq!(full.compact_mask(), u32::MAX);
+  assert_eq!(full.physical_mask(), u32::MAX);
+
+  let sparse = LaneMask::from_lanes(&[5, 12, 20, 31]);
+  assert_eq!(sparse.len(), 4);
+  assert_eq!(sparse.compact_mask(), 0b1111);
+  assert_eq!(sparse.physical_mask(), (1 << 5) | (1 << 12) | (1 << 20) | (1 << 31));
+  let mut got = Vec::new();
+  sparse.for_each_lane(|row, lane| got.push((row, lane)));
+  assert_eq!(got, vec![(0, 5), (1, 12), (2, 20), (3, 31)]);
+
+  let lane = |item| Some(lanes::ActiveLane { item, cur_tok: 0, pos: 0, limit: 4 });
+  let slots: Vec<_> = (0..32).map(|i| if i % 3 == 1 { lane(i) } else { None }).collect();
+  let from_slots = LaneMask::from_slots(&slots);
+  let expected: Vec<(usize, usize)> = (0..32).filter(|i| i % 3 == 1).enumerate().collect();
+  let mut actual = Vec::new();
+  from_slots.for_each_lane(|row, lane| actual.push((row, lane)));
+  assert_eq!(actual, expected);
+  assert_eq!(from_slots.physical_mask(), lanes::active_mask(&slots));
+}
+
+#[test]
+fn batch_lanes_scale_with_vram_and_keep_8_gib_safe() {
+  let gib = |n: u64| Some(n << 30);
+  assert_eq!(batch_lanes(None, 32), 8);
+  assert_eq!(batch_lanes(gib(4), 32), 8);
+  assert_eq!(batch_lanes(gib(8), 32), 8);
+  assert_eq!(batch_lanes(gib(11), 32), 8);
+  assert_eq!(batch_lanes(gib(12), 32), 12);
+  assert_eq!(batch_lanes(gib(16), 32), 16);
+  assert_eq!(batch_lanes(gib(24), 32), 24);
+  assert_eq!(batch_lanes(gib(32), 32), 32);
+  assert_eq!(batch_lanes(gib(64), 32), 32);
+  // Explicit caps are honored, and huge requests never pass 32.
+  assert_eq!(batch_lanes(gib(24), 1), 1);
+  assert_eq!(batch_lanes(gib(24), 4), 4);
+  assert_eq!(batch_lanes(gib(12), 8), 8);
+  assert_eq!(batch_lanes(gib(32), 12), 12);
+  assert_eq!(batch_lanes(gib(64), 100), 32);
+}
+
+#[test]
+fn cap_lanes_for_binding_shrinks_wide_prefill_below_limit() {
+  // Qwen3.5-4B: d_ff = 9216, so h is 2 * 9216 = 18432 f32/row (72 KiB/row).
+  // 32 prompts of 1024 tokens need 32768 * 18432 * 4 = 2.25 GiB, past Vulkan's <2 GiB binding cap.
+  let lens = vec![1024usize; 32];
+  let row_elems = 2 * 9216;
+  let max_binding = (2u64 << 30) - 4;
+  let capped = cap_lanes_for_binding(&lens, 32, row_elems, 1024, max_binding);
+  assert!(capped < 32 && capped >= 16, "got {capped}");
+  let r = (capped * 1024).next_multiple_of(64);
+  assert!((r * row_elems * 4) as u64 <= max_binding);
+
+  // Per-lane cap shrinks lanes too (e.g., large KV slice per lane).
+  assert_eq!(cap_lanes_for_binding(&[64; 16], 16, 1024, 1 << 26, 1u64 << 30), 4);
+  // Single lane stops at 1 even when one row alone exceeds the cap.
+  assert_eq!(cap_lanes_for_binding(&[1024], 4, row_elems, 1024, 4096), 1);
+}
+
+#[test]
+fn ahead_shrinks_with_lanes_and_watchdog_risk() {
+  assert_eq!(decode_ahead(1, false), 4);
+  assert_eq!(decode_ahead(8, false), 4);
+  assert_eq!(decode_ahead(8, true), 4);
+  assert_eq!(decode_ahead(12, false), 2);
+  assert_eq!(decode_ahead(16, false), 2);
+  assert_eq!(decode_ahead(24, false), 1);
+  assert_eq!(decode_ahead(32, false), 1);
+  assert_eq!(decode_ahead(12, true), 1);
+}
+
+#[test]
+fn batched_lane_map_past_8_matches_single_lanes_gpu() {
+  let Ok(gpu) = Gpu::new(true, None) else { return };
+  let batch = 12usize;
+  let (conv_dim, conv_k, in_stride) = (32usize, 4usize, 48usize);
+  let st_len = conv_dim * (conv_k - 1);
+  let conv_in = det(batch * in_stride, 401);
+  let conv_w = det(conv_dim * conv_k, 402);
+  let conv_st0 = det(batch * st_len, 403);
+  let phys = [1usize, 5, 11];
+  let map = LaneMask::from_lanes(&phys);
+  let rows = map.len();
+  // Batched rows are compact: row i holds physical lane phys[i]'s input.
+  let mut compact_in = vec![0.0f32; rows * in_stride];
+  for (i, &lane) in phys.iter().enumerate() {
+    compact_in[i * in_stride..(i + 1) * in_stride]
+      .copy_from_slice(&conv_in[lane * in_stride..(lane + 1) * in_stride]);
+  }
+  let b_in = gpu.upload(&compact_in).unwrap();
+  let b_w = gpu.upload(&conv_w).unwrap();
+  let b_st = gpu.buffer(batch * st_len);
+  gpu.write(&b_st, &conv_st0);
+  let b_out = gpu.buffer(batch * conv_dim);
+  gpu.write(&b_out, &vec![-7.0f32; batch * conv_dim]);
+  let r_out = gpu.readback(batch * conv_dim);
+  let r_st = gpu.readback(batch * st_len);
+  let mut g = Groups::new();
+  let got_out = gpu
+    .run(&mut g, &b_out, &r_out, batch * conv_dim, |p| {
+      p.q35_conv_silu_b(
+        &b_in,
+        &b_w,
+        &b_st,
+        &b_out,
+        batch,
+        conv_dim,
+        conv_k,
+        in_stride,
+        map.compact_mask(),
+        map.physical_mask(),
+      );
+    })
+    .unwrap();
+  let got_st = gpu.run(&mut g, &b_st, &r_st, batch * st_len, |_| {}).unwrap();
+  for (i, &lane) in phys.iter().enumerate() {
+    let li = gpu.upload(&conv_in[lane * in_stride..(lane + 1) * in_stride]).unwrap();
+    let ls = gpu.buffer(st_len);
+    gpu.write(&ls, &conv_st0[lane * st_len..(lane + 1) * st_len]);
+    let lo = gpu.buffer(conv_dim);
+    let ro = gpu.readback(conv_dim);
+    let rs = gpu.readback(st_len);
+    let o = gpu
+      .run(&mut g, &lo, &ro, conv_dim, |p| {
+        p.q35_conv_silu(&li, &b_w, &ls, &lo, 1, conv_dim, conv_k, in_stride);
+      })
+      .unwrap();
+    let s = gpu.run(&mut g, &ls, &rs, st_len, |_| {}).unwrap();
+    // Output is written at compact row i; state at physical lane.
+    assert!(max_diff(&got_out[i * conv_dim..(i + 1) * conv_dim], &o) < 1e-6);
+    assert!(max_diff(&got_st[lane * st_len..(lane + 1) * st_len], &s) < 1e-6);
+  }
+  for i in rows..batch {
+    assert_eq!(&got_out[i * conv_dim..(i + 1) * conv_dim], vec![-7.0f32; conv_dim].as_slice());
+  }
+  for lane in 0..batch {
+    if !phys.contains(&lane) {
+      assert_eq!(
+        &got_st[lane * st_len..(lane + 1) * st_len],
+        &conv_st0[lane * st_len..(lane + 1) * st_len]
+      );
+    }
+  }
 }
 
 #[test]

@@ -562,6 +562,22 @@ fn combine_gated(
 
 // --- Batched single-step decode kernels (B lanes per pass, inactive lanes left untouched) ---
 
+// Physical lane of compact row `lane`: the `lane`-th set bit of the 32-bit active-lane mask `map`.
+// Compact rows follow the physical lanes in increasing order, so one uniform word covers all 32
+// lanes with no extra storage binding (matching `qwen3_batch.wgsl::lane_phys`).
+fn lane_phys(map: u32, lane: u32) -> u32 {
+  var seen = 0u;
+  for (var i = 0u; i < 32u; i++) {
+    if (((map >> i) & 1u) != 0u) {
+      if (seen == lane) {
+        return i;
+      }
+      seen += 1u;
+    }
+  }
+  return 0u;
+}
+
 // Copies `count` u32 elements from `cp_src[src_off..]` to `cp_dst[dst_off..]`.
 // a: count, b: src_off, c: dst_off. Grid: (min(groups, 65535), ceil(groups / 65535), 1).
 @group(0) @binding(0) var<storage, read> cp_src: array<u32>;
@@ -576,8 +592,8 @@ fn copy_u32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 }
 
 // Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
-// When bit 31 of `p.a` is set, compact row `wg.y` maps to physical state lane `(p.e >> 4*wg.y) & 0xf`.
-// a: conv_dim | (use_map << 31), b: conv_k, c: in_stride, d: active_mask, e: lane_map.
+// Compact row `wg.y` maps to physical state lane `lane_phys(p.e, wg.y)`.
+// a: conv_dim, b: conv_k, c: in_stride, d: active_mask, e: lane_map (32-bit mask).
 // Grid: (ceil(conv_dim / 256), batch, 1).
 @compute @workgroup_size(256)
 fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -586,12 +602,11 @@ fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     return;
   }
   let c = wg.x * 256u + lid;
-  let use_map = (p.a >> 31u) != 0u;
-  let conv_dim = p.a & 0x7fffffffu;
+  let conv_dim = p.a;
   if (c >= conv_dim) {
     return;
   }
-  let phys = select(lane, (p.e >> (4u * lane)) & 0xfu, use_map);
+  let phys = lane_phys(p.e, lane);
   let k = p.b;
   let st_len = k - 1u;
   let in_base = lane * p.c + c;
@@ -626,9 +641,9 @@ fn conv_silu_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 }
 
 // Batched single-row Gated DeltaNet recurrence over `batch` lanes.
-// When bit 31 of `p.a` is set, compact row `wg.z` maps to physical state lane `(p.h >> 4*wg.z) & 0xf`.
-// a: conv_dim | (use_map << 31), b: num_k_heads, c: head_dim, d: num_v_heads,
-// e: ba_stride | (ba_off << 16), f: scale bits, g: active_mask, h: lane_map.
+// Compact row `wg.z` maps to physical state lane `lane_phys(p.h, wg.z)`.
+// a: conv_dim, b: num_k_heads, c: head_dim, d: num_v_heads,
+// e: ba_stride | (ba_off << 16), f: scale bits, g: active_mask, h: lane_map (32-bit mask).
 // Grid: (head_dim, num_v_heads, batch).
 @compute @workgroup_size(32)
 fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -636,9 +651,8 @@ fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   if (((p.g >> lane) & 1u) == 0u) {
     return;
   }
-  let use_map = (p.a >> 31u) != 0u;
-  let conv_dim = p.a & 0x7fffffffu;
-  let phys = select(lane, (p.h >> (4u * lane)) & 0xfu, use_map);
+  let conv_dim = p.a;
+  let phys = lane_phys(p.h, lane);
   let num_k_heads = p.b;
   let hd = p.c;
   let num_v_heads = p.d;
@@ -709,9 +723,10 @@ fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 
 @group(0) @binding(4) var<storage, read> ab_pos: array<u32>;
 
-// Batched single-row full-attention prep over `batch` lanes using per-lane `ab_pos[phys]`.
-// a: heads | (kv_heads << 16), b: lane_map, c: hd | (rope_dim << 16), d: use_map, e: eps bits,
-// f: cols, g: stride, h: active_mask. Grid: (heads + 2 * kv_heads, batch, 1).
+// Batched single-row full-attention prep over `batch` lanes using per-lane `ab_pos[phys]`, with
+// compact row `wg.y` mapped through `lane_phys(p.b, wg.y)`.
+// a: heads | (kv_heads << 16), b: lane_map (32-bit mask), c: hd | (rope_dim << 16),
+// e: eps bits, f: cols, g: stride, h: active_mask. Grid: (heads + 2 * kv_heads, batch, 1).
 @compute @workgroup_size(64)
 fn attn_prep_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = wg.y;
@@ -722,7 +737,7 @@ fn attn_prep_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let kvh = p.a >> 16u;
   let hd = p.c & 0xffffu;
   let rope_dim = p.c >> 16u;
-  let phys = select(lane, (p.b >> (4u * lane)) & 0xfu, p.d != 0u);
+  let phys = lane_phys(p.b, lane);
   let half_rot = rope_dim / 2u;
   let cols = p.f;
   let p_pos = ab_pos[phys];
@@ -791,10 +806,11 @@ fn attn_prep_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   }
 }
 
-// Batched causal GQA attention over `batch` lanes using per-lane `ab_pos[phys]`.
-// When bit 31 of `p.a` is set, compact row `wg.z` maps to physical KV lane `(p.h >> 4*wg.z) & 0xf`.
-// a: max_n | (use_map << 31), b: hd, c: scale bits, d: cols, e: group, f: stride, g: active_mask,
-// h: lane_map. Grid: (ceil(max_n / 256), heads, batch).
+// Batched causal GQA attention over `batch` lanes using per-lane `ab_pos[phys]`, with compact row
+// `wg.z` mapped through `lane_phys(p.h, wg.z)`.
+// a: max_n, b: hd, c: scale bits, d: cols, e: group, f: stride, g: active_mask,
+// h: lane_map (32-bit mask).
+// Grid: (ceil(max_n / 256), heads, batch).
 @compute @workgroup_size(256)
 fn attend_gated_b(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -805,9 +821,8 @@ fn attend_gated_b(
   if (((p.g >> lane) & 1u) == 0u) {
     return;
   }
-  let use_map = (p.a >> 31u) != 0u;
-  let max_n = p.a & 0x7fffffffu;
-  let phys = select(lane, (p.h >> (4u * lane)) & 0xfu, use_map);
+  let max_n = p.a;
+  let phys = lane_phys(p.h, lane);
   let hd = p.b;
   let pairs = hd / 2u;
   let scale = bitcast<f32>(p.c);

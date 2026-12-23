@@ -23,6 +23,22 @@ fn to_half(x: f32) -> f32 {
   return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
 }
 
+// Physical KV lane of compact row `lane`: the `lane`-th set bit of the active-lane mask `map`.
+// Compact rows follow the physical lanes in increasing order, so one 16-bit mask covers all 16
+// lanes (the widest batch) in a single uniform word.
+fn lane_phys(map: u32, lane: u32) -> u32 {
+  var seen = 0u;
+  for (var i = 0u; i < 16u; i++) {
+    if (((map >> i) & 1u) != 0u) {
+      if (seen == lane) {
+        return i;
+      }
+      seen += 1u;
+    }
+  }
+  return 0u;
+}
+
 var<workgroup> red: array<f32, 256>;
 var<workgroup> red2: array<f32, 256>;
 
@@ -36,8 +52,8 @@ var<workgroup> red2: array<f32, 256>;
 // Sum (or max) over 128-thread workgroup. Replaced with subgroup reduction on SUBGROUP GPUs.
 
 // Per-lane Q/K RMSNorm + NeoX RoPE (in place on compact `qkv`) and F16 KV pack into contiguous
-// `[lanes][cols][kv]` cache. Compact row `wg.y` maps to physical KV lane `(p.g >> (4*wg.y)) & 0xf`.
-// a: heads, b: kv_heads, c: hd (<= 256), d: eps bits, e: cols, f: stride, g: lane_map (4 bits/lane),
+// `[lanes][cols][kv]` cache. Compact row `wg.y` maps to the `wg.y`-th set bit of `p.g`.
+// a: heads, b: kv_heads, c: hd (<= 256), d: eps bits, e: cols, f: stride, g: lane_map (16-bit mask),
 // h: rope_dim | (rope_first << 31) | (no_norm << 30). Set no_norm for a model without learned Q/K
 // head norms (Llama-family): the normalisation and weights are skipped and the pairs
 // (2i, 2i + 1) rotate (interleaved RoPE) instead of NeoX (i, i + hd/2).
@@ -61,7 +77,7 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
   let no_norm = ((p.h >> 30u) & 1u) != 0u;
   let rope_dim = p.h & 0x3fffffffu;
   let compact = wg.y;
-  let phys = (p.g >> (4u * compact)) & 0xfu;
+  let phys = lane_phys(p.g, compact);
   let head = wg.x;
   let pos = qnp_pos[phys];
   let pairs = hd / 2u;
@@ -219,13 +235,13 @@ var<workgroup> rv0: array<vec2<f32>, 256>;
 var<workgroup> rv1: array<vec2<f32>, 256>;
 
 // GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache.
-// Compact row `wg.z` maps to physical KV lane `(p.g >> (4*wg.z)) & 0xf`.
+// Compact row `wg.z` maps to the `wg.z`-th set bit of `p.g`.
 // Each workgroup processes `tpw * KEYS` keys (`tpw = max(p.h >> 16, 1)`) via online softmax so
 // medium contexts (`<= 1024` keys at `tpw = 4`) finish in a single part without `combine_b`.
 // For `group == 2` (MOSS / Qwen3), each workgroup loads a KV head once and computes both Q heads
 // `2*kv` and `2*kv + 1` in registers (cutting KV DRAM traffic in half).
-// a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride, g: lane_map,
-// h: heads | (tpw << 16).
+// a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride,
+// g: lane_map (16-bit mask), h: heads | (tpw << 16).
 // Grid: (ceil(max_n / (tpw * 256)), kv_heads, n_active).
 @compute @workgroup_size(256)
 fn attend_b(
@@ -234,7 +250,7 @@ fn attend_b(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let lane = wg.z;
-  let phys = (p.g >> (4u * lane)) & 0xfu;
+  let phys = lane_phys(p.g, lane);
   let hd = p.b;
   let pairs = hd / 2u;
   let scale = bitcast<f32>(p.c);
@@ -676,7 +692,7 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
 // into contiguous `[lanes][2][kv_heads][quads][cols]` data + `[lanes][2][kv_heads][sc_pairs][cols]`
 // F16 scale buffers.
 // a: heads, b: kv_heads, c: hd (multiple of 32, <= 128), d: eps bits, e: cols, f: stride,
-// g: lane_map (4 bits/lane), h: rope_dim | (rope_first << 31) | (no_norm << 30). With no_norm the
+// g: lane_map (16-bit mask), h: rope_dim | (rope_first << 31) | (no_norm << 30). With no_norm the
 // learned Q/K norms are skipped and the pairs (2i, 2i + 1) rotate (interleaved RoPE).
 // Grid: (heads + 2 * kv_heads, n_active, 1).
 @group(0) @binding(5) var<storage, read_write> qnp_sc: array<u32>;
@@ -698,7 +714,7 @@ fn qkv_norm_pack_b_q8(
   let no_norm = ((p.h >> 30u) & 1u) != 0u;
   let rope_dim = p.h & 0x3fffffffu;
   let compact = wg.y;
-  let phys = (p.g >> (4u * compact)) & 0xfu;
+  let phys = lane_phys(p.g, compact);
   let head = wg.x;
   let pos = qnp_pos[phys];
   let quads = hd / 4u;
@@ -905,7 +921,7 @@ var<workgroup> rv1q: array<vec4<f32>, 256>;
 // GQA-paired batched attention over per-32-element Q8_0 KV cache (47% less KV bandwidth and VRAM
 // than F16). Writes the same `at_part`/`at_o` layout as `attend_b` so `combine_b` is reused.
 // a: max_n, b: hd (multiple of 32, <= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride,
-// g: lane_map, h: heads | (tpw << 16).
+// g: lane_map (16-bit mask), h: heads | (tpw << 16).
 // Grid: (ceil(max_n / (tpw * 256)), kv_heads, n_active).
 @compute @workgroup_size(256)
 fn attend_b_q8(
@@ -914,7 +930,7 @@ fn attend_b_q8(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let lane = wg.z;
-  let phys = (p.g >> (4u * lane)) & 0xfu;
+  let phys = lane_phys(p.g, lane);
   let hd = p.b;
   let quads = hd / 4u;
   let blocks = hd / 32u;

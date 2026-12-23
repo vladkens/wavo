@@ -621,6 +621,11 @@ impl Gpu {
     self.vram_bytes
   }
 
+  /// Largest storage buffer binding this device allows, in bytes.
+  pub(crate) fn max_storage_binding_bytes(&self) -> u64 {
+    self.device.limits().max_storage_buffer_binding_size
+  }
+
   /// Dispatches each present probe in one submission with zeroed params and reads back
   /// `[subgroup_size, num_subgroups]` per entry. Returns `None` on a device or readback error.
   fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> Option<Vec<[f32; 2]>> {
@@ -1683,8 +1688,8 @@ fn pipeline(
 }
 
 mod pass;
-pub(crate) use pass::KvCacheRef;
 pub use pass::Pass;
+pub(crate) use pass::{KvCacheRef, pack_lane_mask};
 
 #[cfg(test)]
 mod tests;

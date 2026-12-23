@@ -16,7 +16,8 @@ use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{
-  Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, StackedLinear, attend_len,
+  Api, Buffer, Channels, DeviceKind, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass,
+  StackedLinear, attend_len,
 };
 use crate::transformer::parallel;
 use crate::whisper::tokenizer::is_letter;
@@ -995,6 +996,108 @@ pub(crate) struct GpuBatchBuffers {
   kv: Vec<Buffer>,
 }
 
+/// Batched decode lanes at most: the active masks are one `u32`.
+const MAX_LANES: usize = 32;
+
+/// Compact-to-physical lane map for up to 32 decode lanes, packed as one 32-bit bitmask matching
+/// `qwen3_batch.wgsl::lane_phys` and `qwen35.wgsl::lane_phys`: compact row `i` is the `i`-th set
+/// bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LaneMask(u32);
+
+impl LaneMask {
+  /// The mask of the active `slots`.
+  fn from_slots(slots: &[Option<lanes::ActiveLane>]) -> Self {
+    assert!(slots.len() <= MAX_LANES, "qwen35 lane map supports at most {MAX_LANES} lanes");
+    Self(lanes::active_mask(slots))
+  }
+
+  /// The mask of `len` consecutive lanes, which a direct dispatch uses.
+  fn identity(len: usize) -> Self {
+    assert!(len <= MAX_LANES, "qwen35 lane map supports at most {MAX_LANES} lanes");
+    Self(((1u64 << len) - 1) as u32)
+  }
+
+  #[cfg(test)]
+  fn from_lanes(lanes: &[usize]) -> Self {
+    Self(crate::gpu::pack_lane_mask(lanes))
+  }
+
+  fn len(self) -> usize {
+    self.0.count_ones() as usize
+  }
+
+  /// Bits of the compact rows `0..len`.
+  fn compact_mask(self) -> u32 {
+    ((1u64 << self.len()) - 1) as u32
+  }
+
+  /// Bits of the physical lanes the map covers.
+  fn physical_mask(self) -> u32 {
+    self.0
+  }
+
+  fn for_each_lane(self, mut f: impl FnMut(usize, usize)) {
+    let mut m = self.0;
+    let mut row = 0usize;
+    while m != 0 {
+      let lane = m.trailing_zeros() as usize;
+      f(row, lane);
+      m &= m - 1;
+      row += 1;
+    }
+  }
+}
+
+/// Lanes batched decode may run: capped by both `max_lanes` (clamped to `1..=MAX_LANES`) and the
+/// adapter's dedicated VRAM tier (8 lanes up to 11 GiB or unknown, then 12/16/24/32 at
+/// 12/16/24/32 GiB).
+fn batch_lanes(vram: Option<u64>, max_lanes: usize) -> usize {
+  let vram_cap = match vram.map_or(0, |b| b >> 30) {
+    12..=15 => 12,
+    16..=23 => 16,
+    24..=31 => 24,
+    32.. => 32,
+    _ => 8,
+  };
+  max_lanes.clamp(1, MAX_LANES).min(vram_cap)
+}
+
+/// Shrinks `lanes` so every packed-prefill buffer (`r * max_row_elems`, `r` rounded up to 64) and
+/// every per-lane buffer (`lanes * max_lane_elems`) fits within `max_binding_bytes`. Stops at `1`
+/// without validating whether a single lane alone exceeds `max_binding_bytes`.
+fn cap_lanes_for_binding(
+  lens_desc: &[usize],
+  mut lanes: usize,
+  max_row_elems: usize,
+  max_lane_elems: usize,
+  max_binding_bytes: u64,
+) -> usize {
+  let max_elems = (max_binding_bytes / 4) as usize;
+  while lanes > 1 {
+    let need_rows_sum: usize = lens_desc.iter().take(lanes).sum();
+    let r = need_rows_sum.max(lanes).next_multiple_of(64);
+    let rows_ok = r.checked_mul(max_row_elems).is_some_and(|n| n <= max_elems);
+    let lanes_ok = lanes.checked_mul(max_lane_elems).is_some_and(|n| n <= max_elems);
+    if rows_ok && lanes_ok {
+      break;
+    }
+    lanes -= 1;
+  }
+  lanes
+}
+
+/// Speculative decode steps recorded past a readback: the work of one submission grows with the
+/// lane count, so fewer steps are recorded as lanes grow (four at 8, two at 12-16, one from 17).
+/// A non-discrete or DX12 adapter, where Windows' ~2 s display watchdog can reset a long
+/// submission, keeps one step past 8 lanes.
+fn decode_ahead(lanes: usize, slow: bool) -> usize {
+  if slow && lanes > 8 {
+    return 1;
+  }
+  (32 / lanes.max(1)).clamp(1, 4)
+}
+
 impl GpuModel {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config) -> Result<Self> {
     let (d, f) = (cfg.d, cfg.d_ff);
@@ -1418,10 +1521,10 @@ impl GpuModel {
     last
   }
 
-  /// Records one batched decode step for `rows` active rows (with optional 4-bit `lane_map`
-  /// mapping compact row `i` to physical state/KV lane `(lane_map >> 4*i) & 0xf` when `batch <=
-  /// 8`), reading input token IDs from `token_ids[token_off..token_off + rows]`, per-lane positions
-  /// from `pos_buf`, and writing each active row's argmax token ID into `out_ids[out_off + i]`.
+  /// Records one batched decode step for `rows` active rows, mapping compact row `i` to the
+  /// `i`-th set bit of `lane_map`, reading input token IDs from `token_ids[token_off..token_off +
+  /// rows]`, per-lane positions from `pos_buf`, and writing each active row's argmax token ID into
+  /// `out_ids[out_off + i]`.
   #[allow(clippy::too_many_arguments)]
   pub fn record_step_batched_mapped(
     &self,
@@ -1433,7 +1536,7 @@ impl GpuModel {
     pos_buf: &Buffer,
     max_n: usize,
     active_mask: u32,
-    lane_map: Option<u32>,
+    lane_map: u32,
     out_ids: &Buffer,
     out_off: usize,
   ) {
@@ -1576,7 +1679,7 @@ impl GpuModel {
       pos_buf,
       max_n,
       active_mask,
-      None,
+      LaneMask::identity(b.batch).physical_mask(),
       out_ids,
       out_off,
     );
@@ -1810,8 +1913,10 @@ impl GpuModel {
   /// Generates tokens for independent prompts with per-prompt caps and continuous slot refill.
   ///
   /// Prompts are scheduled longest-first (tie-break by original index). Up to `max_lanes`
-  /// physical lanes run in parallel; when a lane finishes (EOS, cap, or repetition loop) its slot
-  /// is refilled with the next pending prompt in one packed prefill pass without touching active
+  /// physical lanes run in parallel: `max_lanes` is a hard ceiling, further capped by the
+  /// adapter's dedicated VRAM tier ([`batch_lanes`]) and storage-buffer binding limit
+  /// ([`cap_lanes_for_binding`]). When a lane finishes (EOS, cap, or repetition loop) its slot is
+  /// refilled with the next pending prompt in one packed prefill pass without touching active
   /// lanes' recurrent/KV state. Results are returned in original caller order.
   pub fn generate_batch_stream(
     &self,
@@ -1845,19 +1950,32 @@ impl GpuModel {
       return Ok(vec![Vec::new(); n_prompts]);
     }
 
-    let lanes = if max_lanes > 8 {
-      n_prompts.min(max_lanes.min(32))
-    } else {
-      n_prompts.min(max_lanes.clamp(1, 8))
-    };
-    let lanes = lanes.max(1);
-
     let keys: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
-    let order: Vec<usize> = lanes::plan_lpt(&keys, lanes).into_iter().flatten().collect();
+    let order: Vec<usize> = lanes::plan_lpt(&keys, n_prompts).into_iter().flatten().collect();
 
     // Sum of the `lanes` longest prompt lengths so any refill batch fits in id_buf / batched rows.
     let mut lens = keys;
     lens.sort_unstable_by(|a, b| b.cmp(a));
+    let c = &self.cfg;
+    let qkv_stride = self.qkvz_stride.max(self.attn_qkv_stride);
+    let att_dim = c.val_dim().max(c.attn_q_dim());
+    let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+    let max_row_elems =
+      (2 * c.d_ff).max(qkv_stride).max(self.qkv_scratch_width).max(att_dim).max(c.d);
+    let one_part = attend_len(cols, c.heads, c.hd);
+    let max_lane_elems = (cols * c.kv_heads * c.hd)
+      .max(c.conv_dim() * (c.conv_k - 1))
+      .max(c.num_v_heads * c.head_k_dim * c.head_k_dim)
+      .max(head.width())
+      .max(one_part);
+    let lanes = n_prompts.min(batch_lanes(gpu.vram_bytes(), max_lanes)).max(1);
+    let lanes = cap_lanes_for_binding(
+      &lens,
+      lanes,
+      max_row_elems,
+      max_lane_elems,
+      gpu.max_storage_binding_bytes(),
+    );
     let need_rows_sum: usize = lens.iter().take(lanes).sum();
     let need_rows = need_rows_sum.max(lanes);
 
@@ -1896,11 +2014,11 @@ impl GpuModel {
       &mut fill_ids,
     )?;
 
-    let use_compact = lanes <= 8;
-    const AHEAD: usize = 4;
-    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
+    let slow = gpu.info().kind != DeviceKind::DiscreteGpu || gpu.info().api == Api::Dx12;
+    let ahead = decode_ahead(lanes, slow);
+    let out_bufs = [gpu.buffer((ahead + 1) * lanes), gpu.buffer((ahead + 1) * lanes)];
     let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
-    let read_buf = gpu.readback((AHEAD + 1) * lanes);
+    let read_buf = gpu.readback((ahead + 1) * lanes);
     let mut fresh_groups = [Groups::new(), Groups::new()];
     let mut spec_groups = [Groups::new(), Groups::new()];
     let mut tok_bits = vec![0.0f32; lanes];
@@ -1911,7 +2029,7 @@ impl GpuModel {
       rec: crate::gpu::Recorded,
       n: usize,
       max_pos: usize,
-      dispatch: lanes::LaneDispatch,
+      map: LaneMask,
       ping: usize,
     }
     let mut pending: Option<Pending> = None;
@@ -1926,7 +2044,7 @@ impl GpuModel {
           rem.min(room)
         })
         .min()
-        .map_or(0, |m| AHEAD.min(m))
+        .map_or(0, |m| ahead.min(m))
     };
 
     loop {
@@ -1955,8 +2073,8 @@ impl GpuModel {
         break;
       }
 
-      let (rec, cur_n, dispatch, cur_ping) = if let Some(p) = pending.take() {
-        (p.rec, p.n, p.dispatch, p.ping)
+      let (rec, cur_n, map, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.map, p.ping)
       } else {
         let n = batch_budget(&slots, &out, 0);
         if n == 0 {
@@ -1969,21 +2087,20 @@ impl GpuModel {
           }
           continue;
         }
-        let dispatch = lanes::LaneDispatch::from_slots(&slots, use_compact);
+        let map = LaneMask::from_slots(&slots);
         let mut max_pos = 0usize;
         for (lane, &slot) in slots.iter().enumerate() {
           pos_bits[lane] = slot.map_or(0.0, |st| f32::from_bits(st.pos as u32));
         }
-        dispatch.for_each_lane(|col, lane| {
+        map.for_each_lane(|col, lane| {
           if let Some(st) = slots[lane] {
             tok_bits[col] = f32::from_bits(st.cur_tok);
             max_pos = max_pos.max(st.pos);
           }
         });
-        let rows = dispatch.rows();
-        let step_mask = dispatch.step_mask();
-        let lane_map = dispatch.lane_map();
-        let rec_mask = dispatch.physical_mask();
+        let rows = map.len();
+        let step_mask = map.compact_mask();
+        let rec_mask = map.physical_mask();
         gpu.write(&out_bufs[ping], &tok_bits[..rows]);
         gpu.write(&pos_bufs[ping], &pos_bits);
         let rec =
@@ -1999,20 +2116,19 @@ impl GpuModel {
                 &pos_bufs[ping],
                 max_n,
                 step_mask,
-                lane_map,
+                rec_mask,
                 &out_bufs[ping],
                 (k + 1) * rows,
               );
               pass.q35_inc_pos(&pos_bufs[ping], lanes, rec_mask);
             }
           });
-        (rec, n, dispatch, ping)
+        (rec, n, map, ping)
       };
 
-      let rows = dispatch.rows();
-      let step_mask = dispatch.step_mask();
-      let lane_map = dispatch.lane_map();
-      let rec_mask = dispatch.physical_mask();
+      let rows = map.len();
+      let step_mask = map.compact_mask();
+      let rec_mask = map.physical_mask();
 
       let mut next: Option<Pending> = None;
       let got = gpu.finish(rec, &read_buf, || {
@@ -2052,7 +2168,7 @@ impl GpuModel {
                 &pos_bufs[next_ping],
                 max_n,
                 step_mask,
-                lane_map,
+                rec_mask,
                 &out_bufs[next_ping],
                 (k + 1) * rows,
               );
@@ -2060,13 +2176,12 @@ impl GpuModel {
             }
           },
         );
-        next =
-          Some(Pending { rec: rec2, n: next_n, max_pos: next_max_pos, dispatch, ping: next_ping });
+        next = Some(Pending { rec: rec2, n: next_n, max_pos: next_max_pos, map, ping: next_ping });
       })?;
 
       let mut stopped_any = false;
       for k in 0..cur_n {
-        dispatch.for_each_lane(|col, lane| {
+        map.for_each_lane(|col, lane| {
           let Some(mut st) = slots[lane].take() else { return };
           let id = got[(k + 1) * rows + col].to_bits();
           let prev_len = out[st.item].len();
@@ -2116,7 +2231,7 @@ impl GpuModel {
         let n2 = batch_budget(&slots, &out, 0);
         if !stopped_any
           && !refilled_any
-          && after_mask == nr.dispatch.physical_mask()
+          && after_mask == nr.map.physical_mask()
           && after_mask != 0
           && n2 == nr.n
           && max_pos2 == nr.max_pos

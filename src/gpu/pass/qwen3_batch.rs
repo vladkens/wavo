@@ -91,8 +91,8 @@ impl<'a> Pass<'a> {
   }
 
   /// GQA-paired batched attention over contiguous `[lanes][cols][kv]` cache `kv` (F16 or Q8_0)
-  /// using per-lane `pos_buf[phys]` and packed 4-bit `lane_map`
-  /// (`phys = (lane_map >> 4*compact) & 0xf`).
+  /// using per-lane `pos_buf[phys]` and a 16-bit `lane_map`: compact row `i` maps to the `i`-th
+  /// set bit, so increasing physical lanes fill up to 16 rows.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_attend(
     &mut self,

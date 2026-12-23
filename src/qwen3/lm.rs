@@ -134,6 +134,16 @@ impl Buffers {
   }
 }
 
+/// Packs the physical lanes of the active rows into the 16-bit mask the batched kernels decode
+/// (via [`crate::gpu::pack_lane_mask`]): compact row `ci` maps to the `ci`-th set bit.
+fn pack_lane_map(active_lanes: &[usize]) -> u32 {
+  assert!(
+    active_lanes.len() <= 16 && active_lanes.iter().all(|&phys| phys < 16),
+    "active lanes must be below 16 (at most 16), got {active_lanes:?}"
+  );
+  crate::gpu::pack_lane_mask(active_lanes)
+}
+
 impl Lm {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize) -> Result<Self> {
     Self::load_with(
@@ -530,8 +540,8 @@ impl Lm {
 
   /// Fast batched single-step decode using `qwen3_batch.wgsl` (`qkv_norm_pack_b`, GQA-paired
   /// `attend_b`, `combine_b`), `gemv_batch` / `gemv_batch_swiglu`, and compact active-lane
-  /// mapping (`active_lanes` lists the physical KV lanes `0..b.lanes`, up to 8, so finished lanes
-  /// consume zero projection or attention work).
+  /// mapping (`active_lanes` lists the physical KV lanes `0..b.lanes` in increasing order, up to
+  /// 16, so finished lanes consume zero projection or attention work).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn record_batch_step_fast(
     &self,
@@ -544,16 +554,13 @@ impl Lm {
   ) {
     let n_active = active_lanes.len();
     assert!(
-      (1..=8).contains(&n_active) && n_active <= b.lanes && n_active <= b.rows && max_pos < b.cols,
+      (1..=16).contains(&n_active) && n_active <= b.lanes && n_active <= b.rows && max_pos < b.cols,
       "record_batch_step_fast: active {n_active} (buf {}), max_pos {max_pos} (cols {})",
       b.lanes,
       b.cols
     );
-    let mut lane_map = 0u32;
-    for (ci, &phys) in active_lanes.iter().enumerate() {
-      assert!(phys < b.lanes && phys < 16, "physical lane {phys} out of range");
-      lane_map |= (phys as u32) << (4 * ci);
-    }
+    assert!(active_lanes.iter().all(|&phys| phys < b.lanes), "physical lane out of range");
+    let lane_map = pack_lane_map(active_lanes);
     let c = &self.cfg;
     let stride = c.qkv();
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
@@ -1175,5 +1182,38 @@ mod tests {
         assert!(max_err < 0.08, "hd={hd} lane {lane}: Q8_0 KV max logit diff {max_err} too large");
       }
     }
+  }
+
+  /// The active-lane mask packs any increasing set of up to 16 physical lanes, and walking its set
+  /// bits (as `lane_phys` does in `qwen3_batch.wgsl`) returns each compact row's physical lane.
+  #[test]
+  fn lane_map_packs_and_unpacks_up_to_sixteen_lanes() {
+    fn lane_phys(map: u32, lane: usize) -> usize {
+      let mut seen = 0;
+      for i in 0..16 {
+        if map >> i & 1 != 0 {
+          if seen == lane {
+            return i;
+          }
+          seen += 1;
+        }
+      }
+      panic!("lane {lane} not in map {map:#x}");
+    }
+    let cases: [&[usize]; 4] = [
+      &[0],
+      &[0, 2, 3],
+      &[1, 4, 5, 6, 7, 9, 11, 14],
+      &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    ];
+    for active in cases {
+      let map = pack_lane_map(active);
+      for (ci, &phys) in active.iter().enumerate() {
+        assert_eq!(lane_phys(map, ci), phys, "active {active:?}");
+      }
+    }
+    assert_eq!(pack_lane_map(&[0, 1, 2, 3, 4, 5, 6, 7]), 0xff);
+    assert_eq!(pack_lane_map(&[8, 9]), 0x300);
+    assert_eq!(pack_lane_map(&[15]), 1 << 15);
   }
 }

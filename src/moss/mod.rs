@@ -114,15 +114,19 @@ const AHEAD: usize = 8;
 const MAX_GPU_CTX: usize = 16_384;
 /// Minimum tokens reserved for generation after the prompt.
 const MIN_GEN_RESERVE: usize = 128;
-/// Windows decoded together at most: matches `gemv_b8`'s 8-row pass.
-const MAX_LANES: usize = 8;
+/// Windows decoded together at most: a 16-lane wave runs as two 8-row `gemv_b8` passes.
+const MAX_LANES: usize = 16;
 /// Bytes of KV cache batched window decoding may use when adapter VRAM is unknown.
 const BATCH_KV_BUDGET: usize = 2 << 30;
-/// Upper bound on batched KV cache when OS reports >= 8 GiB dedicated VRAM (fits 7–8 60 s windows
-/// together while leaving headroom for weights, encoder and co-resident translation models).
-const MAX_DISCRETE_KV_BUDGET: usize = 2560 << 20;
+/// Upper bound on batched KV cache when OS reports >= 16 GiB dedicated VRAM (fits ~14–16 60 s
+/// windows together while leaving headroom for weights, encoder and co-resident translation
+/// models). Cards at 8 GiB stay at the old 2.5 GiB and 8 lanes.
+const MAX_DISCRETE_KV_BUDGET: usize = 5 << 30;
 /// Lower bound on batched KV cache for small dedicated GPUs so at least 1–2 windows still run.
 const MIN_KV_BUDGET: usize = 512 << 20;
+/// KV cap below 16 GiB dedicated VRAM, unchanged from the 8-lane era so 8 GiB cards see no
+/// memory change.
+const EIGHT_LANE_KV_BUDGET: usize = 2560 << 20;
 /// Headroom reserved out of reported dedicated VRAM for weights, encoder, desktop and translator.
 const VRAM_RESERVE: u64 = 2560 << 20;
 
@@ -1665,14 +1669,20 @@ impl Moss {
     }
   }
 
-  /// Lanes that fit `cols` Q8_0 KV caches within the backend's KV budget, up to [`MAX_LANES`].
+  /// Lanes that fit `cols` Q8_0 KV caches within the backend's KV budget, up to the backend's
+  /// VRAM-scaled cap ([`MAX_LANES`] at most).
   fn lanes_for(&self, cols: usize) -> usize {
     let sc_pairs = (self.cfg.text.head_dim / 32).div_ceil(2);
     let per_lane = self.cfg.text.layers
       * self.cfg.text.kv_heads
       * cols
       * (2 * self.cfg.text.head_dim + 8 * sc_pairs);
-    (self.kv_budget() / per_lane.max(1)).clamp(1, MAX_LANES)
+    let max_lanes = match &self.backend {
+      Backend::Gpu(b) => max_lanes_for_vram(b.0.vram_bytes()),
+      // The ANE and CPU paths decode one window at a time; keep their old ceiling.
+      _ => 8,
+    };
+    (self.kv_budget() / per_lane.max(1)).clamp(1, max_lanes)
   }
 
   /// Merged audio tokens per 30 s encoder chunk of `samples` samples.
@@ -2078,8 +2088,11 @@ impl Moss {
           let max_audio = fit(max_audio, old.as_ref().map(|a| a.max_audio));
           let rows = fit(max_prefill, old.as_ref().map(|a| a.lm.rows));
           // Shrink `cols` after a much wider prior request so high-water latching doesn't starve
-          // concurrent batch size on later shorter windows.
-          let prev_cols = old.as_ref().map(|a| a.lm.cols).filter(|&pc| pc <= cap.saturating_mul(2));
+          // concurrent batch size on later shorter windows or overshoot the KV budget.
+          let prev_cols = old
+            .as_ref()
+            .map(|a| a.lm.cols)
+            .filter(|&pc| pc <= cap.saturating_mul(2) && self.lanes_for(pc) >= lanes);
           let cols = fit(cap, prev_cols).min(self.max_ctx);
           let lanes =
             fit(lanes, old.as_ref().map(|a| a.lm.lanes)).min(self.lanes_for(cols)).max(lanes);
@@ -2824,7 +2837,18 @@ fn kv_budget_for_vram(vram_bytes: Option<u64>) -> usize {
     return BATCH_KV_BUDGET;
   };
   let avail = total.saturating_sub(VRAM_RESERVE) / 2;
-  (avail as usize).clamp(MIN_KV_BUDGET, MAX_DISCRETE_KV_BUDGET)
+  let max = if total >= 16 << 30 { MAX_DISCRETE_KV_BUDGET } else { EIGHT_LANE_KV_BUDGET };
+  (avail as usize).clamp(MIN_KV_BUDGET, max)
+}
+
+/// Lane ceiling from OS-reported usable GPU memory (dedicated VRAM on Linux, or the unified/shared
+/// memory estimate on macOS/Windows): 8 up to 8 GiB, then one more lane per 2 GiB up to
+/// [`MAX_LANES`] at 24 GiB. Unknown memory keeps 8.
+fn max_lanes_for_vram(vram_bytes: Option<u64>) -> usize {
+  let Some(total) = vram_bytes else {
+    return 8;
+  };
+  (8 + ((total >> 30) as usize).saturating_sub(8) / 2).min(MAX_LANES)
 }
 
 /// Periodic Hann window of length `n` (matches PyTorch `torch.hann_window(n, periodic=True)`).
@@ -3245,8 +3269,17 @@ mod tests {
     assert_eq!(kv_budget_for_vram(Some(4 << 30)), 768 << 20);
     assert_eq!(kv_budget_for_vram(Some(6 << 30)), 1792 << 20);
     assert_eq!(kv_budget_for_vram(Some(8 << 30)), 2560 << 20);
-    assert_eq!(kv_budget_for_vram(Some(24 << 30)), 2560 << 20);
+    assert_eq!(kv_budget_for_vram(Some(16 << 30)), 5 << 30);
+    assert_eq!(kv_budget_for_vram(Some(24 << 30)), 5 << 30);
     assert_eq!(kv_budget_for_vram(Some(2 << 30)), 512 << 20);
+
+    // 8 GiB cards (RX 5700 XT) keep the old 8-lane ceiling; 16–24 GiB scale up to 12–16.
+    assert!(max_lanes_for_vram(Some(4 << 30)) <= 8);
+    assert_eq!(max_lanes_for_vram(Some(8 << 30)), 8);
+    assert_eq!(max_lanes_for_vram(None), 8);
+    assert!((12..=16).contains(&max_lanes_for_vram(Some(16 << 30))));
+    assert_eq!(max_lanes_for_vram(Some(24 << 30)), 16);
+    assert_eq!(max_lanes_for_vram(Some(64 << 30)), MAX_LANES);
   }
 
   #[test]

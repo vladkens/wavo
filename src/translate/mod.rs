@@ -1498,7 +1498,7 @@ impl Engine {
             &g.0,
             &refs,
             &caps,
-            8,
+            32,
             |id| self.family.is_stop(id),
             self.rope(),
           )?;

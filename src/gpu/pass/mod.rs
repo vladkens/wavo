@@ -26,6 +26,23 @@ pub(super) use qwen3_batch::Qwen3Batch;
 pub(super) use qwen35::Qwen35;
 pub(super) use zap::Zap;
 
+/// Packs strictly increasing physical lanes (`0..32`) into a 32-bit active-lane mask decoded by
+/// `lane_phys(map, lane)` in WGSL: compact row `i` maps to the `i`-th set bit.
+pub(crate) fn pack_lane_mask(active_lanes: &[usize]) -> u32 {
+  assert!(active_lanes.len() <= 32, "at most 32 active lanes, got {}", active_lanes.len());
+  let mut map = 0u32;
+  let mut prev = 0usize;
+  for (ci, &phys) in active_lanes.iter().enumerate() {
+    assert!(
+      phys < 32 && (ci == 0 || prev < phys),
+      "active lanes must be increasing and below 32, got {active_lanes:?}"
+    );
+    map |= 1u32 << phys;
+    prev = phys;
+  }
+  map
+}
+
 /// Head normalization and rotary ordering mode shared by head-norm / QKV-pack kernels.
 #[derive(Clone, Copy)]
 enum HeadNormMode {
