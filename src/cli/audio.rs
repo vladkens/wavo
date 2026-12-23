@@ -3,7 +3,7 @@
 
 use std::f32::consts::TAU;
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{Cursor, Read, SeekFrom};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
@@ -291,6 +291,23 @@ fn decode_into(
   max_secs: Option<usize>,
   out: &mut impl FnMut(Step) -> ControlFlow<()>,
 ) -> Result<()> {
+  let mut source = source;
+  // A plain 16 kHz mono PCM16 WAV decodes sample-for-sample without Symphonia's packet copies.
+  // The fast path must seek back when the header is another format, and a request's stream
+  // can't seek, so only a seekable source tries it.
+  if source.is_seekable() && wav_pcm16(source.as_mut(), max_secs, out)? {
+    return Ok(());
+  }
+  decode_symphonia_into(source, ext, max_secs, out)
+}
+
+/// [`decode_into`] through Symphonia, for every source the WAV fast path declines.
+fn decode_symphonia_into(
+  source: Box<dyn MediaSource + '_>,
+  ext: Option<&str>,
+  max_secs: Option<usize>,
+  out: &mut impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<()> {
   let mut hint = Hint::new();
   if let Some(ext) = ext {
     hint.with_extension(ext);
@@ -321,9 +338,6 @@ fn decode_into(
   let mut resampler = (rate != RATE).then(|| Resample::new(rate)).transpose()?;
   let (mut mono, mut frame) = (Vec::new(), Vec::new());
   let mut total = 0usize;
-  let too_long = |max: usize| {
-    anyhow!("the audio is longer than {:.1} hours: send it in parts", max as f64 / 3600.0)
-  };
   while let Some(packet) = format.next_packet()? {
     if packet.track_id != id {
       continue;
@@ -366,6 +380,199 @@ fn decode_into(
     let _ = rs.finish(&mut |samples| out(Step::Samples(samples)))?;
   }
   Ok(())
+}
+
+/// The error for audio past `max_secs`.
+fn too_long(max: usize) -> anyhow::Error {
+  anyhow!("the audio is longer than {:.1} hours: send it in parts", max as f64 / 3600.0)
+}
+
+/// A RIFF/WAVE data chunk of a plain 16-bit PCM stream.
+enum WavData {
+  /// The chunk's length in bytes.
+  Bytes(u32),
+  /// An unknown length (`0xFFFF_FFFF`, as ffmpeg writes when streaming): read to the end.
+  ToEof,
+}
+
+/// Decodes a plain 16 kHz mono PCM16 WAV straight from its data chunk, handing 16 kHz samples to
+/// `out` as they are read, and returns true; or returns false, having rewound `source`, for any
+/// other stream, which Symphonia decodes as before.
+///
+/// Only an uncompressed PCM format chunk of 16 bytes, one channel, 16 kHz and 16 bits takes this
+/// path. Any other header, a malformed or truncated chunk, or a chunk past the file's end falls
+/// back, so Symphonia's output and errors stay exactly the same. `source` must be seekable.
+fn wav_pcm16(
+  source: &mut dyn MediaSource,
+  max_secs: Option<usize>,
+  out: &mut impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<bool> {
+  let Some(data) = wav_data(source) else {
+    source.seek(SeekFrom::Start(0))?;
+    return Ok(false);
+  };
+
+  // The header's frame count, scaled to 16 kHz and clamped to the longest audio taken, as
+  // `decode_symphonia_into` reserves it.
+  let cap = max_secs.unwrap_or(DEFAULT_SECS).saturating_mul(RATE);
+  let (frames, exact) = match data {
+    WavData::Bytes(len) => {
+      let frames = usize::try_from(u64::from(len) / 2).unwrap_or(usize::MAX);
+      (frames.min(cap), frames <= cap)
+    }
+    WavData::ToEof => (0, false),
+  };
+  if out(Step::Reserve { frames, exact }).is_break() {
+    return Ok(true);
+  }
+
+  let mut remaining = match data {
+    WavData::Bytes(len) => Some(u64::from(len)),
+    WavData::ToEof => None,
+  };
+  let mut buf = [0u8; 16 * 1024];
+  let mut samples = Vec::new();
+  let mut carry: Option<u8> = None;
+  let mut total = 0usize;
+  loop {
+    let want = match remaining {
+      Some(0) => break,
+      Some(len) => buf.len().min(usize::try_from(len).unwrap_or(usize::MAX)),
+      None => buf.len(),
+    };
+    let n = match source.read(&mut buf[..want]) {
+      Ok(0) if remaining.is_none() => break,
+      Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+      Ok(n) => n,
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(e) => return Err(e.into()),
+    };
+    if let Some(len) = &mut remaining {
+      *len -= n as u64;
+    }
+    samples.clear();
+    append_pcm16(&mut samples, &mut carry, &buf[..n]);
+    total = total.saturating_add(samples.len());
+    if let Some(max) = max_secs.filter(|&max| total > max.saturating_mul(RATE)) {
+      return Err(too_long(max));
+    }
+    if out(Step::Samples(&samples)).is_break() {
+      return Ok(true);
+    }
+  }
+  Ok(true)
+}
+
+/// The data chunk of a plain 16 kHz mono PCM16 WAV, leaving `source` at its first byte, or None
+/// for any other stream after reading only its header.
+fn wav_data(source: &mut dyn MediaSource) -> Option<WavData> {
+  let head: [u8; 12] = read_arr(source)?;
+  if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+    return None;
+  }
+  let riff_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+  if riff_len < 4 {
+    return None;
+  }
+  // The bytes after the form type that the RIFF chunk covers, or none when unknown.
+  let limit = (riff_len < u32::MAX).then(|| u64::from(riff_len) - 4);
+  let end = stream_len(source)?;
+  let (mut consumed, mut pcm) = (0u64, false);
+  loop {
+    if limit.is_some_and(|limit| consumed >= limit) {
+      return None;
+    }
+    if consumed & 1 == 1 {
+      read_arr::<1>(source)?; // RIFF pads odd chunks to an even length
+      consumed += 1;
+    }
+    if limit.is_some_and(|limit| consumed + 8 > limit) {
+      return None;
+    }
+    let tag: [u8; 4] = read_arr(source)?;
+    let len = u32::from_le_bytes(read_arr(source)?);
+    consumed += 8;
+    if limit.is_some_and(|limit| limit - consumed < u64::from(len)) {
+      return None; // Symphonia's own error for a chunk past its parent
+    }
+    consumed = consumed.saturating_add(u64::from(len));
+
+    match &tag {
+      b"fmt " => {
+        // The one format Symphonia decodes as 16-bit mono PCM: a plain 16-byte fmt chunk.
+        if len != 16 {
+          return None;
+        }
+        let fmt: [u8; 16] = read_arr(source)?;
+        let format = u16::from_le_bytes([fmt[0], fmt[1]]);
+        let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+        let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+        let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
+        let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+        pcm =
+          format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2;
+        if !pcm {
+          return None;
+        }
+      }
+      b"data" => {
+        if !pcm {
+          return None;
+        }
+        return match len {
+          u32::MAX => Some(WavData::ToEof),
+          len => {
+            let start = source.stream_position().ok()?;
+            // A data chunk past the end is truncation: let Symphonia raise its own error.
+            (start + u64::from(len) <= end).then_some(WavData::Bytes(len))
+          }
+        };
+      }
+      _ => skip(source, u64::from(len), end)?,
+    }
+  }
+}
+
+/// Appends `bytes` as little-endian 16-bit samples, scaled like Symphonia's, keeping an odd last
+/// byte for the next chunk.
+fn append_pcm16(out: &mut Vec<f32>, carry: &mut Option<u8>, bytes: &[u8]) {
+  let mut bytes = bytes;
+  if let Some(lo) = carry.take() {
+    let Some((hi, rest)) = bytes.split_first() else {
+      *carry = Some(lo);
+      return;
+    };
+    out.push(f32::from(i16::from_le_bytes([lo, *hi])) / 32768.0);
+    bytes = rest;
+  }
+  let (pairs, rest) = bytes.as_chunks::<2>();
+  out.extend(pairs.iter().map(|p| f32::from(i16::from_le_bytes(*p)) / 32768.0));
+  *carry = rest.first().copied();
+}
+
+/// Reads exactly `N` bytes.
+fn read_arr<const N: usize>(source: &mut (impl Read + ?Sized)) -> Option<[u8; N]> {
+  let mut bytes = [0; N];
+  source.read_exact(&mut bytes).ok()?;
+  Some(bytes)
+}
+
+/// Skips `len` bytes of a chunk body, or None when they run past the stream's end.
+fn skip(source: &mut dyn MediaSource, len: u64, end: u64) -> Option<()> {
+  let pos = source.stream_position().ok()?;
+  if pos.checked_add(len)? > end {
+    return None;
+  }
+  source.seek(SeekFrom::Current(len as i64)).ok()?;
+  Some(())
+}
+
+/// The stream's length in bytes.
+fn stream_len(source: &mut dyn MediaSource) -> Option<u64> {
+  let pos = source.stream_position().ok()?;
+  let end = source.seek(SeekFrom::End(0)).ok()?;
+  source.seek(SeekFrom::Start(pos)).ok()?;
+  Some(end)
 }
 
 /// Decodes `source`, which need not be seekable, to 16 kHz mono samples of up to `max_secs`
@@ -1625,5 +1832,259 @@ mod tests {
     let moov_err = map_stream_error(Error::Unsupported("isomp4: missing moov atom").into(), false);
     assert!(!moov_err.is::<Unsupported>(), "{moov_err:#}");
     assert!(format!("{moov_err:#}").contains("faststart mp4"), "{moov_err:#}");
+  }
+
+  /// Every 16 kHz sample `decode_into` hands on for `wav`.
+  fn decoded(wav: &[u8], max: Option<usize>) -> Result<Vec<f32>> {
+    let mut pcm = Vec::new();
+    decode_into(Box::new(Cursor::new(wav.to_vec())), None, max, &mut |step| {
+      if let Step::Samples(samples) = step {
+        pcm.extend_from_slice(samples);
+      }
+      ControlFlow::Continue(())
+    })?;
+    Ok(pcm)
+  }
+
+  /// The same through Symphonia alone, the fast path's reference.
+  fn decoded_by_symphonia(wav: &[u8], max: Option<usize>) -> Result<Vec<f32>> {
+    let mut pcm = Vec::new();
+    decode_symphonia_into(Box::new(Cursor::new(wav.to_vec())), None, max, &mut |step| {
+      if let Step::Samples(samples) = step {
+        pcm.extend_from_slice(samples);
+      }
+      ControlFlow::Continue(())
+    })?;
+    Ok(pcm)
+  }
+
+  /// The fast path's samples for `wav`, or None when it declined the stream.
+  fn fast(wav: &[u8], max: Option<usize>) -> Result<Option<Vec<f32>>> {
+    let mut source = Cursor::new(wav.to_vec());
+    let mut pcm = Vec::new();
+    let taken = wav_pcm16(&mut source, max, &mut |step| {
+      if let Step::Samples(samples) = step {
+        pcm.extend_from_slice(samples);
+      }
+      ControlFlow::Continue(())
+    })?;
+    Ok(taken.then_some(pcm))
+  }
+
+  /// A RIFF/WAVE stream of `chunks`, each padded to an even length.
+  fn riff(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (tag, data) in chunks {
+      body.extend_from_slice(*tag);
+      body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+      body.extend_from_slice(data);
+      if data.len() & 1 == 1 {
+        body.push(0);
+      }
+    }
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(&body);
+    wav
+  }
+
+  fn fmt_pcm(channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let block_align = channels * bits / 8;
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&channels.to_le_bytes());
+    fmt.extend_from_slice(&rate.to_le_bytes());
+    fmt.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+    fmt.extend_from_slice(&block_align.to_le_bytes());
+    fmt.extend_from_slice(&bits.to_le_bytes());
+    fmt
+  }
+
+  fn fmt_extensible(channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let mut fmt = fmt_pcm(channels, rate, bits);
+    fmt[..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    fmt.extend_from_slice(&22u16.to_le_bytes()); // extension size
+    fmt.extend_from_slice(&bits.to_le_bytes()); // valid bits
+    fmt.extend_from_slice(&0u32.to_le_bytes()); // channel mask
+    fmt.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00]);
+    fmt.extend_from_slice(&[0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]);
+    fmt
+  }
+
+  fn pcm16(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+  }
+
+  fn noise(n: usize) -> Vec<i16> {
+    let mut x = 1u32;
+    (0..n)
+      .map(|_| {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        (x >> 16) as i16
+      })
+      .collect()
+  }
+
+  fn bits(pcm: &[f32]) -> Vec<u32> {
+    pcm.iter().map(|s| s.to_bits()).collect()
+  }
+
+  #[test]
+  fn wav_fast_path_matches_symphonia() {
+    let samples = noise(16000);
+    let wav = riff(&[(b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", pcm16(&samples))]);
+    let fast = fast(&wav, None).unwrap().expect("a plain 16 kHz mono PCM16 WAV");
+    let slow = decoded_by_symphonia(&wav, None).unwrap();
+    assert_eq!(fast.len(), samples.len());
+    assert_eq!(bits(&fast), bits(&slow));
+    assert_eq!(bits(&decoded(&wav, None).unwrap()), bits(&slow), "decode_into takes the fast path");
+  }
+
+  #[test]
+  fn wav_fast_path_scales_like_symphonia() {
+    let samples = [i16::MIN, i16::MIN + 1, -1, 0, 1, i16::MAX - 1, i16::MAX];
+    let wav = riff(&[(b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", pcm16(&samples))]);
+    let fast = fast(&wav, None).unwrap().unwrap();
+    let expected: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+    assert_eq!(bits(&fast), bits(&expected));
+  }
+
+  #[test]
+  fn wav_fast_path_skips_extra_chunks_and_padding() {
+    let samples = noise(1001);
+    let wav = riff(&[
+      (b"JUNK", vec![7; 3]), // odd: a pad byte follows
+      (b"LIST", b"adtljunk".to_vec()),
+      (b"fact", 4u32.to_le_bytes().to_vec()),
+      (b"fmt ", fmt_pcm(1, 16000, 16)),
+      (b"JUNK", vec![9; 2]),
+      (b"data", pcm16(&samples)),
+      (b"junk", vec![1; 7]), // after the data: never read
+    ]);
+    let fast = fast(&wav, None).unwrap().expect("extra chunks before data are skipped");
+    assert_eq!(bits(&fast), bits(&decoded_by_symphonia(&wav, None).unwrap()));
+  }
+
+  #[test]
+  fn wav_fast_path_drops_half_a_sample() {
+    let samples = noise(5);
+    let mut data = pcm16(&samples);
+    data.push(0x7f);
+    let wav = riff(&[(b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", data)]);
+    let fast = fast(&wav, None).unwrap().unwrap();
+    assert_eq!(fast.len(), samples.len());
+    assert_eq!(bits(&fast), bits(&decoded_by_symphonia(&wav, None).unwrap()));
+  }
+
+  #[test]
+  fn wav_fast_path_respects_the_limit() {
+    let samples = noise(2 * 16000);
+    let wav = riff(&[(b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", pcm16(&samples))]);
+    let e = fast(&wav, Some(1)).unwrap_err().to_string();
+    assert_eq!(e, decoded_by_symphonia(&wav, Some(1)).unwrap_err().to_string());
+    assert_eq!(e, "the audio is longer than 0.0 hours: send it in parts");
+
+    // Exactly the limit decodes, as in Symphonia's loop.
+    let one_sec = riff(&[(b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", pcm16(&samples[..16000]))]);
+    assert_eq!(fast(&one_sec, Some(1)).unwrap().unwrap().len(), 16000);
+  }
+
+  #[test]
+  fn wav_fast_path_reads_streaming_length_to_eof() {
+    let samples = noise(3000);
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&u32::MAX.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&fmt_pcm(1, 16000, 16));
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&u32::MAX.to_le_bytes());
+    wav.extend_from_slice(&pcm16(&samples));
+    let fast = fast(&wav, None).unwrap().expect("0xFFFF_FFFF data length reads to the end");
+    let expected: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+    assert_eq!(bits(&fast), bits(&expected));
+  }
+
+  #[test]
+  fn wav_fast_path_declines_crafted_or_truncated_headers() {
+    // A JUNK chunk claiming more than the stream holds: bounded by a seek, never read.
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&u32::MAX.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"JUNK");
+    wav.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    wav.extend_from_slice(&[0; 8]);
+    assert!(fast(&wav, None).unwrap().is_none());
+
+    // A data chunk past the end: the fast path declines and Symphonia raises its own error.
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&u32::MAX.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&fmt_pcm(1, 16000, 16));
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&1000u32.to_le_bytes());
+    wav.extend_from_slice(&[0; 10]);
+    assert!(fast(&wav, None).unwrap().is_none());
+    assert_eq!(
+      decoded(&wav, None).unwrap_err().to_string(),
+      decoded_by_symphonia(&wav, None).unwrap_err().to_string()
+    );
+  }
+
+  #[test]
+  fn wav_fast_path_declines_other_wavs() {
+    let samples = noise(400);
+    let cases = [
+      ("stereo", riff(&[(b"fmt ", fmt_pcm(2, 16000, 16)), (b"data", pcm16(&samples))])),
+      ("44.1 kHz", riff(&[(b"fmt ", fmt_pcm(1, 44100, 16)), (b"data", pcm16(&samples))])),
+      (
+        "8-bit",
+        riff(&[
+          (b"fmt ", fmt_pcm(1, 16000, 8)),
+          (b"data", samples.iter().map(|&s| (s >> 8) as u8).collect()),
+        ]),
+      ),
+      ("extensible", riff(&[(b"fmt ", fmt_extensible(1, 16000, 16)), (b"data", pcm16(&samples))])),
+      (
+        "fmt extension",
+        riff(&[
+          (b"fmt ", [fmt_pcm(1, 16000, 16), vec![0, 0]].concat()),
+          (b"data", pcm16(&samples)),
+        ]),
+      ),
+    ];
+    for (name, wav) in cases {
+      assert!(fast(&wav, None).unwrap().is_none(), "{name} must not take the fast path");
+      assert_eq!(
+        bits(&decoded(&wav, None).unwrap()),
+        bits(&decoded_by_symphonia(&wav, None).unwrap()),
+        "{name}"
+      );
+    }
+
+    // Data before the format chunk: both paths end in Symphonia's error.
+    let wav = riff(&[(b"data", pcm16(&samples)), (b"fmt ", fmt_pcm(1, 16000, 16))]);
+    assert!(fast(&wav, None).unwrap().is_none());
+    assert_eq!(
+      decoded(&wav, None).unwrap_err().to_string(),
+      decoded_by_symphonia(&wav, None).unwrap_err().to_string()
+    );
+  }
+
+  #[test]
+  fn wav_fast_path_stops_early() {
+    let samples = noise(16000);
+    let wav = riff(&[(b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", pcm16(&samples))]);
+    let mut received = 0usize;
+    decode_stream(Box::new(Cursor::new(wav)), Some("wav"), 60, &mut |s| {
+      received += s.len();
+      ControlFlow::Break(())
+    })
+    .unwrap();
+    assert!(received > 0 && received < samples.len(), "stopped early at {received}");
   }
 }
