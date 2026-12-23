@@ -110,6 +110,16 @@ fn language_name(code: &str) -> &str {
 
 /// Decoder steps in one GPU pass, each reading the token chosen by the one before it.
 const AHEAD: usize = 8;
+/// Decoder steps in one GPU pass when at least [`AHEAD_WIDE_LANES`] lanes run together: a wider
+/// pass amortizes the submission and readback over more work, so it pays fewer syncs per token.
+const AHEAD_WIDE: usize = 12;
+/// Active lanes from which [`AHEAD_WIDE`] is used.
+const AHEAD_WIDE_LANES: u32 = 6;
+
+/// Decoder steps to record in one pass for `active` live lanes (a bit per lane).
+fn ahead_for(active: u32) -> usize {
+  if active.count_ones() >= AHEAD_WIDE_LANES { AHEAD_WIDE } else { AHEAD }
+}
 /// GPU KV-cache context cap (112 KiB/token => ~1.8 GiB at 16,384 tokens, fits 8 GiB VRAM).
 const MAX_GPU_CTX: usize = 16_384;
 /// Minimum tokens reserved for generation after the prompt.
@@ -1180,8 +1190,9 @@ impl Moss {
     }
     let mut results: Vec<Option<Result<Transcript>>> = (0..clips.len()).map(|_| None).collect();
     let mut active = Vec::new();
+    let suffix = self.prompt_suffix(language, hotwords);
     for (idx, pcm) in clips.iter().enumerate() {
-      match self.prepare(pcm, language, hotwords) {
+      match self.prepare_with_suffix(pcm, &suffix) {
         Ok(Some(prep)) => active.push((idx, prep)),
         Ok(None) => {
           results[idx] = Some(Ok(self.transcript_from_window(
@@ -1401,6 +1412,17 @@ impl Moss {
     language: Option<&str>,
     hotwords: &[String],
   ) -> Result<Option<Prepared<'a>>> {
+    let suffix = self.prompt_suffix(language, hotwords);
+    self.prepare_with_suffix(pcm, &suffix)
+  }
+
+  /// [`prepare`](Self::prepare) with the prompt suffix already encoded, so a batch of windows
+  /// pays its BPE once instead of once per window.
+  fn prepare_with_suffix<'a>(
+    &'a self,
+    pcm: &'a [f32],
+    suffix: &[u32],
+  ) -> Result<Option<Prepared<'a>>> {
     if pcm.len() < HOP || is_silent(pcm) {
       return Ok(None);
     }
@@ -1408,8 +1430,7 @@ impl Moss {
     let chunks = pcm.len().div_ceil(chunk_samples);
     let chunk_toks = self.chunk_toks(pcm.len());
     let total_audio: usize = chunk_toks.iter().sum();
-    let suffix = self.prompt_suffix(language, hotwords);
-    let plan = build_plan(&self.cfg, &self.prefix, &suffix, total_audio);
+    let plan = build_plan(&self.cfg, &self.prefix, suffix, total_audio);
     if plan.prompt_len + MIN_GEN_RESERVE > self.max_ctx || chunks > 16 {
       let ms = (pcm.len() as u64).div_ceil(16);
       let approx_max_ms =
@@ -1686,9 +1707,10 @@ impl Moss {
       Backend::Gpu(b) if self.gpu_batched() => Some((&b.0, &b.1)),
       _ => None,
     };
+    let suffix = self.prompt_suffix(language, hotwords);
     let Some((gpu, on)) = gpu else {
       for w in windows {
-        let Some(prep) = self.prepare(w, language, hotwords)? else {
+        let Some(prep) = self.prepare_with_suffix(w, &suffix)? else {
           out.push(self.empty_output());
           continue;
         };
@@ -1712,7 +1734,7 @@ impl Moss {
       let mut j = i;
       let mut silent = false;
       while j < windows.len() && group.len() < MAX_WAVE {
-        let Some(prep) = self.prepare(windows[j], language, hotwords)? else {
+        let Some(prep) = self.prepare_with_suffix(windows[j], &suffix)? else {
           silent = true;
           break;
         };
@@ -2411,7 +2433,6 @@ impl Moss {
             lane += take;
           }
         })?;
-        a.prefill_x = prefill_x;
       }
       let prefill_one = |groups: &mut Groups,
                          w: &mut WaveItem<'a>,
@@ -2514,9 +2535,9 @@ impl Moss {
       let (out_bufs, pos_bufs, read_fast, wave_cap) = match a.wave_out.take() {
         Some((ob, pb, rf, cap)) if cap >= lanes => (ob, pb, rf, cap),
         _ => (
-          [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)],
+          [gpu.buffer((AHEAD_WIDE + 1) * lanes), gpu.buffer((AHEAD_WIDE + 1) * lanes)],
           [gpu.buffer(lanes), gpu.buffer(lanes)],
-          gpu.readback((AHEAD + 1) * lanes),
+          gpu.readback((AHEAD_WIDE + 1) * lanes),
           lanes,
         ),
       };
@@ -2529,7 +2550,7 @@ impl Moss {
           if mask == 0 {
             return 0;
           }
-          AHEAD.min(
+          ahead_for(mask).min(
             slots
               .iter()
               .enumerate()
@@ -2660,6 +2681,16 @@ impl Moss {
             active_lanes: rec_lanes.clone(),
             ping: next_ping,
           });
+          // The CPU waits for the GPU here anyway: compute the mel frames of the next queued
+          // windows now, so refilling their lanes later is a move rather than an FFT. A probe
+          // that steals a slot first just leaves the precomputed frames parked in its item.
+          for &wi in order[next_order..].iter().take(2) {
+            if items[wi].budget > 0
+              && matches!(items[wi].state, WindowState::Pending(PendingInput::Pcm(_)))
+            {
+              let _ = self.activate(&mut items[wi]);
+            }
+          }
         })?;
 
         let mut stopped = false;
@@ -2801,18 +2832,34 @@ impl Moss {
                     gpu.write_at(&enc.enc_mels, mel_offs[k] * mel_frames * mels, mel);
                   }
                 }
+                // Lanes prefilled in one `record_prefill` sweep need one residual buffer each
+                // (`a.lm.x` holds the first); reserve them lazily and keep them in the arena.
+                let need_x = if a.enc.is_some() { batch_max - 1 } else { slice.len() - 1 };
+                while prefill_x.len() < need_x {
+                  prefill_x.push(gpu.buffer(a.lm.rows * h));
+                }
                 gpu.run(&mut wave_groups, &a.ids, &a.read, 1, |pass| {
                   let (Some(enc), Some(encoder), Some(adaptor)) =
                     (&a.enc, &on.encoder, &on.adaptor)
                   else {
-                    for &(lane, wi) in slice {
+                    let mut staged = Vec::with_capacity(slice.len());
+                    for (k, &(lane, wi)) in slice.iter().enumerate() {
                       let w = &items[wi];
-                      pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                      let x = if k == 0 { &a.lm.x } else { &prefill_x[k - 1] };
+                      pass.copy_rows(&a.adaptor_h, x, &w.plan.audio_copies, h);
                       for &(ids_off, row, len) in &w.plan.text_spans {
-                        on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                        on.lm.record_embed_into(
+                          pass,
+                          &a.lm,
+                          x,
+                          (&a.ids, lane * cap + ids_off),
+                          len,
+                          row,
+                        );
                       }
-                      on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                      staged.push(PrefillLane { rows: w.plan.prompt_len - 1, pos: 0, lane, x });
                     }
+                    on.lm.record_prefill(pass, &a.lm, &staged);
                     return;
                   };
                   let pos_buf = &encoder.pos_buf;
@@ -2851,7 +2898,8 @@ impl Moss {
                     }
                     encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
                     let mut y = 0;
-                    for &(lane, wi) in &slice[pos_i..pos_i + take] {
+                    let mut staged = Vec::with_capacity(take);
+                    for (k, &(lane, wi)) in slice[pos_i..pos_i + take].iter().enumerate() {
                       let w = &items[wi];
                       let mut copies = Vec::with_capacity(w.chunk_toks.len());
                       let mut dst = 0;
@@ -2871,12 +2919,21 @@ impl Moss {
                         total_audio,
                         h,
                       );
-                      pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                      let x = if k == 0 { &a.lm.x } else { &prefill_x[k - 1] };
+                      pass.copy_rows(&a.adaptor_h, x, &w.plan.audio_copies, h);
                       for &(ids_off, row, len) in &w.plan.text_spans {
-                        on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                        on.lm.record_embed_into(
+                          pass,
+                          &a.lm,
+                          x,
+                          (&a.ids, lane * cap + ids_off),
+                          len,
+                          row,
+                        );
                       }
-                      on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                      staged.push(PrefillLane { rows: w.plan.prompt_len - 1, pos: 0, lane, x });
                     }
+                    on.lm.record_prefill(pass, &a.lm, &staged);
                     pos_i += take;
                   }
                 })?;
@@ -2919,6 +2976,7 @@ impl Moss {
       }
       a.wave_groups = wave_groups;
       a.wave_out = Some((out_bufs, pos_bufs, read_fast, wave_cap));
+      a.prefill_x = prefill_x;
       drop(_wave);
       drop(guard);
     }
@@ -3395,6 +3453,15 @@ mod tests {
     assert!(is_unstructured_artifact("[8.00][S01]I'm sorry, I can't assist with that request."));
     assert!(is_unstructured_artifact("I'm sorry, I can't assist with that request."));
     assert!(!is_unstructured_artifact("Plain spoken fallback"));
+  }
+
+  #[test]
+  fn ahead_widens_with_active_lanes() {
+    assert_eq!(ahead_for(0), AHEAD);
+    assert_eq!(ahead_for((1 << 5) - 1), AHEAD);
+    assert_eq!(ahead_for((1 << 6) - 1), AHEAD_WIDE);
+    assert_eq!(ahead_for(u32::MAX), AHEAD_WIDE);
+    assert!(AHEAD_WIDE > AHEAD);
   }
 
   #[test]
