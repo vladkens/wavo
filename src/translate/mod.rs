@@ -1192,6 +1192,15 @@ fn riva_lang_name(code: &str) -> &str {
 /// Riva-Translate's official chat prompt: a `System` turn naming the language pair (the model's
 /// `language_pairs` template, e.g. `ru-en` is Russian to English), a `User` turn with the text,
 /// and the `Assistant` turn to generate. Each turn is wrapped in `<s>`/`</s>` control tags.
+/// Breaks literal `<s>` / `</s>` control tags in untrusted Riva prompt fields so the Tekken
+/// encoder cannot promote them into BOS/EOS tokens (matching `dialogue::escape_delimiters`).
+fn escape_riva_tags(text: &str) -> std::borrow::Cow<'_, str> {
+  if !text.contains("<s>") && !text.contains("</s>") {
+    return std::borrow::Cow::Borrowed(text);
+  }
+  std::borrow::Cow::Owned(text.replace("</s>", "</ s>").replace("<s>", "< s>"))
+}
+
 pub(crate) fn format_riva(
   text: &str,
   source: Option<&str>,
@@ -1199,18 +1208,22 @@ pub(crate) fn format_riva(
   context: Option<&str>,
   glossary: &[(String, String)],
 ) -> String {
-  let mut system = match source.map(str::trim).filter(|s| !s.is_empty()) {
-    Some(source) if !target.is_empty() => Some(format!(
+  let target = target.trim();
+  let mut system = match (source.map(str::trim).filter(|s| !s.is_empty()), target) {
+    (Some(source), target) if !target.is_empty() => Some(format!(
       "You are an expert at translating text from {} to {}.",
       riva_lang_name(source),
       riva_lang_name(target)
     )),
+    (None, target) if !target.is_empty() => {
+      Some(format!("You are an expert at translating text to {}.", riva_lang_name(target)))
+    }
     _ => None,
   };
   if !glossary.is_empty() {
     let terms = glossary
       .iter()
-      .map(|(k, v)| format!("{} -> {}", k.trim(), v.trim()))
+      .map(|(k, v)| format!("{} -> {}", escape_riva_tags(k.trim()), escape_riva_tags(v.trim())))
       .collect::<Vec<_>>()
       .join("; ");
     system
@@ -1219,10 +1232,11 @@ pub(crate) fn format_riva(
   }
   let mut user = String::new();
   if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
-    user.push_str(ctx);
+    user.push_str("Context:\n");
+    user.push_str(&escape_riva_tags(ctx));
     user.push_str("\n\n");
   }
-  user.push_str(text.trim());
+  user.push_str(&escape_riva_tags(text.trim()));
   let mut out = String::new();
   if let Some(system) = system.filter(|s| !s.is_empty()) {
     out.push_str("<s>System\n");
