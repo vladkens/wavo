@@ -704,7 +704,17 @@ impl Server {
     // The audio streamed through: only the fields after the file still wait to be applied.
     if let Some(rolled) = rolled {
       let speakers = rolled.model.model.has_speakers();
-      self.check_streamed(&rolled.used, rolled.model.info, speakers, &fields, diarize)?;
+      let takes_language = rolled.model.model.takes_language();
+      let langs = rolled.model.model.languages();
+      self.check_streamed(
+        &rolled.used,
+        rolled.model.info,
+        speakers,
+        takes_language,
+        langs,
+        &fields,
+        diarize,
+      )?;
       let mut options = wavo::Options::default();
       options.language = field("language")?.filter(|l| !l.is_empty());
       return Ok(reply_transcript(
@@ -1217,11 +1227,14 @@ impl Server {
 
   /// Rejects trailing form fields whose effective options (using the same precedence as the
   /// buffered path) differ from what the started stream already used.
+  #[allow(clippy::too_many_arguments)]
   fn check_streamed(
     &self,
     used: &Used,
     model: &ModelInfo,
     speakers: bool,
+    takes_language: bool,
+    languages: &[String],
     fields: &[(String, Vec<u8>)],
     diarize: bool,
   ) -> Res<()> {
@@ -1242,6 +1255,8 @@ impl Server {
       used,
       model,
       speakers,
+      takes_language,
+      languages,
       use_vad,
       segment_ms,
       clean,
@@ -1433,6 +1448,8 @@ fn check_streamed_effective(
   used: &Used,
   model: &ModelInfo,
   speakers: bool,
+  takes_language: bool,
+  languages: &[String],
   use_vad: bool,
   segment_ms: Option<u32>,
   clean: bool,
@@ -1467,7 +1484,10 @@ fn check_streamed_effective(
     return Err(change("model"));
   }
   if language != used.language.as_deref() {
-    return Err(change("language"));
+    if takes_language {
+      return Err(change("language"));
+    }
+    check_language(model.name, languages, language)?;
   }
   if hotwords != used.hotwords.as_deref() {
     return Err(change("hotwords"));
@@ -2398,6 +2418,7 @@ mod tests {
   fn streamed_fields_match_or_reject() {
     let whisper = hub::lookup("whisper-tiny").unwrap();
     let moonshine = hub::lookup("moonshine-tiny").unwrap();
+    let whisper_langs: Vec<String> = whisper.langs.iter().map(|&s| s.to_string()).collect();
     let used = Used {
       model_name: "whisper-tiny".into(),
       language: Some("en".into()),
@@ -2422,6 +2443,8 @@ mod tests {
         &used,
         whisper,
         false,
+        true,
+        &whisper_langs,
         use_vad,
         segment_ms,
         clean,
@@ -2457,6 +2480,8 @@ mod tests {
         &used_win,
         whisper,
         false,
+        true,
+        &whisper_langs,
         false,
         Some(15_000),
         false,
@@ -2491,6 +2516,8 @@ mod tests {
         &used,
         whisper,
         true,
+        true,
+        &whisper_langs,
         false,
         None,
         false,
@@ -2501,6 +2528,77 @@ mod tests {
         true
       ),
       Ok(())
+    );
+
+    // Self-detecting models (`!takes_language`) allow a supported trailing `language` when routing
+    // is unchanged, while still rejecting unsupported languages or rerouting.
+    let parakeet = hub::lookup("parakeet-v3").unwrap();
+    let parakeet_langs: Vec<String> = parakeet.langs.iter().map(|&s| s.to_string()).collect();
+    let used_auto = Used {
+      model_name: "parakeet-v3".into(),
+      language: None,
+      hotwords: None,
+      segment_ms: None,
+      clean: false,
+      diarize: false,
+    };
+    assert_eq!(
+      check_streamed_effective(
+        &used_auto,
+        parakeet,
+        false,
+        false,
+        &parakeet_langs,
+        false,
+        None,
+        false,
+        Some("en"),
+        None,
+        Some(parakeet),
+        "parakeet-v3",
+        false
+      ),
+      Ok(())
+    );
+    assert_eq!(
+      check_streamed_effective(
+        &used_auto,
+        parakeet,
+        false,
+        false,
+        &parakeet_langs,
+        false,
+        None,
+        false,
+        Some("ja"),
+        None,
+        Some(parakeet),
+        "parakeet-v3",
+        false
+      )
+      .unwrap_err()
+      .status,
+      400
+    );
+    assert_eq!(
+      check_streamed_effective(
+        &used_auto,
+        parakeet,
+        false,
+        false,
+        &parakeet_langs,
+        false,
+        None,
+        false,
+        Some("en"),
+        None,
+        Some(moonshine),
+        "auto",
+        false
+      )
+      .unwrap_err()
+      .status,
+      400
     );
   }
 
