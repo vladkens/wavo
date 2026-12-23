@@ -324,6 +324,7 @@ mod q4_fixture;
 #[cfg(all(test, feature = "hub"))]
 mod q5_fixture;
 mod qwen3;
+mod redimnet;
 mod sentencepiece;
 mod sortformer;
 mod speakers;

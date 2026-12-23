@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Speaker turns and the speaker-attributed transcript.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::Transcript;
@@ -112,6 +113,30 @@ impl Transcript {
     }
 
     out
+  }
+}
+
+/// Applies a `0`-based speaker relabel map to a transcript's utterances and acoustic events,
+/// compacting resulting IDs in order of first appearance.
+pub(crate) fn apply_speaker_map(t: &mut Transcript, remap: &[u32]) {
+  if remap.is_empty() {
+    return;
+  }
+  let mut dense: HashMap<u32, u32> = HashMap::new();
+  let mut map_one = |s: u32| -> u32 {
+    let target = remap.get(s as usize).copied().unwrap_or(s);
+    let next = dense.len() as u32;
+    *dense.entry(target).or_insert(next)
+  };
+  for u in &mut t.utterances {
+    if let Some(s) = u.speaker.as_mut() {
+      *s = map_one(*s);
+    }
+  }
+  for e in &mut t.events {
+    if let Some(s) = e.speaker.as_mut() {
+      *s = map_one(*s);
+    }
   }
 }
 

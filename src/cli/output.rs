@@ -156,15 +156,14 @@ pub fn stretch(utterances: &mut [Utterance], audio_ms: u32) {
   utterances.iter_mut().zip(nexts).for_each(|(u, next)| u.end_ms = next.max(u.start_ms));
 }
 
-/// Speaker tag for `diarized_json`: `A`–`Z` for the first 26 speakers, then `S27`, `S28`, …
+/// Speaker tag for `diarized_json`: `S1`, `S2`, … (1-based, consistent past 26 speakers).
 fn speaker_tag(speaker: Option<u32>) -> String {
-  let s = speaker.unwrap_or(0);
-  if s < 26 { char::from(b'A' + s as u8).to_string() } else { format!("S{}", s + 1) }
+  format!("S{}", speaker.unwrap_or(0) + 1)
 }
 
 /// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
-/// speakers as letters, `A` for the first to talk (and when there were no turns), plus non-speech
-/// `events` when present.
+/// speakers as `S1`, `S2`, … (`S1` for the first to talk and when there were no turns), plus
+/// non-speech `events` when present.
 pub fn diarized_json(
   text: &str,
   utterances: &[Utterance],
@@ -298,22 +297,22 @@ mod tests {
     let none = t.utterances(&[]);
     assert_eq!(by_speaker(&none), "Speaker ?: Hi. Yes. And then\n");
     assert!(json(&t, Some(&none)).contains("\"speaker\": null"));
-    // OpenAI's diarized_json: speakers as letters, times in seconds.
+    // OpenAI's diarized_json: consistent 1-based speaker tags, times in seconds.
     assert_eq!(
       diarized_json(&t.text, &u, &[], 6000),
       "{\"task\": \"transcribe\", \"duration\": 6.0, \"text\": \"Hi. Yes. And then\", \
        \"segments\": [\
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.2, \
-       \"text\": \"Hi.\", \"speaker\": \"A\"},\
+       \"text\": \"Hi.\", \"speaker\": \"S1\"},\
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_1\", \"start\": 1.0, \"end\": 1.2, \
-       \"text\": \"Yes.\", \"speaker\": \"B\"},\
+       \"text\": \"Yes.\", \"speaker\": \"S2\"},\
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_2\", \"start\": 4.0, \"end\": 4.4, \
-       \"text\": \"And then\", \"speaker\": \"A\"}\n]}"
+       \"text\": \"And then\", \"speaker\": \"S1\"}\n]}"
     );
-    assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"A\""));
+    assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"S1\""));
     assert!(diarized_json("", &[], &[], 40).ends_with("\"segments\": []}"));
 
-    // Acoustic events and speakers past Z.
+    // Acoustic events and speakers past 26 keep the same S<N> format.
     let mut ev = AcousticEvent::default();
     (ev.start_ms, ev.end_ms, ev.speaker, ev.label) = (500, 1200, Some(26), "laughter".into());
     t.events.push(ev);
@@ -331,8 +330,8 @@ mod tests {
       ),
       "{diar}"
     );
-    assert_eq!(speaker_tag(Some(0)), "A");
-    assert_eq!(speaker_tag(Some(25)), "Z");
+    assert_eq!(speaker_tag(Some(0)), "S1");
+    assert_eq!(speaker_tag(Some(25)), "S26");
     assert_eq!(speaker_tag(Some(26)), "S27");
 
     // Whisper's: each to the next one's start, the last to the audio's end.

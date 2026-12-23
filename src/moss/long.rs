@@ -7,6 +7,7 @@ use std::ops::{ControlFlow, Range};
 use super::Moss;
 use super::parse::{Segment, SpeakerId, to_transcript};
 use crate::error::{Error, Result};
+use crate::speakers::apply_speaker_map;
 use crate::split::{MIN_MS, MIN_TAIL};
 use crate::whisper::frontend::HOP;
 use crate::{Piece, Transcript, Utterance};
@@ -33,6 +34,11 @@ const SAME_CLUSTER_COS: f64 = 0.85;
 const CLUSTER_TIE_SLACK: f64 = 0.02;
 /// Required lead over the second-best distinct speaker centroid to prevent ambiguous merges.
 const MIN_PROFILE_MARGIN: f64 = 0.05;
+/// Minimum zero-mean mel cosine similarity to merge two global profiles across an episode.
+const EPISODE_MERGE_COS: f64 = 0.90;
+/// Companion bin-centered Pearson floor for episode-level merging so a skewed background centroid
+/// never merges dissimilar voices.
+const EPISODE_MERGE_BIN_COS: f64 = 0.85;
 /// Temporal slack around a cut point when deduplicating segments jittered across the boundary.
 const DEDUP_SLACK_MS: u32 = 3_000;
 /// Minimum text similarity for a boundary duplicate match.
@@ -595,6 +601,81 @@ impl SpeakerTracker {
 
     mapping
   }
+
+  /// Computes a conservative episode-level relabel map (`0`-based speaker index -> merged
+  /// `0`-based index) using complete-linkage agglomerative clustering over accumulated mel
+  /// profiles. Only profiles with at least [`MIN_PROFILE_FRAMES`] non-overlapping frames may
+  /// merge; short profiles keep their own identity until a neural speaker embedder is used.
+  fn episode_merge_map(&self) -> Vec<u32> {
+    let n = self.profiles.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    if n <= 1 || self.global_speech.frames < MIN_PROFILE_FRAMES {
+      return (0..n as u32).collect();
+    }
+
+    let bg = self.global_speech.mean();
+    let mut means: Vec<Option<Vec<f64>>> =
+      self.profiles.iter().map(|p| (p.frames >= MIN_PROFILE_FRAMES).then(|| p.mean())).collect();
+    let active: Vec<usize> =
+      means.iter().enumerate().filter_map(|(i, m)| m.is_some().then_some(i)).collect();
+    if active.len() <= 1 {
+      return (0..n as u32).collect();
+    }
+
+    // Complete-linkage groups indexed by canonical (lowest) member ID.
+    let mut groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    loop {
+      let mut best: Option<(f64, usize, usize)> = None;
+      for i_pos in 0..n {
+        if groups[i_pos].is_empty() || means[i_pos].is_none() {
+          continue;
+        }
+        for j_pos in (i_pos + 1)..n {
+          if groups[j_pos].is_empty() || means[j_pos].is_none() {
+            continue;
+          }
+          // Every pair across the two clusters must clear both thresholds.
+          let mut min_cos = f64::INFINITY;
+          let mut ok = true;
+          for &a in &groups[i_pos] {
+            let ma = self.profiles[a].mean();
+            for &b in &groups[j_pos] {
+              let mb = self.profiles[b].mean();
+              let cc = centered_cosine(&ma, &mb, &bg);
+              let bc = bin_centered_cosine(&ma, &mb);
+              if cc < EPISODE_MERGE_COS || bc < EPISODE_MERGE_BIN_COS {
+                ok = false;
+                break;
+              }
+              min_cos = min_cos.min(cc);
+            }
+            if !ok {
+              break;
+            }
+          }
+          if ok && best.is_none_or(|(b_cos, _, _)| min_cos > b_cos) {
+            best = Some((min_cos, i_pos, j_pos));
+          }
+        }
+      }
+      let Some((_, a, b)) = best else { break };
+      let moved = std::mem::take(&mut groups[b]);
+      for m in moved {
+        parent[m] = a;
+        groups[a].push(m);
+      }
+      // Update canonical mean for bookkeeping.
+      let mut combined = MelProfile::new(self.mels);
+      for &m in &groups[a] {
+        combined.merge(&self.profiles[m]);
+      }
+      means[a] = Some(combined.mean());
+      means[b] = None;
+    }
+
+    // Flatten parent pointers to canonical 0-based IDs.
+    (0..n).map(|i| parent[i] as u32).collect()
+  }
 }
 
 /// Filters `cur_global` to the segments owned by this window (`cut_left_ms..cut_right_ms` by
@@ -869,6 +950,8 @@ impl Stitcher {
 
   fn finish(mut self) -> Transcript {
     sort_transcript(&mut self.out);
+    let remap = self.tracker.episode_merge_map();
+    apply_speaker_map(&mut self.out, &remap);
     self.out
   }
 }
@@ -1233,6 +1316,8 @@ pub(super) fn transcribe_pieces(
     index = end;
   }
   sort_transcript(&mut out);
+  let remap = tracker.episode_merge_map();
+  apply_speaker_map(&mut out, &remap);
   Ok(out)
 }
 
@@ -1655,6 +1740,65 @@ mod tests {
     let map1 = tracker.reconcile(&w0, &w1, &prof1, &bg1, Some((50_000, 60_000)));
     assert_eq!(map1[&SpeakerId(1)], SpeakerId(2));
     assert_eq!(tracker.profiles.len(), 3);
+  }
+
+  #[test]
+  fn episode_merge_collapses_duplicate_mel_profiles_without_merging_distinct() {
+    let mut tracker = SpeakerTracker::new(4);
+    let voice_a = [0.9f32, -0.5, 0.4, -0.2];
+    let voice_a_dup = [0.87f32, -0.47, 0.39, -0.21];
+    let voice_b = [-0.6f32, 0.8, -0.3, 0.5];
+    let short_a = [0.9f32, -0.5, 0.4, -0.2];
+    let bg_frame = [0.15f32, 0.15, 0.05, 0.15];
+
+    tracker.profiles.push(constant_profile(&voice_a, 100)); // 0
+    tracker.profiles.push(constant_profile(&voice_b, 100)); // 1
+    tracker.profiles.push(constant_profile(&voice_a_dup, 80)); // 2 -> merges with 0
+    tracker.profiles.push(constant_profile(&short_a, 20)); // 3 -> too short to merge
+    tracker.global_speech = constant_profile(&bg_frame, 300);
+
+    let remap = tracker.episode_merge_map();
+    assert_eq!(remap, vec![0, 1, 0, 3]);
+
+    let mut t = Transcript {
+      utterances: vec![
+        Utterance { speaker: Some(0), start_ms: 0, end_ms: 1000, text: "a".into(), tokens: 0..0 },
+        Utterance {
+          speaker: Some(1),
+          start_ms: 1000,
+          end_ms: 2000,
+          text: "b".into(),
+          tokens: 0..0,
+        },
+        Utterance {
+          speaker: Some(2),
+          start_ms: 2000,
+          end_ms: 3000,
+          text: "a2".into(),
+          tokens: 0..0,
+        },
+        Utterance {
+          speaker: Some(3),
+          start_ms: 3000,
+          end_ms: 3200,
+          text: "s".into(),
+          tokens: 0..0,
+        },
+      ],
+      events: vec![crate::AcousticEvent {
+        start_ms: 2100,
+        end_ms: 2400,
+        speaker: Some(2),
+        label: "laughter".into(),
+      }],
+      ..Default::default()
+    };
+    apply_speaker_map(&mut t, &remap);
+    assert_eq!(
+      t.utterances.iter().map(|u| u.speaker).collect::<Vec<_>>(),
+      [Some(0), Some(1), Some(0), Some(2)]
+    );
+    assert_eq!(t.events[0].speaker, Some(0));
   }
 
   #[test]
