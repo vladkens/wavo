@@ -15,6 +15,10 @@ const ATTEND_PARTS: usize = 3;
 /// fills the GPU (40 workgroups on 40 CUs) gains nothing past [`ATTEND_PARTS`] parts, and a
 /// short cache (up to [`ATTEND_PARTS`] tiles) stays whole to spare it the combine. Past
 /// `8 * ATTEND_KEYS` (a full 60 s MOSS window) four tiles per workgroup keep parts small.
+///
+/// A grid of `>= 96` workgroups (12-16 lanes on 8 KV heads: 2.4-3.2 workgroups per CU on 40
+/// CUs) already hides the latency, so splitting there only adds `combine_b` dispatches and
+/// full cache flushes between parts; it stays single-part up to `8 * ATTEND_KEYS` keys.
 fn attend_tpw(max_n: usize, workgroups: usize) -> usize {
   let tiles = max_n.div_ceil(ATTEND_KEYS);
   if workgroups < 40 {
@@ -23,7 +27,11 @@ fn attend_tpw(max_n: usize, workgroups: usize) -> usize {
   if tiles <= ATTEND_PARTS {
     return tiles;
   }
-  if max_n <= 8 * ATTEND_KEYS { tiles.div_ceil(ATTEND_PARTS) } else { 4 }
+  if max_n <= 8 * ATTEND_KEYS {
+    if workgroups >= 96 { tiles } else { tiles.div_ceil(ATTEND_PARTS) }
+  } else {
+    4
+  }
 }
 
 /// Borrowed KV cache storage for batched Qwen3/MOSS attention kernels.
@@ -240,6 +248,25 @@ mod tests {
       assert_eq!(attend_tpw(8192, workgroups), 1, "{workgroups} wgs");
     }
     assert_eq!(attend_tpw(2048, 40), 3);
+  }
+
+  #[test]
+  fn attend_tpw_keeps_a_wide_grid_single_part() {
+    // 12-16 lanes over 8 KV heads: 96-128 workgroups, past 2 workgroups per CU on 40 CUs.
+    for workgroups in [96, 112, 128] {
+      for max_n in [1024, 1536, 2048] {
+        assert_eq!(
+          attend_tpw(max_n, workgroups),
+          max_n.div_ceil(ATTEND_KEYS),
+          "{max_n} keys, {workgroups} wgs"
+        );
+        assert_eq!(parts(max_n, workgroups), 1, "{max_n} keys, {workgroups} wgs");
+      }
+      // Past a full 60 s window the parts come back.
+      assert!(parts(4096, workgroups) > 1, "{workgroups} wgs");
+    }
+    // One workgroup short of 96 still splits.
+    assert_eq!(attend_tpw(2048, 95), 3);
   }
 
   #[test]

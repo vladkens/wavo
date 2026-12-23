@@ -237,8 +237,9 @@ var<workgroup> rv1: array<vec2<f32>, 256>;
 // GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache.
 // Compact row `wg.z` maps to the `wg.z`-th set bit of `p.g`.
 // Each workgroup processes `tpw * KEYS` keys (`tpw = max(p.h >> 16, 1)`) via online softmax so
-// short contexts (`<= 3 * KEYS`) finish in one part without `combine_b`, while full grids split
-// up to 3 parts (see `attend_tpw` in `src/gpu/pass/qwen3_batch.rs`).
+// short contexts (`<= 3 * KEYS`) finish in one part without `combine_b`. A 40-96 workgroup grid
+// splits up to 3 parts, while a wider one stays whole up to `8 * KEYS` (2048) keys (see
+// `attend_tpw` in `src/gpu/pass/qwen3_batch.rs`).
 // For `group == 2` (MOSS / Qwen3), each workgroup loads a KV head once and computes both Q heads
 // `2*kv` and `2*kv + 1` in registers (cutting KV DRAM traffic in half).
 // a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride,
@@ -920,7 +921,9 @@ var<workgroup> rv0q: array<vec4<f32>, 256>;
 var<workgroup> rv1q: array<vec4<f32>, 256>;
 
 // GQA-paired batched attention over per-32-element Q8_0 KV cache (47% less KV bandwidth and VRAM
-// than F16). Writes the same `at_part`/`at_o` layout as `attend_b` so `combine_b` is reused.
+// than F16). Writes the same `at_part`/`at_o` layout as `attend_b` so `combine_b` is reused, its
+// softmax in the log2 domain (`exp2`, as `flash_sg.wgsl`) and its stored max back in the natural
+// domain for `combine_b`'s `exp`.
 // a: max_n, b: hd (multiple of 32, <= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride,
 // g: lane_map (16-bit mask), h: heads | (tpw << 16).
 // Grid: (ceil(max_n / (tpw * 256)), kv_heads, n_active).
@@ -936,7 +939,9 @@ fn attend_b_q8(
   let quads = hd / 4u;
   let blocks = hd / 32u;
   let sc_pairs = (blocks + 1u) / 2u;
-  let scale = bitcast<f32>(p.c);
+  // Scores in the log2 domain for `exp2`; the max is written back in the natural domain below so
+  // `combine_b`'s `exp` still merges parts.
+  let scale = bitcast<f32>(p.c) * 1.4426950408889634;
   let cols = p.d;
   let group = max(p.e, 1u);
   let stride = p.f;
@@ -1064,8 +1069,8 @@ fn attend_b_q8(
       let mv = reduce256_pair(x0, x1, lid, true);
       let mt0 = mv.x;
       let mt1 = mv.y;
-      let e0 = select(0.0, exp(x0 - mt0), lid < n);
-      let e1 = select(0.0, exp(x1 - mt1), lid < n);
+      let e0 = select(0.0, exp2(x0 - mt0), lid < n);
+      let e1 = select(0.0, exp2(x1 - mt1), lid < n);
       s0[lid] = e0;
       s1[lid] = e1;
       let lv = reduce256_pair(e0, e1, lid, false);
@@ -1115,15 +1120,15 @@ fn attend_b_q8(
         acc_o1 = o1;
       } else {
         let nm0 = max(m0, mt0);
-        let a0 = select(0.0, exp(m0 - nm0), l0 > 0.0);
-        let b0 = select(0.0, exp(mt0 - nm0), lt0 > 0.0);
+        let a0 = select(0.0, exp2(m0 - nm0), l0 > 0.0);
+        let b0 = select(0.0, exp2(mt0 - nm0), lt0 > 0.0);
         acc_o0 = acc_o0 * a0 + o0 * b0;
         l0 = l0 * a0 + lt0 * b0;
         m0 = nm0;
 
         let nm1 = max(m1, mt1);
-        let a1 = select(0.0, exp(m1 - nm1), l1 > 0.0);
-        let b1 = select(0.0, exp(mt1 - nm1), lt1 > 0.0);
+        let a1 = select(0.0, exp2(m1 - nm1), l1 > 0.0);
+        let b1 = select(0.0, exp2(mt1 - nm1), lt1 > 0.0);
         acc_o1 = acc_o1 * a1 + o1 * b1;
         l1 = l1 * a1 + lt1 * b1;
         m1 = nm1;
@@ -1170,9 +1175,9 @@ fn attend_b_q8(
       }
     }
     if (lid == 0u) {
-      at_part[p0 + hd] = m0;
+      at_part[p0 + hd] = m0 * 0.6931471805599453;
       at_part[p0 + hd + 1u] = l0;
-      at_part[p1 + hd] = m1;
+      at_part[p1 + hd] = m1 * 0.6931471805599453;
       at_part[p1 + hd + 1u] = l1;
     }
     return;
@@ -1233,7 +1238,7 @@ fn attend_b_q8(
         vsc[lid] = vec2(vs01, vs23);
       }
       let mt = reduce256(x, lid, true);
-      let e = select(0.0, exp(x - mt), lid < n);
+      let e = select(0.0, exp2(x - mt), lid < n);
       s0[lid] = e;
       let lt = reduce256(e, lid, false);
       var o = vec4(0.0);
@@ -1253,8 +1258,8 @@ fn attend_b_q8(
         acc_o = o;
       } else {
         let nm = max(m, mt);
-        let a = select(0.0, exp(m - nm), l > 0.0);
-        let b = select(0.0, exp(mt - nm), lt > 0.0);
+        let a = select(0.0, exp2(m - nm), l > 0.0);
+        let b = select(0.0, exp2(mt - nm), lt > 0.0);
         acc_o = acc_o * a + o * b;
         l = l * a + lt * b;
         m = nm;
@@ -1286,7 +1291,7 @@ fn attend_b_q8(
       }
     }
     if (lid == 0u) {
-      at_part[part + hd] = m;
+      at_part[part + hd] = m * 0.6931471805599453;
       at_part[part + hd + 1u] = l;
     }
     workgroupBarrier();
