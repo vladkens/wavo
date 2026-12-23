@@ -115,20 +115,32 @@ impl Transcript {
   }
 }
 
-/// The speaker whose turns overlap `start..end` most (the lower one on a tie), else the speaker of
-/// the nearest turn.
-fn speaker(turns: &[Turn], start: u32, end: u32) -> Option<u32> {
+/// Per speaker, the milliseconds of `turns` that overlap `start..end`, in first-seen order:
+/// speakers with no overlap are left out.
+fn overlaps(turns: &[Turn], start: u32, end: u32) -> Vec<(u32, u32)> {
   let overlap = |t: &Turn| end.min(t.end_ms).saturating_sub(start.max(t.start_ms));
-  let gap = |t: &Turn| t.start_ms.saturating_sub(end).max(start.saturating_sub(t.end_ms));
   let mut by: Vec<(u32, u32)> = Vec::new();
   for t in turns {
+    let ms = overlap(t);
+    if ms == 0 {
+      continue;
+    }
+
     match by.iter_mut().find(|b| b.0 == t.speaker) {
-      Some(b) => b.1 += overlap(t),
-      None => by.push((t.speaker, overlap(t))),
+      Some(b) => b.1 += ms,
+      None => by.push((t.speaker, ms)),
     }
   }
 
-  let best = by.iter().filter(|b| b.1 > 0).min_by_key(|b| (std::cmp::Reverse(b.1), b.0));
+  by
+}
+
+/// The speaker whose turns overlap `start..end` most (the lower one on a tie), else the speaker of
+/// the nearest turn.
+fn speaker(turns: &[Turn], start: u32, end: u32) -> Option<u32> {
+  let gap = |t: &Turn| t.start_ms.saturating_sub(end).max(start.saturating_sub(t.end_ms));
+  let by = overlaps(turns, start, end);
+  let best = by.iter().min_by_key(|b| (std::cmp::Reverse(b.1), b.0));
   best.map(|b| b.0).or_else(|| turns.iter().min_by_key(|t| (gap(t), t.speaker)).map(|t| t.speaker))
 }
 
@@ -210,6 +222,22 @@ mod tests {
     let turns = [turn(0, 0, 1500), turn(1, 1900, 3000)];
     let got: Vec<_> = said(&t, &turns).into_iter().map(|u| (u.0, u.1)).collect();
     assert_eq!(got, [(Some(0), "我们走吧。".into()), (Some(1), "好".into())]);
+  }
+
+  #[test]
+  fn zero_overlap_turns_are_skipped() {
+    // Only speaker 1's turn overlaps 1000..1200: the others add no (speaker, 0) entries.
+    let turns = [turn(0, 0, 200), turn(1, 950, 1150), turn(0, 5000, 6000)];
+    assert_eq!(overlaps(&turns, 1000, 1200), [(1, 150)]);
+
+    // A speaker's overlapping turns add up, a non-overlapping one in between adds nothing.
+    let turns = [turn(0, 0, 600), turn(1, 100, 200), turn(0, 500, 900), turn(1, 700, 900)];
+    assert_eq!(overlaps(&turns, 400, 800), [(0, 500), (1, 100)]);
+
+    // In a pause no turn overlaps, so the word goes to the nearest turn.
+    let t = transcript(&[("▁word", 1000)]);
+    let turns = [turn(0, 0, 200), turn(1, 3000, 4000)];
+    assert_eq!(said(&t, &turns), [(Some(0), "word".into(), 1000, 1200)]);
   }
 
   #[test]
