@@ -128,6 +128,27 @@ pub struct Cache {
   kv_heads: usize,
   hd: usize,
   cols: usize,
+  /// The scratch of `rows`, kept and reused so a warm step allocates nothing.
+  scratch: RowScratch,
+}
+
+/// The scratch of one `Lm::rows`, sized to its rows and reused.
+#[derive(Default)]
+struct RowScratch {
+  /// The residual stream, `[rows][d]`.
+  x: Vec<f32>,
+  /// The norm output, `[rows][d]`.
+  y: Vec<f32>,
+  /// `[rows][q | k | v]`.
+  qkv: Vec<f32>,
+  /// The attention output, `[rows][q]`.
+  att: Vec<f32>,
+  /// The up and gate projections, `[rows][2 · d_ff]`.
+  h: Vec<f32>,
+  /// `h` after SwiGLU, `[rows][d_ff]`.
+  g: Vec<f32>,
+  /// Per-head attention scores.
+  scores: Vec<f32>,
 }
 
 impl Cache {
@@ -222,6 +243,7 @@ impl Lm {
       kv_heads: self.cfg.kv_heads,
       hd: self.cfg.hd,
       cols,
+      scratch: RowScratch::default(),
     }
   }
 
@@ -483,31 +505,52 @@ impl Lm {
   pub fn rows(
     &self,
     c: &mut Cache,
-    mut x: Vec<f32>,
+    x: Vec<f32>,
     pos: usize,
     table: &[f32],
     logits: bool,
   ) -> Vec<f32> {
+    let mut s = std::mem::take(&mut c.scratch);
+    s.x = x;
+    let out = self.rows_scratch(c, pos, table, logits, &mut s);
+    c.scratch = s;
+    out
+  }
+
+  fn rows_scratch(
+    &self,
+    c: &mut Cache,
+    pos: usize,
+    table: &[f32],
+    logits: bool,
+    s: &mut RowScratch,
+  ) -> Vec<f32> {
     let cfg = &self.cfg;
     let (d, q, hd, f) = (cfg.d, cfg.q(), cfg.hd, cfg.d_ff);
-    let (stride, rows) = (cfg.qkv(), x.len() / d);
+    let (stride, rows) = (cfg.qkv(), s.x.len() / d);
     c.ensure(pos + rows);
     let table = &table[pos * hd..][..rows * hd];
-    let (mut y, mut qkv) = (vec![0.0; rows * d], vec![0.0; rows * stride]);
-    let (mut att, mut h) = (vec![0.0; rows * q], vec![0.0; rows * 2 * f]);
-    let mut g = vec![0.0; rows * f];
-    let mut scores = Vec::new();
+    s.y.clear();
+    s.y.resize(rows * d, 0.0);
+    s.qkv.clear();
+    s.qkv.resize(rows * stride, 0.0);
+    s.att.clear();
+    s.att.resize(rows * q, 0.0);
+    s.h.clear();
+    s.h.resize(rows * 2 * f, 0.0);
+    s.g.clear();
+    s.g.resize(rows * f, 0.0);
     let mm = |a: &[f32], l: &Linear, c: &mut [f32], e: Epilogue| match rows {
       1 => gemv(a, l, c, e),
       _ => gemm(a, l, c, rows, e),
     };
     for (li, l) in self.layers.iter().enumerate() {
-      rms_norm(&x, &l.norm_attn, &mut y, cfg.eps);
-      mm(&y, &l.qkv, &mut qkv, Epilogue::Bias);
+      rms_norm(&s.x, &l.norm_attn, &mut s.y, cfg.eps);
+      mm(&s.y, &l.qkv, &mut s.qkv, Epilogue::Bias);
       match (&l.q_norm, &l.k_norm) {
         (Some(qn), Some(kn)) => {
           head_norm_order(
-            &mut qkv,
+            &mut s.qkv,
             [stride, 0, cfg.heads],
             qn,
             cfg.eps,
@@ -515,7 +558,7 @@ impl Lm {
             cfg.rope_first,
           );
           head_norm_order(
-            &mut qkv,
+            &mut s.qkv,
             [stride, q, cfg.kv_heads],
             kn,
             cfg.eps,
@@ -524,29 +567,29 @@ impl Lm {
           );
         }
         _ => {
-          rope_heads(&mut qkv, stride, 0, cfg.heads, hd, table);
-          rope_heads(&mut qkv, stride, q, cfg.kv_heads, hd, table);
+          rope_heads(&mut s.qkv, stride, 0, cfg.heads, hd, table);
+          rope_heads(&mut s.qkv, stride, q, cfg.kv_heads, hd, table);
         }
       }
-      self.pack_layer(li, &qkv, rows, pos, c);
+      self.pack_layer(li, &s.qkv, rows, pos, c);
       if rows == 1 {
-        self.attend_step(li, &qkv, c, pos + 1, &mut att, &mut scores);
+        self.attend_step(li, &s.qkv, c, pos + 1, &mut s.att, &mut s.scores);
       } else {
-        self.attend_causal(li, &qkv, rows, pos, c, &mut att);
+        self.attend_causal(li, &s.qkv, rows, pos, c, &mut s.att);
       }
-      mm(&att, &l.out, &mut x, Epilogue::Residual(1.0));
-      rms_norm(&x, &l.norm_ffn, &mut y, cfg.eps);
-      mm(&y, &l.up, &mut h, Epilogue::Bias);
-      swiglu(&h, &mut g, f);
-      mm(&g, &l.down, &mut x, Epilogue::Residual(1.0));
+      mm(&s.att, &l.out, &mut s.x, Epilogue::Residual(1.0));
+      rms_norm(&s.x, &l.norm_ffn, &mut s.y, cfg.eps);
+      mm(&s.y, &l.up, &mut s.h, Epilogue::Bias);
+      swiglu(&s.h, &mut s.g, f);
+      mm(&s.g, &l.down, &mut s.x, Epilogue::Residual(1.0));
     }
     if !logits {
       return Vec::new();
     }
-    let last = &x[(rows - 1) * d..];
-    rms_norm(last, &self.norm, &mut y[..d], cfg.eps);
+    let last = &s.x[(rows - 1) * d..];
+    rms_norm(last, &self.norm, &mut s.y[..d], cfg.eps);
     let mut out = vec![0.0; self.vocab];
-    gemv(&y[..d], &self.embed, &mut out, Epilogue::Bias);
+    gemv(&s.y[..d], &self.embed, &mut out, Epilogue::Bias);
     out
   }
 
@@ -608,6 +651,12 @@ impl Lm {
   /// The logits after `token` at position `pos`.
   #[allow(dead_code)]
   pub fn step(&self, c: &mut Cache, token: u32, pos: usize, table: &[f32]) -> Vec<f32> {
-    self.rows(c, self.embed(&[token]), pos, table, true)
+    let mut s = std::mem::take(&mut c.scratch);
+    s.x.clear();
+    s.x.resize(self.cfg.d, 0.0);
+    self.embed.row_into(token as usize, &mut s.x);
+    let out = self.rows_scratch(c, pos, table, true, &mut s);
+    c.scratch = s;
+    out
   }
 }

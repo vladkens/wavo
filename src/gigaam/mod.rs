@@ -137,9 +137,9 @@ fn head<'a>(g: &'a Gguf, name: &str, dims: &'a [usize]) -> Result<(Tensor<'a>, V
   Ok((w, b))
 }
 
-/// The tokenizer of a head of `classes` outputs, and its blank.
-fn vocabulary(g: &Gguf, classes: usize) -> Result<(Tokenizer, usize)> {
-  let tok = Tokenizer::new(&g.array("tokenizer.ggml.tokens")?);
+/// The tokenizer of a head of `classes` outputs, and its blank, from its `pieces`.
+fn vocabulary(pieces: &[&str], g: &Gguf, classes: usize) -> Result<(Tokenizer, usize)> {
+  let tok = Tokenizer::new(pieces);
   let blank = g.get::<u32>("tokenizer.ggml.blank_token_id")? as usize;
   let types = g.array::<i32>("tokenizer.ggml.token_type")?;
   if tok.len() != classes || blank >= classes || types.len() != classes {
@@ -169,14 +169,15 @@ fn rnnt(g: &Gguf, classes: usize, blank: usize, penalty: f32) -> Result<Head> {
 /// The rotary table for `frames` positions: per position head_dim / 2 cosines, then as many sines.
 /// Computed in f64 because Metal's fast-math sin/cos are inaccurate for large angles.
 fn rope(frames: usize, hd: usize, theta: f64) -> Vec<f32> {
-  (0..frames)
-    .flat_map(|t| {
-      let angles: Vec<f64> =
-        (0..hd / 2).map(|i| t as f64 * theta.powf(-2.0 * i as f64 / hd as f64)).collect();
-      let cos = angles.iter().map(|a| a.cos() as f32);
-      cos.chain(angles.iter().map(|a| a.sin() as f32)).collect::<Vec<_>>()
-    })
-    .collect()
+  // Each pair's frequency, `theta^(−2i / hd)`, once: the angle is the position times it.
+  let inv: Vec<f64> = (0..hd / 2).map(|i| theta.powf(-2.0 * i as f64 / hd as f64)).collect();
+  let mut table = Vec::with_capacity(frames * hd);
+  for t in 0..frames {
+    let angles = inv.iter().map(|&inv| t as f64 * inv);
+    table.extend(angles.clone().map(|a| a.cos() as f32).chain(angles.map(|a| a.sin() as f32)));
+  }
+
+  table
 }
 
 impl Gigaam {
@@ -188,7 +189,8 @@ impl Gigaam {
     let cfg = config(g)?;
     let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
     let classes = if cfg.rnnt { u("joint.num_classes")? } else { u("head.num_classes")? };
-    let (tok, blank) = vocabulary(g, classes)?;
+    let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let (tok, blank) = vocabulary(&pieces, g, classes)?;
     let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
     let (letters, bonus) = (chars, if chars { BOOST_SHORT } else { BOOST });
     let head = if cfg.rnnt { rnnt(g, classes, blank, 0.0)? } else { Head::Ctc { blank } };
@@ -213,11 +215,11 @@ impl Gigaam {
 
     let cfg = zap::Config::load(g)?;
     let classes = g.get::<u32>("stt.gigaam.joint.num_classes")? as usize;
-    let (tok, blank) = vocabulary(g, classes)?;
+    let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let (tok, blank) = vocabulary(&pieces, g, classes)?;
 
     // Multilingual-v2's pieces carry no `▁`: a `▁` token goes between words, as a space token
     // goes in a character vocabulary.
-    let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
     let chars = !pieces.iter().any(|p| *p != "▁" && p.starts_with('▁'));
     // Multilingual-v2's 4k pieces are longer than v4's 1k.
     let bonus = if chars { BOOST } else { BOOST_SHORT };
@@ -287,5 +289,26 @@ impl Gigaam {
       .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })
       .collect();
     Ok(Transcript { text, tokens, language: None, ..Default::default() })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  /// The reused frequencies give the table of computing every angle afresh, bit for bit.
+  #[test]
+  fn rope_reuses_frequencies_exactly() {
+    fn once(frames: usize, hd: usize, theta: f64) -> Vec<f32> {
+      (0..frames)
+        .flat_map(|t| {
+          let angles: Vec<f64> =
+            (0..hd / 2).map(|i| t as f64 * theta.powf(-2.0 * i as f64 / hd as f64)).collect();
+          let cos = angles.iter().map(|a| a.cos() as f32);
+          cos.chain(angles.iter().map(|a| a.sin() as f32)).collect::<Vec<_>>()
+        })
+        .collect()
+    }
+    for (frames, hd, theta) in [(0, 8, 10000.0), (1, 2, 10.0), (17, 32, 5000.0), (5, 6, 500.0)] {
+      assert_eq!(super::rope(frames, hd, theta), once(frames, hd, theta), "{frames} {hd} {theta}");
+    }
   }
 }
