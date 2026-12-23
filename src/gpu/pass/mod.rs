@@ -963,9 +963,9 @@ impl<'a> Pass<'a> {
       return self.run(k, buffers, &params[..7 + d as usize], size);
     }
     let (k, tiles) = (&self.gpu.kernels, t.div_ceil(16));
-    if Gpu::portable_flash(head_dim, d == 1) {
-      let (k, buffers) = if d == 1 { (&k.relative, [qk, pos, o]) } else { (&k.flash, [qk, v, o]) };
-      return self.run(k, &buffers, &params[..7], [t.div_ceil(32), heads, 1]);
+    if let Some(flash) = k.portable_flash(head_dim, d == 1) {
+      let buffers: &[&Buffer] = if d == 1 { &[qk, pos, o] } else { &[qk, v, o] };
+      return self.run(flash, buffers, &params[..7], [t.div_ceil(32), heads, 1]);
     }
     self.run(&k.scores, &[qk, pos, s], &params, [tiles, tiles, heads]);
     self.run(&k.softmax, &[s], &params[..1], [t, heads, 1]);

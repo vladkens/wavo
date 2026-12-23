@@ -386,7 +386,7 @@ fn f16_range_checks() {
   let code16: String = src16.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
   assert!(code16.contains("var<workgroup> at16: array<vec2<u32>, AT>;"));
   assert!(code16.contains("var<workgroup> wt16: array<vec2<u32>, WT>;"));
-  assert!(code16.contains("> vec4(0x477fe000u)"));
+  assert!(code16.contains(">= vec4(0x477ff000u)"));
   assert!(!code16.contains(">= vec4(0x477fe000u)"));
   assert!(code16.contains("fn exact_dot("));
 

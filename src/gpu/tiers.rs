@@ -122,8 +122,10 @@ pub(super) struct Portable {
   pub(super) layer_norm: Pipeline,
   pub(super) im2col: Pipeline,
   pub(super) conv_glu: Pipeline,
-  pub(super) flash: Pipeline,
-  pub(super) relative: Pipeline,
+  /// `None` when the adapter's workgroup memory can't hold them (16 KiB GPUs): attention then
+  /// keeps the scores in memory, as it already does for wider heads.
+  pub(super) flash: Option<Pipeline>,
+  pub(super) relative: Option<Pipeline>,
   pub(super) scores: Pipeline,
   pub(super) softmax: Pipeline,
   pub(super) values: Pipeline,
@@ -164,6 +166,11 @@ pub(super) struct Portable {
 /// Workgroup storage bytes of the full `128×64` F32-staged `gemm_wide` tile
 /// (`576` activation quads + `1024` weight quads, 16 bytes each).
 const WIDE_FULL_LDS: u32 = (576 + 1024) * 16;
+
+/// Workgroup storage of `attention.wgsl`'s `flash` (`fq` 8 KiB + `fk` 8 KiB + `fp` 4 KiB + `fx`
+/// 1 KiB) and `relative` (`rq` 8 KiB + `rk` 4 KiB + `rr` 8 KiB + `fp` 4 KiB + `fx` 1 KiB).
+const FLASH_LDS: u32 = 1024 * 8 + 512 * 16 + 512 * 8 + 256 * 4;
+const RELATIVE_LDS: u32 = 512 * 16 + 512 * 8 + 1024 * 8 + 512 * 8 + 256 * 4;
 
 /// Tile geometry `(cols, rows)` for `gemm_wide` given the adapter's workgroup storage limit.
 /// Adapters below [`WIDE_FULL_LDS`] (e.g. mobile 16 KiB Vulkan parts) drop to `64×32`
@@ -269,6 +276,7 @@ impl Portable {
   }
 
   pub(super) fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> Self {
+    let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = module(device, &shader::ops_source(Reduction::Portable));
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
@@ -290,8 +298,8 @@ impl Portable {
       layer_norm: pipeline(device, &ops, "layer_norm", &[]),
       im2col: pipeline(device, &ops, "im2col", &[]),
       conv_glu: pipeline(device, &ops, "conv_glu", &[]),
-      flash: pipeline(device, &attention, "flash", &[]),
-      relative: pipeline(device, &attention, "relative", &[]),
+      flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
+      relative: (max_lds >= RELATIVE_LDS).then(|| pipeline(device, &attention, "relative", &[])),
       scores: pipeline(device, &attention, "scores", &[]),
       softmax: pipeline(device, &ops, "softmax", &[]),
       values: pipeline(device, &attention, "values", &[]),
@@ -317,6 +325,14 @@ impl Portable {
       qwen3_batch: OnceLock::new(),
       gemma4: OnceLock::new(),
     }
+  }
+
+  /// The flash kernel for heads of `head_dim`, when this adapter's workgroup memory holds it.
+  pub(super) fn portable_flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
+    if head_dim > if relative { 128 } else { 64 } || !head_dim.is_multiple_of(4) {
+      return None;
+    }
+    if relative { self.relative.as_ref() } else { self.flash.as_ref() }
   }
 }
 
