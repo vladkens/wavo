@@ -1464,3 +1464,12 @@ controls varying 2–3×), so their verdicts are not reliable and they may be re
   tile depth. `gemm_preserves_exponent` passed only because its non-finite guard falls back to
   `exact_acc_*`. Note: default `llvmpipe` tests use `gemm_cpu.wgsl` without `SHADER_F16`, so F16
   kernel changes require forcing `PortableGemmMode::F16` + `SHADER_F16` to test there.
+
+### MOSS batched decode on RX 5700 XT (2026-12-23)
+
+- Rejected: single-pass `gemv_b16` (`BatchCap::M16`, `18 KiB` LDS + paired `up`/`gate` groups via
+  `pair_red` for `gemv_b16_rms_swiglu`). Measured on `dots-full.wav × 8` (`2447.3 s`, 14 lanes on
+  RX 5700 XT `8176 MiB`): `62.958–63.015 s` (`38.8–38.9× RT`) vs `49.512 s` (`49.4× RT`) with
+  `2× gemv_b8` at the same 14 lanes (`+13.45 s`, `+27.2%` slower). Also kept 8 GiB cards at 8
+  lanes: `14` lanes with `2× gemv_b8` (`49.512 s`) tied `8` lanes (`49.663 s`, `49.3× RT`) while
+  using `~2.3 GiB` KV instead of `~1.4 GiB`.

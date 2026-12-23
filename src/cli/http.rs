@@ -294,69 +294,74 @@ fn param(value: &str, key: &str) -> Option<String> {
   })
 }
 
-/// Finds the first occurrence of `needle` in `hay`, scanning 32 bytes at a time with AVX2 on
-/// x86_64.
-#[inline]
-fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
-  #[cfg(target_arch = "x86_64")]
-  {
-    if hay.len() >= 32 && std::is_x86_feature_detected!("avx2") {
-      // SAFETY: AVX2 support was just checked, and every load stays within `hay`.
-      return unsafe { find_byte_avx2(hay, needle) };
-    }
-  }
-  hay.iter().position(|&b| b == needle)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn find_byte_avx2(hay: &[u8], needle: u8) -> Option<usize> {
-  use std::arch::x86_64::{
-    _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-  };
-  let target = _mm256_set1_epi8(needle as i8);
-  let mut i = 0usize;
-  let ptr = hay.as_ptr();
-  while i + 32 <= hay.len() {
-    // SAFETY: `i + 32 <= hay.len()`.
-    let chunk = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
-    let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, target)) as u32;
-    if mask != 0 {
-      return Some(i + mask.trailing_zeros() as usize);
-    }
-    i += 32;
-  }
-  hay[i..].iter().position(|&b| b == needle).map(|rel| i + rel)
-}
-
-/// Finds `needle` in `haystack[from..]`, prefiltering on the first (and second/last) byte with
-/// vectorized byte scanning instead of calling `memcmp` at every byte offset.
+/// Finds `needle` in `haystack[from..]`, prefiltering on its first and last byte with one
+/// AVX2 scan on x86_64 instead of re-entering a vector routine at every byte offset.
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
   if needle.is_empty() {
     return (from <= haystack.len()).then_some(from);
   }
   let hay = haystack.get(from..)?;
-  if hay.len() < needle.len() {
-    return None;
+  #[cfg(target_arch = "x86_64")]
+  {
+    if needle.len() > 1 && hay.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+      // SAFETY: AVX2 support was just checked, and `find_avx2` keeps every load within `hay`.
+      return unsafe { find_avx2(hay, needle) }.map(|pos| from + pos);
+    }
   }
-  let first = needle[0];
+  find_scalar(hay, needle).map(|pos| from + pos)
+}
+
+/// Finds the first occurrence of `needle` in `hay`, one candidate offset at a time.
+fn find_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
+  if needle.is_empty() {
+    return Some(0);
+  }
   let last_idx = needle.len() - 1;
   let last = needle[last_idx];
-  let second = needle.get(1).copied();
-  let limit = hay.len() - last_idx;
-  let mut i = 0;
-  while i < limit {
-    let rel = find_byte(&hay[i..limit], first)?;
-    let pos = i + rel;
-    if hay[pos + last_idx] == last
-      && second.is_none_or(|b| hay[pos + 1] == b)
-      && &hay[pos..pos + needle.len()] == needle
-    {
-      return Some(from + pos);
+  (0..hay.len().checked_sub(last_idx)?).find(|&pos| {
+    hay[pos] == needle[0] && hay[pos + last_idx] == last && &hay[pos..pos + needle.len()] == needle
+  })
+}
+
+/// Finds the first occurrence of `needle` in `hay` with one AVX2 scan: each 32-byte chunk
+/// compares the bytes at `i` with the first byte and the bytes at `i + last_idx` with the last
+/// one, so only their matches are compared in full. The bytes past the last whole chunk are
+/// scanned by [`find_scalar`].
+///
+/// `needle` must not be empty.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_avx2(hay: &[u8], needle: &[u8]) -> Option<usize> {
+  use std::arch::x86_64::{
+    _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+  };
+  let Some(&second) = needle.get(1) else {
+    return find_scalar(hay, needle);
+  };
+  let last_idx = needle.len() - 1;
+  let first_v = _mm256_set1_epi8(needle[0] as i8);
+  let last_v = _mm256_set1_epi8(needle[last_idx] as i8);
+  let ptr = hay.as_ptr();
+  let mut i = 0usize;
+  // Both loads read 32 bytes from `i` and `i + last_idx`, so they need that much room.
+  while i + 32 <= hay.len().saturating_sub(last_idx) {
+    // SAFETY: `i + last_idx + 32 <= hay.len()`, so both 32-byte loads stay within `hay`.
+    let head = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
+    let tail = unsafe { _mm256_loadu_si256(ptr.add(i + last_idx).cast()) };
+    let both = _mm256_and_si256(_mm256_cmpeq_epi8(head, first_v), _mm256_cmpeq_epi8(tail, last_v));
+    let mut mask = _mm256_movemask_epi8(both) as u32;
+    while mask != 0 {
+      let bit = mask.trailing_zeros() as usize;
+      mask &= mask - 1;
+      let pos = i + bit;
+      if hay[pos + 1] == second && &hay[pos..pos + needle.len()] == needle {
+        return Some(pos);
+      }
     }
-    i = pos + 1;
+    i += 32;
   }
-  None
+
+  find_scalar(&hay[i..], needle).map(|pos| i + pos)
 }
 
 /// The longest small form field `multipart_stream` keeps, in bytes.
@@ -1117,5 +1122,106 @@ mod tests {
     }
     assert_eq!(out, big);
     assert!(!form.next_part().unwrap());
+  }
+
+  /// The naive reference `find` and the vector scan are checked against.
+  fn naive(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+      return (from <= hay.len()).then_some(from);
+    }
+    hay.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|i| from + i)
+  }
+
+  /// Checks `find` and, where the CPU has AVX2, the vector scan itself against [`naive`] at
+  /// every start offset.
+  fn check_find(hay: &[u8], needle: &[u8]) {
+    for from in 0..=hay.len() {
+      let want = naive(hay, needle, from);
+      assert_eq!(find(hay, needle, from), want, "find({hay:?}, {needle:?}, {from})");
+      #[cfg(target_arch = "x86_64")]
+      if needle.len() > 1 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available here.
+        let got = unsafe { find_avx2(&hay[from..], needle) };
+        let want = naive(&hay[from..], needle, 0);
+        assert_eq!(got, want, "find_avx2({hay:?}, {needle:?}, {from})");
+      }
+    }
+  }
+
+  /// A needle of `len` bytes that starts and ends like a multipart delimiter.
+  fn needle_of(len: usize) -> Vec<u8> {
+    match len {
+      0 => Vec::new(),
+      1 => vec![0xfe],
+      n => {
+        let mut v = vec![b'\r', 0xff];
+        v.extend((2..n.saturating_sub(1)).map(|i| b'a' + (i % 26) as u8));
+        v.push(b'\n');
+        v.truncate(n);
+        v
+      }
+    }
+  }
+
+  /// Decoy bytes: many `\r` and `\n`, but no `0xff`, so [`needle_of`] never occurs in them.
+  fn find_noise(len: usize) -> Vec<u8> {
+    const NOISE: &[u8] = b"\r\n\rXa\n\ry";
+    (0..len).map(|i| NOISE[i % NOISE.len()]).collect()
+  }
+
+  #[test]
+  fn find_matches_naive_for_every_length_and_alignment() {
+    for len in [0usize, 1, 2, 3, 16, 31, 32, 33, 70] {
+      let needle = needle_of(len);
+      let last_idx = len.saturating_sub(1);
+      // Every alignment, plus the offsets around the first vector chunk's edge.
+      let mut positions: Vec<usize> = (0..64).collect();
+      positions.extend([last_idx + 31, last_idx + 32, last_idx + 33]);
+      for pos in positions {
+        let mut hay = find_noise(pos + len + 40);
+        hay[pos..pos + len].copy_from_slice(&needle);
+        if len > 0 {
+          assert_eq!(naive(&hay, &needle, 0), Some(pos), "one occurrence at {pos}");
+        }
+        check_find(&hay, &needle);
+      }
+      // The needle ends exactly at the end of the haystack.
+      let mut hay = find_noise(48);
+      hay.extend_from_slice(&needle);
+      check_find(&hay, &needle);
+      // Shorter than the needle, and empty.
+      check_find(&needle[..len.saturating_sub(1)], &needle);
+      check_find(b"", &needle);
+    }
+  }
+
+  #[test]
+  fn find_rejects_fake_first_and_last_bytes() {
+    // First and last match at the fake offset, the middle does not, until the real copy.
+    let needle = [b"\r".as_slice(), &[b'q'; 31], b"\n"].concat();
+    let mut hay = [b"\r".as_slice(), &[b'z'; 31], b"\n"].concat();
+    hay.extend_from_slice(&needle);
+    check_find(&hay, &needle);
+    assert_eq!(find(&hay, &needle, 0), Some(33));
+
+    // Many candidates in one chunk: first and last match every 3 bytes, the second byte only
+    // in the real copy.
+    let mut hay = b"\rab".repeat(100);
+    hay.extend_from_slice(b"\r\nb");
+    check_find(&hay, b"\r\nb");
+    assert_eq!(find(&hay, b"\r\nb", 0), Some(300));
+
+    // A long run of the first byte: the prefilter passes each offset, the last byte rejects.
+    let mut hay = vec![b'\r'; 300];
+    hay.extend_from_slice(b"\r\n");
+    check_find(&hay, b"\r\n");
+    assert_eq!(find(&hay, b"\r\n", 0), Some(300));
+
+    // A long run of the last byte at a fixed distance, with no first byte to start on.
+    let mut hay = vec![b'\n'; 300];
+    hay.extend_from_slice(&[b'\r'; 10]);
+    hay.push(b'\n');
+    check_find(&hay, b"\r\n");
+    assert_eq!(find(&hay, b"\r\n", 0), Some(309));
   }
 }

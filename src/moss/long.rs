@@ -143,13 +143,31 @@ fn cut_rest(
 
 /// Sub-waves of ready windows a rolling stream queues before blocking on inference, so
 /// `on_gpu_group` refills lanes as they finish instead of draining 8->1 at every wave's tail.
-const REFILL_WAVES: usize = 2;
+/// It matches `transcribe_long`'s wave of 8 sub-waves, so a full episode runs in one wave.
+const REFILL_WAVES: usize = 8;
 
-/// The rolling buffer's cap in samples for `target_lanes` lanes: [`REFILL_WAVES`] waves of base
+/// Cap on the queued refill samples in bytes, so wide lanes or long windows cut [`REFILL_WAVES`]
+/// back instead of holding `lanes * waves * base` audio without bound. At 256 MiB and a 60 s
+/// window (`base_max` 800k samples) 8 lanes queue 8 waves (about 209 MB) and 16 lanes 5 waves
+/// (about 260 MB); at 120 s (`base_max` 1.76M) 8 lanes queue 4 waves (about 233 MB) and 16 lanes
+/// 2 waves (about 233 MB). It bounds the host sample buffer only, not the model or its KV cache.
+const REFILL_BYTES: usize = 256 << 20;
+
+/// The refill sub-waves queued for `target_lanes` lanes: [`REFILL_WAVES`], fewer when that many
+/// would hold more than [`REFILL_BYTES`], and never none.
+fn refill_waves(target_lanes: usize, base_max: usize) -> usize {
+  let wave_bytes = target_lanes.saturating_mul(base_max).saturating_mul(std::mem::size_of::<f32>());
+  if wave_bytes == 0 {
+    return REFILL_WAVES;
+  }
+  (REFILL_BYTES / wave_bytes).clamp(1, REFILL_WAVES)
+}
+
+/// The rolling buffer's cap in samples for `target_lanes` lanes: [`refill_waves`] waves of base
 /// pieces plus one window of overlap, never under two default windows.
 fn stream_batch_cap(target_lanes: usize, base_max: usize, window_samples: usize) -> usize {
   let waves = target_lanes
-    .saturating_mul(REFILL_WAVES)
+    .saturating_mul(refill_waves(target_lanes, base_max))
     .saturating_mul(base_max)
     .saturating_add(window_samples);
   (2 * super::WINDOW_MS as usize * 16).max(window_samples).max(waves)
@@ -178,6 +196,17 @@ fn reserve_stream_buf(
   let want = batch_cap.saturating_add(window_samples);
   if buf.len() >= one_wave && buf.capacity() < want {
     buf.reserve_exact(want - buf.len());
+  }
+}
+
+/// Hands `samples` to `buf` without copying when `buf` is empty and `samples` is at least as large
+/// as the capacity `buf` keeps: the producer's buffer moves in. A pre-sized multi-wave buffer
+/// survives, because a smaller `samples` is copied into it instead of replacing it.
+fn handoff_samples(buf: &mut Vec<f32>, samples: Vec<f32>) {
+  if buf.is_empty() && samples.capacity() >= buf.capacity() {
+    *buf = samples;
+  } else {
+    buf.extend_from_slice(&samples);
   }
 }
 
@@ -949,8 +978,9 @@ impl Stream {
     let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
     let base_max = (window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
     let lang = language.map(str::to_string);
-    let cap = 2usize.saturating_mul(window_ms as usize).saturating_mul(16);
-    let buf = Vec::with_capacity(cap.min(2 * super::WINDOW_MS as usize * 16));
+    // Start empty so the first owned handoff moves its buffer in; `reserve_stream_buf` sizes a
+    // multi-wave buffer once the stream reaches one wave.
+    let buf = Vec::new();
     Self {
       base_max,
       half,
@@ -987,12 +1017,7 @@ impl Stream {
 
   /// As [`Self::push`], moving `samples` into the buffer when empty to avoid a double copy.
   pub fn push_owned(&mut self, moss: &Moss, samples: Vec<f32>) -> Result<()> {
-    // Move `samples` in only when it beats the buffer we keep, so a pre-sized buffer survives.
-    if self.buf.is_empty() && self.buf.capacity() < samples.len() {
-      self.buf = samples;
-    } else {
-      self.buf.extend_from_slice(&samples);
-    }
+    handoff_samples(&mut self.buf, samples);
     self.flush_ready(moss)
   }
 
@@ -1042,7 +1067,7 @@ impl Stream {
     let batch_cap = stream_batch_cap(target_lanes, self.base_max, window_samples);
     let one_wave = target_lanes.saturating_mul(self.base_max).saturating_add(window_samples);
     reserve_stream_buf(&mut self.buf, one_wave, batch_cap, window_samples);
-    let refill_lanes = target_lanes.saturating_mul(REFILL_WAVES);
+    let refill_lanes = target_lanes.saturating_mul(refill_waves(target_lanes, self.base_max));
     if !stream_ready_to_run(self.ready.len(), self.buf.len(), refill_lanes, batch_cap) {
       return Ok(());
     }
@@ -1302,12 +1327,12 @@ mod tests {
     let cap = stream_batch_cap(lanes, base, window);
     let one = lanes * base + window;
     assert!(cap > one, "refill queues more than one wave");
-    assert!(cap <= REFILL_WAVES * one, "and no more than the waves it waits for");
+    assert!(cap <= refill_waves(lanes, base) * one, "and no more than the waves it waits for");
     // Short windows keep the old 2x default-window floor.
     assert_eq!(stream_batch_cap(2, 1_000, window), 2 * super::super::WINDOW_MS as usize * 16);
 
     // A wave runs only once the refill queue is full or the buffer hits its cap.
-    let refill = lanes * REFILL_WAVES;
+    let refill = lanes * refill_waves(lanes, base);
     assert!(!stream_ready_to_run(lanes, one, refill, cap));
     assert!(stream_ready_to_run(refill, 0, refill, cap));
     assert!(stream_ready_to_run(0, cap, refill, cap));
@@ -1326,6 +1351,57 @@ mod tests {
     assert!(reserved >= cap + window);
     reserve_stream_buf(&mut long, one, cap, window);
     assert_eq!(long.capacity(), reserved, "the reserve is a no-op once sized");
+  }
+
+  #[test]
+  fn refill_waves_stay_within_the_byte_cap() {
+    let window = 960_000usize;
+    for base in [800_000usize, 1_760_000] {
+      for lanes in [8usize, 16] {
+        let waves = refill_waves(lanes, base);
+        let queued = lanes * waves * base * 4;
+        assert!((1..=REFILL_WAVES).contains(&waves));
+        assert!(queued <= REFILL_BYTES, "{lanes} lanes, {base} base: {queued} bytes");
+        assert!(
+          waves == REFILL_WAVES || lanes * (waves + 1) * base * 4 > REFILL_BYTES,
+          "another wave would not fit"
+        );
+        let cap = stream_batch_cap(lanes, base, window);
+        assert!(cap <= REFILL_BYTES / 4 + window, "the rolling buffer stays capped");
+      }
+    }
+
+    // The wave that removes the 8->1 drains still fits 8 lanes of a 60 s window; 16 lanes queue
+    // fewer waves to stay in the same budget, but more than the old two.
+    assert_eq!(refill_waves(8, 800_000), REFILL_WAVES);
+    assert!(refill_waves(16, 800_000) < refill_waves(8, 800_000));
+    assert!(refill_waves(16, 800_000) > 2);
+    // A huge base still queues one wave, so a wave always runs.
+    assert_eq!(refill_waves(16, 1 << 30), 1);
+  }
+
+  #[test]
+  fn push_owned_handoff_moves_the_producers_buffer() {
+    // The first handoff moves the producer's buffer in, with no copy.
+    let samples = vec![0.25f32; 1 << 20];
+    let ptr = samples.as_ptr();
+    let mut buf = Vec::new();
+    handoff_samples(&mut buf, samples);
+    assert_eq!(buf.as_ptr(), ptr, "the producer's buffer moved in");
+
+    // A pre-sized multi-wave buffer survives a smaller handoff.
+    let mut buf = Vec::with_capacity(1 << 22);
+    let reserved = buf.as_ptr();
+    handoff_samples(&mut buf, vec![0.5f32; 16]);
+    assert_eq!(buf.as_ptr(), reserved, "the reserved buffer is kept");
+    assert_eq!(buf.len(), 16);
+
+    // An at-least-as-large producer buffer still moves into an empty reserved one.
+    let mut buf = Vec::with_capacity(1 << 22);
+    let larger = vec![0.5f32; 1 << 22];
+    let ptr = larger.as_ptr();
+    handoff_samples(&mut buf, larger);
+    assert_eq!(buf.as_ptr(), ptr, "a larger buffer replaces the reserved one");
   }
 
   /// A tone whose level swings like syllables, with `pauses` filled by a low noise floor.

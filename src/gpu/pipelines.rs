@@ -125,10 +125,13 @@ pub(super) struct GemvCache {
 
 impl GemvCache {
   pub(super) fn new(device: &wgpu::Device, module: wgpu::ShaderModule) -> Self {
+    // a4: vec4<f32>, norm_w4: vec4<f32>, c: f32, w2: vec2<u32>, scales: u32. Exact sizes let
+    // `wgpu-core` validate a bind group once instead of tracking five late-bound sizes on every
+    // bind and dispatch of a `gemv_b8*` step.
     let (bgl, layout) = super::shared_pipeline_layout(
       device,
       "gemv_shared_layout",
-      &[true, true, false, true, true],
+      &[(true, Some(16)), (true, Some(16)), (false, Some(4)), (true, Some(8)), (true, Some(4))],
       32,
     );
     Self { module, bgl, layout, slots: [const { LazyByWeight::new() }; GemvOp::COUNT] }

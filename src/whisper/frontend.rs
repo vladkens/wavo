@@ -57,8 +57,26 @@ impl Frontend {
   /// Features `[frames][mels]`, one per 160 samples after the padding to `len`: none for less.
   pub fn compute(&self, pcm: &[f32]) -> Vec<f32> {
     let len = pcm.len().max(self.len);
+    let frames = if len < HOP { 0 } else { len / HOP };
+    let mut mel = vec![0f32; frames * self.mels];
+    self.compute_into(pcm, &mut mel);
+    mel
+  }
+
+  /// Writes the features `compute` returns into the start of `dst` and returns how many values it
+  /// wrote (`frames * mels`, the length `compute` returns), or 0 when `pcm`, padded to `len`, is
+  /// shorter than `HOP`.
+  ///
+  /// Every value of the written prefix is overwritten, so `dst` need not be zeroed; values past
+  /// the prefix are left untouched.
+  ///
+  /// # Panics
+  ///
+  /// When `dst` is shorter than `frames * mels` for the frames `pcm` produces.
+  pub fn compute_into(&self, pcm: &[f32], dst: &mut [f32]) -> usize {
+    let len = pcm.len().max(self.len);
     if len < HOP {
-      return Vec::new();
+      return 0;
     }
     let pad = N_FFT / 2;
     let mut padded = vec![0f32; len + N_FFT];
@@ -69,8 +87,14 @@ impl Frontend {
     }
     let frames = len / HOP;
     let mels = self.mels;
+    let n = frames * mels;
+    assert!(
+      dst.len() >= n,
+      "whisper frontend compute_into: dst holds {} values, needs {n} ({frames} frames × {mels} mels)",
+      dst.len()
+    );
+    let dst = &mut dst[..n];
     let silent = 1e-10f64.log10() as f32;
-    let mut mel = vec![silent; frames * mels];
     // Frames past the audio's padded end are zero (already filled with `silent`), so split only
     // the active prefix across four threads (3 spawned + current).
     let active = if pcm.is_empty() {
@@ -80,21 +104,22 @@ impl Frontend {
     } else {
       frames
     };
-    ops::par_frame_chunks(&mut mel[..active * mels], mels, 0, 256, |frame0, out| {
+    dst.fill(silent);
+    ops::par_frame_chunks(&mut dst[..active * mels], mels, 0, 256, |frame0, out| {
       self.compute_range(&padded, frame0, out, silent);
     });
     // The tail is digital silence and cannot exceed the active prefix's max. Avoid scanning it;
     // normalize its identical values with one fill below.
     let active_len = active * mels;
-    let max = if active_len == 0 { silent } else { ops::max_slice(&mel[..active_len]) };
+    let max = if active_len == 0 { silent } else { ops::max_slice(&dst[..active_len]) };
     let floor = (max as f64 - 8.0) as f32;
-    for v in &mut mel[..active_len] {
+    for v in &mut dst[..active_len] {
       let x = if *v > floor { *v } else { floor };
       *v = (x + 4.0) * 0.25;
     }
     let quiet = if silent > floor { silent } else { floor };
-    mel[active_len..].fill((quiet + 4.0) * 0.25);
-    mel
+    dst[active_len..].fill((quiet + 4.0) * 0.25);
+    n
   }
 
   fn compute_range(&self, padded: &[f32], frame0: usize, out: &mut [f32], silent: f32) {
@@ -192,6 +217,55 @@ mod tests {
     let want_log = (BINS as f64 * f32::MAX as f64).log10() as f32;
     let want = (want_log + 4.0) * 0.25;
     assert!(out[0].is_finite() && (out[0] - want).abs() < 1e-4, "{} vs {want}", out[0]);
+  }
+
+  #[test]
+  fn compute_into_matches_compute_bit_for_bit() {
+    let mels = 3;
+    let window: Vec<f32> = (0..N_FFT)
+      .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N_FFT as f32).cos())
+      .collect();
+    let mut filters = vec![0f32; BINS * mels];
+    for (m, row) in filters.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
+      for (k, w) in row.iter_mut().enumerate() {
+        *w = ((k + 2 * m) % 7) as f32 / 7.0;
+      }
+    }
+    let full = Frontend::from_parts(mels, 4 * HOP, window.clone(), filters.clone());
+    let none = Frontend::from_parts(mels, 0, window, filters);
+    let pcm: Vec<f32> = (0..20 * HOP + 87).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+    let cases: [(&Frontend, &[f32]); 7] = [
+      // Short: less than a hop of audio with no minimum window is no frames at all.
+      (&none, &[]),
+      (&none, &pcm[..HOP - 1]),
+      // Exactly one hop, and a hop plus a partial frame (the partial tail frame is dropped).
+      (&none, &pcm[..HOP]),
+      (&none, &pcm[..HOP + 1]),
+      // Multi-frame, non-aligned to the hop and to the 8-frame FFT batch.
+      (&none, &pcm[..20 * HOP + 87]),
+      // Shorter than the window: the tail frames are digital silence.
+      (&full, &pcm[..123]),
+      (&full, &pcm[..4 * HOP]),
+    ];
+    for (fe, pcm) in cases {
+      let want = fe.compute(pcm);
+      // Garbage that no output value could be, so only a full overwrite can pass.
+      let mut dst: Vec<f32> = (0..want.len() + 5).map(|i| -1e30 - i as f32).collect();
+      let tail = dst[want.len()..].to_vec();
+      let n = fe.compute_into(pcm, &mut dst);
+      assert_eq!(n, want.len(), "pcm of {} samples", pcm.len());
+      for (i, (got, want)) in dst[..n].iter().zip(&want).enumerate() {
+        assert_eq!(got.to_bits(), want.to_bits(), "value {i}, pcm of {} samples", pcm.len());
+      }
+      assert_eq!(&dst[want.len()..], &tail[..], "wrote past {n} values");
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "whisper frontend compute_into: dst holds 0 values, needs 1")]
+  fn compute_into_rejects_short_dst() {
+    let fe = Frontend::from_parts(1, 0, vec![1.0; N_FFT], vec![1.0; BINS]);
+    let _ = fe.compute_into(&[0.25; HOP], &mut []);
   }
 
   #[test]

@@ -543,14 +543,15 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
     }
     let _ = writeln!(out, "    }}\n  }}");
   } else {
-    emit_lds_loop(&mut out, "  ", true);
+    // `q_red` holds the norm sums, so the last K step needs no trailing barrier before them.
+    emit_lds_loop(&mut out, "  ", false);
   }
 
   if rms {
     let _ = writeln!(
       out,
       "  let gq0 = group_sum(q0, lid);\n\
-  if (lane == 0u) {{ a_lds[0u][grp] = gq0; }}"
+  if (lane == 0u) {{ q_red[0u][grp] = gq0; }}"
     );
     for slot in 1..4usize {
       let guard = slot * 2;
@@ -558,7 +559,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
         out,
         "  if (M_MAX > {guard}u) {{\n\
     let gq{slot} = group_sum(q{slot}, lid);\n\
-    if (lane == 0u) {{ a_lds[{slot}u][grp] = gq{slot}; }}\n\
+    if (lane == 0u) {{ q_red[{slot}u][grp] = gq{slot}; }}\n\
   }}"
       );
     }
@@ -567,9 +568,9 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       "  workgroupBarrier();\n\
   let inv_k = 1.0 / f32(p.k);\n\
   if (lid < M_MAX) {{\n\
-    let qv = a_lds[lid >> 1u];\n\
+    let qv = q_red[lid >> 1u];\n\
     let ss = select(qv.x + qv.y, qv.z + qv.w, (lid & 1u) != 0u);\n\
-    a_lds[hi_off + (lid >> 2u)][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);\n\
+    q_red[M_MAX + (lid >> 2u)][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);\n\
   }}\n\
   workgroupBarrier();"
     );
@@ -580,7 +581,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   const COMPS: [&str; 4] = ["x", "y", "z", "w"];
   for i in 0..8usize {
     let rr = if i == 0 { "r0".to_string() } else { format!("(r0 + {i}u)") };
-    let iv_expr = format!("a_lds[hi_off + {}u].{}", i / 4, COMPS[i % 4]);
+    let iv_expr = format!("q_red[M_MAX + {}u].{}", i / 4, COMPS[i % 4]);
     let emit_store = |out: &mut String, pad: &str| match kind {
       B8Kind::Plain => {
         let _ = writeln!(

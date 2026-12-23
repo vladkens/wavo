@@ -159,11 +159,55 @@ impl GroupKeyRef<'_> {
   }
 }
 
+/// Buffers of one cached bind group, the common case of at most `INLINE_BUFFERS` inline and the
+/// rest spilled, so a cache hit allocates nothing and follows one pointer.
+const INLINE_BUFFERS: usize = 8;
+
+struct GroupBuffers {
+  inline: [Option<Buffer>; INLINE_BUFFERS],
+  spill: Vec<Buffer>,
+}
+
+impl GroupBuffers {
+  fn new(buffers: &[&Buffer]) -> Self {
+    let mut inline = [const { None }; INLINE_BUFFERS];
+    let mut spill = Vec::new();
+    for (i, &b) in buffers.iter().enumerate() {
+      match inline.get_mut(i) {
+        Some(slot) => *slot = Some(b.clone()),
+        None => spill.push(b.clone()),
+      }
+    }
+    Self { inline, spill }
+  }
+
+  fn iter(&self) -> impl Iterator<Item = &Buffer> {
+    self.inline.iter().flatten().chain(&self.spill)
+  }
+}
+
+/// One cached bind group and the key it was made for.
+struct GroupEntry {
+  key: GroupKey,
+  buffers: GroupBuffers,
+  bind_group: BindGroup,
+}
+
+impl GroupEntry {
+  fn matches(&self, key: GroupKeyRef<'_>, buffers: &[&Buffer]) -> bool {
+    self.key.as_ref() == key && self.buffers.iter().eq(buffers.iter().copied())
+  }
+}
+
+/// A hash bucket: its first entry inline, later ones (a hash collision) in `more`.
+struct GroupBucket {
+  head: GroupEntry,
+  more: Vec<GroupEntry>,
+}
+
 /// Cached `BindGroup`s keyed by `(layout_or_pipeline, buffer handles)` with a zero-allocation
 /// hash lookup on cache hits. Reused across `AHEAD` steps, `M8/M4/M2` transitions, waves, and
 /// `Pass::mark`.
-type GroupBucket = Vec<(GroupKey, Vec<Buffer>, BindGroup)>;
-
 #[derive(Default)]
 pub struct Groups {
   map: HashMap<u64, GroupBucket, BuildHasherDefault<IdentityHasher>>,
@@ -194,22 +238,28 @@ impl Groups {
   fn get(&self, key: GroupKeyRef<'_>, buffers: &[&Buffer]) -> Option<&BindGroup> {
     let hash = Self::hash_key(key, buffers);
     let bucket = self.map.get(&hash)?;
-    bucket
-      .iter()
-      .find(|(k, b, _)| k.as_ref() == key && b.iter().eq(buffers.iter().copied()))
-      .map(|(_, _, bg)| bg)
+    if bucket.head.matches(key, buffers) {
+      return Some(&bucket.head.bind_group);
+    }
+    bucket.more.iter().find(|e| e.matches(key, buffers)).map(|e| &e.bind_group)
   }
 
   fn insert(&mut self, key: GroupKey, buffers: &[&Buffer], bg: BindGroup) -> &BindGroup {
+    use std::collections::hash_map::Entry;
     if self.entries >= 2048 {
       self.clear();
     }
     let hash = Self::hash_key(key.as_ref(), buffers);
-    let owned = buffers.iter().map(|&b| b.clone()).collect();
-    let bucket = self.map.entry(hash).or_default();
-    bucket.push((key, owned, bg));
     self.entries += 1;
-    &bucket.last().expect("just pushed").2
+    let entry = GroupEntry { key, buffers: GroupBuffers::new(buffers), bind_group: bg };
+    match self.map.entry(hash) {
+      Entry::Occupied(slot) => slot.into_mut().more.push(entry),
+      Entry::Vacant(slot) => {
+        slot.insert(GroupBucket { head: entry, more: Vec::new() });
+      }
+    }
+    let bucket = self.map.get(&hash).expect("just inserted");
+    bucket.more.last().map_or(&bucket.head.bind_group, |e| &e.bind_group)
   }
 }
 
@@ -1809,8 +1859,8 @@ fn compile_msl(
     let module = unsafe { device.create_shader_module_passthrough(desc) };
     // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
     let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
-      let read_only: Vec<_> = (0..bindings).map(|binding| binding != out).collect();
-      let (_, layout) = shared_pipeline_layout(device, entry, &read_only, immediates);
+      let bound: Vec<_> = (0..bindings).map(|binding| (binding != out, None)).collect();
+      let (_, layout) = shared_pipeline_layout(device, entry, &bound, immediates);
       device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(&layout),
@@ -1835,27 +1885,30 @@ fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
 }
 
 /// An explicit bind-group layout and matching pipeline layout for storage buffers at bindings
-/// `0..read_only.len()`, writable where `read_only` is false, with `immediates` bytes of push
-/// constants.
+/// `0..bindings.len()`, writable where a binding's `bool` is false, with `immediates` bytes of
+/// push constants.
+///
+/// A binding's `min_binding_size` lets `wgpu-core` validate a buffer once, at bind-group creation,
+/// instead of tracking a late-bound size on every bind and dispatch; `None` accepts any size.
 ///
 /// Pipelines that share one layout also share `wgpu-core`'s binder, so their bind groups stay
 /// valid across transitions.
 pub(super) fn shared_pipeline_layout(
   device: &wgpu::Device,
   label: &str,
-  read_only: &[bool],
+  bindings: &[(bool, Option<u64>)],
   immediates: u32,
 ) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
-  let entries: Vec<_> = read_only
+  let entries: Vec<_> = bindings
     .iter()
     .enumerate()
-    .map(|(binding, &read_only)| wgpu::BindGroupLayoutEntry {
+    .map(|(binding, &(read_only, min_binding_size))| wgpu::BindGroupLayoutEntry {
       binding: binding as u32,
       visibility: wgpu::ShaderStages::COMPUTE,
       ty: wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only },
         has_dynamic_offset: false,
-        min_binding_size: None,
+        min_binding_size: min_binding_size.and_then(wgpu::BufferSize::new),
       },
       count: None,
     })

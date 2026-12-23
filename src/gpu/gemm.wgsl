@@ -608,3 +608,9 @@ fn load_w8(row: u32, j: u32) -> W8 {
 // vocabulary head runs. Each subgroup's `lane`-indexed reads stay stride-1 vec4s.
 var<workgroup> a_lds: array<vec4<f32>, 64u * M_MAX>;
 
+// `gemv_b8_rms*`'s reduction scratch, kept off `a_lds` so the last K step needs no trailing
+// barrier: one vec4 per row pair holds the four groups' sums, and from `M_MAX` on row r's
+// inverse norm sits at vec4 M_MAX + r / 4, component r % 4 (a separate region, since threads
+// read the sums while others write the norms).
+var<workgroup> q_red: array<vec4<f32>, 2u * M_MAX>;
+
