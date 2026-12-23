@@ -1383,6 +1383,16 @@ impl Model {
     matches!(self.family, Family::Moss(_))
   }
 
+  /// Transcribes a short language-detection probe window, piggybacking on an open lane of an
+  /// active batched MOSS GPU wave when one is running. For `wavo serve`; not part of the API.
+  #[doc(hidden)]
+  pub fn probe_language_window(&self, pcm: &[f32]) -> Result<Transcript> {
+    match &self.family {
+      Family::Moss(m) => m.probe_batched(pcm),
+      _ => self.transcribe(pcm),
+    }
+  }
+
   /// Whether the model has a token or prompt hint per language to be told one with.
   fn language_tokens(&self) -> bool {
     match &self.family {

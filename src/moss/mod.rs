@@ -12,8 +12,11 @@
 //! - sha256: `ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c`
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::Duration;
 
 use crate::ane::{Backend, Target};
 use crate::error::{Error, Result, bail};
@@ -641,6 +644,7 @@ enum AudioPart {
   Digit(u32),
 }
 
+#[derive(Clone)]
 struct Plan {
   text_ids: Vec<u32>,
   /// `(ids_offset, lm_row, len)` for text/digit spans placed into `lm.x` before the last token.
@@ -731,6 +735,94 @@ pub struct Moss {
   backend: Backend<OnGpu, cpu::OnCpu>,
   /// Encoder and adaptor on the Neural Engine, Qwen3 LM on the GPU.
   ane: Option<crate::ane::Model>,
+  /// Priority queue of language-detection probes that piggyback on active GPU waves.
+  probes: ProbeQueue,
+}
+
+/// Priority queue of language-detection probes waiting to piggyback on an active GPU wave.
+struct ProbeQueue {
+  state: Mutex<ProbeState>,
+  wake: Condvar,
+}
+
+#[derive(Default)]
+struct ProbeState {
+  /// Number of `on_gpu_group` waves currently polling `queue`.
+  active_waves: usize,
+  queue: VecDeque<ProbeJob>,
+}
+
+/// Result sent back to a queued language-detection probe caller.
+enum ProbeOutcome {
+  Done(Result<Transcript>),
+  /// Returned when the last active wave exited before popping this job, so the caller can reuse
+  /// its precomputed mel buffer without recomputing it.
+  Retry(Vec<f32>),
+}
+
+struct ProbeJob {
+  mel: Vec<f32>,
+  chunk_toks: Vec<usize>,
+  plan: Plan,
+  budget: usize,
+  cols: usize,
+  clip_ms: u32,
+  max_duration_ms: u32,
+  reply: SyncSender<ProbeOutcome>,
+}
+
+impl ProbeQueue {
+  fn new() -> Self {
+    Self { state: Mutex::new(ProbeState::default()), wake: Condvar::new() }
+  }
+
+  fn lock(&self) -> MutexGuard<'_, ProbeState> {
+    self.state.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// Pops the first queued probe that fits inside the active wave's arena and slot capacities.
+  fn pop_fitting(
+    &self,
+    max_enc_chunks: usize,
+    max_audio: usize,
+    max_rows: usize,
+    cap: usize,
+  ) -> Option<ProbeJob> {
+    let mut state = self.lock();
+    let pos = state.queue.iter().position(|job| {
+      let chunks = job.chunk_toks.len();
+      let audio: usize = job.chunk_toks.iter().sum();
+      chunks <= max_enc_chunks
+        && audio <= max_audio
+        && job.plan.prompt_len.saturating_sub(1) <= max_rows
+        && job.cols <= cap
+    })?;
+    state.queue.remove(pos)
+  }
+}
+
+/// Marks one `on_gpu_group` wave as active and wakes waiting probes (clearing any unpopped jobs
+/// so waiters retry or run directly) when the last wave exits.
+struct WaveGuard<'a>(&'a ProbeQueue);
+
+impl<'a> WaveGuard<'a> {
+  fn enter(probes: &'a ProbeQueue) -> Self {
+    probes.lock().active_waves += 1;
+    Self(probes)
+  }
+}
+
+impl Drop for WaveGuard<'_> {
+  fn drop(&mut self) {
+    let mut state = self.0.lock();
+    state.active_waves = state.active_waves.saturating_sub(1);
+    if state.active_waves == 0 {
+      for job in state.queue.drain(..) {
+        let _ = job.reply.send(ProbeOutcome::Retry(job.mel));
+      }
+      self.0.wake.notify_all();
+    }
+  }
 }
 
 /// One window's inference result: its raw text, parsed segments and compact mel profiles.
@@ -756,13 +848,22 @@ struct Decoded {
   out: Vec<u32>,
 }
 
+/// Input for a `Pending` wave item: borrowed PCM from a transcription wave, or precomputed mel
+/// frames owned by a piggybacked probe.
+enum PendingInput<'a> {
+  Pcm(&'a [f32]),
+  Mel(Vec<f32>),
+}
+
 /// Lifecycle of one window inside a batched GPU wave:
-/// `Pending` (queued PCM slice) -> `Active` (mel frames and decode guard in a slot) ->
-/// `Done` (mel frames dropped, compact speaker profiles stored).
+/// `Pending` (queued PCM slice or precomputed mel) -> `Active` (mel frames and decode guard in a
+/// slot) -> `Done` (mel frames dropped, compact speaker profiles stored).
 enum WindowState<'a> {
-  Pending(&'a [f32]),
+  Pending(PendingInput<'a>),
   Active { mel: Vec<f32>, guard: DecodeGuard<'a>, out: Vec<u32> },
   Done(WindowOutput),
+  /// Transient placeholder while moving an owned `Mel` buffer out of `Pending` into `Active`.
+  Empty,
 }
 
 /// One window slot in a batched GPU wave, pairing its plan metadata with its [`WindowState`].
@@ -773,6 +874,9 @@ struct WaveItem<'a> {
   clip_ms: u32,
   max_duration_ms: u32,
   state: WindowState<'a>,
+  /// When `Some`, this slot holds a piggybacked language-detection probe whose transcript is sent
+  /// straight to the caller instead of the wave's return vector.
+  probe: Option<SyncSender<ProbeOutcome>>,
 }
 
 impl<'a> From<Prepared<'a>> for WaveItem<'a> {
@@ -783,7 +887,22 @@ impl<'a> From<Prepared<'a>> for WaveItem<'a> {
       budget: p.budget,
       clip_ms: p.clip_ms,
       max_duration_ms: p.max_duration_ms,
-      state: WindowState::Pending(p.pcm),
+      state: WindowState::Pending(PendingInput::Pcm(p.pcm)),
+      probe: None,
+    }
+  }
+}
+
+impl<'a> From<ProbeJob> for WaveItem<'a> {
+  fn from(job: ProbeJob) -> Self {
+    Self {
+      chunk_toks: job.chunk_toks,
+      plan: job.plan,
+      budget: job.budget,
+      clip_ms: job.clip_ms,
+      max_duration_ms: job.max_duration_ms,
+      state: WindowState::Pending(PendingInput::Mel(job.mel)),
+      probe: Some(job.reply),
     }
   }
 }
@@ -793,7 +912,7 @@ impl WaveItem<'_> {
   fn remaining_budget(&self, after: usize) -> usize {
     match &self.state {
       WindowState::Active { out, .. } => self.budget.saturating_sub(out.len() + after),
-      WindowState::Pending(_) | WindowState::Done(_) => 0,
+      WindowState::Pending(_) | WindowState::Done(_) | WindowState::Empty => 0,
     }
   }
 }
@@ -910,6 +1029,7 @@ impl Moss {
       max_ctx,
       backend: backend?,
       ane,
+      probes: ProbeQueue::new(),
     })
   }
 
@@ -929,16 +1049,84 @@ impl Moss {
     hotwords: &[String],
   ) -> Result<Transcript> {
     let (raw, segments) = self.infer_window(pcm, language, hotwords)?;
+    Ok(self.transcript_from_window(raw, segments, (pcm.len() / 16) as u32, language))
+  }
+
+  /// Transcribes a short language-detection probe window, piggybacking on an open lane of an
+  /// active [`on_gpu_group`](Self::on_gpu_group) wave instead of waiting behind the whole wave.
+  /// Computes mel frames once on the caller thread so no PCM copy is queued and the GPU-feeding
+  /// thread does no FFT work during slot refill.
+  pub(crate) fn probe_batched(&self, pcm: &[f32]) -> Result<Transcript> {
+    if !self.gpu_batched() {
+      return self.transcribe(pcm, None, &[]);
+    }
+    let Some(prep) = self.prepare(pcm, None, &[])? else {
+      return Ok(Transcript::default());
+    };
+    let (gpu, on) = match &self.backend {
+      Backend::Gpu(b) => (&b.0, &b.1),
+      _ => unreachable!("gpu_batched() checked"),
+    };
+    let mut mel = Some(self.compute_window_mel(pcm));
+    loop {
+      let guard = match on.arena.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+      };
+      if let Some(guard) = guard {
+        let mel = mel.take().unwrap();
+        let decoded = self.decode_prepared_on_gpu(gpu, on, guard, prep, mel)?;
+        let (raw, segments) =
+          self.window_text(decoded.clip_ms, decoded.max_duration_ms, &decoded.out);
+        return Ok(self.transcript_from_window(raw, segments, decoded.clip_ms, None));
+      }
+      let (tx, rx) = mpsc::sync_channel(1);
+      let mut state = self.probes.lock();
+      if state.active_waves == 0 {
+        let _ = self.probes.wake.wait_timeout(state, Duration::from_millis(5));
+        continue;
+      }
+      state.queue.push_back(ProbeJob {
+        mel: mel.take().unwrap(),
+        chunk_toks: prep.chunk_toks.clone(),
+        plan: prep.plan.clone(),
+        budget: prep.budget,
+        cols: prep.cols,
+        clip_ms: prep.clip_ms,
+        max_duration_ms: prep.max_duration_ms,
+        reply: tx,
+      });
+      drop(state);
+      match rx.recv() {
+        Ok(ProbeOutcome::Done(res)) => return res,
+        Ok(ProbeOutcome::Retry(returned)) => {
+          mel = Some(returned);
+          continue;
+        }
+        // In-flight wave errored out: run directly to surface the real GPU error.
+        Err(_) => return self.transcribe(pcm, None, &[]),
+      }
+    }
+  }
+
+  fn transcript_from_window(
+    &self,
+    raw: String,
+    segments: Vec<parse::Segment>,
+    clip_ms: u32,
+    language: Option<&str>,
+  ) -> Transcript {
     let lang = language.map(str::to_string);
     if segments.is_empty() {
       let mut out = Transcript { language: lang, ..Default::default() };
       let trimmed = raw.trim();
       if !trimmed.is_empty() && !is_unstructured_artifact(trimmed) {
-        long::append_fallback(&mut out, trimmed, 0, (pcm.len() / 16) as u32);
+        long::append_fallback(&mut out, trimmed, 0, clip_ms);
       }
-      return Ok(out);
+      return out;
     }
-    Ok(parse::to_transcript_with(&segments, lang, true))
+    parse::to_transcript_with(&segments, lang, true)
   }
 
   /// Transcribes audio of any length in overlapping windows centered on quiet pauses, stitching
@@ -1030,11 +1218,15 @@ impl Moss {
     (String::new(), Vec::new(), long::WindowProfiles::empty(self.cfg.audio.mel_bins))
   }
 
-  /// Transitions a `Pending` wave item to `Active` by computing its mel frames and decode guard,
-  /// returning its mel slice.
+  /// Transitions a `Pending` wave item to `Active`, computing mel frames only for borrowed PCM
+  /// and moving precomputed probe mel frames in without copying.
   fn activate<'a, 'b>(&'a self, item: &'b mut WaveItem<'a>) -> &'b [f32] {
-    if let WindowState::Pending(pcm) = item.state {
-      let mel = self.compute_window_mel(pcm);
+    if matches!(item.state, WindowState::Pending(_)) {
+      let mel = match std::mem::replace(&mut item.state, WindowState::Empty) {
+        WindowState::Pending(PendingInput::Pcm(pcm)) => self.compute_window_mel(pcm),
+        WindowState::Pending(PendingInput::Mel(mel)) => mel,
+        _ => unreachable!(),
+      };
       let guard =
         DecodeGuard::new(&self.tok, self.cfg.eos_token_id, item.budget, Some(item.max_duration_ms));
       item.state = WindowState::Active { mel, guard, out: Vec::new() };
@@ -1042,7 +1234,7 @@ impl Moss {
     match &item.state {
       WindowState::Active { mel, .. } => mel,
       WindowState::Done(_) => unreachable!("finished wave item re-entered a GPU slot"),
-      WindowState::Pending(_) => unreachable!(),
+      WindowState::Pending(_) | WindowState::Empty => unreachable!(),
     }
   }
 
@@ -1095,6 +1287,47 @@ impl Moss {
     }
   }
 
+  /// Runs one prepared window with precomputed `mel` on an already-locked GPU arena (retrying at
+  /// full budget when a dense window filled its scaled one).
+  fn decode_prepared_on_gpu(
+    &self,
+    gpu: &Gpu,
+    on: &OnGpu,
+    mut guard: MutexGuard<'_, Option<Arena>>,
+    mut prep: Prepared<'_>,
+    mel: Vec<f32>,
+  ) -> Result<Decoded> {
+    let max_budget =
+      (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - prep.plan.prompt_len);
+    loop {
+      let mut decode_guard =
+        DecodeGuard::new(&self.tok, self.cfg.eos_token_id, prep.budget, Some(prep.max_duration_ms));
+      let ids = self.on_gpu_locked(
+        gpu,
+        on,
+        &mut guard,
+        &mel,
+        &prep.chunk_toks,
+        &prep.plan,
+        prep.budget,
+        &mut decode_guard,
+      )?;
+      if ids.len() >= prep.budget
+        && prep.budget < max_budget
+        && ids.last().copied() != Some(self.cfg.eos_token_id)
+      {
+        prep.budget = max_budget;
+        continue;
+      }
+      return Ok(Decoded {
+        clip_ms: prep.clip_ms,
+        max_duration_ms: prep.max_duration_ms,
+        mel,
+        out: ids,
+      });
+    }
+  }
+
   /// The window's text and clipped segments from its decoded tokens.
   fn window_text(
     &self,
@@ -1133,16 +1366,39 @@ impl Moss {
   }
 
   /// Collapses an `Active` wave item into `Done(WindowOutput)`, freeing its mel frames and decode
-  /// state immediately.
+  /// state immediately. Piggybacked probes send their transcript straight to their reply channel.
   fn collapse(&self, item: &mut WaveItem<'_>) {
+    if let Some(tx) = item.probe.take() {
+      let transcript = match &item.state {
+        WindowState::Active { out, .. } => {
+          let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, out);
+          self.transcript_from_window(raw, segments, item.clip_ms, None)
+        }
+        WindowState::Pending(_) | WindowState::Done(_) | WindowState::Empty => Transcript::default(),
+      };
+      let _ = tx.send(ProbeOutcome::Done(Ok(transcript)));
+      item.state = WindowState::Done(self.empty_output());
+      return;
+    }
     let output = match &item.state {
       WindowState::Active { mel, out, .. } => {
         self.finish_window(item.clip_ms, item.max_duration_ms, out, mel)
       }
-      WindowState::Pending(_) => self.empty_output(),
+      WindowState::Pending(_) | WindowState::Empty => self.empty_output(),
       WindowState::Done(_) => return,
     };
     item.state = WindowState::Done(output);
+  }
+
+  /// Consumes a probe wave item into its [`Transcript`].
+  fn finish_probe(&self, item: WaveItem<'_>) -> Transcript {
+    match item.state {
+      WindowState::Active { out, .. } => {
+        let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, &out);
+        self.transcript_from_window(raw, segments, item.clip_ms, None)
+      }
+      WindowState::Pending(_) | WindowState::Done(_) | WindowState::Empty => Transcript::default(),
+    }
   }
 
   /// Consumes a wave item into its [`WindowOutput`], collapsing it if still active.
@@ -1152,7 +1408,7 @@ impl Moss {
       WindowState::Active { mel, out, .. } => {
         self.finish_window(item.clip_ms, item.max_duration_ms, &out, &mel)
       }
-      WindowState::Pending(_) => self.empty_output(),
+      WindowState::Pending(_) | WindowState::Empty => self.empty_output(),
     }
   }
 
@@ -1312,6 +1568,22 @@ impl Moss {
     budget: usize,
     decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
+    let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+    self.on_gpu_locked(gpu, on, &mut guard, mel_all, chunk_toks, plan, budget, decode_guard)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn on_gpu_locked(
+    &self,
+    gpu: &Gpu,
+    on: &OnGpu,
+    guard: &mut MutexGuard<'_, Option<Arena>>,
+    mel_all: &[f32],
+    chunk_toks: &[usize],
+    plan: &Plan,
+    budget: usize,
+    decode_guard: &mut DecodeGuard<'_>,
+  ) -> Result<Vec<u32>> {
     let chunks = chunk_toks.len();
     let total_audio: usize = chunk_toks.iter().sum();
     let prefill = plan.prompt_len - 1;
@@ -1333,7 +1605,6 @@ impl Moss {
       None => None,
     };
 
-    let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
     let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
     let a = match guard.take() {
       Some(mut a)
@@ -1637,7 +1908,31 @@ impl Moss {
       }
     };
 
+    let max_enc_chunks = a.enc.as_ref().map_or(usize::MAX, |e| e.enc_chunks);
+    let max_audio_cap = a.max_audio;
+    let max_rows_cap = a.lm.rows;
+    let _wave = WaveGuard::enter(&self.probes);
+
+    let group_len = group.len();
     let mut items: Vec<WaveItem<'a>> = group.into_iter().map(WaveItem::from).collect();
+    // Drain waiting probes into initial lanes before queued transcription windows, without
+    // exceeding the chunk count allocated for the replaced initial slot.
+    let mut init_slots: Vec<usize> = Vec::with_capacity(lanes);
+    let mut next_order = 0usize;
+    for _ in 0..lanes {
+      let slot_chunks = items[order[next_order]].chunk_toks.len();
+      if let Some(job) =
+        self.probes.pop_fitting(max_enc_chunks.min(slot_chunks), max_audio_cap, max_rows_cap, cap)
+      {
+        let wi = items.len();
+        items.push(WaveItem::from(job));
+        init_slots.push(wi);
+      } else {
+        init_slots.push(order[next_order]);
+        next_order += 1;
+      }
+    }
+    let init = init_slots.as_slice();
 
     // Each initial lane's prompt, lane-major, with room for its generated tokens after it.
     let mut bits = vec![0.0f32; ids_len];
@@ -1826,8 +2121,7 @@ impl Moss {
     let vocab = on.lm.vocab;
     let width = on.lm.logits_width();
     let mut slot_item: Vec<Option<usize>> = init.iter().map(|&wi| Some(wi)).collect();
-    let mut next_order = lanes;
-    let slot_ids = (items.len() > lanes).then(|| gpu.buffer(cap));
+    let mut slot_ids: Option<Buffer> = (items.len() > lanes).then(|| gpu.buffer(cap));
     let mut cur_tok: Vec<u32> =
       init.iter().map(|&wi| *items[wi].plan.text_ids.last().unwrap()).collect();
     let mut cur_pos: Vec<usize> = init.iter().map(|&wi| items[wi].plan.prompt_len - 1).collect();
@@ -2013,13 +2307,25 @@ impl Moss {
         }
       }
 
-      // Refill all free slots immediately; when multiple slots open in the same round, batch
-      // their encoder chunks (up to `batch_max`) and LM prefills into a single GPU pass.
+      // Refill all free slots immediately, prioritizing queued language-detection probes over
+      // remaining transcription windows. When multiple slots open in the same round, batch their
+      // encoder chunks (up to `batch_max`) and LM prefills into a single GPU pass.
       let mut refilled = false;
-      if let Some(sids) = &slot_ids {
+      {
         let mut to_refill: Vec<(usize, usize)> = Vec::new();
         for (lane, slot) in slot_item.iter().enumerate() {
           if slot.is_some() {
+            continue;
+          }
+          if let Some(job) = self.probes.pop_fitting(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
+          {
+            let wi = items.len();
+            items.push(WaveItem::from(job));
+            if items[wi].budget == 0 {
+              self.collapse(&mut items[wi]);
+            } else {
+              to_refill.push((lane, wi));
+            }
             continue;
           }
           while next_order < order.len() {
@@ -2033,6 +2339,7 @@ impl Moss {
           }
         }
         if to_refill.len() == 1 {
+          let sids = slot_ids.get_or_insert_with(|| gpu.buffer(cap));
           let (lane, wi) = to_refill[0];
           let w = &mut items[wi];
           let mut rbits = vec![0.0f32; cap];
@@ -2073,7 +2380,9 @@ impl Moss {
               }
             }
             let slice = &to_refill[idx..end];
-            if slice.len() == 1 || batch_max <= 1 || items[slice[0].1].chunk_toks.len() > batch_max
+            if slice.len() == 1
+              || batch_max <= 1
+              || slice.iter().any(|&(_, wi)| items[wi].chunk_toks.len() > batch_max)
             {
               for &(lane, wi) in slice {
                 prefill_one(&mut refill_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
@@ -2199,7 +2508,16 @@ impl Moss {
         ping = 1 - cur_ping;
       }
     }
-    Ok(items.into_iter().map(|item| self.finish_item(item)).collect())
+    let mut out = Vec::with_capacity(group_len);
+    for (idx, mut item) in items.into_iter().enumerate() {
+      if idx < group_len {
+        out.push(self.finish_item(item));
+      } else if let Some(tx) = item.probe.take() {
+        let _ = tx.send(ProbeOutcome::Done(Ok(self.finish_probe(item))));
+      }
+    }
+    drop(_wave);
+    Ok(out)
   }
 }
 
@@ -2668,6 +2986,64 @@ mod tests {
     let kept = parse_window_output(words, Some(30_000));
     assert_eq!(kept.len(), MAX_REPEAT_SEGMENTS);
     assert!(kept.iter().all(|s| s.text == "Yes."));
+  }
+
+  #[test]
+  fn probe_queue_filters_by_capacity_and_returns_mel_on_last_wave_exit() {
+    let q = ProbeQueue::new();
+    let job = |chunks: usize, prompt_len: usize, cols: usize, marker: f32| {
+      let (tx, rx) = mpsc::sync_channel(1);
+      let plan = Plan {
+        text_ids: Vec::new(),
+        text_spans: Vec::new(),
+        audio_copies: Vec::new(),
+        prompt_len,
+      };
+      let job = ProbeJob {
+        mel: vec![marker],
+        chunk_toks: vec![100; chunks],
+        plan,
+        budget: 512,
+        cols,
+        clip_ms: 15_000,
+        max_duration_ms: 25_000,
+        reply: tx,
+      };
+      (job, rx)
+    };
+
+    let (big, rx_big) = job(3, 500, 2048, 1.0);
+    let (small, rx_small) = job(1, 200, 1024, 2.0);
+    let (small2, rx_small2) = job(1, 250, 1024, 3.0);
+    {
+      let mut s = q.lock();
+      s.queue.push_back(big);
+      s.queue.push_back(small);
+      s.queue.push_back(small2);
+    }
+
+    let g1 = WaveGuard::enter(&q);
+    let g2 = WaveGuard::enter(&q);
+    assert_eq!(q.lock().active_waves, 2);
+
+    // Oversized job is skipped while fitting job pops in FIFO order.
+    let popped = q.pop_fitting(2, 200, 400, 1536).unwrap();
+    assert_eq!(popped.plan.prompt_len, 200);
+    assert_eq!(popped.mel, vec![2.0]);
+    drop(popped);
+    assert!(rx_small.try_recv().is_err());
+
+    // Dropping one of two wave guards leaves remaining jobs queued.
+    drop(g1);
+    assert_eq!(q.lock().active_waves, 1);
+    assert_eq!(q.lock().queue.len(), 2);
+
+    // Dropping the last wave guard returns unpopped mel buffers so callers never recompute them.
+    drop(g2);
+    assert_eq!(q.lock().active_waves, 0);
+    assert!(q.lock().queue.is_empty());
+    assert!(matches!(rx_big.try_recv(), Ok(ProbeOutcome::Retry(m)) if m == vec![1.0]));
+    assert!(matches!(rx_small2.try_recv(), Ok(ProbeOutcome::Retry(m)) if m == vec![3.0]));
   }
 
   #[test]
