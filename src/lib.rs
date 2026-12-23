@@ -328,6 +328,7 @@ mod sentencepiece;
 mod sortformer;
 mod speakers;
 mod split;
+mod text;
 mod transformer;
 mod translate;
 mod vad;
@@ -342,6 +343,8 @@ use std::sync::Arc;
 use ane::Target;
 use error::bail;
 pub use error::{Error, Result};
+#[doc(hidden)]
+pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
@@ -967,18 +970,18 @@ impl Model {
     let arch = speech_to_text(g)?;
     let mut languages: Vec<String> =
       g.optional_array::<&str>("general.languages")?.into_iter().map(str::to_string).collect();
-    if languages.is_empty() && arch == moss::ARCH {
+    if languages.is_empty() && arch == Arch::Moss {
       languages = moss::LANGUAGES.iter().map(|&c| c.to_string()).collect();
     }
     let family = match arch {
-      "gigaam" => Family::Gigaam(Box::new(gigaam::Gigaam::load(g, target)?)),
-      "parakeet" => Family::Parakeet(Box::new(parakeet::Parakeet::load(g, target)?)),
-      "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(g, target)?)),
-      "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
-      "cohere_v2" => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
-      "moss_transcribe_diarize" => Family::Moss(Box::new(moss::Moss::load(g, target)?)),
-      "canary_qwen" => Family::CanaryQwen(Box::new(canary_qwen::CanaryQwen::load(g, target)?)),
-      _ => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
+      Arch::Gigaam => Family::Gigaam(Box::new(gigaam::Gigaam::load(g, target)?)),
+      Arch::Parakeet => Family::Parakeet(Box::new(parakeet::Parakeet::load(g, target)?)),
+      Arch::Whisper => Family::Whisper(Box::new(whisper::Whisper::load(g, target)?)),
+      Arch::Moonshine => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
+      Arch::Cohere => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
+      Arch::Moss => Family::Moss(Box::new(moss::Moss::load(g, target)?)),
+      Arch::CanaryQwen => Family::CanaryQwen(Box::new(canary_qwen::CanaryQwen::load(g, target)?)),
+      Arch::Qwen3 => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
     };
     Ok(Self { family, languages })
   }
@@ -1797,20 +1800,63 @@ impl Diarizer {
 }
 
 /// The `general.architecture` of each family [`Model::load`] takes.
-const ARCHS: &[&str] = &[
-  "gigaam",
-  "parakeet",
-  "whisper",
-  "moonshine",
-  "cohere_v2",
-  "qwen3_asr",
-  "moss_transcribe_diarize",
-  "canary_qwen",
-];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arch {
+  Gigaam,
+  Parakeet,
+  Whisper,
+  Moonshine,
+  Cohere,
+  Qwen3,
+  Moss,
+  CanaryQwen,
+}
 
-/// The architecture of `g`, one of `ARCHS`; an error naming the loader of a diarization model or a
-/// voice activity detector, or the architectures wavo runs.
-fn speech_to_text(g: &gguf::Gguf) -> Result<&str> {
+impl Arch {
+  /// The architecture `name` is, or None for one wavo doesn't run.
+  fn from_name(name: &str) -> Option<Self> {
+    Some(match name {
+      "gigaam" => Self::Gigaam,
+      "parakeet" => Self::Parakeet,
+      "whisper" => Self::Whisper,
+      "moonshine" => Self::Moonshine,
+      "cohere_v2" => Self::Cohere,
+      "qwen3_asr" => Self::Qwen3,
+      "moss_transcribe_diarize" => Self::Moss,
+      "canary_qwen" => Self::CanaryQwen,
+      _ => return None,
+    })
+  }
+
+  /// `name`'s architecture, or the error naming the architectures wavo runs.
+  fn parse(name: &str) -> Result<Self> {
+    Self::from_name(name).ok_or_else(|| {
+      Error::Model(format!(
+        "general.architecture is {name:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
+         qwen3_asr, moss_transcribe_diarize and canary_qwen are supported"
+      ))
+    })
+  }
+
+  /// Its `general.architecture`.
+  #[cfg(feature = "hub")]
+  fn name(self) -> &'static str {
+    match self {
+      Self::Gigaam => "gigaam",
+      Self::Parakeet => "parakeet",
+      Self::Whisper => "whisper",
+      Self::Moonshine => "moonshine",
+      Self::Cohere => "cohere_v2",
+      Self::Qwen3 => "qwen3_asr",
+      Self::Moss => "moss_transcribe_diarize",
+      Self::CanaryQwen => "canary_qwen",
+    }
+  }
+}
+
+/// The architecture of `g`; an error naming the loader of a diarization model or a voice activity
+/// detector, or the architectures wavo runs.
+fn speech_to_text(g: &gguf::Gguf) -> Result<Arch> {
   let arch = g.get::<&str>("general.architecture")?;
   if diarization(g) {
     bail!("a speaker diarization model: load it with wavo::Diarizer::load");
@@ -1820,19 +1866,13 @@ fn speech_to_text(g: &gguf::Gguf) -> Result<&str> {
     bail!("a voice activity detector: load it with wavo::Vad::load");
   }
 
-  supported(arch)?;
-  Ok(arch)
+  Arch::parse(arch)
 }
 
-/// Fails unless `arch` is one of `ARCHS`.
+/// Fails unless `arch` is one of the architectures wavo runs.
+#[cfg(feature = "hub")]
 pub(crate) fn supported(arch: &str) -> Result<()> {
-  if !ARCHS.contains(&arch) {
-    bail!(
-      "general.architecture is {arch:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
-       qwen3_asr, moss_transcribe_diarize and canary_qwen are supported"
-    );
-  }
-  Ok(())
+  Arch::parse(arch).map(|_| ())
 }
 
 /// What a model's GGUF says about it, for [`hub`]'s models from a link.
@@ -1871,7 +1911,7 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
   }
   let marks = |c: char| c.is_uppercase() || ".,?!。，？！".contains(c);
   Ok(Facts {
-    arch: speech_to_text(&g)?.into(),
+    arch: speech_to_text(&g)?.name().into(),
     variant: string("stt.variant")?,
     title: string("general.name")?,
     punctuated: tokens.iter().any(|t| t.chars().any(marks)),

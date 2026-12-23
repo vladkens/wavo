@@ -4,7 +4,7 @@
 
 use super::encoder_frames;
 use super::frontend::MELS;
-use crate::conformer::{self, rel_positions};
+use crate::conformer::{self, SubsamplingKind, rel_positions};
 use crate::cpu::conformer::{Conformer, Subsampling};
 use crate::cpu::gemm::{Linear, gemm};
 use crate::error::Result;
@@ -22,7 +22,7 @@ impl Encoder {
     let d = cfg.d;
     let b = if bias { g.tensor("enc.proj.bias", &[out])?.to_f32()? } else { Vec::new() };
     Ok(Self {
-      subsampling: Subsampling::load(g, [ch, MELS, d], false)?,
+      subsampling: Subsampling::load(g, [ch, MELS, d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(g, cfg)?,
       proj: Linear::new(&[g.tensor("enc.proj.weight", &[d, out])?], b)?,
     })

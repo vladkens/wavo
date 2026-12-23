@@ -2493,7 +2493,7 @@ fn takes_language(m: &ModelInfo) -> bool {
 
 /// Whether `m` provides word or segment timings usable for `diarized_json`.
 fn supports_diarize(m: &ModelInfo) -> bool {
-  !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen")
+  models::Timing::of_family(m.family) != models::Timing::None
 }
 
 /// Rejects `diarized_json` / `diarize=true` before loading models whose tokens have no timings.

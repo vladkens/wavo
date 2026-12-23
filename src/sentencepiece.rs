@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
-use crate::whisper::tokenizer::pieces;
+use crate::text::pieces;
 
 pub struct Tokenizer {
   /// Token bytes, concatenated: the piece's UTF-8, or the one byte of a byte token. Token i is
@@ -107,7 +107,7 @@ impl Tokenizer {
   }
 
   /// One piece per id: the vocabulary piece (`▁` kept), and for byte tokens the characters they
-  /// complete (see `whisper::tokenizer::pieces`).
+  /// complete (see `text::pieces`).
   pub fn pieces(&self, ids: &[usize]) -> Vec<String> {
     pieces(|id| self.bytes(id), ids)
   }

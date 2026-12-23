@@ -38,8 +38,9 @@ const BOOST: f32 = 2.0;
 const BOOST_SHORT: f32 = 1.0;
 
 enum Head {
-  /// The encoder outputs the joint's encoder projection.
-  Rnnt(Box<Decoder>),
+  /// The encoder outputs the joint's encoder projection; a hotword's bonus per token, and
+  /// whether the vocabulary is characters (a hotword's first letter is no piece of its own).
+  Rnnt { decoder: Box<Decoder>, letters: bool, bonus: f32 },
   /// The encoder outputs the logits.
   Ctc { blank: usize },
 }
@@ -58,9 +59,21 @@ pub struct Gigaam {
   /// Words have no `▁`, a space token goes between them: a character vocabulary (`ctc`, `rnnt`)
   /// or Multilingual-v2's pieces.
   chars: bool,
-  /// A character vocabulary (`ctc`, `rnnt`): a hotword's first letter is no piece of its own.
-  letters: bool,
-  bonus: f32,
+}
+
+/// The head a GigaAM file has.
+#[derive(Clone, Copy, PartialEq)]
+enum HeadSpec {
+  /// RNN-T: the encoder outputs the joint's encoder projection.
+  Rnnt,
+  /// CTC (or the VAD): the encoder outputs the logits.
+  Ctc,
+}
+
+impl HeadSpec {
+  fn rnnt(self) -> bool {
+    matches!(self, Self::Rnnt)
+  }
 }
 
 /// The encoder's checked metadata.
@@ -71,8 +84,7 @@ struct Config {
   subs: usize,
   /// RoPE base: GigaAM passes `pos_emb_max_len` (5000) as theta.
   theta: f64,
-  /// `rnnt` or `ctc`.
-  rnnt: bool,
+  head_kind: HeadSpec,
   /// The head's last linear layer and its weight's dims.
   head: (&'static str, Vec<usize>),
 }
@@ -106,11 +118,11 @@ fn config(g: &Gguf) -> Result<Config> {
   let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
   let cfg = conformer::Config::load(g, "gigaam", Attention::Rotary, true)?;
   let d = cfg.d;
-  let (rnnt, head) = match kind {
-    "rnnt" => (true, ("joint.enc", vec![d, u("joint.hidden")?])),
+  let (head_kind, head) = match kind {
+    "rnnt" => (HeadSpec::Rnnt, ("joint.enc", vec![d, u("joint.hidden")?])),
     "ctc" | "vad" => {
       g.check("stt.gigaam.head.feat_in", &[d as u32])?;
-      (false, ("head.ctc", vec![1, d, u("head.num_classes")?]))
+      (HeadSpec::Ctc, ("head.ctc", vec![1, d, u("head.num_classes")?]))
     }
     _ => bail!("stt.gigaam.head_kind is {kind:?}, only \"rnnt\" and \"ctc\" are supported"),
   };
@@ -119,7 +131,7 @@ fn config(g: &Gguf) -> Result<Config> {
     mels: g.get::<u32>("stt.frontend.num_mels")? as usize,
     subs,
     theta: u("encoder.pos_emb_max_len")? as f64,
-    rnnt,
+    head_kind,
     head,
   })
 }
@@ -156,14 +168,21 @@ fn vocabulary(pieces: &[&str], g: &Gguf, classes: usize) -> Result<(Tokenizer, u
 
 /// The RNN-T head of `classes` outputs: its predictor and joint, blank's logit lowered by
 /// `penalty` past the start.
-fn rnnt(g: &Gguf, classes: usize, blank: usize, penalty: f32) -> Result<Head> {
+fn rnnt(
+  g: &Gguf,
+  classes: usize,
+  blank: usize,
+  penalty: f32,
+  letters: bool,
+  bonus: f32,
+) -> Result<Head> {
   let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
   g.check("stt.gigaam.joint.activation", &["relu"])?;
   g.check("stt.gigaam.predictor.n_layers", &[1u32])?;
   g.check("stt.gigaam.predictor.vocab", &[classes as u32])?;
   let (hidden, joint) = (u("predictor.hidden")?, u("joint.hidden")?);
   let decoder = Decoder::new(g, hidden, joint, classes, blank, penalty)?;
-  Ok(Head::Rnnt(Box::new(decoder)))
+  Ok(Head::Rnnt { decoder: Box::new(decoder), letters, bonus })
 }
 
 /// The rotary table for `frames` positions: per position head_dim / 2 cosines, then as many sines.
@@ -188,12 +207,17 @@ impl Gigaam {
 
     let cfg = config(g)?;
     let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
-    let classes = if cfg.rnnt { u("joint.num_classes")? } else { u("head.num_classes")? };
+    let classes =
+      if cfg.head_kind.rnnt() { u("joint.num_classes")? } else { u("head.num_classes")? };
     let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
     let (tok, blank) = vocabulary(&pieces, g, classes)?;
     let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
     let (letters, bonus) = (chars, if chars { BOOST_SHORT } else { BOOST });
-    let head = if cfg.rnnt { rnnt(g, classes, blank, 0.0)? } else { Head::Ctc { blank } };
+    let head = if cfg.head_kind.rnnt() {
+      rnnt(g, classes, blank, 0.0, letters, bonus)?
+    } else {
+      Head::Ctc { blank }
+    };
     let frontend = Frontend::new(g, cfg.mels)?;
     let backend = Backend::new(
       target,
@@ -204,7 +228,7 @@ impl Gigaam {
       || cpu::Encoder::new(g, config(g)?),
     )?;
     let backend = Encoders::Conformer(backend);
-    Ok(Self { backend, frontend, head, tok, chars, letters, bonus })
+    Ok(Self { backend, frontend, head, tok, chars })
   }
 
   /// A Zapformer file: RNN-T over SentencePiece pieces.
@@ -226,7 +250,7 @@ impl Gigaam {
     // Measured on v4 only.
     let penalty = if chars { 0.0 } else { decoder::BLANK_PENALTY };
 
-    let head = rnnt(g, classes, blank, penalty)?;
+    let head = rnnt(g, classes, blank, penalty, false, bonus)?;
     let frontend = Frontend::new(g, cfg.mels)?;
     let joint = g.get::<u32>("stt.gigaam.joint.hidden")? as usize;
     let backend = Backend::new(
@@ -235,7 +259,7 @@ impl Gigaam {
       || zap::Encoder::new(g, &cfg, joint),
     )?;
     let backend = Encoders::Zap(backend, cfg);
-    Ok(Self { backend, frontend, head, tok, chars, letters: false, bonus })
+    Ok(Self { backend, frontend, head, tok, chars })
   }
 
   pub fn chars(&self) -> bool {
@@ -245,13 +269,15 @@ impl Gigaam {
   /// Whether its head is RNN-T, which hotwords steer.
   #[cfg(feature = "hub")]
   pub fn rnnt(&self) -> bool {
-    matches!(self.head, Head::Rnnt(_))
+    matches!(self.head, Head::Rnnt { .. })
   }
 
   /// The decoder's bias toward `terms`; `None` for a CTC head, or when it spells none of them.
   pub fn boost(&self, terms: &[String]) -> Option<Boost> {
     match self.head {
-      Head::Rnnt(_) => hotwords::build(&self.tok, terms, self.bonus, self.letters as usize),
+      Head::Rnnt { letters, bonus, .. } => {
+        hotwords::build(&self.tok, terms, bonus, letters as usize)
+      }
       Head::Ctc { .. } => None,
     }
   }
@@ -277,7 +303,7 @@ impl Gigaam {
       Encoders::Zap(Backend::Cpu(encoder), _) => encoder.run(&mel),
     };
     let ids = match &self.head {
-      Head::Rnnt(decoder) => decoder.decode(&enc, boost),
+      Head::Rnnt { decoder, .. } => decoder.decode(&enc, boost),
       Head::Ctc { blank } => decoder::ctc(&enc, self.tok.len(), *blank),
     };
     let (ids, frames): (Vec<usize>, Vec<u32>) =

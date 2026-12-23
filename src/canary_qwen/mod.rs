@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use encoder::Encoder;
 use frontend::Frontend;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::conformer::{Attention, Config as EncConfig};
 use crate::cpu::argmax;
 use crate::error::{Error, Result, bail};
@@ -24,7 +24,7 @@ use crate::qwen3::cpu as on_cpu;
 use crate::qwen3::lm::{self, Lm};
 use crate::transformer::rope_table;
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, text};
 
 /// Decoder steps in one GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
@@ -46,7 +46,7 @@ pub struct CanaryQwen {
   context: usize,
   theta: f32,
   hd: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -125,9 +125,6 @@ fn max_audio_ms(context: usize, fixed_prompt: usize) -> u32 {
 
 impl CanaryQwen {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
-    if let Target::Ane(_) = target {
-      bail!("Canary-Qwen has no Neural Engine program");
-    }
     let cfg = config(g)?;
     let frontend = Frontend::load(g)?;
     let tok = Tokenizer::new(g)?;
@@ -148,6 +145,7 @@ impl CanaryQwen {
     if [im_start, im_end, cfg.locator, eos].iter().any(|&id| id as usize >= cfg.vocab) {
       bail!("prompt tokens out of the vocabulary");
     }
+    let target = target.try_into()?;
     // The merges are read while the weights load.
     let (prompt, backend) = std::thread::scope(|s| {
       let prompt = s.spawn(|| prompt_segments(g, im_start, im_end));
@@ -164,7 +162,7 @@ impl CanaryQwen {
           lm: on_cpu::Lm::load(g, cfg.lm, cfg.vocab)?,
         })
       };
-      let backend = Backend::new(target, gpu, cpu);
+      let backend = Compute::new(target, gpu, cpu);
       (prompt.join().unwrap(), backend)
     });
     let (prefix, suffix) = prompt?;
@@ -207,9 +205,8 @@ impl CanaryQwen {
     }
     let budget = budget(frames, prompt_len, self.context);
     let ids = match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, frames, prompt_len, budget)?,
-      Backend::Cpu(on) => self.on_cpu(on, &mel, prompt_len, budget)?,
-      Backend::Ane(_) => unreachable!("Canary-Qwen has no Neural Engine program"),
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, frames, prompt_len, budget)?,
+      Compute::Cpu(on) => self.on_cpu(on, &mel, prompt_len, budget)?,
     };
     Ok(self.text(&ids))
   }
@@ -249,7 +246,7 @@ impl CanaryQwen {
   /// The transcript of the generated `ids`.
   fn text(&self, ids: &[u32]) -> Transcript {
     let ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-    let pieces = tokenizer::pieces(|id| self.tok.bytes(id), &ids);
+    let pieces = text::pieces(|id| self.tok.bytes(id), &ids);
     let text = tokenizer::trim(&pieces.concat()).to_string();
     if text.is_empty() {
       return Transcript::default();
@@ -369,7 +366,7 @@ impl CanaryQwen {
         _ => record(step_groups, 0, pos, n),
       };
       gpu.write(ids, &[f32::from_bits(token)]);
-      let got = gpu.finish(r, read, || {
+      let got = gpu.finish(r, || {
         if room > n {
           next = Some((pos + n, record(step_groups, 0, pos + n, AHEAD.min(room - n))));
         }

@@ -18,13 +18,13 @@ use frontend::{Frontend, HOP, N_FFT};
 use search::Ids;
 use tokenizer::Tokenizer;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::cpu::transformer::{self as on_cpu, Cache};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, Groups, Recorded};
 use crate::transformer::{self, Decoder, Steps};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, text};
 
 /// The no-speech skip: a window is dropped when the no-speech probability is above this and the
 /// average log-probability of its tokens below `LOGPROB`.
@@ -44,7 +44,7 @@ pub struct Whisper {
   context: usize,
   languages: Vec<usize>,
   mels: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -145,11 +145,10 @@ impl Whisper {
         layers: key("n_layers")?,
         d_ff: key("ffn_dim")?,
         bias: true,
-        rot: 0,
-        neox: false,
-        gated: false,
+        position: transformer::Position::Learned,
+        ffn: transformer::Ffn::Gelu,
         kv_heads: key("n_heads")?,
-        rms: None,
+        norm: transformer::Norm::Layer,
       })
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);
@@ -228,7 +227,7 @@ impl Whisper {
       tok,
       ids,
       mels,
-      backend: Backend::new(target, gpu, cpu)?,
+      backend: Compute::new(target.try_into()?, gpu, cpu)?,
     })
   }
 
@@ -238,11 +237,10 @@ impl Whisper {
 
   fn lock(&self) -> Run<'_> {
     match &self.backend {
-      Backend::Gpu(b) => {
+      Compute::Gpu(b) => {
         Run::Gpu(&b.0, &b.1, b.1.arena.lock().unwrap_or_else(PoisonError::into_inner))
       }
-      Backend::Cpu(c) => Run::Cpu(c, None),
-      Backend::Ane(_) => unreachable!("Whisper has no Neural Engine program"),
+      Compute::Cpu(c) => Run::Cpu(c, None),
     }
   }
 
@@ -293,7 +291,7 @@ impl Whisper {
       }
       let (segments, advance) = search::retrieve(&self.ids, &generated, frames);
       for s in segments {
-        let pieces = tokenizer::pieces(|id| self.tok.bytes(id), &s.text);
+        let pieces = text::pieces(|id| self.tok.bytes(id), &s.text);
         if tokenizer::trim(&pieces.concat()).is_empty() {
           continue;
         }
@@ -378,7 +376,7 @@ impl Whisper {
     let bits: Vec<f32> = tokens.iter().map(|&t| f32::from_bits(t as u32)).collect();
     gpu.write(ids, &bits);
     let after = pos + tokens.len();
-    gpu.finish(r, read, || {
+    gpu.finish(r, || {
       if after < on.decoder.context {
         *next = Some((after, record(steps, after, 1)));
       }

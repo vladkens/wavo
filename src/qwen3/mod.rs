@@ -18,14 +18,14 @@ use std::cell::Cell;
 use encoder::Encoder;
 use lm::Lm;
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{ArenaSlot, Buffer, Gpu, Groups};
 use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
-use crate::{Token, Transcript};
+use crate::{Token, Transcript, text};
 
 const ARCH: &str = "qwen3_asr";
 /// Decoder steps in the first GPU pass, each on the token the one before chose.
@@ -89,7 +89,7 @@ pub struct Qwen3 {
   positions: Vec<f32>,
   theta: f32,
   hd: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -164,11 +164,10 @@ impl Qwen3 {
       layers: u("encoder.n_layers")?,
       d_ff: u("encoder.ffn_dim")?,
       bias: true,
-      rot: 0,
-      neox: false,
-      gated: false,
+      position: transformer::Position::Learned,
+      ffn: transformer::Ffn::Gelu,
       kv_heads: heads,
-      rms: None,
+      norm: transformer::Norm::Layer,
     };
     let width = u("decoder.hidden_size")?;
     let enc = encoder::Config {
@@ -245,13 +244,11 @@ impl Qwen3 {
     let cpu = || {
       Ok(OnCpu { encoder: cpu::Encoder::load(g, enc, blocks)?, lm: cpu::Lm::load(g, lm, vocab)? })
     };
-    if let Target::Ane(_) = target {
-      bail!("Qwen3-ASR has no Neural Engine program");
-    }
+    let target = target.try_into()?;
     // The merges are read while the weights load.
     let (merges, backend) = std::thread::scope(|s| {
       let merges = s.spawn(|| Merges::new(g));
-      let backend = Backend::new(target, gpu, cpu);
+      let backend = Compute::new(target, gpu, cpu);
       (merges.join().unwrap(), backend)
     });
     Ok(Self {
@@ -336,8 +333,8 @@ impl Qwen3 {
     mel.resize(chunks * c.chunk * c.mels, 0.0);
 
     let ids = match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
-      Backend::Cpu(on) => {
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, &mel, chunks, &prompt, budget)?,
+      Compute::Cpu(on) => {
         let enc = on.encoder.run(&mel, &self.positions, audio);
         let init_cols = (prompt.len() + 256).next_multiple_of(256);
         let mut table = rope_table(self.theta, self.hd, init_cols);
@@ -357,7 +354,6 @@ impl Qwen3 {
           Ok(vec![on.lm.step_argmax(&mut cache, &mut scratch, token, pos, &table)])
         })?
       }
-      Backend::Ane(_) => unreachable!("Qwen3-ASR has no Neural Engine program"),
     };
     Ok(self.text(&ids, language))
   }
@@ -411,7 +407,7 @@ impl Qwen3 {
       NAMES.iter().find(|n| n.1 == name).map(|n| n.0.to_string())
     });
     let ids: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-    let pieces = tokenizer::pieces(|id| self.tok.bytes(id), &ids);
+    let pieces = text::pieces(|id| self.tok.bytes(id), &ids);
     let text = tokenizer::trim(&pieces.concat()).to_string();
     if text.is_empty() {
       return Transcript { language, ..Default::default() };
@@ -517,7 +513,7 @@ impl Qwen3 {
         _ => record(steps, pos),
       };
       gpu.write(ids, &[f32::from_bits(token)]);
-      let got = gpu.finish(r, read, || {
+      let got = gpu.finish(r, || {
         if room > 1 {
           next = Some((pos + 1, record(steps, pos + 1)));
         }

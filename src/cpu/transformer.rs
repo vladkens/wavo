@@ -115,7 +115,8 @@ impl Encoder {
       layer_norm(&x, n(&k.norm_attn), &mut y, None);
       gemm(&y, &k.qkv, &mut qkv, t, Epilogue::Bias);
       if let Some(table) = table {
-        rope(&mut qkv, table, [c.heads, hd, c.rot], c.neox);
+        let crate::transformer::Position::Rope { dims, neox } = c.position else { unreachable!() };
+        rope(&mut qkv, table, [c.heads, hd, dims], neox);
       }
 
       attention(&qkv, 3 * d, &qkv[2 * d..], 3 * d, &mut y, t, c.heads);
@@ -194,13 +195,13 @@ impl Step {
 
 impl Decoder {
   pub fn load(g: &Gguf, cfg: Config, vocab: usize, context: usize) -> Result<Self> {
+    cfg.check()?;
     let (d, f, bias, kv) = (cfg.d, cfg.d_ff, cfg.bias, cfg.kv_dim());
-    let up = if cfg.gated { 2 * f } else { f };
-    let cohere = cfg.rms.is_some();
+    let up = if cfg.ffn.gated() { 2 * f } else { f };
     let layers = |i: usize| {
       let p = |n: &str| format!("dec.blocks.{i}.{n}");
-      let (fc1, fc2, heads) = match cohere {
-        true => {
+      let (fc1, fc2, heads) = match cfg.norm {
+        crate::transformer::Norm::Rms { .. } => {
           let w = |n: &str| g.tensor(&p(&format!("{n}_norm.weight")), &[cfg.head_dim()])?.to_f32();
           let heads =
             [w("self_attn.q")?, w("self_attn.k")?, w("cross_attn.q")?, w("cross_attn.k")?];
@@ -209,7 +210,7 @@ impl Decoder {
           let gated = Linear::new(&gated.into_iter().collect::<Result<Vec<_>>>()?, Vec::new())?;
           (gated, linear(g, &p("ffn.down_proj"), &[f, d], false)?, Some(heads))
         }
-        false => (
+        crate::transformer::Norm::Layer => (
           linear(g, &p("ffn.fc1"), &[d, up], true)?,
           linear(g, &p("ffn.fc2"), &[f, d], true)?,
           None,
@@ -223,21 +224,34 @@ impl Decoder {
         cross_q: linear(g, &p("cross_attn.q"), &[d, d], bias)?,
         cross_kv: stacked(g, &p("cross_attn"), &[("k", d), ("v", d)], d, bias)?,
         cross_out: linear(g, &p("cross_attn.out"), &[d, d], bias)?,
-        norm_ffn: norm(g, &p(if cohere { "norm_ff" } else { "norm_ffn" }), d, bias)?,
+        norm_ffn: norm(
+          g,
+          &p(match cfg.norm {
+            crate::transformer::Norm::Rms { .. } => "norm_ff",
+            crate::transformer::Norm::Layer => "norm_ffn",
+          }),
+          d,
+          bias,
+        )?,
         fc1,
         fc2,
         heads,
       })
     };
-    let embed = if cohere { "dec.embed.token" } else { "dec.token_embd" };
+    let embed = match cfg.norm {
+      crate::transformer::Norm::Rms { .. } => "dec.embed.token",
+      crate::transformer::Norm::Layer => "dec.token_embd",
+    };
     let (layers, embed) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layers));
       let embed = linear(g, embed, &[d, vocab], false);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
-    let positions = match cfg.rot {
-      0 => g.tensor("dec.pos_emb.weight", &[d, context])?.to_f32()?,
-      _ => Vec::new(),
+    let positions = match cfg.position {
+      crate::transformer::Position::Learned => {
+        g.tensor("dec.pos_emb.weight", &[d, context])?.to_f32()?
+      }
+      crate::transformer::Position::Rope { .. } => Vec::new(),
     };
     Ok(Self {
       layers,
@@ -259,8 +273,8 @@ impl Decoder {
     let cross = (self.layers.iter())
       .map(|l| {
         gemm(enc, &l.cross_kv, &mut kv, t, Epilogue::Bias);
-        if let (Some(w), Some(eps)) = (&l.heads, c.rms) {
-          head_norm(&mut kv, [2 * d, 0, c.heads], &w[3], eps, None);
+        if let Some(w) = &l.heads {
+          head_norm(&mut kv, [2 * d, 0, c.heads], &w[3], c.eps(), None);
         }
         let mut cache = vec![0.0; t * 2 * d];
         pack(&kv, &mut cache, [t, 0], d, hd);
@@ -287,19 +301,19 @@ impl Decoder {
     let s = &mut c.step;
     let x = Step::take(&mut s.x, d);
     self.embed.row_into(token, x);
-    if cfg.rot == 0 {
+    if matches!(cfg.position, crate::transformer::Position::Learned) {
       x.iter_mut().zip(&self.positions[pos * d..]).for_each(|(x, p)| *x += p);
     }
 
-    let norm = |x: &[f32], w: &Norm, y: &mut [f32]| match cfg.rms {
-      Some(eps) => rms_norm(x, &w.0, y, eps),
-      None => layer_norm(x, n(w), y, None),
+    let norm = |x: &[f32], w: &Norm, y: &mut [f32]| match cfg.norm {
+      crate::transformer::Norm::Rms { eps } => rms_norm(x, &w.0, y, eps),
+      crate::transformer::Norm::Layer => layer_norm(x, n(w), y, None),
     };
-    let eps = cfg.rms.unwrap_or(0.0);
+    let eps = cfg.eps();
     let y = Step::take(&mut s.y, d);
     let qkv = Step::take(&mut s.qkv, d + 2 * kv);
     let att = Step::take(&mut s.att, d);
-    let h = Step::take(&mut s.h, if cfg.gated { 2 * f } else { f });
+    let h = Step::take(&mut s.h, if cfg.ffn.gated() { 2 * f } else { f });
     for (l, (own, cross)) in self.layers.iter().zip(c.own.iter_mut().zip(&c.cross)) {
       norm(x, &l.norm_self, y);
       gemv(y, &l.qkv, qkv, Epilogue::Bias);
@@ -309,7 +323,12 @@ impl Decoder {
           head_norm(qkv, [d + 2 * kv, 0, heads], &w[0], eps, table);
           head_norm(qkv, [d + 2 * kv, d, cfg.kv_heads], &w[1], eps, table);
         }
-        (None, Some(table)) => rope(qkv, &table[pos * cfg.rot..], [heads, hd, cfg.rot], cfg.neox),
+        (None, Some(table)) => {
+          let crate::transformer::Position::Rope { dims, neox } = cfg.position else {
+            unreachable!()
+          };
+          rope(qkv, &table[pos * dims..], [heads, hd, dims], neox);
+        }
         (None, None) => {}
       }
 
@@ -325,8 +344,8 @@ impl Decoder {
       attend(&qkv[..d], cross, [frames, frames], att, heads, 1);
       gemv(att, &l.cross_out, x, Epilogue::Residual(1.0));
       norm(x, &l.norm_ffn, y);
-      gemv(y, &l.fc1, h, if cfg.gated { Epilogue::Bias } else { Epilogue::Gelu });
-      if cfg.gated {
+      gemv(y, &l.fc1, h, if cfg.ffn.gated() { Epilogue::Bias } else { Epilogue::Gelu });
+      if cfg.ffn.gated() {
         // SwiGLU: [x | gate] to SiLU(gate) · x.
         let (x, gate) = h.split_at_mut(f);
         x.iter_mut().zip(&*gate).for_each(|(x, g)| *x *= silu(*g));

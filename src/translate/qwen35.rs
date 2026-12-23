@@ -2135,7 +2135,7 @@ impl GpuModel {
       let rec_mask = map.physical_mask();
 
       let mut next: Option<Pending> = None;
-      let got = gpu.finish(rec, &read_buf, || {
+      let got = gpu.finish(rec, || {
         // Speculatively record next batch assuming no lane stops and full budget.
         let next_n = batch_budget(&slots, &out, cur_n);
         if next_n == 0 {

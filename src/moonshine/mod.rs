@@ -11,7 +11,7 @@ mod repeat;
 
 use encoder::{Encoder, STEM, frames};
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::cpu::transformer as on_cpu;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
@@ -34,7 +34,7 @@ pub struct Moonshine {
   freqs: Vec<f32>,
   /// The decoder's positions.
   context: usize,
-  backend: Backend<OnGpu, OnCpu>,
+  backend: Compute<OnGpu, OnCpu>,
 }
 
 struct OnGpu {
@@ -98,15 +98,14 @@ impl Moonshine {
         layers: key("n_layers")?,
         d_ff: key("ffn_dim")?,
         bias: false,
-        rot,
-        neox: false,
-        gated: part == "decoder",
+        position: transformer::Position::Rope { dims: rot, neox: false },
+        ffn: if part == "decoder" { transformer::Ffn::SwiGlu } else { transformer::Ffn::Gelu },
         kv_heads: heads,
-        rms: None,
+        norm: transformer::Norm::Layer,
       })
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);
-    if dec.d != enc.d || dec.rot != enc.rot {
+    if dec.d != enc.d || dec.position != enc.position {
       bail!("encoder and decoder of different widths or rotary dims");
     }
     let channels = stem("channels")?;
@@ -123,7 +122,10 @@ impl Moonshine {
     if bos >= vocab || eos >= vocab {
       bail!("special token ids {bos} and {eos} out of the vocabulary of {vocab}");
     }
-    let (theta, rot) = (g.get::<f32>("stt.moonshine.rope_theta")?, enc.rot);
+    let transformer::Position::Rope { dims: rot, .. } = enc.position else {
+      bail!("Moonshine without rotary positions");
+    };
+    let theta = g.get::<f32>("stt.moonshine.rope_theta")?;
     let freqs = (0..rot / 2).map(|i| theta.powf(-1.0 / rot as f32 * (2 * i) as f32)).collect();
 
     let eps = g.get::<f32>("stt.moonshine.conv_stem.groupnorm_eps")?;
@@ -136,7 +138,7 @@ impl Moonshine {
       let encoder = cpu::Encoder::load(g, config("encoder")?, eps)?;
       Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, config("decoder")?, vocab, context)? })
     };
-    let backend = Backend::new(target, gpu, cpu)?;
+    let backend = Compute::new(target.try_into()?, gpu, cpu)?;
     Ok(Self { tok, bos, eos, freqs, context, backend })
   }
 
@@ -148,8 +150,8 @@ impl Moonshine {
   #[cfg(all(test, feature = "hub"))]
   pub(crate) fn weight_bytes(&self) -> Vec<crate::gpu::WeightBytes> {
     match &self.backend {
-      Backend::Gpu(b) => b.0.weight_bytes(),
-      Backend::Cpu(_) | Backend::Ane(_) => Vec::new(),
+      Compute::Gpu(b) => b.0.weight_bytes(),
+      Compute::Cpu(_) => Vec::new(),
     }
   }
 
@@ -159,8 +161,8 @@ impl Moonshine {
       return Ok(Transcript::default());
     }
     let ids = match &self.backend {
-      Backend::Gpu(b) => self.on_gpu(&b.0, &b.1, pcm)?,
-      Backend::Cpu(on) => {
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, pcm)?,
+      Compute::Cpu(on) => {
         let table = self.table(t.max(self.context));
         let enc = on.encoder.run(pcm, &table);
         let mut cache = on.decoder.cache(&enc, t);
@@ -168,7 +170,6 @@ impl Moonshine {
           Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, Some(&table), true))])
         })?
       }
-      Backend::Ane(_) => unreachable!("Moonshine has no Neural Engine program"),
     };
     let pieces = self.tok.pieces(&ids);
     let text = sentencepiece::text(&pieces);
@@ -243,7 +244,7 @@ impl Moonshine {
         _ => record(steps, pos, n),
       };
       gpu.write(next, &[f32::from_bits(token as u32)]);
-      let got = gpu.finish(r, read, || {
+      let got = gpu.finish(r, || {
         if room > n {
           pending = Some((pos + n, record(steps, pos + n, AHEAD.min(room - n))));
         }

@@ -2,11 +2,11 @@
 //! MODEL arguments: a name from `wavo::hub::MODELS` or a path to a `.gguf`.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use wavo::hub::ModelInfo;
+use wavo::{ModelHeader, model_header};
 
 pub const DEFAULT: &str = "parakeet-ultra";
 pub const DEFAULT_TRANSLATOR: &str = "index-translate-2b";
@@ -48,17 +48,17 @@ pub fn custom(m: &ModelInfo) -> String {
 
 /// The model file's `general.architecture` (`whisper`, `gigaam`, …).
 pub fn architecture(path: &Path) -> Option<String> {
-  meta(path, "general.architecture")
+  header(path).architecture
 }
 
 /// Whether the model file is a speaker diarization model: `parakeet.arch` is `diarization`.
 pub fn diarization(path: &Path) -> bool {
-  meta(path, "parakeet.arch").as_deref() == Some("diarization")
+  header(path).diarization
 }
 
 /// Whether the model file is a voice activity detector: `stt.gigaam.head_kind` is `vad`.
 pub fn detector(path: &Path) -> bool {
-  meta(path, "stt.gigaam.head_kind").as_deref() == Some("vad")
+  header(path).detector
 }
 
 /// Whether the model file emits speaker-attributed utterances directly (MOSS).
@@ -75,109 +75,59 @@ pub fn translation(path: &Path) -> bool {
   )
 }
 
-/// The metadata read so far: per file and key, its string value.
-type Cached = Mutex<HashMap<(PathBuf, String), String>>;
+/// The headers read so far: per file.
+type Cached = Mutex<HashMap<PathBuf, ModelHeader>>;
 
-/// The string `key` of a GGUF's metadata, read once per file and key: one `wavo run` asks about
-/// the same model several times.
-fn meta(path: &Path, key: &str) -> Option<String> {
+/// The header of the model file at `path`, read once per file: one `wavo run` asks about the same
+/// model several times.
+fn header(path: &Path) -> ModelHeader {
   static CACHE: OnceLock<Cached> = OnceLock::new();
   let cache = CACHE.get_or_init(Default::default);
   let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-  let slot = (path.to_owned(), key.to_owned());
-  if let Some(value) = cache.get(&slot) {
-    return Some(value.clone());
+  if let Some(header) = cache.get(path) {
+    return header.clone();
   }
-  let value = read_meta(path, key)?;
-  cache.insert(slot, value.clone());
-  Some(value)
+  let header = model_header(path);
+  cache.insert(path.to_owned(), header.clone());
+  header
 }
 
-/// The string `key` of a GGUF v3's metadata: the key-value pairs are read in order, skipping other
-/// values, until the key turns up. A file from anywhere: keys and the value are read up to 64 KiB,
-/// other values skipped without reading them into memory, arrays of arrays refused.
-fn read_meta(path: &Path, key: &str) -> Option<String> {
-  let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-  let mut magic = [0; 4];
-  f.read_exact(&mut magic).ok()?;
-  (magic == *b"GGUF").then_some(())?;
-  let (version, _tensors, kvs) = (int::<4>(&mut f)?, int::<8>(&mut f)?, int::<8>(&mut f)?);
-  (version == 3).then_some(())?;
-  for _ in 0..kvs {
-    let name = string(&mut f)?;
-    let ty = int::<4>(&mut f)?;
-    if name == key.as_bytes() && ty == 8 {
-      return String::from_utf8(string(&mut f)?).ok();
+/// How a model times its output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+  /// Each token has its own time.
+  Word,
+  /// Only segments have times.
+  Segment,
+  /// Neither: pieces of audio, no times.
+  None,
+}
+
+impl Timing {
+  /// The timing of `arch`: Whisper and MOSS time segments; Moonshine, Cohere Transcribe,
+  /// Qwen3-ASR and Canary-Qwen time none; the rest, and an unknown file, time words.
+  pub fn of(arch: Option<&str>) -> Self {
+    match arch {
+      Some("whisper" | "moss_transcribe_diarize") => Self::Segment,
+      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary_qwen") => Self::None,
+      _ => Self::Word,
     }
-    skip(&mut f, ty, true)?;
   }
-  None
+
+  /// The timing of a catalog `ModelInfo::family` name.
+  pub fn of_family(family: &str) -> Self {
+    match family {
+      "Whisper" | "MOSS" => Self::Segment,
+      "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen" => Self::None,
+      _ => Self::Word,
+    }
+  }
 }
 
 /// Whether the model times its tokens: not Whisper or MOSS, which time segments, nor Moonshine,
-/// Cohere Transcribe and Qwen3-ASR, which time pieces.
+/// Cohere Transcribe, Qwen3-ASR and Canary-Qwen, which time none.
 pub fn timed(path: &Path) -> bool {
-  !matches!(
-    architecture(path).as_deref(),
-    Some(
-      "whisper"
-        | "moonshine"
-        | "cohere_v2"
-        | "qwen3_asr"
-        | "moss_transcribe_diarize"
-        | "canary_qwen"
-    )
-  )
-}
-
-/// A little-endian unsigned integer of `N` bytes.
-fn int<const N: usize>(f: &mut impl Read) -> Option<u64> {
-  let mut b = [0; 8];
-  f.read_exact(&mut b[..N]).ok()?;
-  Some(u64::from_le_bytes(b))
-}
-
-/// A string of up to 64 KiB.
-fn string(f: &mut impl Read) -> Option<Vec<u8>> {
-  let n = int::<8>(f)?.try_into().ok().filter(|&n: &usize| n <= 64 << 10)?;
-  let mut s = vec![0; n];
-  f.read_exact(&mut s).ok()?;
-  Some(s)
-}
-
-/// Skips `n` bytes without reading them into memory.
-fn skip_bytes(f: &mut impl Read, n: u64) -> Option<()> {
-  (std::io::copy(&mut f.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
-}
-
-/// Skips one GGUF value of type `ty`: scalars 0–7 and 10–12, a string 8, an array 9 (at the `top`
-/// only), an array of scalars in one read rather than item by item.
-fn skip(f: &mut impl Read, ty: u64, top: bool) -> Option<()> {
-  let size = match ty {
-    0 | 1 | 7 => 1,
-    2 | 3 => 2,
-    4..=6 => 4,
-    10..=12 => 8,
-    8 => {
-      let n = int::<8>(f)?;
-      return skip_bytes(f, n);
-    }
-    9 if top => {
-      let (item, n) = (int::<4>(f)?, int::<8>(f)?);
-      let size = match item {
-        0 | 1 | 7 => 1,
-        2 | 3 => 2,
-        4..=6 => 4,
-        10..=12 => 8,
-        8 => return (0..n).try_for_each(|_| skip(f, 8, false)),
-        _ => return None,
-      };
-      return skip_bytes(f, n.checked_mul(size)?);
-    }
-    _ => return None,
-  };
-  let mut b = [0; 8];
-  f.read_exact(&mut b[..size]).ok()
+  Timing::of(architecture(path).as_deref()) == Timing::Word
 }
 
 /// A size as `0.27 GB`, or `2.91 MB` under 10 MB.

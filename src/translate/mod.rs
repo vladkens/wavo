@@ -1760,7 +1760,7 @@ impl Engine {
       };
 
       let mut next: Option<Pending> = None;
-      let got = gpu.finish(rec, &read_buf, || {
+      let got = gpu.finish(rec, || {
         let next_n = batch_len(&slots, &out, cur_n);
         if next_n == 0 {
           return;
@@ -2011,7 +2011,7 @@ impl Engine {
         let next_off = cur_off + cur_n;
         let next_n = step_batch(next_off);
         let mut next_rec = None;
-        let got = gpu.finish(rec, &read_buf, || {
+        let got = gpu.finish(rec, || {
           if next_n > 0 {
             next_rec = Some(gpu.record(
               &mut step_groups,

@@ -236,7 +236,6 @@ fn arena_frames(frames: usize, ds_max: usize) -> usize {
 /// A FiLM of the language conditioning after the layer of global index `layer`:
 /// `x · scale + shift`, `scale` being `1 + γ`.
 pub struct Film {
-  pub layer: usize,
   pub scale: Vec<f32>,
   pub shift: Vec<f32>,
 }
@@ -246,7 +245,8 @@ pub struct Film {
 /// embedding's part folded in. The fusion's layers are `lang.fusion.0` (the frames' part of its
 /// input) and `lang.fusion.1`.
 pub struct Language {
-  pub film: Vec<Film>,
+  /// The FiLM after each layer of global index, where it has one.
+  pub film: Vec<Option<Film>>,
   pub hidden: usize,
   pub bias: Vec<f32>,
 }
@@ -269,7 +269,7 @@ impl Language {
 
     let table = g.tensor("lang.embed.weight", &[e, slots])?.to_f32()?;
     let emb = &table[..e];
-    let mut film = Vec::new();
+    let mut film = (0..layer_dims.len()).map(|_| None).collect::<Vec<_>>();
     for l in g.array::<u32>("stt.gigaam.language.film_layers")? {
       let l = l as usize;
       let Some(&w) = layer_dims.get(l) else {
@@ -280,7 +280,8 @@ impl Language {
       let gb: Vec<f32> =
         (0..2 * w).map(|o| b[o] + crate::cpu::dot(&wt[o * e..][..e], emb)).collect();
       let scale = gb[..w].iter().map(|v| 1.0 + v).collect();
-      film.push(Film { layer: l, scale, shift: gb[w..].to_vec() });
+      // A layer listed twice keeps its first FiLM.
+      film[l].get_or_insert(Film { scale, shift: gb[w..].to_vec() });
     }
 
     let &[hidden] = g.dims("lang.fusion.0.bias")? else {
@@ -414,8 +415,8 @@ pub struct Encoder {
   cfg: Config,
   front: Front,
   stacks: Vec<Stack>,
-  /// Multilingual-v2's language conditioning: the FiLMs and the late fusion.
-  film: Vec<Film>,
+  /// Multilingual-v2's language conditioning: the FiLM after each layer, and the late fusion.
+  film: Vec<Option<Film>>,
   fusion: Option<[Linear; 2]>,
   /// The RNN-T joint's encoder projection.
   head: Linear,
@@ -681,7 +682,7 @@ impl Encoder {
       hcur.iter_mut().for_each(|v| *v *= st.input_scale);
       for (i, layer) in stack.layers.iter().enumerate() {
         layer.run(st, act, &mut hcur, ts, &table, &mut scratch);
-        if let Some(film) = self.film.iter().find(|f| f.layer == global) {
+        if let Some(film) = self.film.get(global).and_then(Option::as_ref) {
           for row in hcur.chunks_exact_mut(st.dim) {
             for ((v, s), b) in row.iter_mut().zip(&film.scale).zip(&film.shift) {
               *v = *v * s + b;
@@ -849,7 +850,8 @@ impl Gpu {
         };
         let mut w = vector(g, &format!("{p}.out_norm.weight"), e)?;
         let mut b = vec![0.0; e];
-        if let Some(film) = lang.as_ref().and_then(|l| l.film.iter().find(|f| f.layer == global)) {
+        if let Some(film) = lang.as_ref().and_then(|l| l.film.get(global)).and_then(Option::as_ref)
+        {
           w.iter_mut().zip(&film.scale).for_each(|(w, s)| *w *= s);
           b.copy_from_slice(&film.shift);
         }

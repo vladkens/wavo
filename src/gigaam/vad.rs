@@ -7,7 +7,7 @@
 use super::encoder::Encoder;
 use super::frontend::{Frontend, HOP, N_FFT};
 use super::{FRAME_MS, config, cpu};
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::half;
@@ -17,7 +17,7 @@ const STACK: usize = (FRAME_MS as usize * 16) / HOP;
 
 pub struct Vad {
   frontend: Frontend,
-  backend: Backend<Encoder, cpu::Encoder>,
+  backend: Compute<Encoder, cpu::Encoder>,
   /// Mel frames per window.
   window: usize,
 }
@@ -38,8 +38,8 @@ impl Vad {
     }
 
     let frontend = Frontend::new(g, cfg.mels)?;
-    let backend = Backend::new(
-      target,
+    let backend = Compute::new(
+      target.try_into()?,
       |gpu| {
         let (name, dims) = &cfg.head;
         Encoder::new(gpu, g, cfg.conformer, (cfg.mels, cfg.subs), cfg.theta, (name, dims))
@@ -63,9 +63,8 @@ impl Vad {
       let n = self.window.min(frames - start);
       let mel = self.frontend.compute(&pcm[start * HOP..(start + n - 1) * HOP + N_FFT]);
       let logits = match &self.backend {
-        Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel)?,
-        Backend::Cpu(encoder) => encoder.run(&mel),
-        Backend::Ane(_) => bail!("the VAD runs on the GPU or the CPU"),
+        Compute::Gpu(gpu) => gpu.1.run(&gpu.0, &mel)?,
+        Compute::Cpu(encoder) => encoder.run(&mel),
       };
       debug_assert_eq!(logits.len(), half(half(n)));
       out.extend(logits.into_iter().map(|x| 1.0 / (1.0 + (-x).exp())));

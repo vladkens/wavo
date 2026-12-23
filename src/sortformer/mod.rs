@@ -14,7 +14,7 @@ mod stream;
 use encoder::{Encoder, STACK};
 use stream::{Params, State};
 
-use crate::ane::{Backend, Target};
+use crate::ane::{Compute, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::Gpu;
@@ -41,7 +41,7 @@ const PARAMS: Params =
 
 pub struct Sortformer {
   frontend: Frontend,
-  backend: Backend<Encoder, cpu::Encoder>,
+  backend: Compute<Encoder, cpu::Encoder>,
   silence: Vec<f32>,
   speakers: usize,
 }
@@ -91,7 +91,7 @@ impl Sortformer {
     let width = u("diar.tf_d_model")?;
     let gpu = |gpu: &Gpu| Encoder::new(gpu, g, cfg, [width, speakers, frames], &table);
     let cpu = || cpu::Encoder::new(g, cfg, width, speakers, table.clone());
-    let backend = Backend::new(target, gpu, cpu)?;
+    let backend = Compute::new(target.try_into()?, gpu, cpu)?;
     Ok(Self { frontend: Frontend::new(), backend, silence, speakers })
   }
 
@@ -115,15 +115,13 @@ impl Sortformer {
       let ahead = (end + PARAMS.right * STACK).min(frames);
       let mel = self.frontend.log_mel(pcm, start..ahead);
       let embs = match &self.backend {
-        Backend::Gpu(b) => b.1.embed(&b.0, &mel)?,
-        Backend::Cpu(encoder) => encoder.embed(&mel),
-        Backend::Ane(_) => unreachable!("the diarizer has no Neural Engine program"),
+        Compute::Gpu(b) => b.1.embed(&b.0, &mel)?,
+        Compute::Cpu(encoder) => encoder.embed(&mel),
       };
       let x: Vec<f32> = state.context().chain(&embs).copied().collect();
       let out = match &self.backend {
-        Backend::Gpu(b) => b.1.predict(&b.0, &x)?,
-        Backend::Cpu(encoder) => encoder.predict(&x),
-        Backend::Ane(_) => unreachable!("the diarizer has no Neural Engine program"),
+        Compute::Gpu(b) => b.1.predict(&b.0, &x)?,
+        Compute::Cpu(encoder) => encoder.predict(&x),
       };
       // The chunk's frames follow the context's, and those ahead the chunk's; past the last mel
       // frame are the padding's.
@@ -158,11 +156,10 @@ fn config(g: &Gguf) -> Result<transformer::Config> {
     layers: u("encoder.n_layers")?,
     d_ff: u("encoder.ff_dim")?,
     bias: true,
-    rot: d / heads,
-    neox: true,
-    gated: false,
+    position: transformer::Position::Rope { dims: d / heads, neox: true },
+    ffn: transformer::Ffn::Gelu,
     kv_heads: heads,
-    rms: None,
+    norm: transformer::Norm::Layer,
   };
   // Kernels keep a row of up to 1024 channels in shared memory, and heads in steps of 4.
   if d > 1024 || !cfg.head_dim().is_multiple_of(4) {
