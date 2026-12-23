@@ -541,79 +541,78 @@ fn read_into(source: &mut (impl Read + ?Sized), seen: &mut Vec<u8>, len: usize) 
   Some(start)
 }
 
-/// Non-seekable variant of [`wav_data`] for streaming sources: records probed header bytes in
-/// `seen` (up to [`MAX_WAV_HEADER`]) so callers can replay them into Symphonia on `None`.
-fn wav_data_stream(source: &mut dyn MediaSource, seen: &mut Vec<u8>) -> Option<WavData> {
-  let h = read_into(source, seen, 12)?;
-  let head = &seen[h..h + 12];
-  if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
-    return None;
-  }
-  let riff_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-  if riff_len < 4 {
-    return None;
-  }
-  let limit = (riff_len < u32::MAX).then(|| u64::from(riff_len) - 4);
-  let (mut consumed, mut pcm) = (0u64, false);
-  loop {
-    if limit.is_some_and(|limit| consumed >= limit) {
-      return None;
-    }
-    if consumed & 1 == 1 {
-      read_into(source, seen, 1)?;
-      consumed += 1;
-    }
-    if limit.is_some_and(|limit| consumed + 8 > limit) {
-      return None;
-    }
-    let ch = read_into(source, seen, 8)?;
-    let tag: [u8; 4] = seen[ch..ch + 4].try_into().unwrap();
-    let len = u32::from_le_bytes(seen[ch + 4..ch + 8].try_into().unwrap());
-    consumed += 8;
-    if limit.is_some_and(|limit| limit - consumed < u64::from(len)) {
-      return None;
-    }
-    consumed = consumed.saturating_add(u64::from(len));
+/// The header probe [`wav_data_with`] walks a RIFF/WAVE stream through: a seekable source, or a
+/// buffered stream that records what it reads for replay.
+trait WavProbe {
+  /// Reads exactly `N` header bytes.
+  fn read_exact_n<const N: usize>(&mut self) -> Option<[u8; N]>;
+  /// Skips a chunk body of `len` bytes.
+  fn skip_chunk(&mut self, len: u32) -> Option<()>;
+  /// Ends the data chunk of `len` bytes.
+  fn finish_data(&mut self, len: u32) -> Option<WavData>;
+}
 
-    match &tag {
-      b"fmt " => {
-        if len != 16 {
-          return None;
-        }
-        let off = read_into(source, seen, 16)?;
-        let fmt = &seen[off..off + 16];
-        let format = u16::from_le_bytes([fmt[0], fmt[1]]);
-        let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
-        let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
-        let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
-        let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
-        pcm =
-          format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2;
-        if !pcm {
-          return None;
-        }
-      }
-      b"data" => {
-        if !pcm {
-          return None;
-        }
-        return match len {
-          u32::MAX => Some(WavData::ToEof),
-          len => Some(WavData::Bytes(len)),
-        };
-      }
-      _ => {
-        let skip_len = usize::try_from(len).ok()?;
-        read_into(source, seen, skip_len)?;
-      }
-    }
+/// A non-seekable stream, recording every header byte it reads in `seen` (up to
+/// [`MAX_WAV_HEADER`]).
+struct StreamProbe<'a> {
+  source: &'a mut dyn MediaSource,
+  seen: &'a mut Vec<u8>,
+}
+
+impl WavProbe for StreamProbe<'_> {
+  fn read_exact_n<const N: usize>(&mut self) -> Option<[u8; N]> {
+    let start = read_into(&mut *self.source, &mut *self.seen, N)?;
+    self.seen[start..start + N].try_into().ok()
+  }
+
+  fn skip_chunk(&mut self, len: u32) -> Option<()> {
+    read_into(&mut *self.source, &mut *self.seen, usize::try_from(len).ok()?)?;
+    Some(())
+  }
+
+  fn finish_data(&mut self, len: u32) -> Option<WavData> {
+    Some(match len {
+      u32::MAX => WavData::ToEof,
+      len => WavData::Bytes(len),
+    })
   }
 }
 
-/// The data chunk of a plain 16 kHz mono PCM16 WAV, leaving `source` at its first byte, or None
-/// for any other stream after reading only its header.
-fn wav_data(source: &mut dyn MediaSource) -> Option<WavData> {
-  let head: [u8; 12] = read_arr(source)?;
+impl WavProbe for &mut dyn MediaSource {
+  fn read_exact_n<const N: usize>(&mut self) -> Option<[u8; N]> {
+    read_arr(&mut **self)
+  }
+
+  fn skip_chunk(&mut self, len: u32) -> Option<()> {
+    let end = stream_len(&mut **self)?;
+    skip(&mut **self, u64::from(len), end)
+  }
+
+  fn finish_data(&mut self, len: u32) -> Option<WavData> {
+    if len == u32::MAX {
+      return Some(WavData::ToEof);
+    }
+    let end = stream_len(&mut **self)?;
+    let start = self.stream_position().ok()?;
+    // A data chunk past the end is truncation: let Symphonia raise its own error.
+    (start + u64::from(len) <= end).then_some(WavData::Bytes(len))
+  }
+}
+
+/// Whether `fmt` is the one format chunk Symphonia decodes as 16-bit mono PCM at 16 kHz.
+fn parse_pcm16_fmt(fmt: [u8; 16]) -> bool {
+  let format = u16::from_le_bytes([fmt[0], fmt[1]]);
+  let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+  let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+  let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
+  let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+  format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2
+}
+
+/// Walks a RIFF/WAVE header through `probe` to its data chunk, if the stream is plain 16 kHz mono
+/// PCM16, else None after reading only its header.
+fn wav_data_with(probe: &mut impl WavProbe) -> Option<WavData> {
+  let head: [u8; 12] = probe.read_exact_n()?;
   if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
     return None;
   }
@@ -623,21 +622,20 @@ fn wav_data(source: &mut dyn MediaSource) -> Option<WavData> {
   }
   // The bytes after the form type that the RIFF chunk covers, or none when unknown.
   let limit = (riff_len < u32::MAX).then(|| u64::from(riff_len) - 4);
-  let end = stream_len(source)?;
   let (mut consumed, mut pcm) = (0u64, false);
   loop {
     if limit.is_some_and(|limit| consumed >= limit) {
       return None;
     }
     if consumed & 1 == 1 {
-      read_arr::<1>(source)?; // RIFF pads odd chunks to an even length
+      probe.read_exact_n::<1>()?; // RIFF pads odd chunks to an even length
       consumed += 1;
     }
     if limit.is_some_and(|limit| consumed + 8 > limit) {
       return None;
     }
-    let tag: [u8; 4] = read_arr(source)?;
-    let len = u32::from_le_bytes(read_arr(source)?);
+    let tag: [u8; 4] = probe.read_exact_n()?;
+    let len = u32::from_le_bytes(probe.read_exact_n()?);
     consumed += 8;
     if limit.is_some_and(|limit| limit - consumed < u64::from(len)) {
       return None; // Symphonia's own error for a chunk past its parent
@@ -650,14 +648,7 @@ fn wav_data(source: &mut dyn MediaSource) -> Option<WavData> {
         if len != 16 {
           return None;
         }
-        let fmt: [u8; 16] = read_arr(source)?;
-        let format = u16::from_le_bytes([fmt[0], fmt[1]]);
-        let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
-        let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
-        let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
-        let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
-        pcm =
-          format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2;
+        pcm = parse_pcm16_fmt(probe.read_exact_n()?);
         if !pcm {
           return None;
         }
@@ -666,18 +657,23 @@ fn wav_data(source: &mut dyn MediaSource) -> Option<WavData> {
         if !pcm {
           return None;
         }
-        return match len {
-          u32::MAX => Some(WavData::ToEof),
-          len => {
-            let start = source.stream_position().ok()?;
-            // A data chunk past the end is truncation: let Symphonia raise its own error.
-            (start + u64::from(len) <= end).then_some(WavData::Bytes(len))
-          }
-        };
+        return probe.finish_data(len);
       }
-      _ => skip(source, u64::from(len), end)?,
+      _ => probe.skip_chunk(len)?,
     }
   }
+}
+
+/// The data chunk of a plain 16 kHz mono PCM16 WAV, leaving `source` at its first byte, or None
+/// for any other stream after reading only its header.
+fn wav_data(mut source: &mut dyn MediaSource) -> Option<WavData> {
+  wav_data_with(&mut source)
+}
+
+/// Non-seekable variant of [`wav_data`] for streaming sources: records probed header bytes in
+/// `seen` (up to [`MAX_WAV_HEADER`]) so callers can replay them into Symphonia on `None`.
+fn wav_data_stream(source: &mut dyn MediaSource, seen: &mut Vec<u8>) -> Option<WavData> {
+  wav_data_with(&mut StreamProbe { source, seen })
 }
 
 /// Appends `bytes` as little-endian 16-bit samples, scaled like Symphonia's, keeping an odd last
@@ -2220,6 +2216,20 @@ mod tests {
       decoded(&wav, None).unwrap_err().to_string(),
       decoded_by_symphonia(&wav, None).unwrap_err().to_string()
     );
+  }
+
+  #[test]
+  fn wav_fast_path_declines_a_bad_duplicate_fmt() {
+    let samples = noise(400);
+    let wav = riff(&[
+      (b"fmt ", fmt_pcm(1, 16000, 16)),
+      (b"fmt ", fmt_pcm(1, 16000, 8)),
+      (b"data", pcm16(&samples)),
+    ]);
+    assert!(fast(&wav, None).unwrap().is_none(), "a later bad fmt chunk declines");
+    let mut seen = Vec::new();
+    let mut src = NonSeekable(Cursor::new(wav));
+    assert!(wav_data_stream(&mut src, &mut seen).is_none());
   }
 
   #[test]
