@@ -4,12 +4,10 @@
 //! projection or the CTC logits). All dispatches of a call go into one compute pass over a
 //! preallocated arena.
 
-use std::sync::{Mutex, PoisonError};
-
 use crate::conformer::{self, Buffers, Conformer};
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, half};
+use crate::gpu::{ArenaSlot, Buffer, Epilogue, Gpu, Groups, Linear, Pass, half};
 
 pub struct Encoder {
   mels: usize,
@@ -23,7 +21,7 @@ pub struct Encoder {
   head: Linear,
   /// The head's outputs; its GEMM computes them padded to `head.width()`.
   outputs: usize,
-  arena: Mutex<Option<Arena>>,
+  arena: ArenaSlot<Arena>,
 }
 
 /// Activations for up to `frames` encoder frames, and the bind groups recorded over them. The
@@ -62,7 +60,7 @@ impl Encoder {
         gpu.linear(&[w], &b)?
       },
       outputs: head.1[head.1.len() - 1],
-      arena: Mutex::new(None),
+      arena: ArenaSlot::new(),
     })
   }
 
@@ -70,18 +68,14 @@ impl Encoder {
   pub fn run(&self, gpu: &Gpu, mel: &[f32]) -> Result<Vec<f32>> {
     let mel_frames = mel.len() / self.mels;
     let (frames, width) = (half(half(mel_frames)), self.head.width());
-    let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    let a = match arena.take() {
-      Some(a) if a.frames >= frames => arena.insert(a),
-      old => {
-        drop(old);
-        arena.insert(self.arena(gpu, frames.next_multiple_of(64))?)
-      }
-    };
+    let mut arena = self
+      .arena
+      .get_or_rebuild(|a| a.frames >= frames, || self.arena(gpu, frames.next_multiple_of(64)));
+    let a = arena.as_mut().expect("the arena is built when missing");
     gpu.write(&a.mel, mel);
-    let Arena { bufs, mel, out, read, groups, .. } = a;
-    let out =
-      gpu.run(groups, out, read, frames * width, |p| self.record(p, bufs, mel, out, mel_frames))?;
+    let out = gpu.run(&mut a.groups, &a.out, &a.read, frames * width, |p| {
+      self.record(p, &a.bufs, &a.mel, &a.out, mel_frames)
+    })?;
     if width == self.outputs {
       return Ok(out);
     }
@@ -101,10 +95,13 @@ impl Encoder {
     p.gemm(x, &self.head, out, t, Epilogue::Bias);
   }
 
-  fn arena(&self, gpu: &Gpu, frames: usize) -> Result<Arena> {
+  fn arena(&self, gpu: &Gpu, frames: usize) -> Arena {
     let c = &self.conformer.cfg;
     let (d, hd) = (c.d, c.head_dim());
     let width = self.head.width();
+    let positions = super::rope(frames, hd, self.theta);
+    let pos = gpu.buffer(positions.len());
+    gpu.write(&pos, &positions);
     let bufs = Buffers {
       x: gpu.buffer(frames * d),
       y: gpu.buffer(frames * d),
@@ -114,15 +111,15 @@ impl Encoder {
       qk: gpu.buffer(frames * 2 * d),
       s: gpu.buffer(gpu.scores_len(frames, c.heads, hd, false)),
       yr: gpu.buffer(frames * d),
-      pos: gpu.upload(&super::rope(frames, hd, self.theta))?,
+      pos,
     };
-    Ok(Arena {
+    Arena {
       frames,
       bufs,
       mel: gpu.buffer(4 * frames * self.mels),
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
       groups: Groups::new(),
-    })
+    }
   }
 }

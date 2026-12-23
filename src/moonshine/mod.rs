@@ -9,21 +9,21 @@ mod cpu;
 mod encoder;
 mod repeat;
 
-use std::sync::{Mutex, PoisonError};
-
 use encoder::{Encoder, STEM, frames};
 
 use crate::ane::{Backend, Target};
 use crate::cpu::transformer as on_cpu;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, Groups};
+use crate::gpu::{ArenaSlot, Buffer, Gpu, Groups};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::transformer::{self, Decoder, Steps};
 use crate::{Token, Transcript};
 
 /// Decoder steps in a GPU pass, each on the token the one before chose.
 const AHEAD: usize = 4;
+/// Samples an arena is grown for at a time: 64 encoder frames, as the stem's strides take them.
+const ROUND: usize = 64 * (STEM[0].1 * STEM[1].1 * STEM[2].1);
 
 pub struct Moonshine {
   tok: Tokenizer,
@@ -40,7 +40,7 @@ pub struct Moonshine {
 struct OnGpu {
   encoder: Encoder,
   decoder: Decoder,
-  arena: Mutex<Arena>,
+  arena: ArenaSlot<Arena>,
 }
 
 struct OnCpu {
@@ -130,16 +130,7 @@ impl Moonshine {
     let gpu = |gpu: &Gpu| {
       let encoder = Encoder::load(gpu, g, config("encoder")?, eps)?;
       let decoder = Decoder::load(gpu, g, config("decoder")?, vocab, context)?;
-      let arena = Arena {
-        enc: encoder.buffers(gpu, 0),
-        dec: decoder.steps(gpu, 0),
-        rope: gpu.buffer(1),
-        next: gpu.buffer(AHEAD + 1),
-        read: gpu.readback(AHEAD + 1),
-        window: Groups::new(),
-        steps: Groups::new(),
-      };
-      Ok(OnGpu { encoder, decoder, arena: Mutex::new(arena) })
+      Ok(OnGpu { encoder, decoder, arena: ArenaSlot::new() })
     };
     let cpu = || {
       let encoder = cpu::Encoder::load(g, config("encoder")?, eps)?;
@@ -211,12 +202,13 @@ impl Moonshine {
 
   fn on_gpu(&self, gpu: &Gpu, on: &OnGpu, pcm: &[f32]) -> Result<Vec<usize>> {
     let (samples, t) = (pcm.len(), frames(pcm.len())[2]);
-    let mut a = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    if samples > a.enc.samples {
-      self.grow(gpu, on, &mut a, samples);
-    }
+    let mut arena = on.arena.get_or_rebuild(
+      |a| a.enc.samples >= samples,
+      || self.arena(gpu, on, samples.next_multiple_of(ROUND)),
+    );
+    let a = arena.as_mut().expect("the arena is built when missing");
     gpu.write(&a.enc.pcm, pcm);
-    let Arena { enc, dec, rope, next, read, window, steps } = &mut *a;
+    let Arena { enc, dec, rope, next, read, window, steps } = a;
     let (enc, dec, rope, next) = (&*enc, &*dec, &*rope, &*next);
     let vocab = on.decoder.vocab;
     // Records `n` steps from the token at `next[0]`, each leaving the next one in the slot after:
@@ -271,18 +263,22 @@ impl Moonshine {
     table
   }
 
-  /// Buffers for `n` samples, the rotary table for as many positions as they and the decoder need.
-  fn grow(&self, gpu: &Gpu, on: &OnGpu, a: &mut Arena, n: usize) {
-    let t = frames(n)[2];
-    a.enc = on.encoder.buffers(gpu, n);
-    a.dec = on.decoder.steps(gpu, t);
+  /// Buffers for `samples` samples, the rotary table for as many positions as they and the
+  /// decoder need.
+  fn arena(&self, gpu: &Gpu, on: &OnGpu, samples: usize) -> Arena {
+    let t = frames(samples)[2];
     let table = self.table(t.max(self.context));
-    a.rope = gpu.buffer(table.len());
-    gpu.write(&a.rope, &table);
-    a.next = gpu.buffer(AHEAD + 1);
-    a.read = gpu.readback(AHEAD + 1);
-    a.window.clear();
-    a.steps.clear();
+    let rope = gpu.buffer(table.len());
+    gpu.write(&rope, &table);
+    Arena {
+      enc: on.encoder.buffers(gpu, samples),
+      dec: on.decoder.steps(gpu, t),
+      rope,
+      next: gpu.buffer(AHEAD + 1),
+      read: gpu.readback(AHEAD + 1),
+      window: Groups::new(),
+      steps: Groups::new(),
+    }
   }
 }
 

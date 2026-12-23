@@ -13,7 +13,7 @@ pub(crate) mod cpu;
 mod encoder;
 pub(crate) mod lm;
 
-use std::sync::{Mutex, PoisonError};
+use std::cell::Cell;
 
 use encoder::Encoder;
 use lm::Lm;
@@ -21,7 +21,7 @@ use lm::Lm;
 use crate::ane::{Backend, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, Groups};
+use crate::gpu::{ArenaSlot, Buffer, Gpu, Groups};
 use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
@@ -95,7 +95,7 @@ pub struct Qwen3 {
 struct OnGpu {
   encoder: Encoder,
   lm: Lm,
-  arena: Mutex<Option<Arena>>,
+  arena: ArenaSlot<Arena>,
 }
 
 struct OnCpu {
@@ -239,7 +239,7 @@ impl Qwen3 {
       Ok(OnGpu {
         encoder: Encoder::load(gpu, g, enc, blocks)?,
         lm: Lm::load(gpu, g, lm, vocab)?,
-        arena: Mutex::new(None),
+        arena: ArenaSlot::new(),
       })
     };
     let cpu = || {
@@ -434,23 +434,22 @@ impl Qwen3 {
     let rows = p + t + s - 1;
     let cols = prompt.len() + budget;
     let len = p + s + AHEAD;
-    let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    let a = match arena.take() {
-      Some(a)
-        if a.enc.chunks >= chunks && a.lm.rows >= rows && a.lm.cols >= cols && a.len >= len =>
-      {
-        arena.insert(a)
-      }
-      old => {
-        let fit = |n: usize, old: Option<usize>| n.max(old.unwrap_or(0));
-        let chunks = fit(chunks, old.as_ref().map(|a| a.enc.chunks));
-        let rows = fit(rows, old.as_ref().map(|a| a.lm.rows));
-        let cols =
-          fit(cols.next_multiple_of(256), old.as_ref().map(|a| a.lm.cols)).min(self.context);
-        let len = fit(len, old.as_ref().map(|a| a.len));
-        drop(old);
+    // The old arena's sizes, to keep growing to the largest need so far, as the sizes it held:
+    // `keep` records them before `build` runs without them.
+    let held = Cell::new((0, 0, 0, 0));
+    let mut arena = on.arena.get_or_rebuild(
+      |a| {
+        held.set((a.enc.chunks, a.lm.rows, a.lm.cols, a.len));
+        a.enc.chunks >= chunks && a.lm.rows >= rows && a.lm.cols >= cols && a.len >= len
+      },
+      || {
+        let (hchunks, hrows, hcols, hlen) = held.get();
+        let chunks = chunks.max(hchunks);
+        let rows = rows.max(hrows);
+        let cols = cols.next_multiple_of(256).max(hcols).min(self.context);
+        let len = len.max(hlen);
         let table = rope_table(self.theta, self.hd, cols);
-        arena.insert(Arena {
+        Arena {
           enc: on.encoder.buffers(gpu, chunks),
           lm: on.lm.buffers(gpu, rows, cols, &table),
           ids: gpu.buffer(len),
@@ -459,9 +458,10 @@ impl Qwen3 {
           prefix: Vec::new(),
           first: Groups::new(),
           steps: Groups::new(),
-        })
-      }
-    };
+        }
+      },
+    );
+    let a = arena.as_mut().expect("the arena is built when missing");
     gpu.write(&a.enc.mel, mel);
     // The encoder's conv_out adds onto each chunk's positions.
     let positions = self.positions.repeat(chunks);
