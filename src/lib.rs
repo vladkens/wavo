@@ -600,6 +600,7 @@ const WINDOW_MS: u32 = 60_000;
 ///
 /// This is not part of wavo's public API: it may change in any release.
 #[doc(hidden)]
+#[non_exhaustive]
 pub struct Stream {
   inner: StreamInner,
   /// Samples pushed so far.
@@ -610,7 +611,10 @@ enum StreamInner {
   Moss(moss::long::Stream),
   Pieces(PieceStream),
   /// A VAD was given: the audio is kept and `transcribe_long` runs at the end.
-  Buffered { options: Options, pcm: Vec<f32> },
+  Buffered {
+    options: Options,
+    pcm: Vec<f32>,
+  },
 }
 
 /// The rolling stream of every family but MOSS: pieces cut by [`split`], transcribed one by one.
@@ -638,13 +642,49 @@ impl Stream {
   ///
   /// As [`Model::transcribe_long`].
   pub fn push(&mut self, model: &Model, samples: &[f32]) -> Result<()> {
-    self.total += samples.len();
     match (&mut self.inner, &model.family) {
-      (StreamInner::Moss(s), Family::Moss(m)) => s.push(m, samples),
-      (StreamInner::Moss(_), _) => unreachable!("a MOSS stream on another family"),
-      (StreamInner::Pieces(p), _) => p.push(model, samples),
+      (StreamInner::Moss(s), Family::Moss(m)) => {
+        self.total += samples.len();
+        s.push(m, samples)
+      }
+      (StreamInner::Moss(_), _) => {
+        Err(Error::Model("stream used with a different model family".into()))
+      }
+      (StreamInner::Pieces(p), _) => {
+        self.total += samples.len();
+        p.push(model, samples)
+      }
       (StreamInner::Buffered { pcm, .. }, _) => {
+        self.total += samples.len();
         pcm.extend_from_slice(samples);
+        Ok(())
+      }
+    }
+  }
+
+  /// As [`Self::push`], taking ownership of `samples` so the first staging buffer moves into the
+  /// stream without allocating a second copy.
+  pub fn push_owned(&mut self, model: &Model, samples: Vec<f32>) -> Result<()> {
+    let added = samples.len();
+    match (&mut self.inner, &model.family) {
+      (StreamInner::Moss(s), Family::Moss(m)) => {
+        self.total += added;
+        s.push_owned(m, samples)
+      }
+      (StreamInner::Moss(_), _) => {
+        Err(Error::Model("stream used with a different model family".into()))
+      }
+      (StreamInner::Pieces(p), _) => {
+        self.total += added;
+        p.push_owned(model, samples)
+      }
+      (StreamInner::Buffered { pcm, .. }, _) => {
+        self.total += added;
+        if pcm.is_empty() {
+          *pcm = samples;
+        } else {
+          pcm.extend_from_slice(&samples);
+        }
         Ok(())
       }
     }
@@ -664,7 +704,9 @@ impl Stream {
   pub fn finish(self, model: &Model) -> Result<(Transcript, Vec<usize>)> {
     match (self.inner, &model.family) {
       (StreamInner::Moss(s), Family::Moss(m)) => s.finish(m),
-      (StreamInner::Moss(_), _) => unreachable!("a MOSS stream on another family"),
+      (StreamInner::Moss(_), _) => {
+        Err(Error::Model("stream used with a different model family".into()))
+      }
       (StreamInner::Pieces(p), _) => p.finish(model),
       (StreamInner::Buffered { options, pcm }, _) => {
         let (mut starts, mut tokens) = (Vec::new(), 0);
@@ -682,7 +724,24 @@ impl Stream {
 impl PieceStream {
   fn push(&mut self, model: &Model, samples: &[f32]) -> Result<()> {
     self.buf.extend_from_slice(samples);
-    while let Some(cut) = split::cut_one(&self.buf, self.window) {
+    self.drain_ready(model)
+  }
+
+  fn push_owned(&mut self, model: &Model, samples: Vec<f32>) -> Result<()> {
+    if self.buf.is_empty() {
+      self.buf = samples;
+    } else {
+      self.buf.extend_from_slice(&samples);
+    }
+    self.drain_ready(model)
+  }
+
+  /// Cuts only once `buf` holds `max_samples + MIN_TAIL` so `split::next_cut` is never clamped by
+  /// an upload chunk boundary.
+  fn drain_ready(&mut self, model: &Model) -> Result<()> {
+    let need = split::max_samples(self.window).saturating_add(split::MIN_TAIL);
+    while self.buf.len() >= need {
+      let Some(cut) = split::cut_one(&self.buf, self.window) else { break };
       self.piece(model, cut)?;
     }
     Ok(())
@@ -690,11 +749,12 @@ impl PieceStream {
 
   /// Transcribes and appends the first `cut` samples of the buffer.
   fn piece(&mut self, model: &Model, cut: usize) -> Result<()> {
-    let ranges = [self.offset..self.offset + cut];
+    let range = self.offset..self.offset + cut;
+    let ranges = std::slice::from_ref(&range);
     let mut t = model.transcribe_one(&self.buf[..cut], &self.options, self.boost.as_ref())?;
-    shift(&mut t.tokens, &ranges);
-    shift_utterances(&mut t.utterances, &ranges);
-    shift_events(&mut t.events, &ranges);
+    shift(&mut t.tokens, ranges);
+    shift_utterances(&mut t.utterances, ranges);
+    shift_events(&mut t.events, ranges);
 
     self.starts.push(self.tokens);
     self.tokens += t.tokens.len();
@@ -716,6 +776,9 @@ impl PieceStream {
   }
 
   fn finish(mut self, model: &Model) -> Result<(Transcript, Vec<usize>)> {
+    while let Some(cut) = split::cut_one(&self.buf, self.window) {
+      self.piece(model, cut)?;
+    }
     let cut = self.buf.len();
     self.piece(model, cut)?;
     let mut out = self.out;

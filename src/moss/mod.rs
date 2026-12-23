@@ -749,6 +749,9 @@ struct ProbeQueue {
 struct ProbeState {
   /// Number of `on_gpu_group` waves currently polling `queue`.
   active_waves: usize,
+  /// Number of incompatible or drained probes handed off to acquire `on.arena` directly.
+  /// New `on_gpu_group` waves wait until this returns to zero so they cannot starve them.
+  waiting_direct: usize,
   queue: VecDeque<ProbeJob>,
 }
 
@@ -756,8 +759,15 @@ struct ProbeState {
 enum ProbeOutcome {
   Done(Result<Transcript>),
   /// Returned when the last active wave exited before popping this job, so the caller can reuse
-  /// its precomputed mel buffer without recomputing it.
-  Retry(Vec<f32>),
+  /// its precomputed mel buffer without recomputing it. When `direct` is `true`, the caller holds
+  /// one `waiting_direct` ticket and acquires `on.arena` directly.
+  Retry {
+    mel: Vec<f32>,
+    direct: bool,
+  },
+  /// Returned when a piggybacked probe exhausted its scaled token budget without EOS, so the
+  /// caller retries at `max_budget` while reusing its precomputed mel buffer.
+  RetryFullBudget(Vec<f32>),
 }
 
 struct ProbeJob {
@@ -765,6 +775,7 @@ struct ProbeJob {
   chunk_toks: Vec<usize>,
   plan: Plan,
   budget: usize,
+  max_budget: usize,
   cols: usize,
   clip_ms: u32,
   max_duration_ms: u32,
@@ -780,6 +791,32 @@ impl ProbeQueue {
     self.state.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
+  /// Waits outside `on.arena` while a drained incompatible probe holds a direct handoff ticket.
+  fn wait_turn(&self) {
+    let state = self.lock();
+    drop(self.wake.wait_while(state, |s| s.waiting_direct > 0));
+  }
+
+  /// Returns `true` when at least one drained probe still holds a direct handoff ticket.
+  fn has_waiting_direct(&self) -> bool {
+    self.lock().waiting_direct > 0
+  }
+
+  fn job_fits(
+    job: &ProbeJob,
+    max_enc_chunks: usize,
+    max_audio: usize,
+    max_rows: usize,
+    cap: usize,
+  ) -> bool {
+    let chunks = job.chunk_toks.len();
+    let audio: usize = job.chunk_toks.iter().sum();
+    chunks <= max_enc_chunks
+      && audio <= max_audio
+      && job.plan.prompt_len.saturating_sub(1) <= max_rows
+      && job.cols <= cap
+  }
+
   /// Pops the first queued probe that fits inside the active wave's arena and slot capacities.
   fn pop_fitting(
     &self,
@@ -789,20 +826,58 @@ impl ProbeQueue {
     cap: usize,
   ) -> Option<ProbeJob> {
     let mut state = self.lock();
-    let pos = state.queue.iter().position(|job| {
-      let chunks = job.chunk_toks.len();
-      let audio: usize = job.chunk_toks.iter().sum();
-      chunks <= max_enc_chunks
-        && audio <= max_audio
-        && job.plan.prompt_len.saturating_sub(1) <= max_rows
-        && job.cols <= cap
-    })?;
+    let pos = state
+      .queue
+      .iter()
+      .position(|job| Self::job_fits(job, max_enc_chunks, max_audio, max_rows, cap))?;
     state.queue.remove(pos)
+  }
+
+  /// Returns `true` when at least one queued probe cannot fit this wave's arena or slot caps.
+  fn has_incompatible(
+    &self,
+    max_enc_chunks: usize,
+    max_audio: usize,
+    max_rows: usize,
+    cap: usize,
+  ) -> bool {
+    let state = self.lock();
+    state.queue.iter().any(|job| !Self::job_fits(job, max_enc_chunks, max_audio, max_rows, cap))
+  }
+}
+
+/// Releases one `waiting_direct` ticket once a handed-off probe acquires `on.arena` or unwinds.
+struct DirectGuard<'a> {
+  probes: &'a ProbeQueue,
+  active: bool,
+}
+
+impl<'a> DirectGuard<'a> {
+  fn new(probes: &'a ProbeQueue) -> Self {
+    Self { probes, active: true }
+  }
+
+  fn release(&mut self) {
+    if !self.active {
+      return;
+    }
+    self.active = false;
+    let mut state = self.probes.lock();
+    state.waiting_direct = state.waiting_direct.saturating_sub(1);
+    if state.waiting_direct == 0 {
+      self.probes.wake.notify_all();
+    }
+  }
+}
+
+impl Drop for DirectGuard<'_> {
+  fn drop(&mut self) {
+    self.release();
   }
 }
 
 /// Marks one `on_gpu_group` wave as active and wakes waiting probes (clearing any unpopped jobs
-/// so waiters retry or run directly) when the last wave exits.
+/// with direct handoff tickets) when the last wave exits.
 struct WaveGuard<'a>(&'a ProbeQueue);
 
 impl<'a> WaveGuard<'a> {
@@ -817,8 +892,10 @@ impl Drop for WaveGuard<'_> {
     let mut state = self.0.lock();
     state.active_waves = state.active_waves.saturating_sub(1);
     if state.active_waves == 0 {
-      for job in state.queue.drain(..) {
-        let _ = job.reply.send(ProbeOutcome::Retry(job.mel));
+      while let Some(job) = state.queue.pop_front() {
+        if job.reply.send(ProbeOutcome::Retry { mel: job.mel, direct: true }).is_ok() {
+          state.waiting_direct += 1;
+        }
       }
       self.0.wake.notify_all();
     }
@@ -860,8 +937,14 @@ enum PendingInput<'a> {
 /// slot) -> `Done` (mel frames dropped, compact speaker profiles stored).
 enum WindowState<'a> {
   Pending(PendingInput<'a>),
-  Active { mel: Vec<f32>, guard: DecodeGuard<'a>, out: Vec<u32> },
+  Active {
+    mel: Vec<f32>,
+    guard: DecodeGuard<'a>,
+    out: Vec<u32>,
+  },
   Done(WindowOutput),
+  /// Scaled token budget filled without EOS; retry at `max_budget` after the wave exits.
+  Retry,
   /// Transient placeholder while moving an owned `Mel` buffer out of `Pending` into `Active`.
   Empty,
 }
@@ -871,6 +954,7 @@ struct WaveItem<'a> {
   chunk_toks: Vec<usize>,
   plan: Plan,
   budget: usize,
+  max_budget: usize,
   clip_ms: u32,
   max_duration_ms: u32,
   state: WindowState<'a>,
@@ -885,6 +969,7 @@ impl<'a> From<Prepared<'a>> for WaveItem<'a> {
       chunk_toks: p.chunk_toks,
       plan: p.plan,
       budget: p.budget,
+      max_budget: p.budget,
       clip_ms: p.clip_ms,
       max_duration_ms: p.max_duration_ms,
       state: WindowState::Pending(PendingInput::Pcm(p.pcm)),
@@ -899,6 +984,7 @@ impl<'a> From<ProbeJob> for WaveItem<'a> {
       chunk_toks: job.chunk_toks,
       plan: job.plan,
       budget: job.budget,
+      max_budget: job.max_budget,
       clip_ms: job.clip_ms,
       max_duration_ms: job.max_duration_ms,
       state: WindowState::Pending(PendingInput::Mel(job.mel)),
@@ -907,12 +993,29 @@ impl<'a> From<ProbeJob> for WaveItem<'a> {
   }
 }
 
+/// Inserts a probe into a recycled slot in `items`, avoiding unbounded `items` growth during
+/// sustained probe traffic.
+fn alloc_probe_item<'a>(
+  items: &mut Vec<WaveItem<'a>>,
+  free_probes: &mut Vec<usize>,
+  job: ProbeJob,
+) -> usize {
+  if let Some(wi) = free_probes.pop() {
+    items[wi] = WaveItem::from(job);
+    wi
+  } else {
+    let wi = items.len();
+    items.push(WaveItem::from(job));
+    wi
+  }
+}
+
 impl WaveItem<'_> {
   /// Remaining generation budget for an active wave item after `after` speculative steps.
   fn remaining_budget(&self, after: usize) -> usize {
     match &self.state {
       WindowState::Active { out, .. } => self.budget.saturating_sub(out.len() + after),
-      WindowState::Pending(_) | WindowState::Done(_) | WindowState::Empty => 0,
+      WindowState::Pending(_) | WindowState::Done(_) | WindowState::Retry | WindowState::Empty => 0,
     }
   }
 }
@@ -1060,19 +1163,30 @@ impl Moss {
     if !self.gpu_batched() {
       return self.transcribe(pcm, None, &[]);
     }
-    let Some(prep) = self.prepare(pcm, None, &[])? else {
+    let Some(mut prep) = self.prepare(pcm, None, &[])? else {
       return Ok(Transcript::default());
     };
     let (gpu, on) = match &self.backend {
       Backend::Gpu(b) => (&b.0, &b.1),
       _ => unreachable!("gpu_batched() checked"),
     };
+    let max_budget =
+      (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - prep.plan.prompt_len);
     let mut mel = Some(self.compute_window_mel(pcm));
+    let mut direct: Option<DirectGuard<'_>> = None;
     loop {
-      let guard = match on.arena.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
+      let guard = if direct.is_some() {
+        let g = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut dg) = direct.take() {
+          dg.release();
+        }
+        Some(g)
+      } else {
+        match on.arena.try_lock() {
+          Ok(guard) => Some(guard),
+          Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+          Err(TryLockError::WouldBlock) => None,
+        }
       };
       if let Some(guard) = guard {
         let mel = mel.take().unwrap();
@@ -1092,6 +1206,7 @@ impl Moss {
         chunk_toks: prep.chunk_toks.clone(),
         plan: prep.plan.clone(),
         budget: prep.budget,
+        max_budget,
         cols: prep.cols,
         clip_ms: prep.clip_ms,
         max_duration_ms: prep.max_duration_ms,
@@ -1100,8 +1215,17 @@ impl Moss {
       drop(state);
       match rx.recv() {
         Ok(ProbeOutcome::Done(res)) => return res,
-        Ok(ProbeOutcome::Retry(returned)) => {
+        Ok(ProbeOutcome::Retry { mel: returned, direct: go_direct }) => {
           mel = Some(returned);
+          if go_direct {
+            direct = Some(DirectGuard::new(&self.probes));
+          }
+          continue;
+        }
+        Ok(ProbeOutcome::RetryFullBudget(returned)) => {
+          mel = Some(returned);
+          prep.budget = max_budget;
+          prep.cols = (prep.plan.prompt_len + prep.budget).next_multiple_of(256).min(self.max_ctx);
           continue;
         }
         // In-flight wave errored out: run directly to surface the real GPU error.
@@ -1233,7 +1357,9 @@ impl Moss {
     }
     match &item.state {
       WindowState::Active { mel, .. } => mel,
-      WindowState::Done(_) => unreachable!("finished wave item re-entered a GPU slot"),
+      WindowState::Done(_) | WindowState::Retry => {
+        unreachable!("finished wave item re-entered a GPU slot")
+      }
       WindowState::Pending(_) | WindowState::Empty => unreachable!(),
     }
   }
@@ -1307,6 +1433,7 @@ impl Moss {
         on,
         &mut guard,
         &mel,
+        None,
         &prep.chunk_toks,
         &prep.plan,
         prep.budget,
@@ -1366,28 +1493,59 @@ impl Moss {
   }
 
   /// Collapses an `Active` wave item into `Done(WindowOutput)`, freeing its mel frames and decode
-  /// state immediately. Piggybacked probes send their transcript straight to their reply channel.
-  fn collapse(&self, item: &mut WaveItem<'_>) {
+  /// state immediately. Piggybacked probes send their transcript (or retry request on scaled
+  /// budget exhaustion) straight to their reply channel. Returns `true` when a probe slot was
+  /// collapsed so the wave can recycle its entry.
+  fn collapse(&self, item: &mut WaveItem<'_>) -> bool {
     if let Some(tx) = item.probe.take() {
+      let retry_mel = match &mut item.state {
+        WindowState::Active { mel, out, .. }
+          if out.len() >= item.budget
+            && item.budget < item.max_budget
+            && out.last().copied() != Some(self.cfg.eos_token_id) =>
+        {
+          Some(std::mem::take(mel))
+        }
+        _ => None,
+      };
+      if let Some(mel) = retry_mel {
+        let _ = tx.send(ProbeOutcome::RetryFullBudget(mel));
+        item.state = WindowState::Done(self.empty_output());
+        return true;
+      }
       let transcript = match &item.state {
         WindowState::Active { out, .. } => {
           let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, out);
           self.transcript_from_window(raw, segments, item.clip_ms, None)
         }
-        WindowState::Pending(_) | WindowState::Done(_) | WindowState::Empty => Transcript::default(),
+        WindowState::Pending(_)
+        | WindowState::Done(_)
+        | WindowState::Retry
+        | WindowState::Empty => Transcript::default(),
       };
       let _ = tx.send(ProbeOutcome::Done(Ok(transcript)));
       item.state = WindowState::Done(self.empty_output());
-      return;
+      return true;
     }
     let output = match &item.state {
+      WindowState::Active { out, .. }
+        if out.len() >= item.budget
+          && item.budget < item.max_budget
+          && out.last().copied() != Some(self.cfg.eos_token_id) =>
+      {
+        // Drop mel frames now and retry at `max_budget` via the single-window path once the wave
+        // finishes, keeping batched and singleton decode semantics identical.
+        item.state = WindowState::Retry;
+        return false;
+      }
       WindowState::Active { mel, out, .. } => {
         self.finish_window(item.clip_ms, item.max_duration_ms, out, mel)
       }
       WindowState::Pending(_) | WindowState::Empty => self.empty_output(),
-      WindowState::Done(_) => return,
+      WindowState::Done(_) | WindowState::Retry => return false,
     };
     item.state = WindowState::Done(output);
+    false
   }
 
   /// Consumes a probe wave item into its [`Transcript`].
@@ -1397,7 +1555,9 @@ impl Moss {
         let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, &out);
         self.transcript_from_window(raw, segments, item.clip_ms, None)
       }
-      WindowState::Pending(_) | WindowState::Done(_) | WindowState::Empty => Transcript::default(),
+      WindowState::Pending(_) | WindowState::Done(_) | WindowState::Retry | WindowState::Empty => {
+        Transcript::default()
+      }
     }
   }
 
@@ -1408,7 +1568,7 @@ impl Moss {
       WindowState::Active { mel, out, .. } => {
         self.finish_window(item.clip_ms, item.max_duration_ms, &out, &mel)
       }
-      WindowState::Pending(_) | WindowState::Empty => self.empty_output(),
+      WindowState::Pending(_) | WindowState::Retry | WindowState::Empty => self.empty_output(),
     }
   }
 
@@ -1557,6 +1717,21 @@ impl Moss {
     self.lanes_for(cols)
   }
 
+  fn run_ane(&self, mel_all: &[f32], chunk_toks: &[usize]) -> Result<Option<Vec<f32>>> {
+    let Some(model) = &self.ane else {
+      return Ok(None);
+    };
+    let total_audio: usize = chunk_toks.iter().sum();
+    let (mels, h) = (self.cfg.audio.mel_bins, self.cfg.text.hidden);
+    let mel_frames = self.cfg.frontend.nb_max_frames;
+    let mut out = Vec::with_capacity(total_audio * h);
+    for (ci, &toks) in chunk_toks.iter().enumerate() {
+      let mel = &mel_all[ci * mel_frames * mels..][..mel_frames * mels];
+      out.extend(ane::run(model, mel, &self.cfg, toks)?);
+    }
+    Ok(Some(out))
+  }
+
   #[allow(clippy::too_many_arguments)]
   fn on_gpu(
     &self,
@@ -1568,8 +1743,19 @@ impl Moss {
     budget: usize,
     decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
+    let ane_audio = self.run_ane(mel_all, chunk_toks)?;
     let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    self.on_gpu_locked(gpu, on, &mut guard, mel_all, chunk_toks, plan, budget, decode_guard)
+    self.on_gpu_locked(
+      gpu,
+      on,
+      &mut guard,
+      mel_all,
+      ane_audio.as_deref(),
+      chunk_toks,
+      plan,
+      budget,
+      decode_guard,
+    )
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1579,6 +1765,7 @@ impl Moss {
     on: &OnGpu,
     guard: &mut MutexGuard<'_, Option<Arena>>,
     mel_all: &[f32],
+    ane_audio: Option<&[f32]>,
     chunk_toks: &[usize],
     plan: &Plan,
     budget: usize,
@@ -1592,18 +1779,6 @@ impl Moss {
     let (mels, d, h) = (self.cfg.audio.mel_bins, self.cfg.audio.d_model, self.cfg.text.hidden);
     let (src, mel_frames, merge) =
       (self.cfg.audio.max_src_pos, self.cfg.frontend.nb_max_frames, self.cfg.adaptor.merge_size);
-
-    let ane_audio = match &self.ane {
-      Some(model) => {
-        let mut out = Vec::with_capacity(total_audio * h);
-        for (ci, &toks) in chunk_toks.iter().enumerate() {
-          let mel = &mel_all[ci * mel_frames * mels..][..mel_frames * mels];
-          out.extend(ane::run(model, mel, &self.cfg, toks)?);
-        }
-        Some(out)
-      }
-      None => None,
-    };
 
     let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
     let a = match guard.take() {
@@ -1816,6 +1991,20 @@ impl Moss {
     Ok(out)
   }
 
+  /// Acquires `on.arena` without bypassing a drained incompatible probe's direct handoff ticket,
+  /// rechecking `waiting_direct` after locking and releasing `on.arena` if a ticket arrived while
+  /// waiting.
+  fn lock_arena_fair<'a>(&self, on: &'a OnGpu) -> MutexGuard<'a, Option<Arena>> {
+    loop {
+      self.probes.wait_turn();
+      let guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+      if !self.probes.has_waiting_direct() {
+        return guard;
+      }
+      drop(guard);
+    }
+  }
+
   /// Decodes `group` continuously across up to [`MAX_LANES`] GPU slots (`self.lanes_for(cap)`):
   /// each lane keeps its own KV cache and stopping guard, and whenever a lane finishes while more
   /// windows remain in `group`, the next queued window is prefilled into that exact free slot so
@@ -1833,690 +2022,797 @@ impl Moss {
     let mut order: Vec<usize> = (0..group.len()).collect();
     order.sort_by(|&a, &b| group[b].plan.prompt_len.cmp(&group[a].plan.prompt_len).then(a.cmp(&b)));
 
-    let cap = group.iter().map(|w| w.cols).max().unwrap();
-    let lanes = group.len().min(self.lanes_for(cap));
-    let init = &order[..lanes];
-    let ids_len = lanes * cap;
-    let max_prefill = group.iter().map(|w| w.plan.prompt_len - 1).max().unwrap();
-    let init_chunks: usize = init.iter().map(|&wi| group[wi].chunk_toks.len()).sum();
-    let max_single_chunks: usize = group.iter().map(|w| w.chunk_toks.len()).max().unwrap();
-    let total_chunks = init_chunks.max(max_single_chunks);
-    let max_audio = group.iter().map(|w| w.chunk_toks.iter().sum::<usize>()).max().unwrap();
+    let group_len = group.len();
+    let group_cols: Vec<usize> = group.iter().map(|w| w.cols).collect();
+    let group_pcm: Vec<&'a [f32]> = group.iter().map(|w| w.pcm).collect();
     let (mels, d, h) = (self.cfg.audio.mel_bins, self.cfg.audio.d_model, self.cfg.text.hidden);
     let (src, mel_frames, merge) =
       (self.cfg.audio.max_src_pos, self.cfg.frontend.nb_max_frames, self.cfg.adaptor.merge_size);
     let hd = d / self.cfg.audio.heads;
 
-    let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    let a = match guard.take() {
-      Some(a)
-        if a.enc.as_ref().is_none_or(|e| e.enc_chunks >= total_chunks)
-          && a.max_audio >= max_audio
-          && a.lm.rows >= max_prefill
-          && a.lm.cols >= cap
-          && a.lm.lanes >= lanes
-          && a.lm.is_q8()
-          && a.ids_len >= ids_len =>
-      {
-        guard.insert(a)
-      }
-      old => {
-        let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
-        let enc_chunks =
-          fit(total_chunks, old.as_ref().and_then(|a| a.enc.as_ref()).map(|e| e.enc_chunks));
-        let max_audio = fit(max_audio, old.as_ref().map(|a| a.max_audio));
-        let rows = fit(max_prefill, old.as_ref().map(|a| a.lm.rows));
-        // Shrink `cols` after a much wider prior request so high-water latching doesn't starve
-        // concurrent batch size on later shorter windows.
-        let prev_cols = old.as_ref().map(|a| a.lm.cols).filter(|&pc| pc <= cap.saturating_mul(2));
-        let cols = fit(cap, prev_cols).min(self.max_ctx);
-        let lanes =
-          fit(lanes, old.as_ref().map(|a| a.lm.lanes)).min(self.lanes_for(cols)).max(lanes);
-        let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
-        drop(old);
-
-        let audio_rows = max_audio.next_multiple_of(64);
-        let batch_max = if gpu.supports_batched_attention(hd) { enc_chunks.min(4) } else { 1 };
-        let enc_rows = (batch_max * src).next_multiple_of(64);
-        let enc_t = transformer::Buffers {
-          x: gpu.buffer(enc_rows * d),
-          y: gpu.buffer(enc_rows * d),
-          qkv: gpu.buffer((enc_rows * 3 * d).max(2 * src * (3 * mels).next_multiple_of(32))),
-          h: gpu.buffer((batch_max * src * self.cfg.audio.ffn).max(2 * src * d)),
-          s: gpu.buffer(gpu.scores_len(src, self.cfg.audio.heads, hd, false)),
-        };
-        let enc = Some(EncArena {
-          enc_mel: gpu.buffer(mel_frames * mels),
-          enc_t,
-          enc_mels: gpu.buffer(enc_chunks * mel_frames * mels),
-          enc_chunks,
-          adaptor_in: gpu.buffer((audio_rows * merge) * d),
-          adaptor_out: gpu.buffer(audio_rows * h),
-        });
-        let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
-        guard.insert(Arena {
-          enc,
-          adaptor_h: gpu.buffer(audio_rows * h),
-          max_audio,
-          lm: on.lm.batch_buffers_q8(gpu, rows, cols, lanes, &table),
-          single: None,
-          ids: gpu.buffer(ids_len),
-          ids_len,
-          read: gpu.readback(ids_len),
-          steps_groups: Vec::new(),
-        })
-      }
-    };
-
-    let max_enc_chunks = a.enc.as_ref().map_or(usize::MAX, |e| e.enc_chunks);
-    let max_audio_cap = a.max_audio;
-    let max_rows_cap = a.lm.rows;
-    let _wave = WaveGuard::enter(&self.probes);
-
-    let group_len = group.len();
-    let mut items: Vec<WaveItem<'a>> = group.into_iter().map(WaveItem::from).collect();
-    // Drain waiting probes into initial lanes before queued transcription windows, without
-    // exceeding the chunk count allocated for the replaced initial slot.
-    let mut init_slots: Vec<usize> = Vec::with_capacity(lanes);
+    let mut items: Vec<WaveItem<'a>> = group
+      .into_iter()
+      .map(|p| {
+        let max_budget =
+          (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - p.plan.prompt_len);
+        let mut item = WaveItem::from(p);
+        item.max_budget = max_budget;
+        item
+      })
+      .collect();
+    let mut free_probes: Vec<usize> = Vec::new();
     let mut next_order = 0usize;
-    for _ in 0..lanes {
-      let slot_chunks = items[order[next_order]].chunk_toks.len();
-      if let Some(job) =
-        self.probes.pop_fitting(max_enc_chunks.min(slot_chunks), max_audio_cap, max_rows_cap, cap)
-      {
-        let wi = items.len();
-        items.push(WaveItem::from(job));
-        init_slots.push(wi);
-      } else {
-        init_slots.push(order[next_order]);
-        next_order += 1;
-      }
-    }
-    let init = init_slots.as_slice();
+    let mut consecutive_probes = 0usize;
 
-    // Each initial lane's prompt, lane-major, with room for its generated tokens after it.
-    let mut bits = vec![0.0f32; ids_len];
-    for (lane, &wi) in init.iter().enumerate() {
-      for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
-        bits[lane * cap + j] = f32::from_bits(id);
-      }
-    }
-    gpu.write(&a.ids, &bits);
+    while next_order < order.len() {
+      let rem = &order[next_order..];
+      let cap = rem.iter().map(|&wi| group_cols[wi]).max().unwrap();
+      let lanes = rem.len().min(self.lanes_for(cap));
+      let rem_init = &rem[..lanes];
+      let ids_len = lanes * cap;
+      let max_prefill = rem.iter().map(|&wi| items[wi].plan.prompt_len - 1).max().unwrap();
+      let init_chunks: usize = rem_init.iter().map(|&wi| items[wi].chunk_toks.len()).sum();
+      let max_single_chunks: usize =
+        rem.iter().map(|&wi| items[wi].chunk_toks.len()).max().unwrap();
+      let total_chunks = init_chunks.max(max_single_chunks);
+      let max_audio =
+        rem.iter().map(|&wi| items[wi].chunk_toks.iter().sum::<usize>()).max().unwrap();
 
-    // Encoder, adaptor and prompt prefill of each initial lane into its own cache. With batched
-    // attention, the encoder chunks of the lanes that fit one pass of the weights batch into it,
-    // then each lane's adaptor and prompt prefill follow in order; a lane with more chunks runs
-    // alone, batching within itself.
-    let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
-    let small: Vec<bool> = init.iter().map(|&wi| items[wi].chunk_toks.len() <= batch_max).collect();
-    let grouped = batch_max > 1 && lanes > 1 && small.iter().any(|&s| s);
-    let mut mel_base = Vec::with_capacity(lanes);
-    if grouped {
-      let mut base = 0usize;
-      for (l, &wi) in init.iter().enumerate() {
-        mel_base.push(base);
-        if small[l] {
-          base += items[wi].chunk_toks.len();
-          let mel = self.activate(&mut items[wi]);
-          if let Some(enc) = &a.enc {
-            gpu.write_at(&enc.enc_mels, mel_base[l] * mel_frames * mels, mel);
+      let mut guard = self.lock_arena_fair(on);
+      let a = match guard.take() {
+        Some(a)
+          if a.enc.as_ref().is_none_or(|e| e.enc_chunks >= total_chunks)
+            && a.max_audio >= max_audio
+            && a.lm.rows >= max_prefill
+            && a.lm.cols >= cap
+            && a.lm.lanes >= lanes
+            && a.lm.is_q8()
+            && a.ids_len >= ids_len =>
+        {
+          guard.insert(a)
+        }
+        old => {
+          let fit = |n: usize, prev: Option<usize>| n.max(prev.unwrap_or(0));
+          let enc_chunks =
+            fit(total_chunks, old.as_ref().and_then(|a| a.enc.as_ref()).map(|e| e.enc_chunks));
+          let max_audio = fit(max_audio, old.as_ref().map(|a| a.max_audio));
+          let rows = fit(max_prefill, old.as_ref().map(|a| a.lm.rows));
+          // Shrink `cols` after a much wider prior request so high-water latching doesn't starve
+          // concurrent batch size on later shorter windows.
+          let prev_cols = old.as_ref().map(|a| a.lm.cols).filter(|&pc| pc <= cap.saturating_mul(2));
+          let cols = fit(cap, prev_cols).min(self.max_ctx);
+          let lanes =
+            fit(lanes, old.as_ref().map(|a| a.lm.lanes)).min(self.lanes_for(cols)).max(lanes);
+          let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
+          drop(old);
+
+          let audio_rows = max_audio.next_multiple_of(64);
+          let batch_max = if gpu.supports_batched_attention(hd) { enc_chunks.min(4) } else { 1 };
+          let enc_rows = (batch_max * src).next_multiple_of(64);
+          let enc_t = transformer::Buffers {
+            x: gpu.buffer(enc_rows * d),
+            y: gpu.buffer(enc_rows * d),
+            qkv: gpu.buffer((enc_rows * 3 * d).max(2 * src * (3 * mels).next_multiple_of(32))),
+            h: gpu.buffer((batch_max * src * self.cfg.audio.ffn).max(2 * src * d)),
+            s: gpu.buffer(gpu.scores_len(src, self.cfg.audio.heads, hd, false)),
+          };
+          let enc = Some(EncArena {
+            enc_mel: gpu.buffer(mel_frames * mels),
+            enc_t,
+            enc_mels: gpu.buffer(enc_chunks * mel_frames * mels),
+            enc_chunks,
+            adaptor_in: gpu.buffer((audio_rows * merge) * d),
+            adaptor_out: gpu.buffer(audio_rows * h),
+          });
+          let table = rope_table(self.cfg.text.rope_theta, self.cfg.text.head_dim, cols);
+          guard.insert(Arena {
+            enc,
+            adaptor_h: gpu.buffer(audio_rows * h),
+            max_audio,
+            lm: on.lm.batch_buffers_q8(gpu, rows, cols, lanes, &table),
+            single: None,
+            ids: gpu.buffer(ids_len),
+            ids_len,
+            read: gpu.readback(ids_len),
+            steps_groups: Vec::new(),
+          })
+        }
+      };
+
+      let max_enc_chunks = a.enc.as_ref().map_or(usize::MAX, |e| e.enc_chunks);
+      let max_audio_cap = a.max_audio;
+      let max_rows_cap = a.lm.rows;
+      let has_enc = a.enc.is_some();
+      let _wave = WaveGuard::enter(&self.probes);
+
+      // Drain waiting probes into initial lanes without overrunning `enc_chunks` for remaining
+      // original slots and without letting sustained probe traffic starve transcription windows.
+      let mut init_slots: Vec<usize> = Vec::with_capacity(lanes);
+      let mut rem_chunks = max_enc_chunks;
+      let mut drain_for_probe =
+        self.probes.has_incompatible(max_enc_chunks, max_audio_cap, max_rows_cap, cap);
+      let mut tail_probes = 0usize;
+      for l in 0..lanes {
+        let orig_tail: usize = if has_enc {
+          order[next_order..next_order + (lanes - 1 - l)]
+            .iter()
+            .map(|&wi| items[wi].chunk_toks.len())
+            .sum()
+        } else {
+          0
+        };
+        let probe_chunks_cap =
+          if has_enc { rem_chunks.saturating_sub(orig_tail) } else { usize::MAX };
+        let allow_probe = consecutive_probes == 0 || next_order >= order.len();
+        let picked = if allow_probe {
+          self.probes.pop_fitting(probe_chunks_cap, max_audio_cap, max_rows_cap, cap)
+        } else {
+          None
+        };
+        if let Some(job) = picked {
+          if has_enc {
+            rem_chunks -= job.chunk_toks.len();
+          }
+          let wi = alloc_probe_item(&mut items, &mut free_probes, job);
+          init_slots.push(wi);
+          consecutive_probes += 1;
+        } else {
+          let wi = order[next_order];
+          if has_enc {
+            rem_chunks -= items[wi].chunk_toks.len();
+          }
+          init_slots.push(wi);
+          next_order += 1;
+          consecutive_probes = 0;
+        }
+      }
+      let init = init_slots.as_slice();
+
+      // Each initial lane's prompt, lane-major, with room for its generated tokens after it.
+      let mut bits = vec![0.0f32; ids_len];
+      for (lane, &wi) in init.iter().enumerate() {
+        for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
+          bits[lane * cap + j] = f32::from_bits(id);
+        }
+      }
+      gpu.write(&a.ids, &bits);
+
+      // Encoder, adaptor and prompt prefill of each initial lane into its own cache. With batched
+      // attention, the encoder chunks of the lanes that fit one pass of the weights batch into it,
+      // then each lane's adaptor and prompt prefill follow in order; a lane with more chunks runs
+      // alone, batching within itself.
+      let batch_max = if gpu.supports_batched_attention(hd) { 4 } else { 1 };
+      let small: Vec<bool> =
+        init.iter().map(|&wi| items[wi].chunk_toks.len() <= batch_max).collect();
+      let grouped = batch_max > 1 && lanes > 1 && small.iter().any(|&s| s);
+      let mut mel_base = Vec::with_capacity(lanes);
+      if grouped {
+        let mut base = 0usize;
+        for (l, &wi) in init.iter().enumerate() {
+          mel_base.push(base);
+          if small[l] {
+            base += items[wi].chunk_toks.len();
+            let mel = self.activate(&mut items[wi]);
+            if let Some(enc) = &a.enc {
+              gpu.write_at(&enc.enc_mels, mel_base[l] * mel_frames * mels, mel);
+            }
           }
         }
       }
-    }
 
-    let mut first_groups = Vec::new();
-    if grouped {
-      gpu.run(&mut first_groups, &a.ids, &a.read, 1, |pass| {
-        // A lane's prompt prefill from the adaptor's rows in `a.adaptor_h`.
-        let lm_prefill = |pass: &mut Pass, lane: usize| {
-          let w = &items[init[lane]];
-          pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
-          for &(ids_off, row, len) in &w.plan.text_spans {
-            on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
-          }
-          on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
-        };
-        let (Some(enc), Some(encoder), Some(adaptor)) = (&a.enc, &on.encoder, &on.adaptor) else {
-          for (lane, &is_small) in small.iter().enumerate().take(lanes) {
-            if is_small {
-              lm_prefill(pass, lane);
+      let mut first_groups = Vec::new();
+      if grouped {
+        gpu.run(&mut first_groups, &a.ids, &a.read, 1, |pass| {
+          // A lane's prompt prefill from the adaptor's rows in `a.adaptor_h`.
+          let lm_prefill = |pass: &mut Pass, lane: usize| {
+            let w = &items[init[lane]];
+            pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+            for &(ids_off, row, len) in &w.plan.text_spans {
+              on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
             }
-          }
-          return;
-        };
-        let pos_buf = &encoder.pos_buf;
-        let mut lane = 0;
-        while lane < lanes {
-          if !small[lane] {
-            lane += 1;
-            continue;
-          }
-          // Whole lanes whose chunks fit this pass.
-          let mut take = 0;
-          let mut total = 0;
-          while lane + take < lanes
-            && small[lane + take]
-            && total + items[init[lane + take]].chunk_toks.len() <= batch_max
-          {
-            total += items[init[lane + take]].chunk_toks.len();
-            take += 1;
-          }
-          let mut row = 0;
-          for l in lane..lane + take {
-            for ci in 0..items[init[l]].chunk_toks.len() {
-              pass.copy_rows(
-                &enc.enc_mels,
-                &enc.enc_mel,
-                &[((mel_base[l] + ci) * mel_frames, 0, mel_frames)],
-                mels,
-              );
-              pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
-              encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
-              pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
-              row += 1;
+            on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+          };
+          let (Some(enc), Some(encoder), Some(adaptor)) = (&a.enc, &on.encoder, &on.adaptor) else {
+            for (lane, &is_small) in small.iter().enumerate().take(lanes) {
+              if is_small {
+                lm_prefill(pass, lane);
+              }
             }
-          }
-          encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
-          let mut y = 0;
-          for (l, &wi) in init.iter().enumerate().skip(lane).take(take) {
-            let item = &items[wi];
-            let mut copies = Vec::with_capacity(item.chunk_toks.len());
-            let mut dst = 0;
-            for &toks in &item.chunk_toks {
-              let enc_frames = toks * merge;
-              copies.push((y * src, dst, enc_frames));
-              dst += enc_frames;
-              y += 1;
-            }
-            pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
-            let total_audio: usize = item.chunk_toks.iter().sum();
-            adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
-            lm_prefill(pass, l);
-          }
-          lane += take;
-        }
-      })?;
-    }
-    let prefill_one = |groups: &mut Groups,
-                       w: &mut WaveItem<'a>,
-                       lane: usize,
-                       id_src: &Buffer,
-                       id_base: usize|
-     -> Result<()> {
-      let total_audio: usize = w.chunk_toks.iter().sum();
-      let prefill = w.plan.prompt_len - 1;
-      let mel = self.activate(w);
-      if let Some(enc) = &a.enc {
-        gpu.write(&enc.enc_mels, mel);
-      }
-      let w: &WaveItem<'a> = w;
-      gpu.run(groups, &a.ids, &a.read, 1, |pass| {
-        if let (Some(enc), Some(encoder), Some(adaptor)) = (&a.enc, &on.encoder, &on.adaptor) {
+            return;
+          };
           let pos_buf = &encoder.pos_buf;
-          let chunks = w.chunk_toks.len();
-          let mut dst_row = 0usize;
-          if batch_max > 1 && chunks > 1 {
-            let mut ci = 0;
-            while ci < chunks {
-              let batch = (chunks - ci).min(batch_max);
-              for b in 0..batch {
+          let mut lane = 0;
+          while lane < lanes {
+            if !small[lane] {
+              lane += 1;
+              continue;
+            }
+            // Whole lanes whose chunks fit this pass.
+            let mut take = 0;
+            let mut total = 0;
+            while lane + take < lanes
+              && small[lane + take]
+              && total + items[init[lane + take]].chunk_toks.len() <= batch_max
+            {
+              total += items[init[lane + take]].chunk_toks.len();
+              take += 1;
+            }
+            let mut row = 0;
+            for l in lane..lane + take {
+              for ci in 0..items[init[l]].chunk_toks.len() {
                 pass.copy_rows(
                   &enc.enc_mels,
                   &enc.enc_mel,
-                  &[((ci + b) * mel_frames, 0, mel_frames)],
+                  &[((mel_base[l] + ci) * mel_frames, 0, mel_frames)],
                   mels,
                 );
                 pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
                 encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
-                pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, b * src, src)], d);
+                pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
+                row += 1;
               }
-              encoder.blocks.record_batched(pass, &enc.enc_t, src, batch);
-              let mut copies = Vec::with_capacity(batch);
-              for (b, &toks) in w.chunk_toks[ci..ci + batch].iter().enumerate() {
+            }
+            encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
+            let mut y = 0;
+            for (l, &wi) in init.iter().enumerate().skip(lane).take(take) {
+              let item = &items[wi];
+              let mut copies = Vec::with_capacity(item.chunk_toks.len());
+              let mut dst = 0;
+              for &toks in &item.chunk_toks {
                 let enc_frames = toks * merge;
-                copies.push((b * src, dst_row, enc_frames));
-                dst_row += enc_frames;
+                copies.push((y * src, dst, enc_frames));
+                dst += enc_frames;
+                y += 1;
               }
               pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
-              ci += batch;
+              let total_audio: usize = item.chunk_toks.iter().sum();
+              adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
+              lm_prefill(pass, l);
             }
-          } else {
-            for (ci, &toks) in w.chunk_toks.iter().enumerate() {
-              pass.copy_rows(
-                &enc.enc_mels,
-                &enc.enc_mel,
-                &[(ci * mel_frames, 0, mel_frames)],
-                mels,
-              );
-              pass.copy_rows(pos_buf, &enc.enc_t.x, &[(0, 0, src)], d);
-              encoder.record(pass, &enc.enc_mel, &enc.enc_t, mels, src);
-              let enc_frames = toks * merge;
-              pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &[(0, dst_row, enc_frames)], d);
-              dst_row += enc_frames;
-            }
+            lane += take;
           }
-          adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
-        }
-        pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
-        for &(ids_off, row, len) in &w.plan.text_spans {
-          on.lm.record_embed(pass, &a.lm, (id_src, id_base + ids_off), len, row);
-        }
-        on.lm.record_rows_at(pass, &a.lm, prefill, 0, lane);
-      })?;
-      Ok(())
-    };
-
-    for (lane, &wi) in init.iter().enumerate() {
-      if grouped && small[lane] {
-        continue;
+        })?;
       }
-      prefill_one(&mut first_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
-    }
-
-    // Steps for all active slots using contiguous `qwen3_batch.wgsl` kernels (GQA-paired
-    // attention, fused Q/K norm + RoPE + pack, 2-stage batched argmax, compact readback),
-    // live-lane compaction (finished lanes consume zero projection/attention work), per-ping
-    // bind-group caches, and continuous slot refill as queued windows become ready.
-    let vocab = on.lm.vocab;
-    let width = on.lm.logits_width();
-    let mut slot_item: Vec<Option<usize>> = init.iter().map(|&wi| Some(wi)).collect();
-    let mut slot_ids: Option<Buffer> = (items.len() > lanes).then(|| gpu.buffer(cap));
-    let mut cur_tok: Vec<u32> =
-      init.iter().map(|&wi| *items[wi].plan.text_ids.last().unwrap()).collect();
-    let mut cur_pos: Vec<usize> = init.iter().map(|&wi| items[wi].plan.prompt_len - 1).collect();
-    let mut active_mask: u32 = 0;
-    for (lane, &wi) in init.iter().enumerate() {
-      if items[wi].budget > 0 {
-        active_mask |= 1u32 << lane;
-      } else {
-        self.collapse(&mut items[wi]);
-        slot_item[lane] = None;
-      }
-    }
-    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
-    let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
-    let read_fast = gpu.readback((AHEAD + 1) * lanes);
-    let mut fresh_groups = [Groups::new(), Groups::new()];
-    let mut spec_groups = [Groups::new(), Groups::new()];
-    let mut refill_groups = Groups::new();
-    let mut tok_bits = vec![0.0f32; lanes];
-    let mut pos_bits = vec![0.0f32; lanes];
-    let mut ping = 0usize;
-
-    let batch_len =
-      |items: &[WaveItem<'_>], slots: &[Option<usize>], mask: u32, after: usize| -> usize {
-        if mask == 0 {
-          return 0;
+      let prefill_one = |groups: &mut Groups,
+                         w: &mut WaveItem<'a>,
+                         lane: usize,
+                         id_src: &Buffer,
+                         id_base: usize|
+       -> Result<()> {
+        let total_audio: usize = w.chunk_toks.iter().sum();
+        let prefill = w.plan.prompt_len - 1;
+        let mel = self.activate(w);
+        if let Some(enc) = &a.enc {
+          gpu.write(&enc.enc_mels, mel);
         }
-        AHEAD.min(
-          slots
-            .iter()
-            .enumerate()
-            .filter_map(|(l, &opt)| ((mask >> l) & 1 != 0).then_some(opt?))
-            .map(|wi| items[wi].remaining_budget(after))
-            .min()
-            .unwrap_or(0),
-        )
+        let w: &WaveItem<'a> = w;
+        gpu.run(groups, &a.ids, &a.read, 1, |pass| {
+          if let (Some(enc), Some(encoder), Some(adaptor)) = (&a.enc, &on.encoder, &on.adaptor) {
+            let pos_buf = &encoder.pos_buf;
+            let chunks = w.chunk_toks.len();
+            let mut dst_row = 0usize;
+            if batch_max > 1 && chunks > 1 {
+              let mut ci = 0;
+              while ci < chunks {
+                let batch = (chunks - ci).min(batch_max);
+                for b in 0..batch {
+                  pass.copy_rows(
+                    &enc.enc_mels,
+                    &enc.enc_mel,
+                    &[((ci + b) * mel_frames, 0, mel_frames)],
+                    mels,
+                  );
+                  pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+                  encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
+                  pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, b * src, src)], d);
+                }
+                encoder.blocks.record_batched(pass, &enc.enc_t, src, batch);
+                let mut copies = Vec::with_capacity(batch);
+                for (b, &toks) in w.chunk_toks[ci..ci + batch].iter().enumerate() {
+                  let enc_frames = toks * merge;
+                  copies.push((b * src, dst_row, enc_frames));
+                  dst_row += enc_frames;
+                }
+                pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+                ci += batch;
+              }
+            } else {
+              for (ci, &toks) in w.chunk_toks.iter().enumerate() {
+                pass.copy_rows(
+                  &enc.enc_mels,
+                  &enc.enc_mel,
+                  &[(ci * mel_frames, 0, mel_frames)],
+                  mels,
+                );
+                pass.copy_rows(pos_buf, &enc.enc_t.x, &[(0, 0, src)], d);
+                encoder.record(pass, &enc.enc_mel, &enc.enc_t, mels, src);
+                let enc_frames = toks * merge;
+                pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &[(0, dst_row, enc_frames)], d);
+                dst_row += enc_frames;
+              }
+            }
+            adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
+          }
+          pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+          for &(ids_off, row, len) in &w.plan.text_spans {
+            on.lm.record_embed(pass, &a.lm, (id_src, id_base + ids_off), len, row);
+          }
+          on.lm.record_rows_at(pass, &a.lm, prefill, 0, lane);
+        })?;
+        Ok(())
       };
 
-    struct Pending {
-      rec: crate::gpu::Recorded,
-      n: usize,
-      max_pos: usize,
-      active_mask: u32,
-      active_lanes: Vec<usize>,
-      ping: usize,
-    }
-    let mut pending: Option<Pending> = None;
-
-    while active_mask != 0 {
-      let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
-        (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
-      } else {
-        let n = batch_len(&items, &slot_item, active_mask, 0);
-        if n == 0 {
-          break;
-        }
-        let mut active_lanes = Vec::with_capacity(lanes);
-        let mut max_pos = 0usize;
-        for lane in 0..lanes {
-          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-          if ((active_mask >> lane) & 1) != 0 {
-            tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
-            active_lanes.push(lane);
-            max_pos = max_pos.max(cur_pos[lane]);
-          }
-        }
-        let na = active_lanes.len();
-        let compact_mask = (1u32 << na) - 1;
-        gpu.write(&out_bufs[ping], &tok_bits[..na]);
-        gpu.write(&pos_bufs[ping], &pos_bits);
-        let rec =
-          gpu.record(&mut fresh_groups[ping], &out_bufs[ping], &read_fast, (n + 1) * na, |pass| {
-            for k in 0..n {
-              on.lm.record_batch_step_fast(
-                pass,
-                &a.lm,
-                &active_lanes,
-                (&out_bufs[ping], k * na),
-                &pos_bufs[ping],
-                max_pos + k,
-              );
-              pass.q35_argmax_b(
-                &a.lm.logits,
-                &a.lm.arg_scratch,
-                &out_bufs[ping],
-                na,
-                vocab,
-                width,
-                (k + 1) * na,
-                compact_mask,
-              );
-              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
-            }
-          });
-        (rec, n, active_mask, active_lanes, ping)
-      };
-
-      let na = rec_lanes.len();
-      let compact_mask = (1u32 << na) - 1;
-      let mut next: Option<Pending> = None;
-      let got = gpu.finish(rec, &read_fast, || {
-        let next_n = batch_len(&items, &slot_item, rec_mask, cur_n);
-        if next_n == 0 {
-          return;
-        }
-        let mut next_max_pos = 0usize;
-        for lane in 0..lanes {
-          if ((rec_mask >> lane) & 1) != 0 {
-            let pos_after = cur_pos[lane] + cur_n;
-            next_max_pos = next_max_pos.max(pos_after);
-            pos_bits[lane] = f32::from_bits(pos_after as u32);
-          } else {
-            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-          }
-        }
-        if next_max_pos + next_n >= a.lm.cols {
-          return;
-        }
-        let next_ping = 1 - cur_ping;
-        gpu.write(&pos_bufs[next_ping], &pos_bits);
-        let rec2 = gpu.record(
-          &mut spec_groups[next_ping],
-          &out_bufs[next_ping],
-          &read_fast,
-          (next_n + 1) * na,
-          |pass| {
-            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[next_ping], 0, na);
-            for k in 0..next_n {
-              on.lm.record_batch_step_fast(
-                pass,
-                &a.lm,
-                &rec_lanes,
-                (&out_bufs[next_ping], k * na),
-                &pos_bufs[next_ping],
-                next_max_pos + k,
-              );
-              pass.q35_argmax_b(
-                &a.lm.logits,
-                &a.lm.arg_scratch,
-                &out_bufs[next_ping],
-                na,
-                vocab,
-                width,
-                (k + 1) * na,
-                compact_mask,
-              );
-              pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
-            }
-          },
-        );
-        next = Some(Pending {
-          rec: rec2,
-          n: next_n,
-          max_pos: next_max_pos,
-          active_mask: rec_mask,
-          active_lanes: rec_lanes.clone(),
-          ping: next_ping,
-        });
-      })?;
-
-      let mut stopped = false;
-      for (ci, &lane) in rec_lanes.iter().enumerate() {
-        let Some(wi) = slot_item[lane] else { continue };
-        let item = &mut items[wi];
-        let WindowState::Active { guard, out, .. } = &mut item.state else {
+      for (lane, &wi) in init.iter().enumerate() {
+        if grouped && small[lane] {
           continue;
+        }
+        prefill_one(&mut first_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
+      }
+
+      // Steps for all active slots using contiguous `qwen3_batch.wgsl` kernels (GQA-paired
+      // attention, fused Q/K norm + RoPE + pack, 2-stage batched argmax, compact readback),
+      // live-lane compaction (finished lanes consume zero projection/attention work), per-ping
+      // bind-group caches, and continuous slot refill as queued windows become ready.
+      let vocab = on.lm.vocab;
+      let width = on.lm.logits_width();
+      let mut slot_item: Vec<Option<usize>> = init.iter().map(|&wi| Some(wi)).collect();
+      let mut slot_ids: Option<Buffer> = (items.len() > lanes).then(|| gpu.buffer(cap));
+      let mut cur_tok: Vec<u32> =
+        init.iter().map(|&wi| *items[wi].plan.text_ids.last().unwrap()).collect();
+      let mut cur_pos: Vec<usize> = init.iter().map(|&wi| items[wi].plan.prompt_len - 1).collect();
+      let mut active_mask: u32 = 0;
+      for (lane, &wi) in init.iter().enumerate() {
+        if items[wi].budget > 0 {
+          active_mask |= 1u32 << lane;
+        } else {
+          if self.collapse(&mut items[wi]) && wi >= group_len {
+            free_probes.push(wi);
+          }
+          slot_item[lane] = None;
+        }
+      }
+      let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
+      let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
+      let read_fast = gpu.readback((AHEAD + 1) * lanes);
+      let mut fresh_groups = [Groups::new(), Groups::new()];
+      let mut spec_groups = [Groups::new(), Groups::new()];
+      let mut refill_groups = Groups::new();
+      let mut tok_bits = vec![0.0f32; lanes];
+      let mut pos_bits = vec![0.0f32; lanes];
+      let mut ping = 0usize;
+
+      let batch_len =
+        |items: &[WaveItem<'_>], slots: &[Option<usize>], mask: u32, after: usize| -> usize {
+          if mask == 0 {
+            return 0;
+          }
+          AHEAD.min(
+            slots
+              .iter()
+              .enumerate()
+              .filter_map(|(l, &opt)| ((mask >> l) & 1 != 0).then_some(opt?))
+              .map(|wi| items[wi].remaining_budget(after))
+              .min()
+              .unwrap_or(0),
+          )
         };
-        let mut finished = false;
-        for s in 0..cur_n {
-          let token = got[(s + 1) * na + ci].to_bits();
-          if guard.push(out, token) {
-            finished = true;
+
+      struct Pending {
+        rec: crate::gpu::Recorded,
+        n: usize,
+        max_pos: usize,
+        active_mask: u32,
+        active_lanes: Vec<usize>,
+        ping: usize,
+      }
+      let mut pending: Option<Pending> = None;
+
+      while active_mask != 0 {
+        let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
+          (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
+        } else {
+          let n = batch_len(&items, &slot_item, active_mask, 0);
+          if n == 0 {
             break;
           }
-          cur_tok[lane] = token;
-          cur_pos[lane] += 1;
-        }
-        if finished {
-          self.collapse(item);
-          active_mask &= !(1u32 << lane);
-          slot_item[lane] = None;
-          stopped = true;
-        }
-      }
-
-      // Refill all free slots immediately, prioritizing queued language-detection probes over
-      // remaining transcription windows. When multiple slots open in the same round, batch their
-      // encoder chunks (up to `batch_max`) and LM prefills into a single GPU pass.
-      let mut refilled = false;
-      {
-        let mut to_refill: Vec<(usize, usize)> = Vec::new();
-        for (lane, slot) in slot_item.iter().enumerate() {
-          if slot.is_some() {
-            continue;
-          }
-          if let Some(job) = self.probes.pop_fitting(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
-          {
-            let wi = items.len();
-            items.push(WaveItem::from(job));
-            if items[wi].budget == 0 {
-              self.collapse(&mut items[wi]);
-            } else {
-              to_refill.push((lane, wi));
+          let mut active_lanes = Vec::with_capacity(lanes);
+          let mut max_pos = 0usize;
+          for lane in 0..lanes {
+            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+            if ((active_mask >> lane) & 1) != 0 {
+              tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
+              active_lanes.push(lane);
+              max_pos = max_pos.max(cur_pos[lane]);
             }
-            continue;
           }
-          while next_order < order.len() {
-            let wi = order[next_order];
-            next_order += 1;
-            if items[wi].budget == 0 {
+          let na = active_lanes.len();
+          let compact_mask = (1u32 << na) - 1;
+          gpu.write(&out_bufs[ping], &tok_bits[..na]);
+          gpu.write(&pos_bufs[ping], &pos_bits);
+          let rec = gpu.record(
+            &mut fresh_groups[ping],
+            &out_bufs[ping],
+            &read_fast,
+            (n + 1) * na,
+            |pass| {
+              for k in 0..n {
+                on.lm.record_batch_step_fast(
+                  pass,
+                  &a.lm,
+                  &active_lanes,
+                  (&out_bufs[ping], k * na),
+                  &pos_bufs[ping],
+                  max_pos + k,
+                );
+                pass.q35_argmax_b(
+                  &a.lm.logits,
+                  &a.lm.arg_scratch,
+                  &out_bufs[ping],
+                  na,
+                  vocab,
+                  width,
+                  (k + 1) * na,
+                  compact_mask,
+                );
+                pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
+              }
+            },
+          );
+          (rec, n, active_mask, active_lanes, ping)
+        };
+
+        let na = rec_lanes.len();
+        let compact_mask = (1u32 << na) - 1;
+        let mut next: Option<Pending> = None;
+        let got = gpu.finish(rec, &read_fast, || {
+          let next_n = batch_len(&items, &slot_item, rec_mask, cur_n);
+          if next_n == 0 {
+            return;
+          }
+          let mut next_max_pos = 0usize;
+          for lane in 0..lanes {
+            if ((rec_mask >> lane) & 1) != 0 {
+              let pos_after = cur_pos[lane] + cur_n;
+              next_max_pos = next_max_pos.max(pos_after);
+              pos_bits[lane] = f32::from_bits(pos_after as u32);
+            } else {
+              pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+            }
+          }
+          if next_max_pos + next_n >= a.lm.cols {
+            return;
+          }
+          let next_ping = 1 - cur_ping;
+          gpu.write(&pos_bufs[next_ping], &pos_bits);
+          let rec2 = gpu.record(
+            &mut spec_groups[next_ping],
+            &out_bufs[next_ping],
+            &read_fast,
+            (next_n + 1) * na,
+            |pass| {
+              pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[next_ping], 0, na);
+              for k in 0..next_n {
+                on.lm.record_batch_step_fast(
+                  pass,
+                  &a.lm,
+                  &rec_lanes,
+                  (&out_bufs[next_ping], k * na),
+                  &pos_bufs[next_ping],
+                  next_max_pos + k,
+                );
+                pass.q35_argmax_b(
+                  &a.lm.logits,
+                  &a.lm.arg_scratch,
+                  &out_bufs[next_ping],
+                  na,
+                  vocab,
+                  width,
+                  (k + 1) * na,
+                  compact_mask,
+                );
+                pass.q35_inc_pos(&pos_bufs[next_ping], lanes, rec_mask);
+              }
+            },
+          );
+          next = Some(Pending {
+            rec: rec2,
+            n: next_n,
+            max_pos: next_max_pos,
+            active_mask: rec_mask,
+            active_lanes: rec_lanes.clone(),
+            ping: next_ping,
+          });
+        })?;
+
+        let mut stopped = false;
+        for (ci, &lane) in rec_lanes.iter().enumerate() {
+          let Some(wi) = slot_item[lane] else { continue };
+          let item = &mut items[wi];
+          let WindowState::Active { guard, out, .. } = &mut item.state else {
+            continue;
+          };
+          let mut finished = false;
+          for s in 0..cur_n {
+            let token = got[(s + 1) * na + ci].to_bits();
+            if guard.push(out, token) {
+              finished = true;
+              break;
+            }
+            cur_tok[lane] = token;
+            cur_pos[lane] += 1;
+          }
+          if finished {
+            if self.collapse(item) && wi >= group_len {
+              free_probes.push(wi);
+            }
+            active_mask &= !(1u32 << lane);
+            slot_item[lane] = None;
+            stopped = true;
+          }
+        }
+
+        // Refill free slots fairly with queued probes and remaining transcription windows, or stop
+        // refilling transcription windows when an incompatible probe needs the arena directly.
+        let mut refilled = false;
+        {
+          let mut to_refill: Vec<(usize, usize)> = Vec::new();
+          for (lane, slot) in slot_item.iter().enumerate() {
+            if slot.is_some() {
               continue;
             }
-            to_refill.push((lane, wi));
-            break;
-          }
-        }
-        if to_refill.len() == 1 {
-          let sids = slot_ids.get_or_insert_with(|| gpu.buffer(cap));
-          let (lane, wi) = to_refill[0];
-          let w = &mut items[wi];
-          let mut rbits = vec![0.0f32; cap];
-          for (j, &id) in w.plan.text_ids.iter().enumerate() {
-            rbits[j] = f32::from_bits(id);
-          }
-          gpu.write(sids, &rbits);
-          prefill_one(&mut refill_groups, w, lane, sids, 0)?;
-          slot_item[lane] = Some(wi);
-          cur_tok[lane] = *w.plan.text_ids.last().unwrap();
-          cur_pos[lane] = w.plan.prompt_len - 1;
-          active_mask |= 1u32 << lane;
-          refilled = true;
-        } else if to_refill.len() > 1 {
-          // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during
-          // decode) and batch encoder chunks up to `batch_max` into one pass.
-          let mut r_bits = vec![0.0f32; ids_len];
-          for &(lane, wi) in &to_refill {
-            for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
-              r_bits[lane * cap + j] = f32::from_bits(id);
-            }
-          }
-          gpu.write(&a.ids, &r_bits);
-          let max_enc = a.enc.as_ref().map_or(0, |e| e.enc_chunks);
-          let mut idx = 0;
-          while idx < to_refill.len() {
-            let mut end = idx;
-            let mut chunks_sum = 0usize;
-            while end < to_refill.len() {
-              let c = items[to_refill[end].1].chunk_toks.len();
-              if end > idx && chunks_sum + c > max_enc {
-                break;
-              }
-              chunks_sum += c;
-              end += 1;
-              if c > batch_max {
-                break;
-              }
-            }
-            let slice = &to_refill[idx..end];
-            if slice.len() == 1
-              || batch_max <= 1
-              || slice.iter().any(|&(_, wi)| items[wi].chunk_toks.len() > batch_max)
+            if !drain_for_probe
+              && self.probes.has_incompatible(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
             {
-              for &(lane, wi) in slice {
-                prefill_one(&mut refill_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
-              }
-            } else {
-              let mut mel_offs = Vec::with_capacity(slice.len());
-              let mut base = 0usize;
-              for &(_, wi) in slice {
-                mel_offs.push(base);
-                base += items[wi].chunk_toks.len();
-              }
-              for (k, &(_, wi)) in slice.iter().enumerate() {
-                let mel = self.activate(&mut items[wi]);
-                if let Some(enc) = &a.enc {
-                  gpu.write_at(&enc.enc_mels, mel_offs[k] * mel_frames * mels, mel);
-                }
-              }
-              gpu.run(&mut refill_groups, &a.ids, &a.read, 1, |pass| {
-                let (Some(enc), Some(encoder), Some(adaptor)) = (&a.enc, &on.encoder, &on.adaptor)
-                else {
-                  for &(lane, wi) in slice {
-                    let w = &items[wi];
-                    pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
-                    for &(ids_off, row, len) in &w.plan.text_spans {
-                      on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
-                    }
-                    on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
-                  }
-                  return;
-                };
-                let pos_buf = &encoder.pos_buf;
-                let mut pos_i = 0;
-                while pos_i < slice.len() {
-                  let mut take = 0;
-                  let mut total = 0;
-                  while pos_i + take < slice.len()
-                    && total + items[slice[pos_i + take].1].chunk_toks.len() <= batch_max
-                  {
-                    total += items[slice[pos_i + take].1].chunk_toks.len();
-                    take += 1;
-                  }
-                  let mut row = 0;
-                  for k in pos_i..pos_i + take {
-                    let (_, wi) = slice[k];
-                    for ci in 0..items[wi].chunk_toks.len() {
-                      pass.copy_rows(
-                        &enc.enc_mels,
-                        &enc.enc_mel,
-                        &[((mel_offs[k] + ci) * mel_frames, 0, mel_frames)],
-                        mels,
-                      );
-                      pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
-                      encoder.record_conv(pass, &enc.enc_mel, &enc.enc_t, &enc.enc_t.y, mels, src);
-                      pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
-                      row += 1;
-                    }
-                  }
-                  encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
-                  let mut y = 0;
-                  for &(lane, wi) in &slice[pos_i..pos_i + take] {
-                    let w = &items[wi];
-                    let mut copies = Vec::with_capacity(w.chunk_toks.len());
-                    let mut dst = 0;
-                    for &toks in &w.chunk_toks {
-                      let enc_frames = toks * merge;
-                      copies.push((y * src, dst, enc_frames));
-                      dst += enc_frames;
-                      y += 1;
-                    }
-                    pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
-                    let total_audio: usize = w.chunk_toks.iter().sum();
-                    adaptor.record(
-                      pass,
-                      &enc.adaptor_in,
-                      &a.adaptor_h,
-                      &enc.adaptor_out,
-                      total_audio,
-                      h,
-                    );
-                    pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
-                    for &(ids_off, row, len) in &w.plan.text_spans {
-                      on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
-                    }
-                    on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
-                  }
-                  pos_i += take;
-                }
-              })?;
+              drain_for_probe = true;
             }
-            idx = end;
+            let allow_probe = !drain_for_probe
+              && ((next_order < order.len() && consecutive_probes == 0)
+                || (next_order >= order.len() && tail_probes < lanes));
+            if allow_probe
+              && let Some(job) =
+                self.probes.pop_fitting(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
+            {
+              let wi = alloc_probe_item(&mut items, &mut free_probes, job);
+              if items[wi].budget == 0 {
+                if self.collapse(&mut items[wi]) && wi >= group_len {
+                  free_probes.push(wi);
+                }
+              } else {
+                to_refill.push((lane, wi));
+                if next_order >= order.len() {
+                  tail_probes += 1;
+                } else {
+                  consecutive_probes += 1;
+                }
+              }
+              continue;
+            }
+            if drain_for_probe {
+              continue;
+            }
+            while next_order < order.len() {
+              let wi = order[next_order];
+              next_order += 1;
+              if items[wi].budget == 0 {
+                continue;
+              }
+              to_refill.push((lane, wi));
+              consecutive_probes = 0;
+              break;
+            }
           }
-          for &(lane, wi) in &to_refill {
+          if to_refill.len() == 1 {
+            let sids = slot_ids.get_or_insert_with(|| gpu.buffer(cap));
+            let (lane, wi) = to_refill[0];
+            let w = &mut items[wi];
+            let mut rbits = vec![0.0f32; cap];
+            for (j, &id) in w.plan.text_ids.iter().enumerate() {
+              rbits[j] = f32::from_bits(id);
+            }
+            gpu.write(sids, &rbits);
+            prefill_one(&mut refill_groups, w, lane, sids, 0)?;
             slot_item[lane] = Some(wi);
-            cur_tok[lane] = *items[wi].plan.text_ids.last().unwrap();
-            cur_pos[lane] = items[wi].plan.prompt_len - 1;
+            cur_tok[lane] = *w.plan.text_ids.last().unwrap();
+            cur_pos[lane] = w.plan.prompt_len - 1;
             active_mask |= 1u32 << lane;
+            refilled = true;
+          } else if to_refill.len() > 1 {
+            // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during
+            // decode) and batch encoder chunks up to `batch_max` into one pass.
+            let mut r_bits = vec![0.0f32; ids_len];
+            for &(lane, wi) in &to_refill {
+              for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
+                r_bits[lane * cap + j] = f32::from_bits(id);
+              }
+            }
+            gpu.write(&a.ids, &r_bits);
+            let max_enc = a.enc.as_ref().map_or(0, |e| e.enc_chunks);
+            let mut idx = 0;
+            while idx < to_refill.len() {
+              let mut end = idx;
+              let mut chunks_sum = 0usize;
+              while end < to_refill.len() {
+                let c = items[to_refill[end].1].chunk_toks.len();
+                if end > idx && chunks_sum + c > max_enc {
+                  break;
+                }
+                chunks_sum += c;
+                end += 1;
+                if c > batch_max {
+                  break;
+                }
+              }
+              let slice = &to_refill[idx..end];
+              if slice.len() == 1
+                || batch_max <= 1
+                || slice.iter().any(|&(_, wi)| items[wi].chunk_toks.len() > batch_max)
+              {
+                for &(lane, wi) in slice {
+                  prefill_one(&mut refill_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
+                }
+              } else {
+                let mut mel_offs = Vec::with_capacity(slice.len());
+                let mut base = 0usize;
+                for &(_, wi) in slice {
+                  mel_offs.push(base);
+                  base += items[wi].chunk_toks.len();
+                }
+                for (k, &(_, wi)) in slice.iter().enumerate() {
+                  let mel = self.activate(&mut items[wi]);
+                  if let Some(enc) = &a.enc {
+                    gpu.write_at(&enc.enc_mels, mel_offs[k] * mel_frames * mels, mel);
+                  }
+                }
+                gpu.run(&mut refill_groups, &a.ids, &a.read, 1, |pass| {
+                  let (Some(enc), Some(encoder), Some(adaptor)) =
+                    (&a.enc, &on.encoder, &on.adaptor)
+                  else {
+                    for &(lane, wi) in slice {
+                      let w = &items[wi];
+                      pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                      for &(ids_off, row, len) in &w.plan.text_spans {
+                        on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                      }
+                      on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                    }
+                    return;
+                  };
+                  let pos_buf = &encoder.pos_buf;
+                  let mut pos_i = 0;
+                  while pos_i < slice.len() {
+                    let mut take = 0;
+                    let mut total = 0;
+                    while pos_i + take < slice.len()
+                      && total + items[slice[pos_i + take].1].chunk_toks.len() <= batch_max
+                    {
+                      total += items[slice[pos_i + take].1].chunk_toks.len();
+                      take += 1;
+                    }
+                    let mut row = 0;
+                    for k in pos_i..pos_i + take {
+                      let (_, wi) = slice[k];
+                      for ci in 0..items[wi].chunk_toks.len() {
+                        pass.copy_rows(
+                          &enc.enc_mels,
+                          &enc.enc_mel,
+                          &[((mel_offs[k] + ci) * mel_frames, 0, mel_frames)],
+                          mels,
+                        );
+                        pass.copy_rows(pos_buf, &enc.enc_t.y, &[(0, 0, src)], d);
+                        encoder.record_conv(
+                          pass,
+                          &enc.enc_mel,
+                          &enc.enc_t,
+                          &enc.enc_t.y,
+                          mels,
+                          src,
+                        );
+                        pass.copy_rows(&enc.enc_t.y, &enc.enc_t.x, &[(0, row * src, src)], d);
+                        row += 1;
+                      }
+                    }
+                    encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
+                    let mut y = 0;
+                    for &(lane, wi) in &slice[pos_i..pos_i + take] {
+                      let w = &items[wi];
+                      let mut copies = Vec::with_capacity(w.chunk_toks.len());
+                      let mut dst = 0;
+                      for &toks in &w.chunk_toks {
+                        let enc_frames = toks * merge;
+                        copies.push((y * src, dst, enc_frames));
+                        dst += enc_frames;
+                        y += 1;
+                      }
+                      pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
+                      let total_audio: usize = w.chunk_toks.iter().sum();
+                      adaptor.record(
+                        pass,
+                        &enc.adaptor_in,
+                        &a.adaptor_h,
+                        &enc.adaptor_out,
+                        total_audio,
+                        h,
+                      );
+                      pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+                      for &(ids_off, row, len) in &w.plan.text_spans {
+                        on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+                      }
+                      on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+                    }
+                    pos_i += take;
+                  }
+                })?;
+              }
+              idx = end;
+            }
+            for &(lane, wi) in &to_refill {
+              slot_item[lane] = Some(wi);
+              cur_tok[lane] = *items[wi].plan.text_ids.last().unwrap();
+              cur_pos[lane] = items[wi].plan.prompt_len - 1;
+              active_mask |= 1u32 << lane;
+            }
+            refilled = true;
           }
-          refilled = true;
         }
-      }
 
-      let now = batch_len(&items, &slot_item, active_mask, 0);
-      if let Some(nr) = next {
-        let mut max_pos2 = 0usize;
-        for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
-          if ((active_mask >> lane) & 1) != 0 {
-            max_pos2 = max_pos2.max(pos);
+        let now = batch_len(&items, &slot_item, active_mask, 0);
+        if let Some(nr) = next {
+          let mut max_pos2 = 0usize;
+          for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
+            if ((active_mask >> lane) & 1) != 0 {
+              max_pos2 = max_pos2.max(pos);
+            }
           }
-        }
-        if !stopped
-          && !refilled
-          && active_mask == nr.active_mask
-          && now == nr.n
-          && max_pos2 == nr.max_pos
-        {
-          ping = nr.ping;
-          pending = Some(nr);
+          if !stopped
+            && !refilled
+            && active_mask == nr.active_mask
+            && now == nr.n
+            && max_pos2 == nr.max_pos
+          {
+            ping = nr.ping;
+            pending = Some(nr);
+          } else {
+            drop(nr);
+            ping = 1 - cur_ping;
+          }
         } else {
-          drop(nr);
           ping = 1 - cur_ping;
         }
-      } else {
-        ping = 1 - cur_ping;
       }
+      drop(_wave);
+      drop(guard);
     }
     let mut out = Vec::with_capacity(group_len);
     for (idx, mut item) in items.into_iter().enumerate() {
       if idx < group_len {
-        out.push(self.finish_item(item));
+        if matches!(item.state, WindowState::Retry) {
+          let budget = item.max_budget;
+          let cols = (item.plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
+          let prep = Prepared {
+            pcm: group_pcm[idx],
+            chunk_toks: item.chunk_toks,
+            plan: item.plan,
+            budget,
+            cols,
+            clip_ms: item.clip_ms,
+            max_duration_ms: item.max_duration_ms,
+          };
+          let mel = self.compute_window_mel(prep.pcm);
+          let guard = self.lock_arena_fair(on);
+          let decoded = self.decode_prepared_on_gpu(gpu, on, guard, prep, mel)?;
+          out.push(self.finish_window(
+            decoded.clip_ms,
+            decoded.max_duration_ms,
+            &decoded.out,
+            &decoded.mel,
+          ));
+        } else {
+          out.push(self.finish_item(item));
+        }
       } else if let Some(tx) = item.probe.take() {
         let _ = tx.send(ProbeOutcome::Done(Ok(self.finish_probe(item))));
       }
     }
-    drop(_wave);
     Ok(out)
   }
 }
@@ -2993,17 +3289,14 @@ mod tests {
     let q = ProbeQueue::new();
     let job = |chunks: usize, prompt_len: usize, cols: usize, marker: f32| {
       let (tx, rx) = mpsc::sync_channel(1);
-      let plan = Plan {
-        text_ids: Vec::new(),
-        text_spans: Vec::new(),
-        audio_copies: Vec::new(),
-        prompt_len,
-      };
+      let plan =
+        Plan { text_ids: Vec::new(), text_spans: Vec::new(), audio_copies: Vec::new(), prompt_len };
       let job = ProbeJob {
         mel: vec![marker],
         chunk_toks: vec![100; chunks],
         plan,
         budget: 512,
+        max_budget: 2048,
         cols,
         clip_ms: 15_000,
         max_duration_ms: 25_000,
@@ -3025,6 +3318,7 @@ mod tests {
     let g1 = WaveGuard::enter(&q);
     let g2 = WaveGuard::enter(&q);
     assert_eq!(q.lock().active_waves, 2);
+    assert!(q.has_incompatible(2, 200, 400, 1536));
 
     // Oversized job is skipped while fitting job pops in FIFO order.
     let popped = q.pop_fitting(2, 200, 400, 1536).unwrap();
@@ -3038,12 +3332,24 @@ mod tests {
     assert_eq!(q.lock().active_waves, 1);
     assert_eq!(q.lock().queue.len(), 2);
 
-    // Dropping the last wave guard returns unpopped mel buffers so callers never recompute them.
+    // Dropping the last wave guard returns unpopped mel buffers with direct handoff tickets.
     drop(g2);
     assert_eq!(q.lock().active_waves, 0);
+    assert_eq!(q.lock().waiting_direct, 2);
     assert!(q.lock().queue.is_empty());
-    assert!(matches!(rx_big.try_recv(), Ok(ProbeOutcome::Retry(m)) if m == vec![1.0]));
-    assert!(matches!(rx_small2.try_recv(), Ok(ProbeOutcome::Retry(m)) if m == vec![3.0]));
+    assert!(matches!(
+      rx_big.try_recv(),
+      Ok(ProbeOutcome::Retry { mel, direct: true }) if mel == vec![1.0]
+    ));
+    assert!(matches!(
+      rx_small2.try_recv(),
+      Ok(ProbeOutcome::Retry { mel, direct: true }) if mel == vec![3.0]
+    ));
+    drop(DirectGuard::new(&q));
+    assert_eq!(q.lock().waiting_direct, 1);
+    drop(DirectGuard::new(&q));
+    assert_eq!(q.lock().waiting_direct, 0);
+    q.wait_turn();
   }
 
   #[test]

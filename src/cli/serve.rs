@@ -174,10 +174,13 @@ struct Reply {
 /// What a rolling transcription was started with, to reject trailing form fields that would
 /// change it.
 struct Used {
+  model_name: String,
   language: Option<String>,
   /// The raw `hotwords` field, `None` when it wasn't sent.
   hotwords: Option<String>,
   segment_ms: Option<u32>,
+  clean: bool,
+  diarize: bool,
 }
 
 /// A transcription computed while its upload streamed.
@@ -632,12 +635,10 @@ impl Server {
                   return ControlFlow::Break(());
                 }
               };
-              if let Err(e) = stream.push(model, &pending) {
+              if let Err(e) = stream.push_owned(model, std::mem::take(&mut pending)) {
                 failure = Some(transcribe_error(e));
                 return ControlFlow::Break(());
               }
-              // Drop the staging buffer immediately once rolling mode takes over.
-              pending = Vec::new();
               rolling = Some(stream);
               used = Some(start.used);
             }
@@ -703,14 +704,7 @@ impl Server {
     // The audio streamed through: only the fields after the file still wait to be applied.
     if let Some(rolled) = rolled {
       let speakers = rolled.model.model.has_speakers();
-      check_streamed(
-        &rolled.used,
-        rolled.model.info,
-        speakers,
-        self.vad_default,
-        &fields,
-        diarize,
-      )?;
+      self.check_streamed(&rolled.used, rolled.model.info, speakers, &fields, diarize)?;
       let mut options = wavo::Options::default();
       options.language = field("language")?.filter(|l| !l.is_empty());
       return Ok(reply_transcript(
@@ -832,10 +826,9 @@ impl Server {
       && (!diarize || model.model.has_speakers())
       && !matches!(segment_ms, Some(0 | u32::MAX));
     if streamable {
-      let mut stream_options = options.clone();
-      stream_options.window_ms = segment_ms;
+      let stream_opts = stream_options(&model, &options, segment_ms);
       let t_asr = Instant::now();
-      let mut stream = model.model._stream(&stream_options).map_err(transcribe_error)?;
+      let mut stream = model.model._stream(&stream_opts).map_err(transcribe_error)?;
       let mut failure = None;
       stream_form_audio_into(r, w, head, "audio_file", raw, channel, &mut fields, |samples| {
         match stream.push(&model.model, samples) {
@@ -854,8 +847,18 @@ impl Server {
       let asr_ms = t_asr.elapsed().as_millis();
       return match translate_to.as_deref() {
         Some(target) => reply_translate_transcript(
-          &model, t, &starts, ms, format, diarize, None, &options, || self.translator(), target,
-          &glossary, asr_ms,
+          &model,
+          t,
+          &starts,
+          ms,
+          format,
+          diarize,
+          None,
+          &options,
+          || self.translator(),
+          target,
+          &glossary,
+          asr_ms,
         ),
         None => Ok(reply_transcript(&model, &t, &starts, ms, format, diarize, None, &options)),
       };
@@ -1153,17 +1156,101 @@ impl Server {
     }
   }
 
+  /// Picks the [`ModelInfo`] for `(name, language, diarize)` without loading a model when the
+  /// request names an alias or `auto`, returning `Ok(None)` if the request routes to a model
+  /// outside the loaded set (so `select` handles the 404/400).
+  fn choose_model_info(
+    &self,
+    name: &str,
+    language: Option<&str>,
+    diarize: bool,
+  ) -> Option<&'static ModelInfo> {
+    if let Some(m) = wanted(name) {
+      return Some(
+        self.models.iter().find(|x| x.info == m || x.info.name == name).map_or(m, |x| x.info),
+      );
+    }
+    let Some(code) = language else {
+      return Some(self.models[0].info);
+    };
+    let given: Vec<&'static ModelInfo> = self.models.iter().map(|x| x.info).collect();
+    let downloaded: Vec<&'static ModelInfo> =
+      self.downloaded().into_iter().filter(|m| self.fits(m)).collect();
+    let prefer_given = name != "auto";
+    if let Some(m) = choose_by_language(&given, &downloaded, code, diarize, prefer_given) {
+      return Some(m);
+    }
+    self
+      .models
+      .iter()
+      .find(|g| (!diarize || supports_diarize(g.info)) && g.langs.iter().any(|l| l == code))
+      .map(|g| g.info)
+  }
+
   /// How much audio the file callback buffers before it starts transcribing as it streams: two
-  /// windows of the model, or `None` when the request asks for one pass.
+  /// windows of the requested model (without loading model 0 when another model is named), or
+  /// `None` when the request asks for one pass.
   fn buffer_cap(&self, seen: &[(String, Vec<u8>)]) -> Res<Option<usize>> {
     let field = |name| form_field(seen, name);
     let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
     let window = match segment_ms {
       Some(0 | u32::MAX) => return Ok(None),
       Some(ms) => ms,
-      None => self.given(0)?.model.max_audio_ms().unwrap_or(60_000),
+      None => {
+        let name = field("model")?.unwrap_or_default();
+        let lang = field("language")?.filter(|l| !l.is_empty());
+        let format = field("response_format")?.filter(|f| !f.is_empty()).unwrap_or("json".into());
+        let diarize = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false)
+          || format == "diarized_json";
+        match self.choose_model_info(&name, lang.as_deref(), diarize) {
+          Some(info) => self
+            .pick_info(info, if name.is_empty() { info.name } else { &name })?
+            .model
+            .max_audio_ms()
+            .unwrap_or(60_000),
+          None => 60_000,
+        }
+      }
     };
     Ok(Some(2 * (window as usize).saturating_mul(16)))
+  }
+
+  /// Rejects trailing form fields whose effective options (using the same precedence as the
+  /// buffered path) differ from what the started stream already used.
+  fn check_streamed(
+    &self,
+    used: &Used,
+    model: &ModelInfo,
+    speakers: bool,
+    fields: &[(String, Vec<u8>)],
+    diarize: bool,
+  ) -> Res<()> {
+    let field = |name| form_field(fields, name);
+    let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
+    let use_vad = parse_bool("vad", field("vad")?.as_deref())?.unwrap_or(self.vad_default);
+    let clean = parse_bool("clean", field("clean")?.as_deref())?.unwrap_or(self.clean);
+    let language = field("language")?.filter(|l| !l.is_empty());
+    let hotwords = form_text(fields, HOTWORDS_FIELD, MAX_HOTWORDS)?;
+    let name = field("model")?.unwrap_or_default();
+    let routed = if name == used.model_name && language == used.language && diarize == used.diarize
+    {
+      Some(model)
+    } else {
+      self.choose_model_info(&name, language.as_deref(), diarize)
+    };
+    check_streamed_effective(
+      used,
+      model,
+      speakers,
+      use_vad,
+      segment_ms,
+      clean,
+      language.as_deref(),
+      hotwords.as_deref(),
+      routed,
+      &name,
+      diarize,
+    )
   }
 
   /// The model and options to transcribe the file as it streams with, from the fields sent
@@ -1207,7 +1294,15 @@ impl Server {
       return Ok(None);
     }
 
-    let used = Used { language: options.language.clone(), hotwords, segment_ms };
+    let used = Used {
+      model_name: name,
+      language: options.language.clone(),
+      hotwords,
+      segment_ms,
+      clean: options.clean,
+      diarize,
+    };
+    let options = stream_options(&model, &options, segment_ms);
     Ok(Some(StreamStart { model, options, used }))
   }
 
@@ -1328,26 +1423,25 @@ fn wanted(name: &str) -> Option<&'static ModelInfo> {
 /// started with: an explicit model of the same name, or a default/alias whose routing is decided
 /// by the language the stream also checks.
 fn same_model(used: &ModelInfo, name: &str) -> bool {
-  wanted(name).is_none_or(|m| m.name == used.name)
+  wanted(name).is_none_or(|m| m == used)
 }
 
-/// Rejects form fields after the file that would change what a started stream already used:
-/// `used` is what it ran with, `model` its model, `speakers` whether that model has native
-/// speakers, and `vad_default` the server's.
-fn check_streamed(
+/// Compares the effective options parsed from all form fields (pre- and post-`file`) against
+/// what a started stream already used, returning 400 when any effective choice changed.
+#[allow(clippy::too_many_arguments)]
+fn check_streamed_effective(
   used: &Used,
   model: &ModelInfo,
   speakers: bool,
-  vad_default: bool,
-  fields: &[(String, Vec<u8>)],
+  use_vad: bool,
+  segment_ms: Option<u32>,
+  clean: bool,
+  language: Option<&str>,
+  hotwords: Option<&str>,
+  routed: Option<&ModelInfo>,
+  model_name: &str,
   diarize: bool,
 ) -> Res<()> {
-  let check_len = |name: &str, value: &[u8], max: usize| -> Res<String> {
-    if value.len() > max {
-      return Err(fail(400, format!("the form field {name} is over {max} bytes")));
-    }
-    Ok(String::from_utf8_lossy(value).trim().to_string())
-  };
   let change = |what: &str| {
     fail(
       400,
@@ -1356,57 +1450,47 @@ fn check_streamed(
       ),
     )
   };
-  // Check every occurrence (not only the first) so a conflicting duplicate field after `file`
-  // cannot slip past a matching one sent before it.
-  for (name, value) in fields {
-    match name.as_str() {
-      "vad" => {
-        let raw = check_len(name, value, MAX_FIELD)?;
-        if parse_bool("vad", Some(&raw))?.unwrap_or(vad_default) {
-          return Err(change("vad=true"));
-        }
-      }
-      "window_ms" => {
-        let raw = check_len(name, value, MAX_FIELD)?;
-        if let Some(ms) = parse_window(Some(&raw), None)?
-          && Some(ms) != used.segment_ms
-        {
-          return Err(change("window_ms/segment"));
-        }
-      }
-      "segment" => {
-        let raw = check_len(name, value, MAX_FIELD)?;
-        if let Some(ms) = parse_window(None, Some(&raw))?
-          && Some(ms) != used.segment_ms
-        {
-          return Err(change("window_ms/segment"));
-        }
-      }
-      "model" => {
-        let raw = check_len(name, value, MAX_FIELD)?;
-        if !raw.is_empty() && !same_model(model, &raw) {
-          return Err(change("model"));
-        }
-      }
-      "language" => {
-        let raw = check_len(name, value, MAX_FIELD)?;
-        if !raw.is_empty() && used.language.as_deref() != Some(raw.as_str()) {
-          return Err(change("language"));
-        }
-      }
-      HOTWORDS_FIELD => {
-        let raw = check_len(name, value, MAX_HOTWORDS)?;
-        if used.hotwords.as_deref() != Some(raw.as_str()) {
-          return Err(change("hotwords"));
-        }
-      }
-      _ => {}
+  if use_vad {
+    return Err(change("vad=true"));
+  }
+  if segment_ms != used.segment_ms {
+    return Err(change("window_ms/segment"));
+  }
+  if clean != used.clean {
+    return Err(change("clean"));
+  }
+  if let Some(routed) = routed {
+    if routed != model {
+      return Err(change("model"));
     }
+  } else if !model_name.is_empty() && !same_model(model, model_name) {
+    return Err(change("model"));
+  }
+  if language != used.language.as_deref() {
+    return Err(change("language"));
+  }
+  if hotwords != used.hotwords.as_deref() {
+    return Err(change("hotwords"));
   }
   if diarize && !speakers {
     return Err(change("diarize"));
   }
   Ok(())
+}
+
+/// Clones `options` for rolling streaming inference, clearing `language` when the model detects
+/// language itself (matching `transcribe_pcm`, while leaving `options.language` for the reply).
+fn stream_options(
+  model: &Loaded,
+  options: &wavo::Options,
+  segment_ms: Option<u32>,
+) -> wavo::Options {
+  let mut o = options.clone();
+  o.window_ms = segment_ms;
+  if o.language.is_some() && !model.model.takes_language() {
+    o.language = None;
+  }
+  o
 }
 
 /// Parses the optional `channel` query parameter (`mix`, `center`, or `auto-center`).
@@ -1602,6 +1686,7 @@ fn stream_form_audio<R: BufRead + Send + Sync>(
 
 /// Streams the multipart form's audio field `field` into `out` as it decodes, collecting small
 /// fields; `out` returning [`ControlFlow::Break`] stops decoding and drains the rest.
+#[allow(clippy::too_many_arguments)]
 fn stream_form_audio_into<R: BufRead + Send + Sync>(
   r: &mut R,
   w: &mut impl Write,
@@ -1770,15 +1855,15 @@ fn reply_transcript(
       subtitles::utterance_cues(&t.utterances)
     } else if diarize {
       let utterances = speaker_utterances();
-      subtitles::speaker_cues(&t.tokens, &starts, &utterances, ms, m.timed)
+      subtitles::speaker_cues(&t.tokens, starts, &utterances, ms, m.timed)
     } else {
-      subtitles::cues(&t.tokens, &starts, ms, m.timed)
+      subtitles::cues(&t.tokens, starts, ms, m.timed)
     }
   };
   let (content_type, body) = match format {
     "json" if diarize => {
       let utterances = speaker_utterances();
-      (JSON, output::json(&t, Some(&utterances)) + "\n")
+      (JSON, output::json(t, Some(&utterances)) + "\n")
     }
     "json" => (JSON, format!("{{\"text\": {}}}\n", quote(&t.text))),
     "text" if diarize => {
@@ -1800,7 +1885,7 @@ fn reply_transcript(
     _ => {
       // The language the model wrote in, else the one asked for (Parakeet v3 doesn't say).
       let language = t.language.as_deref().or(o.language.as_deref());
-      (JSON, output::verbose_json(&t, &cues(), language.unwrap_or_default(), ms) + "\n")
+      (JSON, output::verbose_json(t, &cues(), language.unwrap_or_default(), ms) + "\n")
     }
   };
   let note = format!("{}, {:.1} s of audio", m.info.name, ms as f64 / 1000.0);
@@ -1859,7 +1944,7 @@ fn reply_translate_transcript(
   let input_cues = if !t_in.utterances.is_empty() {
     Vec::new()
   } else {
-    subtitles::cues(&t.tokens, &starts, ms, m.timed)
+    subtitles::cues(&t.tokens, starts, ms, m.timed)
   };
   let cue_count =
     if !t_in.utterances.is_empty() { t_in.utterances.len() } else { input_cues.len() };
@@ -2307,39 +2392,116 @@ mod tests {
     assert_eq!(wanted("index-translate-2b"), None, "not a speech-to-text model");
   }
 
-  /// Trailing form fields are fine when they match what the stream started with, and a 400 when
-  /// they would change it.
+  /// Effective trailing form fields are fine when they match what the stream started with
+  /// (including shadowed `segment` or matching duplicates), and a 400 when they would change it.
   #[test]
   fn streamed_fields_match_or_reject() {
     let whisper = hub::lookup("whisper-tiny").unwrap();
-    let used = Used { language: Some("en".into()), hotwords: None, segment_ms: None };
-    let fields = |pairs: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
-      pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
+    let moonshine = hub::lookup("moonshine-tiny").unwrap();
+    let used = Used {
+      model_name: "whisper-tiny".into(),
+      language: Some("en".into()),
+      hotwords: None,
+      segment_ms: None,
+      clean: false,
+      diarize: false,
     };
-    let check = |fields: &[(String, Vec<u8>)], diarize: bool| {
-      check_streamed(&used, whisper, false, false, fields, diarize)
+    let check = |pairs: &[(&str, &str)], routed: Option<&'static ModelInfo>, diarize: bool| {
+      let fields: Vec<(String, Vec<u8>)> =
+        pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+      let field = |name| form_field(&fields, name);
+      let segment_ms =
+        parse_window(field("window_ms").unwrap().as_deref(), field("segment").unwrap().as_deref())
+          .unwrap();
+      let use_vad = parse_bool("vad", field("vad").unwrap().as_deref()).unwrap().unwrap_or(false);
+      let clean = parse_bool("clean", field("clean").unwrap().as_deref()).unwrap().unwrap_or(false);
+      let language = field("language").unwrap().filter(|l| !l.is_empty());
+      let hotwords = form_text(&fields, HOTWORDS_FIELD, MAX_HOTWORDS).unwrap();
+      let name = field("model").unwrap().unwrap_or_default();
+      check_streamed_effective(
+        &used,
+        whisper,
+        false,
+        use_vad,
+        segment_ms,
+        clean,
+        language.as_deref(),
+        hotwords.as_deref(),
+        routed,
+        &name,
+        diarize,
+      )
     };
 
     // The same fields, sent before or after the file, are fine.
-    assert_eq!(check(&fields(&[("model", "whisper-tiny"), ("language", "en")]), false), Ok(()));
-    // A default model name or an alias is no contradiction.
-    assert_eq!(check(&fields(&[("model", "whisper-1")]), false), Ok(()));
+    assert_eq!(
+      check(&[("model", "whisper-tiny"), ("language", "en")], Some(whisper), false),
+      Ok(())
+    );
+    // A default model name or an alias routing to the same model is no contradiction.
+    assert_eq!(check(&[("model", "whisper-1"), ("language", "en")], Some(whisper), false), Ok(()));
+    // A shadowed `segment` does not contradict `window_ms` when effective `segment_ms` matches.
+    let used_win = Used {
+      segment_ms: Some(15_000),
+      ..Used {
+        model_name: "whisper-tiny".into(),
+        language: None,
+        hotwords: None,
+        segment_ms: None,
+        clean: false,
+        diarize: false,
+      }
+    };
+    assert_eq!(
+      check_streamed_effective(
+        &used_win,
+        whisper,
+        false,
+        false,
+        Some(15_000),
+        false,
+        None,
+        None,
+        Some(whisper),
+        "whisper-tiny",
+        false
+      ),
+      Ok(())
+    );
 
-    for bad in [
-      fields(&[("model", "moonshine-tiny")]),
-      fields(&[("language", "ja")]),
-      fields(&[("window_ms", "15000")]),
-      fields(&[("vad", "true")]),
-      fields(&[("hotwords", "QuirkQuid")]),
+    // Changing any effective option—including `clean` or `model=auto` routing elsewhere—is 400.
+    for (pairs, routed) in [
+      (&[("model", "moonshine-tiny")][..], Some(moonshine)),
+      (&[("model", "auto"), ("language", "en")][..], Some(moonshine)),
+      (&[("language", "ja")][..], Some(whisper)),
+      (&[("window_ms", "15000")][..], Some(whisper)),
+      (&[("vad", "true")][..], Some(whisper)),
+      (&[("clean", "true")][..], Some(whisper)),
+      (&[("hotwords", "QuirkQuid")][..], Some(whisper)),
     ] {
-      let e = check(&bad, false).unwrap_err();
-      assert_eq!(e.status, 400, "{bad:?}");
+      let e = check(pairs, routed, false).unwrap_err();
+      assert_eq!(e.status, 400, "{pairs:?}");
       assert!(e.message.contains("after the audio"), "{}", e.message);
     }
 
     // Diarization after the file needs native speakers.
-    assert!(check(&[], true).is_err());
-    assert_eq!(check_streamed(&used, whisper, true, false, &[], true), Ok(()));
+    assert!(check(&[("language", "en")], Some(whisper), true).is_err());
+    assert_eq!(
+      check_streamed_effective(
+        &used,
+        whisper,
+        true,
+        false,
+        None,
+        false,
+        Some("en"),
+        None,
+        Some(whisper),
+        "whisper-tiny",
+        true
+      ),
+      Ok(())
+    );
   }
 
   #[test]

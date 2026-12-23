@@ -60,7 +60,7 @@ pub fn split(pcm: &[f32], max_ms: u32) -> Vec<Range<usize>> {
 }
 
 /// `max_ms` as samples: below [`MIN_MS`] counts as it.
-fn max_samples(max_ms: u32) -> usize {
+pub(crate) fn max_samples(max_ms: u32) -> usize {
   (max_ms.max(MIN_MS) as usize).saturating_mul(16)
 }
 
@@ -75,8 +75,7 @@ fn frame_energy(pcm: &[f32]) -> Vec<f32> {
 fn next_cut(len: usize, energy: &[f32], start: usize, max: usize) -> usize {
   let first = (start + max / 2) / FRAME;
   let end = (start + max).min(len - MIN_TAIL) / FRAME;
-  let sums: Vec<f32> =
-    (first..=end - WINDOW).map(|f| energy[f..f + WINDOW].iter().sum()).collect();
+  let sums: Vec<f32> = (first..=end - WINDOW).map(|f| energy[f..f + WINDOW].iter().sum()).collect();
   let least = sums.iter().copied().fold(f32::INFINITY, f32::min);
   // None only when every sum is NaN: then the latest window.
   let quiet = sums.iter().rposition(|&s| s <= 2.0 * least);
@@ -262,6 +261,15 @@ mod tests {
     let cut = cut_one(&past, 5_000).unwrap();
     assert!((5_000 * 16 / 2..=5_000 * 16).contains(&cut), "{cut}");
     assert!(past.len() - cut >= MIN_TAIL, "the tail stays");
+
+    // Equal-energy 6 s audio pushed as [5.010 s, 0.990 s] must wait for `max + MIN_TAIL` so the
+    // streaming cut matches `split` (4.990 s) instead of clamping to 4.000 s.
+    let equal = vec![0.1f32; 6 * 16_000];
+    let need = max_samples(5_000) + MIN_TAIL;
+    assert!(5_010 * 16 < need);
+    assert_eq!(equal.len(), need);
+    let expected = split(&equal, 5_000)[0].end;
+    assert_eq!(cut_one(&equal, 5_000).unwrap(), expected);
   }
 
   #[test]
