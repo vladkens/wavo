@@ -449,6 +449,32 @@ impl std::fmt::Display for Device {
   }
 }
 
+/// A lazily built value behind a mutex, rebuilt in place when it no longer fits its use.
+pub(crate) struct ArenaSlot<T>(Mutex<Option<T>>);
+
+impl<T> ArenaSlot<T> {
+  pub(crate) const fn new() -> Self {
+    Self(Mutex::new(None))
+  }
+
+  /// Locks the slot and returns its value if `keep` accepts it. Otherwise drops the old value
+  /// before `build` runs, so its GPU buffers are freed before the new ones are allocated, and
+  /// recovers a poisoned lock since a half-built value is no worse than none.
+  pub(crate) fn get_or_rebuild(
+    &self,
+    keep: impl FnOnce(&T) -> bool,
+    build: impl FnOnce() -> T,
+  ) -> MutexGuard<'_, Option<T>> {
+    let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.as_ref().is_some_and(keep) {
+      return slot;
+    }
+    drop(slot.take());
+    *slot = Some(build());
+    slot
+  }
+}
+
 pub struct Gpu {
   /// What `Model::device` reports.
   info: Device,
@@ -477,7 +503,7 @@ pub struct Gpu {
   /// The first device-lost or uncaptured wgpu error, reported by the next call.
   failure: Arc<Mutex<Option<String>>>,
   /// The tensor GEMM's input as f16, grown to the largest so far (bind groups keep older ones).
-  halves: Mutex<Option<Buffer>>,
+  halves: ArenaSlot<Buffer>,
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
   subgroups: [u32; 2],
   /// Dedicated VRAM reported by the OS for this adapter, when available (Linux DRM sysfs).
@@ -772,8 +798,7 @@ impl Gpu {
           metal_gemm: match gemm {
             Metal8Gemm::Coop => None,
             Metal8Gemm::Tensor => compile_tensor(&device).map(MetalGemm::Tensor),
-            Metal8Gemm::Simd => compile_msl(&device, include_str!("gemm_simd.metal"), false)
-              .map(|(_, gemm)| MetalGemm::Simd(gemm)),
+            Metal8Gemm::Simd => compile_simd(&device).map(MetalGemm::Simd),
           },
         },
         KernelPlan::Matrix16(m16) => CompiledFast::Coop {
@@ -814,7 +839,7 @@ impl Gpu {
       pending: AtomicU64::new(0),
       busy: Mutex::new(()),
       failure,
-      halves: Mutex::new(None),
+      halves: ArenaSlot::new(),
       subgroups: facts.subgroups,
       vram_bytes,
       #[cfg(all(test, feature = "hub"))]
@@ -1016,10 +1041,8 @@ impl Gpu {
 
   /// A buffer of at least `len` f16s for the tensor GEMM's input.
   fn halves(&self, len: usize) -> Buffer {
-    let mut halves = self.halves.lock().unwrap_or_else(PoisonError::into_inner);
-    if halves.as_ref().is_none_or(|h| h.size() < 2 * len as u64) {
-      *halves = Some(self.buffer(len.div_ceil(2)));
-    }
+    let halves =
+      self.halves.get_or_rebuild(|h| h.size() >= 2 * len as u64, || self.buffer(len.div_ceil(2)));
     halves.clone().unwrap()
   }
 
@@ -1680,6 +1703,11 @@ impl Gpu {
       let tx = tx.clone();
       slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     }
+    // The buffers are mapped or being mapped from here: every exit path, be it a failed poll, a
+    // map error, a failed `get_mapped_range` or a panic, must unmap them or `marks_read` stays
+    // mapped and wedges every later call on this `Gpu`.
+    let _unmap_read = MappedGuard(read);
+    let _unmap_marks = MappedGuard(&self.marks_read);
     self.device.poll(wgpu::PollType::wait_indefinitely())?;
     for _ in &slices {
       rx.recv().unwrap()?;
@@ -1687,8 +1715,6 @@ impl Gpu {
     let data = bytemuck::cast_slice(&slices[0].get_mapped_range()?).to_vec();
     let done =
       bytemuck::cast_slice::<_, u32>(&slices[1].get_mapped_range()?).iter().all(|&m| m == call);
-    read.unmap();
-    self.marks_read.unmap();
     if let Some(failure) = self.failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
       return Err(Error::Gpu(failure));
     }
@@ -1696,6 +1722,15 @@ impl Gpu {
       return Err(Error::Gpu("the driver did not finish the work (cancelled as too long?)".into()));
     }
     Ok(data)
+  }
+}
+
+/// Unmaps a buffer when dropped, for every exit path out of a readback.
+struct MappedGuard<'a>(&'a wgpu::Buffer);
+
+impl Drop for MappedGuard<'_> {
+  fn drop(&mut self) {
+    self.0.unmap();
   }
 }
 
@@ -1828,22 +1863,31 @@ fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
       source
     },
   );
-  let (cast, gemm) = compile_msl(device, &source, true)?;
+  let (cast, gemm) = compile_msl(device, &source, true, &GemmWeight::ALL)?;
   Some(TensorGemm { cast: cast?, gemm })
 }
 
-/// Compiles `source`'s GEMMs per weight type (and `cast`, if `cast`); `None` if it fails.
+/// Weight types `gemm_simd.metal` instantiates: its F32, F16 and Q8_0 kernels. Other weight
+/// formats fall back to the portable GEMM.
+const SIMD_WEIGHTS: [GemmWeight; 3] = [GemmWeight::F32, GemmWeight::F16, GemmWeight::Q8_0];
+
+/// Compiles `gemm_simd.metal`'s three weight kernels; `None` if it fails.
+fn compile_simd(device: &wgpu::Device) -> Option<ByWeight<Pipeline>> {
+  compile_msl(device, include_str!("gemm_simd.metal"), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
+}
+
+/// Compiles `source`'s GEMMs for `weights` (and `cast`, if `cast`); `None` if it fails.
 fn compile_msl(
   device: &wgpu::Device,
   source: &str,
   cast: bool,
+  weights: &[GemmWeight],
 ) -> Option<(Option<Pipeline>, ByWeight<Pipeline>)> {
   try_compile(device, || {
-    let gemm_names = GemmWeight::ALL.map(GemmWeight::tensor_entry);
     let entry_points: Vec<_> = cast
       .then_some("cast")
       .into_iter()
-      .chain(gemm_names)
+      .chain(weights.iter().map(|w| w.tensor_entry()))
       .map(|n| wgpu::PassthroughShaderEntryPoint {
         name: n.into(),
         workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
@@ -1872,7 +1916,16 @@ fn compile_msl(
     };
     let first = cast.then(|| pipeline("cast", 2, 1, 4));
     // The GEMM takes m, n, k, mode, alpha, dual, offset, and src_k.
-    let gemm = ByWeight::new(|w| pipeline(w.tensor_entry(), 5, 2, 32));
+    // Weight types the source doesn't export keep the first exported kernel (made once, only if
+    // needed): `Pass::gemm` dispatches only the exported ones and falls back for the rest.
+    let mut spare: Option<Pipeline> = None;
+    let gemm = ByWeight::new(|w| {
+      if weights.contains(&w) {
+        return pipeline(w.tensor_entry(), 5, 2, 32);
+      }
+      let first = weights.first().copied().unwrap_or(GemmWeight::Q8_0);
+      spare.get_or_insert_with(|| pipeline(first.tensor_entry(), 5, 2, 32)).clone()
+    });
     (first, gemm)
   })
 }
@@ -1957,6 +2010,64 @@ fn pipeline_with_layout(
 mod pass;
 pub use pass::Pass;
 pub(crate) use pass::{KvCacheRef, pack_lane_mask};
+
+#[cfg(test)]
+mod arena_slot_tests {
+  use std::cell::RefCell;
+  use std::rc::Rc;
+
+  use super::ArenaSlot;
+
+  /// Logs its name when dropped, to observe the order of drops and builds.
+  struct Tracked(&'static str, Rc<RefCell<Vec<&'static str>>>);
+
+  impl Drop for Tracked {
+    fn drop(&mut self) {
+      self.1.borrow_mut().push(self.0);
+    }
+  }
+
+  #[test]
+  fn arena_slot_drops_the_old_value_before_rebuilding() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let slot = ArenaSlot::new();
+    drop(slot.get_or_rebuild(|_| false, || Tracked("first", log.clone())));
+
+    let kept = slot.get_or_rebuild(|_| true, || unreachable!("a kept value is not rebuilt"));
+    assert!(matches!(kept.as_ref(), Some(Tracked("first", _))));
+    drop(kept);
+
+    let rebuilt = slot.get_or_rebuild(
+      |_| false,
+      || {
+        log.borrow_mut().push("build");
+        Tracked("second", log.clone())
+      },
+    );
+    assert_eq!(*log.borrow(), ["first", "build"]);
+    drop(rebuilt);
+    drop(slot);
+    assert_eq!(*log.borrow(), ["first", "build", "second"]);
+  }
+}
+
+#[cfg(test)]
+mod metal_simd_tests {
+  use super::{GemmWeight, SIMD_WEIGHTS};
+
+  /// Every entry point `gemm_simd.metal` exports has a pipeline, and no others: compile picks
+  /// exactly [`SIMD_WEIGHTS`].
+  #[test]
+  fn simd_weights_match_the_metal_exports() {
+    let source = include_str!("gemm_simd.metal");
+    let exports: Vec<&str> = source
+      .split("host_name(\"")
+      .skip(1)
+      .map(|rest| &rest[..rest.find('"').expect("host_name closes its quote")])
+      .collect();
+    assert_eq!(exports, SIMD_WEIGHTS.map(GemmWeight::tensor_entry));
+  }
+}
 
 #[cfg(test)]
 mod tests;
