@@ -4,7 +4,7 @@
 //! per frame over logits computed on the GPU, then collapse. Hotwords rank the RNN-T's token
 //! logits again when the model picks a token (`hotwords`); CTC takes none.
 
-use crate::cpu::{matmul, rows4};
+use crate::cpu::{dot, rows4};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::hotwords::Boost;
@@ -55,9 +55,59 @@ pub struct Decoder {
   penalty: f32,
 }
 
+/// The LSTM's state and its next one, swapped after each step.
 struct State {
   h: Vec<f32>,
   c: Vec<f32>,
+  nh: Vec<f32>,
+  nc: Vec<f32>,
+}
+
+/// The joint's buffers, reused over frames and tokens.
+struct Joint {
+  z: Vec<f32>,
+  logits: Vec<f32>,
+  /// The token logits a hotword rerank takes.
+  tokens: Vec<f32>,
+  /// The chosen token of each frame scored.
+  span: Vec<usize>,
+}
+
+/// Reused across `decode`'s frames and tokens: no allocation in the inner loops.
+struct Scratch {
+  /// The predictor's input, a token's embedding or zeros.
+  x: Vec<f32>,
+  state: State,
+  gx: Vec<f32>,
+  gh: Vec<f32>,
+  pred: Vec<f32>,
+  joint: Joint,
+}
+
+impl Scratch {
+  fn new(d: &Decoder) -> Self {
+    let (n, j) = (d.hidden, d.joint);
+    Self {
+      x: vec![0.0; n],
+      state: State { h: vec![0.0; n], c: vec![0.0; n], nh: vec![0.0; n], nc: vec![0.0; n] },
+      gx: vec![0.0; 4 * n],
+      gh: vec![0.0; 4 * n],
+      pred: vec![0.0; j],
+      joint: Joint {
+        z: vec![0.0; j],
+        logits: vec![0.0; d.out_w.len() / j],
+        tokens: vec![0.0; d.out_b.len()],
+        span: Vec::with_capacity(SPAN),
+      },
+    }
+  }
+}
+
+/// `out = w·z` for one frame `z` of `k` values: `matmul`'s dots, one row at a time.
+fn matvec_into(w: &[f32], z: &[f32], k: usize, out: &mut [f32]) {
+  for (o, row) in out.iter_mut().zip(w.chunks_exact(k)) {
+    *o = dot(row, z);
+  }
 }
 
 impl Decoder {
@@ -91,9 +141,10 @@ impl Decoder {
   /// at a time against one predictor output, and the frames after a token again.
   pub fn decode(&self, enc: &[f32], boost: Option<&Boost>) -> Vec<(u32, u32)> {
     let (n, j) = (self.hidden, self.joint);
-    let zero = State { h: vec![0.0; n], c: vec![0.0; n] };
-    let mut next = self.lstm(&vec![0.0; n], &zero);
-    let mut pred = self.predict(&next.h);
+    let mut s = Scratch::new(self);
+    s.x.fill(0.0);
+    self.lstm(&s.x, &mut s.state, &mut s.gx, &mut s.gh);
+    self.predict(&s.state.h, &mut s.pred);
     let mut at = boost.map_or(0, Boost::start);
 
     let (mut out, frames, mut t) = (Vec::new(), enc.len() / j, 0);
@@ -102,20 +153,22 @@ impl Decoder {
       let penalty =
         if out.is_empty() && t < START_FRAMES { START_BLANK_PENALTY } else { self.penalty };
       let frames_at = &enc[t * j..(t + SPAN).min(frames) * j];
-      let span = self.joint(frames_at, &pred, penalty, boost.map(|b| (b, at)));
-      let Some(skip) = span.iter().position(|&token| token != self.blank) else {
-        t += span.len();
+      self.joint(frames_at, &s.pred, penalty, boost.map(|b| (b, at)), &mut s.joint);
+      let Some(skip) = s.joint.span.iter().position(|&token| token != self.blank) else {
+        t += s.joint.span.len();
         continue;
       };
 
       t += skip;
-      let mut token = span[skip];
+      let mut token = s.joint.span[skip];
       for _ in 0..MAX_SYMBOLS {
         out.push((token as u32, t as u32));
-        next = self.lstm(&self.embed[token * n..][..n], &next);
-        pred = self.predict(&next.h);
+        s.x.copy_from_slice(&self.embed[token * n..][..n]);
+        self.lstm(&s.x, &mut s.state, &mut s.gx, &mut s.gh);
+        self.predict(&s.state.h, &mut s.pred);
         at = boost.map_or(0, |b| b.next(at, token));
-        token = self.joint(&enc[t * j..][..j], &pred, 0.0, boost.map(|b| (b, at)))[0];
+        self.joint(&enc[t * j..][..j], &s.pred, 0.0, boost.map(|b| (b, at)), &mut s.joint);
+        token = s.joint.span[0];
         if token == self.blank {
           break;
         }
@@ -127,41 +180,48 @@ impl Decoder {
     out
   }
 
-  fn lstm(&self, x: &[f32], s: &State) -> State {
+  /// One LSTM step on `x` from `st`'s state, into `st.nh`/`st.nc`, then swapped in.
+  fn lstm(&self, x: &[f32], st: &mut State, gx: &mut [f32], gh: &mut [f32]) {
     let n = self.hidden;
-    let (gx, gh) = (matmul(&self.wx, x, n), matmul(&self.wh, &s.h, n));
-    let gate = |i: usize| self.bias[i] + gx[i] + gh[i];
+    matvec_into(&self.wx, x, n, gx);
+    matvec_into(&self.wh, &st.h, n, gh);
     let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
-    let mut next = State { h: vec![0.0; n], c: vec![0.0; n] };
     for j in 0..n {
+      let gate = |i: usize| self.bias[i] + gx[i] + gh[i];
       let (i, f, g, o) = (gate(j), gate(n + j), gate(2 * n + j), gate(3 * n + j));
-      next.c[j] = sigmoid(f) * s.c[j] + sigmoid(i) * g.tanh();
-      next.h[j] = sigmoid(o) * next.c[j].tanh();
+      st.nc[j] = sigmoid(f) * st.c[j] + sigmoid(i) * g.tanh();
+      st.nh[j] = sigmoid(o) * st.nc[j].tanh();
     }
-    next
+    std::mem::swap(&mut st.h, &mut st.nh);
+    std::mem::swap(&mut st.c, &mut st.nc);
   }
 
-  fn predict(&self, h: &[f32]) -> Vec<f32> {
-    let d = matmul(&self.pred_w, h, self.hidden);
-    d.iter().zip(&self.pred_b).map(|(d, b)| b + d).collect()
+  fn predict(&self, h: &[f32], pred: &mut [f32]) {
+    matvec_into(&self.pred_w, h, self.hidden, pred);
+    for (d, b) in pred.iter_mut().zip(&self.pred_b) {
+      *d += b;
+    }
   }
 
-  /// The token of each frame in `enc`, blank's logit lowered by `penalty`, with `boost` in its
-  /// state: see `choose`.
+  /// The token of each frame in `enc` into `s.span`, blank's logit lowered by `penalty`, with
+  /// `boost` in its state: see `choose`.
   fn joint(
     &self,
     enc: &[f32],
     pred: &[f32],
     penalty: f32,
     boost: Option<(&Boost, usize)>,
-  ) -> Vec<usize> {
-    let z: Vec<f32> = (enc.chunks_exact(self.joint))
-      .flat_map(|e| e.iter().zip(pred).map(|(e, p)| (e + p).max(0.0)))
-      .collect();
-    let logits = matmul(&self.out_w, &z, self.joint);
-    (logits.chunks_exact(self.out_w.len() / self.joint))
-      .map(|l| choose(l, &self.out_b, self.blank, penalty, boost))
-      .collect()
+    s: &mut Joint,
+  ) {
+    for ((z, &e), &p) in s.z.iter_mut().zip(enc).zip(pred) {
+      *z = (e + p).max(0.0);
+    }
+    matvec_into(&self.out_w, &s.z, self.joint, &mut s.logits);
+    let rows = self.out_w.len() / self.joint;
+    s.span.clear();
+    for l in s.logits.chunks_exact(rows) {
+      s.span.push(choose(l, &self.out_b, self.blank, penalty, boost, &mut s.tokens));
+    }
   }
 }
 
@@ -173,6 +233,7 @@ fn choose(
   blank: usize,
   penalty: f32,
   boost: Option<(&Boost, usize)>,
+  logits: &mut Vec<f32>,
 ) -> usize {
   let mut best = (0, f32::NEG_INFINITY);
   for (v, (d, b)) in d.iter().zip(bias).enumerate() {
@@ -184,8 +245,9 @@ fn choose(
 
   match boost {
     Some((b, state)) if best.0 != blank => {
-      let mut logits: Vec<f32> = d.iter().zip(bias).map(|(d, b)| d + b).collect();
-      b.pick(state, &mut logits, blank)
+      logits.clear();
+      logits.extend(d.iter().zip(bias).map(|(d, b)| d + b));
+      b.pick(state, logits, blank)
     }
     _ => best.0,
   }
@@ -224,11 +286,21 @@ mod tests {
     let after = boost.next(boost.start(), 4);
     let bias = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
     let d = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-    assert_eq!(super::choose(&d, &bias, 0, 0.0, None), 6);
-    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, after))), 5);
-    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, boost.start()))), 6, "nothing begun");
+    let mut logits = Vec::new();
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, None, &mut logits), 6);
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, after)), &mut logits), 5);
+    let start = boost.start();
+    assert_eq!(
+      super::choose(&d, &bias, 0, 0.0, Some((&boost, start)), &mut logits),
+      6,
+      "nothing begun"
+    );
     let d = [2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-    assert_eq!(super::choose(&d, &bias, 0, 0.0, Some((&boost, after))), 0, "blank stays");
+    assert_eq!(
+      super::choose(&d, &bias, 0, 0.0, Some((&boost, after)), &mut logits),
+      0,
+      "blank stays"
+    );
   }
 
   #[test]
@@ -236,8 +308,9 @@ mod tests {
     // Blank (0) leads token 2 by 1: a penalty of 2 lets the token through, the others stay put.
     let bias = [0.0; 4];
     let d = [3.0, 1.0, 2.0, 0.5];
-    assert_eq!(super::choose(&d, &bias, 0, 0.0, None), 0);
-    assert_eq!(super::choose(&d, &bias, 0, 2.0, None), 2);
-    assert_eq!(super::choose(&d, &bias, 0, 0.5, None), 0, "still ahead");
+    let mut logits = Vec::new();
+    assert_eq!(super::choose(&d, &bias, 0, 0.0, None, &mut logits), 0);
+    assert_eq!(super::choose(&d, &bias, 0, 2.0, None, &mut logits), 2);
+    assert_eq!(super::choose(&d, &bias, 0, 0.5, None, &mut logits), 0, "still ahead");
   }
 }
