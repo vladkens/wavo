@@ -161,6 +161,17 @@ pub(super) struct Portable {
   pub(super) gemma4: OnceLock<Gemma4>,
 }
 
+/// Workgroup storage bytes of the full `128×64` F32-staged `gemm_wide` tile
+/// (`576` activation quads + `1024` weight quads, 16 bytes each).
+const WIDE_FULL_LDS: u32 = (576 + 1024) * 16;
+
+/// Tile geometry `(cols, rows)` for `gemm_wide` given the adapter's workgroup storage limit.
+/// Adapters below [`WIDE_FULL_LDS`] (e.g. mobile 16 KiB Vulkan parts) drop to `64×32`
+/// (`AT = 288, WT = 512`, 12,800 B).
+pub(super) const fn wide_tile(tile: PortableTile, max_lds: u32) -> (u16, u16) {
+  if max_lds < WIDE_FULL_LDS { (64, 32) } else { tile.dims() }
+}
+
 impl Portable {
   pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
     try_compile(device, || {
@@ -199,11 +210,12 @@ impl Portable {
       PortableTile::Rows64 | PortableTile::Rows32 => {
         ByWeight::new(|w| {
           let (cols, rows) = tile.dims_for(w);
-          // One f16 quad per k-step is `cols * 8` entries.
+          // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
           let constants = [
             ("WTYPE", w.wtype()),
             ("ROWS", f64::from(rows)),
             ("COLS", f64::from(cols)),
+            ("AT", f64::from(rows * 9)),
             ("WT", f64::from(cols * 8)),
           ];
           pipeline(device, &gemm_module, "gemm", &constants)
@@ -235,11 +247,18 @@ impl Portable {
       PortableGemm::F32 { tile, .. } => *tile,
       PortableGemm::F16 { .. } => PortableTile::Rows64,
     };
-    let (cols, rows) = tile.dims();
+    let (cols, rows) = wide_tile(tile, device.limits().max_compute_workgroup_storage_size);
     let pipes = self.gemm_wide.get_or_init(|| {
       let m = module(device, &shader::gemm_source(WtStaging::F32, Reduction::Portable, false));
       ByWeight::new(|w| {
-        pipeline(device, &m, "gemm", &[("WTYPE", w.wtype()), ("ROWS", f64::from(rows))])
+        let constants = [
+          ("WTYPE", w.wtype()),
+          ("ROWS", f64::from(rows)),
+          ("COLS", f64::from(cols)),
+          ("AT", f64::from(rows * 9)),
+          ("WT", f64::from(cols * 8)),
+        ];
+        pipeline(device, &m, "gemm", &constants)
       })
     });
     (

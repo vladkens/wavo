@@ -226,7 +226,7 @@ fn q6k_blocks(count: usize) -> Vec<u8> {
   let mut out = vec![0u8; count * 210];
   for b in 0..count {
     let block = &mut out[b * 210..(b + 1) * 210];
-    block[208..210].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
+    block[208..210].copy_from_slice(&f16::from_f32(1.0 / 256.0).to_le_bytes());
     for s in 0..16 {
       block[192 + s] = ((s as i8) - 8) as u8;
     }
@@ -252,8 +252,8 @@ fn q5k_blocks(count: usize) -> Vec<u8> {
     let codes: [u8; 256] = std::array::from_fn(|i| ((b * 5 + i * 3) % 32) as u8);
     let scale: [u8; 8] = std::array::from_fn(|j| ((b + j * 3) % 63) as u8 + 1);
     let min: [u8; 8] = std::array::from_fn(|j| ((b * 2 + j * 5) % 63) as u8);
-    let d = 0.0625 * (1 + (b % 4)) as f32;
-    let block = q5k_block(d, 0.03125, &scale, &min, &codes);
+    let d = (1.0 / 4096.0) * (1 + (b % 4)) as f32;
+    let block = q5k_block(d, 1.0 / 64.0, &scale, &min, &codes);
     out[b * 176..(b + 1) * 176].copy_from_slice(&block);
   }
   out
@@ -372,11 +372,31 @@ fn f16_range_checks() {
 
   let src = shader::gemm_source(WtStaging::F32, Reduction::Portable, false);
   let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+  assert!(code.contains("override AT: u32 = 576u;"));
+  assert!(code.contains("var<workgroup> at: array<vec4<f32>, AT>;"));
   assert!(code.contains("var<workgroup> wt: array<vec4<f32>, WT>;"));
+  assert!(code.contains("at[i] = v;"));
   assert!(code.contains("wt[i] = v;"));
+  assert!(code.contains("return at[i];"));
   assert!(code.contains("return wt[i];"));
-  assert!(!code.contains("wt16"));
+  assert!(!code.contains("at16") && !code.contains("wt16"));
   assert!(!code.contains("(pack2x16float("));
+
+  let src16 = shader::gemm_source(WtStaging::F16, Reduction::Portable, false);
+  let code16: String = src16.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+  assert!(code16.contains("var<workgroup> at16: array<vec2<u32>, AT>;"));
+  assert!(code16.contains("var<workgroup> wt16: array<vec2<u32>, WT>;"));
+  assert!(code16.contains("> vec4(0x477fe000u)"));
+  assert!(!code16.contains(">= vec4(0x477fe000u)"));
+  assert!(code16.contains("fn exact_dot("));
+
+  assert_eq!(tiers::wide_tile(tiers::PortableTile::Rows64, 16_384), (64, 32));
+  assert_eq!(tiers::wide_tile(tiers::PortableTile::Rows32, 16_384), (64, 32));
+  assert_eq!(tiers::wide_tile(tiers::PortableTile::Rows64, 25_599), (64, 32));
+  assert_eq!(tiers::wide_tile(tiers::PortableTile::Rows64, 25_600), (128, 64));
+  assert_eq!(tiers::wide_tile(tiers::PortableTile::Rows32, 25_600), (128, 32));
+  let (wc, wr) = tiers::wide_tile(tiers::PortableTile::Rows64, 16_384);
+  assert!((usize::from(wr) * 9 + usize::from(wc) * 8) * 16 <= 16_384);
 }
 
 /// Mirrors `gemm.wgsl`'s `to_half` for values with `|x| >= 2^-14`.
@@ -440,6 +460,27 @@ fn check_gemm_exponent(gpu: &Gpu) {
     assert_eq!(got[0], 65536.0, "Q8_0 overflow {:?}", gpu.info());
     assert_eq!(got[1], -65536.0, "Q8_0 overflow {:?}", gpu.info());
     assert!(got[2..].iter().all(|&x| x == 0.0));
+  }
+
+  // 2b. Q6_K block with d=17, scale=127, code=-32 -> -69088 (outside binary16 range).
+  {
+    let (n, k) = (64, 256);
+    let mut w_q6 = vec![0u8; n * 210];
+    // Code bytes are stored as q + 32: all zeros => code -32; scale[0] = 127, d = 17.0.
+    w_q6[192] = 127;
+    w_q6[208..210].copy_from_slice(&f16::from_f32(17.0).to_le_bytes());
+    let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q6_K, &w_q6)]);
+    let l_q6_ovf = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &[]).unwrap();
+    assert!(!l_q6_ovf.fits_f16);
+    if gpu.fast_gemm(&l_q6_ovf, 1).is_none() && !gpu.fast.has_tensor() {
+      let mut a = vec![0.0f32; k];
+      a[0] = 1.0;
+      let ab = up(gpu, &a);
+      let got = run(gpu, &vec![0.0; n], |p, out| p.gemm(&ab, &l_q6_ovf, out, 1, Epilogue::Bias));
+      assert_eq!(got[0], to_half_f32(-69088.0), "Q6_K overflow {:?}", gpu.info());
+      assert!(got[0].is_finite(), "Q6_K overflow became {}", got[0]);
+      assert!(got[1..].iter().all(|&x| x == 0.0));
+    }
   }
 
   // 3. Activation overflow with in-range weights across F32, F16, and Q8_0 (k=32 and k=96,
@@ -553,6 +594,68 @@ fn gemm_preserves_exponent() {
     let gpu = Gpu::from_plan(ad, info, &facts, plan).unwrap();
     check_gemm_exponent(&gpu);
   }
+}
+
+#[test]
+fn wide_compact_tile_runs_f32_overflow_and_q5k() {
+  let gpu = gpus().first().unwrap();
+  let (m, n, k) = (35usize, 128, 256);
+  let a = random(m * k, 1);
+  let ab = up(gpu, &a);
+  let bias = random(n, 2);
+  let src = shader::gemm_source(WtStaging::F32, Reduction::Portable, false);
+  let mod_f32 = module(&gpu.device, &src);
+  let run_compact = |l: &Linear, ty: GemmWeight| {
+    let constants =
+      [("WTYPE", ty.wtype()), ("ROWS", 32.0), ("COLS", 64.0), ("AT", 288.0), ("WT", 512.0)];
+    let pipe = pipeline(&gpu.device, &mod_f32, "gemm", &constants);
+    let weight = l.weight.buffer();
+    let scales = l.weight.scales().unwrap_or(&l.bias);
+    let params = [m as u32, l.cols as u32, l.k as u32, 0, 0, 0, 0, 0];
+    let grid = [l.n.div_ceil(64), m.div_ceil(32), 1];
+    run(gpu, &vec![0.0; m * n], |p, out| {
+      p.run(&pipe, &[&ab, &l.bias, out, weight, scales], &params, grid);
+    })
+  };
+
+  // Out-of-range F32 weights across both 64-col tiles and both 32-row tiles.
+  let mut w_f32 = vec![0.0f32; n * k];
+  w_f32[0] = 65536.0;
+  w_f32[65 * k + 7] = -65536.0;
+  w_f32[127 * k + 255] = 1e20;
+  let file = Gguf::with_tensors(&[("w", &[k, n], Type::F32, bytemuck::cast_slice(&w_f32))]);
+  let l_f32 = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+  assert!(!l_f32.fits_f16);
+  let got = run_compact(&l_f32, GemmWeight::F32);
+  let mut want = vec![0.0f32; m * n];
+  for r in 0..m {
+    for c in 0..n {
+      let mut acc = 0.0f32;
+      for i in 0..k {
+        acc += to_half_f32(a[r * k + i]) * to_half_f32(w_f32[c * k + i]);
+      }
+      want[r * n + c] = acc + bias[c];
+    }
+  }
+  assert_close(&got, &want);
+
+  // Q5_K weights matching the non-coop F16 fallback path on 16 KiB adapters.
+  let q5k_bytes = q5k_blocks(n * k / 256);
+  let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q5_K, &q5k_bytes)]);
+  let w_q5k = file.tensor("w", &[k, n]).unwrap().to_f32().unwrap();
+  let l_q5k = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+  let got = run_compact(&l_q5k, GemmWeight::Q5_K);
+  let mut want = vec![0.0f32; m * n];
+  for r in 0..m {
+    for c in 0..n {
+      let mut acc = 0.0f32;
+      for i in 0..k {
+        acc += to_half_f32(a[r * k + i]) * to_half_f32(w_q5k[c * k + i]);
+      }
+      want[r * n + c] = acc + bias[c];
+    }
+  }
+  assert_close(&got, &want);
 }
 
 #[test]

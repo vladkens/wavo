@@ -18,6 +18,8 @@ override ROWS: u32 = 64u;
 override M_MAX: u32 = 8u;
 // Columns of the tile: 128, or 64. Q4_K uses 64 so one workgroup holds fewer weight quads.
 override COLS: u32 = 128u;
+// ROWS * 9 activation k-quads (stride 9 avoids bank conflicts).
+override AT: u32 = 576u;
 // 32 k-steps by COLS/4 column quads.
 override WT: u32 = 1024u;
 
@@ -71,11 +73,9 @@ fn to_half(x: f32) -> f32 {
   return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
 }
 
-// The [ROWS][32] tile of a as [row][k quad], rows padded to 9 quads against bank conflicts; the
-// [32][COLS] tile of W as [k][column quad]. W is stored as the to_half values, two f16 pairs per
-// column quad, and the inner loop unpacks them back to those f32 values (the exponent-preserving
-// fallback replaces them with `array<vec4<f32>, WT>`).
-var<workgroup> at: array<vec4<f32>, 576>;
+// The [ROWS][32] tile of a ([row][k quad], rows padded to 9 quads against bank conflicts) and the
+// [32][COLS] tile of W ([k][column quad]) live in the staging fragment (`staging_f16.wgsl` packs
+// both as f16 pairs for 12.5 KiB total; `staging_f32.wgsl` keeps full f32).
 
 fn store_one(i: u32, v: f32) {
   switch p.mode {
@@ -92,6 +92,16 @@ fn store_one(i: u32, v: f32) {
   }
 }
 
+// Recomputes one output element directly in F32 with exponent-preserving `half4`/`w_floats`
+// rounding when `staging_f16.wgsl` flags an activation past binary16 range.
+fn exact_dot(m: u32, n: u32) -> f32 {
+  var acc = 0.0;
+  for (var k = 0u; k < p.k; k += 4u) {
+    acc += dot(half4(a4[(m * p.k + k) / 4u]), w_floats(w_words(n, k)));
+  }
+  return acc;
+}
+
 fn epilogue(m: u32, n: u32, acc: f32) {
   if (n >= p.n) {
     return;
@@ -103,12 +113,20 @@ fn epilogue(m: u32, n: u32, acc: f32) {
   }
 }
 
-fn store(m: u32, n0: u32, acc: vec4<f32>) {
+fn epilogue_checked(m: u32, n: u32, acc: f32, use_exact: bool) {
+  var v = acc;
+  if (n < p.n && use_exact) {
+    v = exact_dot(m, n);
+  }
+  epilogue(m, n, v);
+}
+
+fn store(m: u32, n0: u32, acc: vec4<f32>, use_exact: bool) {
   if (m < p.m) {
-    epilogue(m, n0, acc.x);
-    epilogue(m, n0 + 1u, acc.y);
-    epilogue(m, n0 + 2u, acc.z);
-    epilogue(m, n0 + 3u, acc.w);
+    epilogue_checked(m, n0, acc.x, use_exact);
+    epilogue_checked(m, n0 + 1u, acc.y, use_exact);
+    epilogue_checked(m, n0 + 2u, acc.z, use_exact);
+    epilogue_checked(m, n0 + 3u, acc.w, use_exact);
   }
 }
 
@@ -196,14 +214,18 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   var c31: vec4<f32>;
   let r = lid / 8u;
   let kq = 4u * (lid % 8u);
+  reset_a_ovf(lid);
+  var a_ovf_local = false;
   var f = fetch(m0, n0, 0u, lid);
+  let stride = COLS / 4u;
   for (var k0 = 0u; k0 < p.k; k0 += 32u) {
-    at[r * 9u + kq / 4u] = f.a0;
+    a_ovf_local = a_ovf_local || flag_a_ovf(f.a0);
+    store_at(r * 9u + kq / 4u, f.a0);
     if (ROWS == 64u) {
-      at[(r + 32u) * 9u + kq / 4u] = f.a1;
+      a_ovf_local = a_ovf_local || flag_a_ovf(f.a1);
+      store_at((r + 32u) * 9u + kq / 4u, f.a1);
     }
-    // W transposed to [k][column quad], packed as two f16 pairs per quad.
-    let stride = COLS / 4u;
+    // W transposed to [k][column quad].
     if (r < stride) {
       let x0 = w_floats(f.w0);
       let x1 = w_floats(f.w1);
@@ -219,49 +241,56 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     workgroupBarrier();
     for (var kq = 0u; kq < 8u; kq++) {
-      let a0 = at[ty * 9u + kq];
-      let a1 = at[(ty + 16u) * 9u + kq];
+      let a0 = load_at(ty * 9u + kq);
+      let a1 = load_at((ty + 16u) * 9u + kq);
       var a2: vec4<f32>;
       var a3: vec4<f32>;
       if (ROWS == 64u) {
-        a2 = at[(ty + 32u) * 9u + kq];
-        a3 = at[(ty + 48u) * 9u + kq];
+        a2 = load_at((ty + 32u) * 9u + kq);
+        a3 = load_at((ty + 48u) * 9u + kq);
       }
-      let stride = COLS / 4u;
-      for (var j = 0u; j < 4u; j++) {
-        let b0 = load_wt((4u * kq + j) * stride + tx);
-        c00 += a0[j] * b0;
-        c10 += a1[j] * b0;
+      let bbase = (4u * kq) * stride + tx;
+      let b0_0 = load_wt(bbase);
+      let b0_1 = load_wt(bbase + stride);
+      let b0_2 = load_wt(bbase + 2u * stride);
+      let b0_3 = load_wt(bbase + 3u * stride);
+      c00 += a0.x * b0_0 + a0.y * b0_1 + a0.z * b0_2 + a0.w * b0_3;
+      c10 += a1.x * b0_0 + a1.y * b0_1 + a1.z * b0_2 + a1.w * b0_3;
+      if (ROWS == 64u) {
+        c20 += a2.x * b0_0 + a2.y * b0_1 + a2.z * b0_2 + a2.w * b0_3;
+        c30 += a3.x * b0_0 + a3.y * b0_1 + a3.z * b0_2 + a3.w * b0_3;
+      }
+      if (COLS == 128u) {
+        let b1_0 = load_wt(bbase + 16u);
+        let b1_1 = load_wt(bbase + stride + 16u);
+        let b1_2 = load_wt(bbase + 2u * stride + 16u);
+        let b1_3 = load_wt(bbase + 3u * stride + 16u);
+        c01 += a0.x * b1_0 + a0.y * b1_1 + a0.z * b1_2 + a0.w * b1_3;
+        c11 += a1.x * b1_0 + a1.y * b1_1 + a1.z * b1_2 + a1.w * b1_3;
         if (ROWS == 64u) {
-          c20 += a2[j] * b0;
-          c30 += a3[j] * b0;
-        }
-        if (COLS == 128u) {
-          let b1 = load_wt((4u * kq + j) * stride + 16u + tx);
-          c01 += a0[j] * b1;
-          c11 += a1[j] * b1;
-          if (ROWS == 64u) {
-            c21 += a2[j] * b1;
-            c31 += a3[j] * b1;
-          }
+          c21 += a2.x * b1_0 + a2.y * b1_1 + a2.z * b1_2 + a2.w * b1_3;
+          c31 += a3.x * b1_0 + a3.y * b1_1 + a3.z * b1_2 + a3.w * b1_3;
         }
       }
     }
-    workgroupBarrier();
+    if (k0 + 32u < p.k) {
+      workgroupBarrier();
+    }
   }
+  let use_exact = resolve_a_ovf(a_ovf_local);
   let n = n0 + 4u * tx;
-  store(m0 + ty, n, c00);
-  store(m0 + ty + 16u, n, c10);
+  store(m0 + ty, n, c00, use_exact);
+  store(m0 + ty + 16u, n, c10, use_exact);
   if (COLS == 128u) {
-    store(m0 + ty, n + 64u, c01);
-    store(m0 + ty + 16u, n + 64u, c11);
+    store(m0 + ty, n + 64u, c01, use_exact);
+    store(m0 + ty + 16u, n + 64u, c11, use_exact);
   }
   if (ROWS == 64u) {
-    store(m0 + ty + 32u, n, c20);
-    store(m0 + ty + 48u, n, c30);
+    store(m0 + ty + 32u, n, c20, use_exact);
+    store(m0 + ty + 48u, n, c30, use_exact);
     if (COLS == 128u) {
-      store(m0 + ty + 32u, n + 64u, c21);
-      store(m0 + ty + 48u, n + 64u, c31);
+      store(m0 + ty + 32u, n + 64u, c21, use_exact);
+      store(m0 + ty + 48u, n + 64u, c31, use_exact);
     }
   }
 }
