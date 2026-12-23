@@ -376,7 +376,7 @@ impl Whisper {
     let bits: Vec<f32> = tokens.iter().map(|&t| f32::from_bits(t as u32)).collect();
     gpu.write(ids, &bits);
     let after = pos + tokens.len();
-    gpu.finish(r, read, || {
+    gpu.finish(r, || {
       if after < on.decoder.context {
         *next = Some((after, record(steps, after, 1)));
       }

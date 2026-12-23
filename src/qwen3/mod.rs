@@ -513,7 +513,7 @@ impl Qwen3 {
         _ => record(steps, pos),
       };
       gpu.write(ids, &[f32::from_bits(token)]);
-      let got = gpu.finish(r, read, || {
+      let got = gpu.finish(r, || {
         if room > 1 {
           next = Some((pos + 1, record(steps, pos + 1)));
         }

@@ -1657,9 +1657,8 @@ impl Gpu {
   }
 
   /// Submits a call from `record`, runs `meanwhile` while the GPU works, then waits for it and
-  /// returns its output, read through the buffer `record` copied into (which `read` must be).
-  pub fn finish(&self, r: Recorded, read: &Buffer, meanwhile: impl FnOnce()) -> Result<Vec<f32>> {
-    assert_eq!(read, &r.read, "Gpu::finish was given a buffer Gpu::record did not read through");
+  /// returns its output, read through the buffer `record` copied into.
+  pub fn finish(&self, r: Recorded, meanwhile: impl FnOnce()) -> Result<Vec<f32>> {
     self.complete(self.busy(), r, meanwhile)
   }
 

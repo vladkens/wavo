@@ -182,7 +182,7 @@ impl Decoder {
         let next_pos = pos + n;
         let next_n = AHEAD.min(c.context - next_pos);
         let mut next = None;
-        let got = gpu.finish(rec, read, || {
+        let got = gpu.finish(rec, || {
           if next_n > 0 {
             next = Some(record(&mut *groups, next_pos, next_n));
           }

@@ -2248,7 +2248,7 @@ impl Moss {
       let next_off = cur_off + cur_n;
       let next_n = step_batch(next_off);
       let mut next_rec = None;
-      let got = gpu.finish(rec, &a.read, || {
+      let got = gpu.finish(rec, || {
         if next_n > 0 {
           next_rec = Some(gpu.record(
             &mut a.steps_groups,
@@ -2745,7 +2745,7 @@ impl Moss {
         let na = rec_lanes.len();
         let alt_ping = 1 - cur_ping;
         let mut next: Option<Pending> = None;
-        let got = gpu.finish(rec, &read_fast, || {
+        let got = gpu.finish(rec, || {
           let next_n = batch_len(&items, &slot_item, rec_mask, cur_n);
           if next_n == 0 {
             return;

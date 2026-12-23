@@ -366,7 +366,7 @@ impl CanaryQwen {
         _ => record(step_groups, 0, pos, n),
       };
       gpu.write(ids, &[f32::from_bits(token)]);
-      let got = gpu.finish(r, read, || {
+      let got = gpu.finish(r, || {
         if room > n {
           next = Some((pos + n, record(step_groups, 0, pos + n, AHEAD.min(room - n))));
         }

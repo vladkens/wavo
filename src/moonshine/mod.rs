@@ -244,7 +244,7 @@ impl Moonshine {
         _ => record(steps, pos, n),
       };
       gpu.write(next, &[f32::from_bits(token as u32)]);
-      let got = gpu.finish(r, read, || {
+      let got = gpu.finish(r, || {
         if room > n {
           pending = Some((pos + n, record(steps, pos + n, AHEAD.min(room - n))));
         }
