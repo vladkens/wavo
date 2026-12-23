@@ -21,7 +21,7 @@ use std::time::Duration;
 use crate::ane::{Backend, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass};
+use crate::gpu::{Buffer, Channels, DeviceKind, Epilogue, Gpu, Groups, Linear, Pass};
 use crate::qwen3::lm::{Buffers as LmBuffers, Config as LmConfig, Lm, PrefillLane};
 use crate::qwen3::{STOP, TRIM, repeating, trim};
 use crate::transformer::{self, Block, Encoder as Blocks, parallel, rope_table};
@@ -2545,12 +2545,15 @@ impl Moss {
       let mut pos_bits = vec![0.0f32; lanes];
       let mut ping = 0usize;
 
+      let discrete = gpu.info().kind == DeviceKind::DiscreteGpu;
       let batch_len =
         |items: &[WaveItem<'_>], slots: &[Option<usize>], mask: u32, after: usize| -> usize {
           if mask == 0 {
             return 0;
           }
-          ahead_for(mask).min(
+          // Non-discrete / integrated GPUs (and DX12 TDR watchdogs) stay at `AHEAD`.
+          let ahead = if discrete { ahead_for(mask) } else { AHEAD };
+          ahead.min(
             slots
               .iter()
               .enumerate()
@@ -3100,9 +3103,7 @@ fn compute_mel(
   let fill = |ci: usize, slot: &mut [f32]| {
     let start = ci * chunk_samples;
     let end = (start + chunk_samples).min(pcm.len());
-    let frames = frontend.compute(&pcm[start..end]);
-    let n = frames.len().min(slot.len());
-    slot[..n].copy_from_slice(&frames[..n]);
+    frontend.compute_into(&pcm[start..end], slot);
   };
   if chunks == 1 {
     fill(0, &mut mel);
