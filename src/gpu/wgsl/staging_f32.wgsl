@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Full F32 A and W workgroup staging for gemm.wgsl (preserves exponents past binary16 range).
 
-var<workgroup> at: array<vec4<f32>, 576>;
+var<workgroup> at: array<vec4<f32>, AT>;
 var<workgroup> wt: array<vec4<f32>, WT>;
 
 fn store_at(i: u32, v: vec4<f32>) {

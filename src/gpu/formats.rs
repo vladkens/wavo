@@ -1,6 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Declarative GPU weight-format table shared across upload packing and validation.
 
+use half::f16;
+
+use super::f32_fits_f16;
 use crate::gguf::{
   Type, q4_0_packed, q4_1_packed, q4k_dm_bytes, q4k_packed, q5_1_packed, q5_packed, q5k_codes,
   q5k_scales, q6k_packed, q6k_scales,
@@ -12,8 +15,9 @@ pub(super) const MAX_DATA_BYTES: usize = 256;
 /// Device scale/metadata bytes of the largest packed block, for callers' staging arrays.
 pub(super) const MAX_SCALE_BYTES: usize = 64;
 
-/// Unpacks one file block into its device data and scale/metadata bytes.
-pub(super) type PackBlock = fn(&[u8], &mut [u8], &mut [u8]);
+/// Unpacks one file block into its device data and scale/metadata bytes, returning whether every
+/// dequantized weight in the block is guaranteed finite within binary16 range (`|w| <= 65504`).
+pub(super) type PackBlock = fn(&[u8], &mut [u8], &mut [u8]) -> bool;
 
 /// Upload classification for a GGUF tensor type.
 #[derive(Clone, Copy, Debug)]
@@ -49,46 +53,80 @@ impl FormatSpec {
   }
 }
 
-fn pack_q4_0(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+#[inline]
+fn f16_le(lo: u8, hi: u8) -> f32 {
+  f16::from_le_bytes([lo, hi]).to_f32()
+}
+
+fn pack_q4_0(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 18] = blk.try_into().unwrap();
   data.copy_from_slice(&q4_0_packed(q));
   scale.copy_from_slice(&q[..2]);
+  f32_fits_f16(f16_le(q[0], q[1]) * 8.0)
 }
 
-fn pack_q4_1(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+fn pack_q4_1(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 20] = blk.try_into().unwrap();
   data.copy_from_slice(&q4_1_packed(q));
   scale.copy_from_slice(&q[..4]);
+  let s = f16_le(q[0], q[1]);
+  let m = f16_le(q[2], q[3]);
+  f32_fits_f16(s) && f32_fits_f16(m) && f32_fits_f16(15.0 * s + m)
 }
 
-fn pack_q5_0(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+fn pack_q5_0(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 22] = blk.try_into().unwrap();
   data.copy_from_slice(&q5_packed(q));
   scale.copy_from_slice(&q[..2]);
+  f32_fits_f16(f16_le(q[0], q[1]) * 16.0)
 }
 
-fn pack_q5_1(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+fn pack_q5_1(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 24] = blk.try_into().unwrap();
   data.copy_from_slice(&q5_1_packed(q));
   scale.copy_from_slice(&q[..4]);
+  let s = f16_le(q[0], q[1]);
+  let m = f16_le(q[2], q[3]);
+  f32_fits_f16(s) && f32_fits_f16(m) && f32_fits_f16(31.0 * s + m)
 }
 
-fn pack_q4_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+fn pack_q4_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 144] = blk.try_into().unwrap();
   data.copy_from_slice(&q4k_packed(q));
-  scale.copy_from_slice(&q4k_dm_bytes(q));
+  let dm = q4k_dm_bytes(q);
+  scale.copy_from_slice(&dm);
+  dm.as_chunks::<8>().0.iter().all(|pair| {
+    let d = f32::from_le_bytes(pair[..4].try_into().unwrap());
+    let m = f32::from_le_bytes(pair[4..].try_into().unwrap());
+    f32_fits_f16(d) && f32_fits_f16(m) && f32_fits_f16(15.0 * d - m)
+  })
 }
 
-fn pack_q5_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+fn pack_q5_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 176] = blk.try_into().unwrap();
   data.copy_from_slice(&q5k_codes(q));
-  scale.copy_from_slice(&q5k_scales(q));
+  let sc = q5k_scales(q);
+  scale.copy_from_slice(&sc);
+  let d = f16_le(sc[0], sc[1]);
+  let dmin = f16_le(sc[2], sc[3]);
+  if !f32_fits_f16(d) || !f32_fits_f16(dmin) {
+    return false;
+  }
+  (0..8).all(|j| {
+    let dm = d * f32::from(sc[4 + j]);
+    let mm = dmin * f32::from(sc[12 + j]);
+    f32_fits_f16(mm) && f32_fits_f16(31.0 * dm - mm)
+  })
 }
 
-fn pack_q6_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
+fn pack_q6_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 210] = blk.try_into().unwrap();
   data.copy_from_slice(&q6k_packed(q));
-  scale.copy_from_slice(&q6k_scales(q));
+  let sc = q6k_scales(q);
+  scale.copy_from_slice(&sc);
+  let d = f16_le(sc[0], sc[1]);
+  let max_sc = sc[2..18].iter().map(|&b| (b as i8).unsigned_abs()).max().unwrap_or(0);
+  f32_fits_f16(d) && f32_fits_f16(d.abs() * f32::from(max_sc) * 32.0)
 }
 
 /// Declares each packed weight format once: its `WTYPE` index, `gemm_tensor.metal` entry point,
@@ -257,5 +295,76 @@ mod tests {
     assert!(packed_spec(Type::F16).is_none());
     assert!(packed_spec(Type::Q8_0).is_none());
     assert!(packed_spec(Type::BF16).is_none());
+  }
+
+  #[test]
+  fn packed_formats_flag_values_outside_f16() {
+    let mut data = [0u8; MAX_DATA_BYTES];
+    let mut scale = [0u8; MAX_SCALE_BYTES];
+    let mut check = |spec: FormatSpec, blk: &[u8]| {
+      (spec.pack)(blk, &mut data[..spec.data_bytes], &mut scale[..spec.scale_bytes])
+    };
+
+    // Q4_0: max |code - 8| = 8; 8188 * 8 = 65504.
+    let mut b = [0u8; 18];
+    b[..2].copy_from_slice(&f16::from_f32(8188.0).to_le_bytes());
+    assert!(check(Q4_0, &b));
+    b[..2].copy_from_slice(&f16::from_f32(8192.0).to_le_bytes());
+    assert!(!check(Q4_0, &b));
+
+    // Q4_1: endpoints m and 15*s + m.
+    let mut b = [0u8; 20];
+    b[..2].copy_from_slice(&f16::from_f32(4000.0).to_le_bytes());
+    b[2..4].copy_from_slice(&f16::from_f32(5504.0).to_le_bytes());
+    assert!(check(Q4_1, &b));
+    b[..2].copy_from_slice(&f16::from_f32(4096.0).to_le_bytes());
+    assert!(!check(Q4_1, &b));
+    b[..2].copy_from_slice(&f16::INFINITY.to_le_bytes());
+    b[2..4].copy_from_slice(&f16::from_f32(0.0).to_le_bytes());
+    assert!(!check(Q4_1, &b));
+
+    // Q5_0: max |code - 16| = 16; 4094 * 16 = 65504.
+    let mut b = [0u8; 22];
+    b[..2].copy_from_slice(&f16::from_f32(4094.0).to_le_bytes());
+    assert!(check(Q5_0, &b));
+    b[..2].copy_from_slice(&f16::from_f32(4096.0).to_le_bytes());
+    assert!(!check(Q5_0, &b));
+
+    // Q5_1: endpoints m and 31*s + m.
+    let mut b = [0u8; 24];
+    b[..2].copy_from_slice(&f16::from_f32(2048.0).to_le_bytes());
+    b[2..4].copy_from_slice(&f16::from_f32(0.0).to_le_bytes());
+    assert!(check(Q5_1, &b));
+    b[..2].copy_from_slice(&f16::from_f32(2116.0).to_le_bytes());
+    assert!(!check(Q5_1, &b));
+
+    // Q4_K: 15*d - m per group.
+    let mut b = [0u8; 144];
+    b[..2].copy_from_slice(&f16::from_f32(100.0).to_le_bytes());
+    b[4] = 10;
+    assert!(check(Q4_K, &b));
+    b[..2].copy_from_slice(&f16::from_f32(500.0).to_le_bytes());
+    assert!(!check(Q4_K, &b));
+
+    // Q5_K: 31*(d*sc) - dmin*mn per group.
+    let b = crate::gguf::q5k_block(1.0, 0.5, &[10; 8], &[1; 8], &[0; 256]);
+    assert!(check(Q5_K, &b));
+    let b = crate::gguf::q5k_block(40.0, 0.0, &[63; 8], &[0; 8], &[0; 256]);
+    assert!(!check(Q5_K, &b));
+    let b = crate::gguf::q5k_block(f32::INFINITY, 0.0, &[0; 8], &[0; 8], &[0; 256]);
+    assert!(!check(Q5_K, &b));
+
+    // Q6_K: max |code| = 32; d=17, sc=127 -> 69088 > 65504.
+    let mut b = [0u8; 210];
+    b[192] = 127;
+    b[208..210].copy_from_slice(&f16::from_f32(16.0).to_le_bytes());
+    assert!(check(Q6_K, &b));
+    b[208..210].copy_from_slice(&f16::from_f32(17.0).to_le_bytes());
+    assert!(!check(Q6_K, &b));
+    b[192] = (-128i8) as u8;
+    b[208..210].copy_from_slice(&f16::from_f32(16.0).to_le_bytes());
+    assert!(!check(Q6_K, &b));
+    b[208..210].copy_from_slice(&f16::NAN.to_le_bytes());
+    assert!(!check(Q6_K, &b));
   }
 }

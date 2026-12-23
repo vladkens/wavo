@@ -18,6 +18,8 @@ override ROWS: u32 = 64u;
 override M_MAX: u32 = 8u;
 // Columns of the tile: 128, or 64. Q4_K uses 64 so one workgroup holds fewer weight quads.
 override COLS: u32 = 128u;
+// ROWS * 9 activation k-quads (stride 9 avoids bank conflicts).
+override AT: u32 = 576u;
 // 32 k-steps by COLS/4 column quads.
 override WT: u32 = 1024u;
 

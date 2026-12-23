@@ -1,10 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // F16-packed A and W workgroup staging for gemm.wgsl (12.5 KiB total at 64×128, fitting two
-// workgroups per 32 KiB core). Activation overflow (`|a| >= 65520`) is flagged on IEEE-754 bits
+// workgroups per 32 KiB core). Activation overflow (`|a| > 65504`) is flagged on IEEE-754 bits
 // before `pack2x16float` — never inferred from ±inf/NaN, because drivers like RADV truncate
 // `pack2x16float(65536.0)` to finite `65504.0` — and recomputed via `exact_dot` in F32.
 
-var<workgroup> at16: array<vec2<u32>, 576>;
+var<workgroup> at16: array<vec2<u32>, AT>;
 var<workgroup> wt16: array<vec2<u32>, WT>;
 var<workgroup> a_ovf: atomic<u32>;
 
@@ -39,7 +39,7 @@ fn reset_a_ovf(lid: u32) {
 }
 
 fn flag_a_ovf(v: vec4<f32>) -> bool {
-  return any((bitcast<vec4<u32>>(v) & vec4(0x7fffffffu)) >= vec4(0x477fe000u));
+  return any((bitcast<vec4<u32>>(v) & vec4(0x7fffffffu)) > vec4(0x477fe000u));
 }
 
 fn resolve_a_ovf(ovf: bool) -> bool {

@@ -1321,7 +1321,7 @@ impl Gpu {
               for (bi, blk) in row_data.chunks_exact(in_b).enumerate() {
                 let mut d_out = d_dst.slice(bi * d_b..(bi + 1) * d_b);
                 let mut s_out = s_dst.slice(bi * s_b..(bi + 1) * s_b);
-                (spec.pack)(blk, &mut data[..d_b], &mut scale[..s_b]);
+                fits_f16 &= (spec.pack)(blk, &mut data[..d_b], &mut scale[..s_b]);
                 d_out.copy_from_slice(&data[..d_b]);
                 s_out.copy_from_slice(&scale[..s_b]);
               }
@@ -1457,7 +1457,7 @@ impl Gpu {
               let dst = first + bi;
               let mut d_out = dv.slice(dst * d_b..(dst + 1) * d_b);
               let mut s_out = sv.slice(dst * s_b..(dst + 1) * s_b);
-              (spec.pack)(blk, &mut data[..d_b], &mut scale[..s_b]);
+              fits_f16 &= (spec.pack)(blk, &mut data[..d_b], &mut scale[..s_b]);
               d_out.copy_from_slice(&data[..d_b]);
               s_out.copy_from_slice(&scale[..s_b]);
             }
@@ -1777,7 +1777,7 @@ const Q8_MAX_F16_SCALE: u16 = 0x5fff;
 
 /// Whether `x` is finite and within binary16's exact finite range (`|x| <= 65504`).
 #[inline]
-const fn f32_fits_f16(x: f32) -> bool {
+pub(super) const fn f32_fits_f16(x: f32) -> bool {
   (x.to_bits() & 0x7fff_ffff) <= F32_MAX_F16_BITS
 }
 
