@@ -247,6 +247,23 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-12-23, GigaAM v3 and Parakeet Ultra, AMD Radeon 760M (RADV PHOENIX, Wave64): prefetched the
+  next K step's first 8 activations (two `vec4<f32>`) in `gemm_fast.wgsl`, issued either before the
+  WMMA loop or just before its trailing barrier. `wavo bench -n 5` A/B/A vs `529cb0d`, warm median
+  ms: GigaAM v3 `ru-long` `321.6 / 393.9 / 331.5 / 390.7 / 336.1 / 392.2` (before the loop) and
+  `340.3 / 379.7 / 320.8 / 390.5 / 315.3 / 386.5` (before the barrier); Parakeet Ultra `dots`
+  `572.0 / 673.9 / 602.9` for the first. VGPRs stayed at `112–120` with no spills, so the loss is
+  the longer live range across the WMMA loop, not occupancy. Rejected (the earlier
+  `pa[4] + pw[4]` prefetch had spilled at `232` VGPRs). The host was heavily loaded (load average
+  12–36), so the absolute times are inflated, but every interleaved pair agrees. Two nearby ideas
+  were left alone for a known reason: aliasing `tile` and `ct` is not expressible in WGSL (no
+  union or pointer cast between `array<f16>` and `array<f32>` workgroup variables), and the driver
+  does not alias them either (`shaderstats`: `28 KiB` at the 8F-row tile, `20 KiB` `tile` + `8 KiB`
+  `ct`, `23 KiB` at 4F rows); a `vec2<f32>` view of the `scales` binding for `q4k_dm` would be a
+  second resource variable at one binding, which WGSL forbids in one entry point (as with
+  `w`/`wf16`, which needs a second module), and both live in `wgsl/weights.wgsl`, shared with
+  `gemm.wgsl`.
+
 - 2026-12-20, all models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV PHOENIX,
   portable `shader-f16`): in `gemm_f16.wgsl`, deferred prefetch conversions (`nav0`/`nav1` kept as
   `vec4<f32>`, `scales_u32` unpack after the `kq` loop, `nw0`/`nw1` kept as `vec4<f32>` in
