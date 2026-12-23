@@ -22,7 +22,7 @@ use crate::ane::{Backend, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass};
-use crate::qwen3::lm::{Buffers as LmBuffers, Config as LmConfig, Lm};
+use crate::qwen3::lm::{Buffers as LmBuffers, Config as LmConfig, Lm, PrefillLane};
 use crate::qwen3::{STOP, TRIM, repeating, trim};
 use crate::transformer::{self, Block, Encoder as Blocks, parallel, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
@@ -645,6 +645,9 @@ struct Arena {
   wave_groups: Groups,
   /// Persisted wave decode I/O buffers `(out_bufs, pos_bufs, read_fast, lanes_cap)`.
   wave_out: Option<([Buffer; 2], [Buffer; 2], Buffer, usize)>,
+  /// Extra residual buffers (alongside `lm.x`) so grouped waves prefill several lanes in one
+  /// `Lm::record_prefill` layer sweep instead of one sweep per lane.
+  prefill_x: Vec<Buffer>,
 }
 
 enum AudioPart {
@@ -1966,6 +1969,7 @@ impl Moss {
           steps_groups: Groups::new(),
           wave_groups: Groups::new(),
           wave_out: None,
+          prefill_x: Vec::new(),
         })
       }
     };
@@ -2228,6 +2232,7 @@ impl Moss {
             steps_groups: Groups::new(),
             wave_groups: Groups::new(),
             wave_out: None,
+            prefill_x: Vec::new(),
           })
         }
       };
@@ -2314,22 +2319,39 @@ impl Moss {
       }
 
       let mut wave_groups = std::mem::take(&mut a.wave_groups);
+      let mut prefill_x = std::mem::take(&mut a.prefill_x);
       if grouped {
+        // Reserve extra residual buffers only when a grouped batch actually holds >1 lane; slot 0
+        // always uses `a.lm.x`.
+        let need_x = if a.enc.is_some() {
+          batch_max.saturating_sub(1)
+        } else {
+          small.iter().filter(|&&s| s).count().saturating_sub(1)
+        };
+        while prefill_x.len() < need_x {
+          prefill_x.push(gpu.buffer(a.lm.rows * h));
+        }
         gpu.run(&mut wave_groups, &a.ids, &a.read, 1, |pass| {
-          // A lane's prompt prefill from the adaptor's rows in `a.adaptor_h`.
-          let lm_prefill = |pass: &mut Pass, lane: usize| {
+          // Stage a lane's prompt into `x` from the adaptor's rows in `a.adaptor_h`.
+          let stage_prompt = |pass: &mut Pass, lane: usize, x: &Buffer| -> usize {
             let w = &items[init[lane]];
-            pass.copy_rows(&a.adaptor_h, &a.lm.x, &w.plan.audio_copies, h);
+            pass.copy_rows(&a.adaptor_h, x, &w.plan.audio_copies, h);
             for &(ids_off, row, len) in &w.plan.text_spans {
-              on.lm.record_embed(pass, &a.lm, (&a.ids, lane * cap + ids_off), len, row);
+              on.lm.record_embed_into(pass, &a.lm, x, (&a.ids, lane * cap + ids_off), len, row);
             }
-            on.lm.record_rows_at(pass, &a.lm, w.plan.prompt_len - 1, 0, lane);
+            w.plan.prompt_len - 1
           };
           let (Some(enc), Some(encoder), Some(adaptor)) = (&a.enc, &on.encoder, &on.adaptor) else {
+            let mut staged = Vec::new();
             for (lane, &is_small) in small.iter().enumerate().take(lanes) {
               if is_small {
-                lm_prefill(pass, lane);
+                let x = if staged.is_empty() { &a.lm.x } else { &prefill_x[staged.len() - 1] };
+                let rows = stage_prompt(pass, lane, x);
+                staged.push(PrefillLane { rows, pos: 0, lane, x });
               }
+            }
+            if !staged.is_empty() {
+              on.lm.record_prefill(pass, &a.lm, &staged);
             }
             return;
           };
@@ -2367,7 +2389,8 @@ impl Moss {
             }
             encoder.blocks.record_batched(pass, &enc.enc_t, src, total);
             let mut y = 0;
-            for (l, &wi) in init.iter().enumerate().skip(lane).take(take) {
+            let mut staged = Vec::with_capacity(take);
+            for (k, (l, &wi)) in init.iter().enumerate().skip(lane).take(take).enumerate() {
               let item = &items[wi];
               let mut copies = Vec::with_capacity(item.chunk_toks.len());
               let mut dst = 0;
@@ -2380,11 +2403,15 @@ impl Moss {
               pass.copy_rows(&enc.enc_t.y, &enc.adaptor_in, &copies, d);
               let total_audio: usize = item.chunk_toks.iter().sum();
               adaptor.record(pass, &enc.adaptor_in, &a.adaptor_h, &enc.adaptor_out, total_audio, h);
-              lm_prefill(pass, l);
+              let x = if k == 0 { &a.lm.x } else { &prefill_x[k - 1] };
+              let rows = stage_prompt(pass, l, x);
+              staged.push(PrefillLane { rows, pos: 0, lane: l, x });
             }
+            on.lm.record_prefill(pass, &a.lm, &staged);
             lane += take;
           }
         })?;
+        a.prefill_x = prefill_x;
       }
       let prefill_one = |groups: &mut Groups,
                          w: &mut WaveItem<'a>,

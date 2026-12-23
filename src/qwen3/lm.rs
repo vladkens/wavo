@@ -343,7 +343,20 @@ impl Lm {
     n: usize,
     row: usize,
   ) {
-    p.embed_rows(&self.embed, &b.zeros, (&b.x, row), (ids, i), n, 0);
+    self.record_embed_into(p, b, &b.x, (ids, i), n, row);
+  }
+
+  /// Rows `ids[i..i + n]` of the embedding into rows `row..` of `x`.
+  pub(crate) fn record_embed_into(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    x: &Buffer,
+    (ids, i): (&Buffer, usize),
+    n: usize,
+    row: usize,
+  ) {
+    p.embed_rows(&self.embed, &b.zeros, (x, row), (ids, i), n, 0);
   }
 
   /// Records the layers over the first `rows` rows of `b.x`, at positions `pos..`: their K and V
@@ -664,7 +677,8 @@ impl Lm {
       p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
     }
-    p.gemv_batch_rms(&b.x, &self.norm, self.head(), &b.logits, n_active, c.eps, false);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, n_active, c.d, c.eps);
+    p.gemv_batch(&b.y, self.head(), &b.logits, n_active, Epilogue::Bias);
   }
 }
 

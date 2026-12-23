@@ -3,7 +3,7 @@
 
 use std::f32::consts::TAU;
 use std::fs::File;
-use std::io::{Cursor, Read, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
@@ -293,12 +293,20 @@ fn decode_into(
 ) -> Result<()> {
   let mut source = source;
   // A plain 16 kHz mono PCM16 WAV decodes sample-for-sample without Symphonia's packet copies.
-  // The fast path must seek back when the header is another format, and a request's stream
-  // can't seek, so only a seekable source tries it.
-  if source.is_seekable() && wav_pcm16(source.as_mut(), max_secs, out)? {
-    return Ok(());
+  if source.is_seekable() {
+    if wav_pcm16(source.as_mut(), max_secs, out)? {
+      return Ok(());
+    }
+    return decode_symphonia_into(source, ext, max_secs, out);
   }
-  decode_symphonia_into(source, ext, max_secs, out)
+  // A streaming source (such as an HTTP upload) can't seek back: record the probed header bytes
+  // up to a small cap and replay them into Symphonia if the stream isn't plain 16 kHz mono PCM16.
+  let mut seen = Vec::new();
+  if let Some(data) = wav_data_stream(source.as_mut(), &mut seen) {
+    return wav_pcm16_data(source.as_mut(), data, max_secs, out);
+  }
+  let replay = ReplaySource { prefix: Cursor::new(seen), rest: source };
+  decode_symphonia_into(Box::new(replay), ext, max_secs, out)
 }
 
 /// [`decode_into`] through Symphonia, for every source the WAV fast path declines.
@@ -395,6 +403,41 @@ enum WavData {
   ToEof,
 }
 
+/// Maximum header bytes buffered while probing a non-seekable stream for plain PCM16 WAV.
+const MAX_WAV_HEADER: usize = 64 * 1024;
+
+/// A non-seekable `MediaSource` that replays already-read header bytes before continuing with
+/// `rest`.
+struct ReplaySource<'a> {
+  prefix: Cursor<Vec<u8>>,
+  rest: Box<dyn MediaSource + 'a>,
+}
+
+impl Read for ReplaySource<'_> {
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    if (self.prefix.position() as usize) < self.prefix.get_ref().len() {
+      return self.prefix.read(buf);
+    }
+    self.rest.read(buf)
+  }
+}
+
+impl Seek for ReplaySource<'_> {
+  fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+  }
+}
+
+impl MediaSource for ReplaySource<'_> {
+  fn is_seekable(&self) -> bool {
+    false
+  }
+
+  fn byte_len(&self) -> Option<u64> {
+    None
+  }
+}
+
 /// Decodes a plain 16 kHz mono PCM16 WAV straight from its data chunk, handing 16 kHz samples to
 /// `out` as they are read, and returns true; or returns false, having rewound `source`, for any
 /// other stream, which Symphonia decodes as before.
@@ -411,7 +454,16 @@ fn wav_pcm16(
     source.seek(SeekFrom::Start(0))?;
     return Ok(false);
   };
+  wav_pcm16_data(source, data, max_secs, out)?;
+  Ok(true)
+}
 
+fn wav_pcm16_data(
+  source: &mut dyn MediaSource,
+  data: WavData,
+  max_secs: Option<usize>,
+  out: &mut impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<()> {
   // The header's frame count, scaled to 16 kHz and clamped to the longest audio taken, as
   // `decode_symphonia_into` reserves it.
   let cap = max_secs.unwrap_or(DEFAULT_SECS).saturating_mul(RATE);
@@ -423,7 +475,7 @@ fn wav_pcm16(
     WavData::ToEof => (0, false),
   };
   if out(Step::Reserve { frames, exact }).is_break() {
-    return Ok(true);
+    return Ok(());
   }
 
   let mut remaining = match data {
@@ -457,10 +509,105 @@ fn wav_pcm16(
       return Err(too_long(max));
     }
     if out(Step::Samples(&samples)).is_break() {
-      return Ok(true);
+      return Ok(());
     }
   }
-  Ok(true)
+  Ok(())
+}
+
+/// Reads exactly `len` bytes from `source` into `seen`, returning None on EOF, error, or when
+/// `seen` would exceed [`MAX_WAV_HEADER`].
+fn read_into(source: &mut (impl Read + ?Sized), seen: &mut Vec<u8>, len: usize) -> Option<usize> {
+  if len > MAX_WAV_HEADER.saturating_sub(seen.len()) {
+    return None;
+  }
+  let start = seen.len();
+  seen.resize(start + len, 0);
+  let mut done = 0;
+  while done < len {
+    match source.read(&mut seen[start + done..]) {
+      Ok(0) => {
+        seen.truncate(start + done);
+        return None;
+      }
+      Ok(n) => done += n,
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(_) => {
+        seen.truncate(start + done);
+        return None;
+      }
+    }
+  }
+  Some(start)
+}
+
+/// Non-seekable variant of [`wav_data`] for streaming sources: records probed header bytes in
+/// `seen` (up to [`MAX_WAV_HEADER`]) so callers can replay them into Symphonia on `None`.
+fn wav_data_stream(source: &mut dyn MediaSource, seen: &mut Vec<u8>) -> Option<WavData> {
+  let h = read_into(source, seen, 12)?;
+  let head = &seen[h..h + 12];
+  if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+    return None;
+  }
+  let riff_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+  if riff_len < 4 {
+    return None;
+  }
+  let limit = (riff_len < u32::MAX).then(|| u64::from(riff_len) - 4);
+  let (mut consumed, mut pcm) = (0u64, false);
+  loop {
+    if limit.is_some_and(|limit| consumed >= limit) {
+      return None;
+    }
+    if consumed & 1 == 1 {
+      read_into(source, seen, 1)?;
+      consumed += 1;
+    }
+    if limit.is_some_and(|limit| consumed + 8 > limit) {
+      return None;
+    }
+    let ch = read_into(source, seen, 8)?;
+    let tag: [u8; 4] = seen[ch..ch + 4].try_into().unwrap();
+    let len = u32::from_le_bytes(seen[ch + 4..ch + 8].try_into().unwrap());
+    consumed += 8;
+    if limit.is_some_and(|limit| limit - consumed < u64::from(len)) {
+      return None;
+    }
+    consumed = consumed.saturating_add(u64::from(len));
+
+    match &tag {
+      b"fmt " => {
+        if len != 16 {
+          return None;
+        }
+        let off = read_into(source, seen, 16)?;
+        let fmt = &seen[off..off + 16];
+        let format = u16::from_le_bytes([fmt[0], fmt[1]]);
+        let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+        let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+        let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
+        let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+        pcm =
+          format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2;
+        if !pcm {
+          return None;
+        }
+      }
+      b"data" => {
+        if !pcm {
+          return None;
+        }
+        return match len {
+          u32::MAX => Some(WavData::ToEof),
+          len => Some(WavData::Bytes(len)),
+        };
+      }
+      _ => {
+        let skip_len = usize::try_from(len).ok()?;
+        read_into(source, seen, skip_len)?;
+      }
+    }
+  }
 }
 
 /// The data chunk of a plain 16 kHz mono PCM16 WAV, leaving `source` at its first byte, or None
@@ -2086,5 +2233,97 @@ mod tests {
     })
     .unwrap();
     assert!(received > 0 && received < samples.len(), "stopped early at {received}");
+  }
+
+  /// A non-seekable `MediaSource` mirroring `serve`'s HTTP upload stream.
+  struct NonSeekable(Cursor<Vec<u8>>);
+
+  impl Read for NonSeekable {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+      self.0.read(buf)
+    }
+  }
+
+  impl Seek for NonSeekable {
+    fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+      Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+  }
+
+  impl MediaSource for NonSeekable {
+    fn is_seekable(&self) -> bool {
+      false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+      None
+    }
+  }
+
+  #[test]
+  fn wav_fast_path_handles_non_seekable_streams() {
+    let samples = noise(16000);
+    let wav =
+      riff(&[(b"JUNK", vec![7; 3]), (b"fmt ", fmt_pcm(1, 16000, 16)), (b"data", pcm16(&samples))]);
+    let mut seen = Vec::new();
+    let mut src = NonSeekable(Cursor::new(wav.clone()));
+    assert!(wav_data_stream(&mut src, &mut seen).is_some(), "streaming PCM16 WAV takes fast path");
+    let mut pcm = Vec::new();
+    decode_stream(Box::new(NonSeekable(Cursor::new(wav.clone()))), Some("wav"), 60, &mut |s| {
+      pcm.extend_from_slice(s);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(bits(&pcm), bits(&decoded_by_symphonia(&wav, None).unwrap()));
+
+    // Unknown `0xFFFF_FFFF` length also streams to EOF without seeking.
+    let mut stream_wav = b"RIFF".to_vec();
+    stream_wav.extend_from_slice(&u32::MAX.to_le_bytes());
+    stream_wav.extend_from_slice(b"WAVE");
+    stream_wav.extend_from_slice(b"fmt ");
+    stream_wav.extend_from_slice(&16u32.to_le_bytes());
+    stream_wav.extend_from_slice(&fmt_pcm(1, 16000, 16));
+    stream_wav.extend_from_slice(b"data");
+    stream_wav.extend_from_slice(&u32::MAX.to_le_bytes());
+    stream_wav.extend_from_slice(&pcm16(&samples));
+    let mut pcm_eof = Vec::new();
+    decode_stream(Box::new(NonSeekable(Cursor::new(stream_wav))), Some("wav"), 60, &mut |s| {
+      pcm_eof.extend_from_slice(s);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+    let expected: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+    assert_eq!(bits(&pcm_eof), bits(&expected));
+
+    // Non-PCM and oversized-header WAVs cleanly replay into Symphonia.
+    let stereo = riff(&[(b"fmt ", fmt_pcm(2, 16000, 16)), (b"data", pcm16(&samples))]);
+    let mut stereo_pcm = Vec::new();
+    decode_stream(Box::new(NonSeekable(Cursor::new(stereo.clone()))), Some("wav"), 60, &mut |s| {
+      stereo_pcm.extend_from_slice(s);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(bits(&stereo_pcm), bits(&decoded_by_symphonia(&stereo, None).unwrap()));
+
+    let big_junk = riff(&[
+      (b"JUNK", vec![0; MAX_WAV_HEADER + 16]),
+      (b"fmt ", fmt_pcm(1, 16000, 16)),
+      (b"data", pcm16(&samples)),
+    ]);
+    let mut big_seen = Vec::new();
+    let mut big_src = NonSeekable(Cursor::new(big_junk.clone()));
+    assert!(wav_data_stream(&mut big_src, &mut big_seen).is_none());
+    let mut big_pcm = Vec::new();
+    decode_stream(
+      Box::new(NonSeekable(Cursor::new(big_junk.clone()))),
+      Some("wav"),
+      60,
+      &mut |s| {
+        big_pcm.extend_from_slice(s);
+        ControlFlow::Continue(())
+      },
+    )
+    .unwrap();
+    assert_eq!(bits(&big_pcm), bits(&decoded_by_symphonia(&big_junk, None).unwrap()));
   }
 }
