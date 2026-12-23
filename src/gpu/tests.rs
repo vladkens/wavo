@@ -226,7 +226,7 @@ fn q6k_blocks(count: usize) -> Vec<u8> {
   let mut out = vec![0u8; count * 210];
   for b in 0..count {
     let block = &mut out[b * 210..(b + 1) * 210];
-    block[208..210].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
+    block[208..210].copy_from_slice(&f16::from_f32(1.0 / 256.0).to_le_bytes());
     for s in 0..16 {
       block[192 + s] = ((s as i8) - 8) as u8;
     }
@@ -252,8 +252,8 @@ fn q5k_blocks(count: usize) -> Vec<u8> {
     let codes: [u8; 256] = std::array::from_fn(|i| ((b * 5 + i * 3) % 32) as u8);
     let scale: [u8; 8] = std::array::from_fn(|j| ((b + j * 3) % 63) as u8 + 1);
     let min: [u8; 8] = std::array::from_fn(|j| ((b * 2 + j * 5) % 63) as u8);
-    let d = 0.0625 * (1 + (b % 4)) as f32;
-    let block = q5k_block(d, 0.03125, &scale, &min, &codes);
+    let d = (1.0 / 4096.0) * (1 + (b % 4)) as f32;
+    let block = q5k_block(d, 1.0 / 64.0, &scale, &min, &codes);
     out[b * 176..(b + 1) * 176].copy_from_slice(&block);
   }
   out
