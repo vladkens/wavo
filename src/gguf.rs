@@ -1177,6 +1177,30 @@ impl Gguf {
   }
 }
 
+/// What the CLI needs from a model file's header, read once: the architecture, and whether the
+/// file is a diarization model or a voice activity detector.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct ModelHeader {
+  pub architecture: Option<String>,
+  pub diarization: bool,
+  pub detector: bool,
+}
+
+/// Reads `path`'s GGUF header once, as a [`ModelHeader`]: `general.architecture`, whether
+/// `parakeet.arch` is `diarization` and whether `stt.gigaam.head_kind` is `vad`. A file that is not
+/// a GGUF wavo reads gives an empty header. Only the header is read, with [`Gguf::open`]'s bounds.
+#[doc(hidden)]
+pub fn model_header(path: &Path) -> ModelHeader {
+  let Ok(g) = Gguf::open(path) else { return ModelHeader::default() };
+  let str = |key| g.optional::<&str>(key).ok().flatten().map(str::to_owned);
+  ModelHeader {
+    architecture: str("general.architecture"),
+    diarization: str("parakeet.arch").as_deref() == Some("diarization"),
+    detector: str("stt.gigaam.head_kind").as_deref() == Some("vad"),
+  }
+}
+
 /// The string value of `key` from a header's first bytes `head`, the file `len` bytes long, read
 /// as far as they go: the architecture before the rest of a large header arrives.
 #[cfg(feature = "hub")]
