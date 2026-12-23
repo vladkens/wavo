@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read};
+use std::path::Path;
 
 use half::f16;
 
@@ -857,10 +857,74 @@ struct Info {
   size: usize,
 }
 
+/// An open file read by position, so parallel layer loaders share one descriptor instead of
+/// opening, seeking, reading and closing the file for every tensor.
+struct Source {
+  #[cfg(any(unix, windows))]
+  file: File,
+  /// Platforms without positioned reads take turns seeking and reading.
+  #[cfg(not(any(unix, windows)))]
+  file: std::sync::Mutex<File>,
+}
+
+impl Source {
+  fn new(file: File) -> Self {
+    #[cfg(any(unix, windows))]
+    {
+      Self { file }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+      Self { file: std::sync::Mutex::new(file) }
+    }
+  }
+
+  /// Fills `buf` with the file's bytes at `offset`, however short each read is.
+  fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::FileExt;
+      fill(|b, at| self.file.read_at(b, at), buf, offset)
+    }
+    #[cfg(windows)]
+    {
+      use std::os::windows::fs::FileExt;
+      fill(|b, at| self.file.seek_read(b, at), buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+      use std::io::{Seek, SeekFrom};
+      let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+      file.seek(SeekFrom::Start(offset))?;
+      file.read_exact(buf)
+    }
+  }
+}
+
+/// Fills `buf` from `offset` with `read`, which may read short or be interrupted.
+#[cfg(any(unix, windows))]
+fn fill(
+  mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+  buf: &mut [u8],
+  offset: u64,
+) -> std::io::Result<()> {
+  let mut done = 0;
+  while done < buf.len() {
+    match read(&mut buf[done..], offset + done as u64) {
+      Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+      Ok(n) => done += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => {}
+      Err(e) => return Err(e),
+    }
+  }
+  Ok(())
+}
+
 pub struct Gguf {
-  /// The file tensors are read from; `None` for a header alone, whose tensors past `head` read as
-  /// zeros: `Model::load`'s checks without the data (`crate::check`).
-  path: Option<PathBuf>,
+  /// The open file tensors are read from, by position so layers load in parallel; `None` for a
+  /// header alone, whose tensors past `head` read as zeros: `Model::load`'s checks without the
+  /// data (`crate::check`).
+  file: Option<Source>,
   /// The start of the file, at least the header; tensors inside it are read from here.
   head: Vec<u8>,
   /// Per key the value's GGUF type and its offset in `head`. Values are decoded when read, so a
@@ -996,7 +1060,7 @@ impl Gguf {
       }
 
       match parse(&head, len) {
-        Ok(p) => return Ok(Self::new(Some(path.into()), head, p)),
+        Ok(p) => return Ok(Self::new(Some(Source::new(file)), head, p)),
         // `want` stays inside the file and `MAX_HEADER`, and advances strictly on every step.
         Err(Parse::Short(need)) => {
           let step = (head.len() / 2).max(FIRST);
@@ -1022,13 +1086,13 @@ impl Gguf {
   /// The header alone, its tensors read as zeros: `Model::load`'s checks without the data.
   #[cfg(feature = "hub")]
   pub fn without_data(mut self) -> Self {
-    self.path = None;
+    self.file = None;
     self.head.truncate(self.data);
     self
   }
 
-  fn new(path: Option<PathBuf>, head: Vec<u8>, p: Parsed) -> Self {
-    Self { path, head, meta: p.meta, tensors: p.tensors, data: p.data }
+  fn new(file: Option<Source>, head: Vec<u8>, p: Parsed) -> Self {
+    Self { file, head, meta: p.meta, tensors: p.tensors, data: p.data }
   }
 
   /// The value of `key`, and a reader past it (at an array's items).
@@ -1148,7 +1212,7 @@ impl Tensor<'_> {
   /// Whether its bytes can be read: not past the header read of a `Gguf` without its file, where
   /// `read` reads nothing and `to_f32` zeros.
   pub fn has_data(&self) -> bool {
-    self.gguf.path.is_some() || self.start + self.size <= self.gguf.head.len()
+    self.gguf.file.is_some() || self.start + self.size <= self.gguf.head.len()
   }
 
   /// Calls `f(offset, bytes)` on consecutive pieces of the tensor's data of up to `chunk` bytes;
@@ -1158,13 +1222,11 @@ impl Tensor<'_> {
       bytes.chunks(chunk).enumerate().for_each(|(i, c)| f(i * chunk, c));
       return Ok(());
     }
-    let Some(path) = &self.gguf.path else { return Ok(()) };
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(self.start as u64))?;
+    let Some(file) = &self.gguf.file else { return Ok(()) };
     let mut buf = vec![0; chunk.min(self.size)];
     for offset in (0..self.size).step_by(chunk) {
       let piece = &mut buf[..chunk.min(self.size - offset)];
-      file.read_exact(piece)?;
+      file.read_at(piece, (self.start + offset) as u64)?;
       f(offset, piece);
     }
     Ok(())
@@ -1638,7 +1700,7 @@ impl Gguf {
       value.write(&mut head);
       map.insert((*key).to_string(), (ty, pos));
     }
-    Self { path: None, head, meta: map, tensors: HashMap::new(), data: 0 }
+    Self { file: None, head, meta: map, tensors: HashMap::new(), data: 0 }
   }
 
   /// An in-memory file holding `(name, ggml dims, type, data)` tensors, for tests.
@@ -1650,7 +1712,7 @@ impl Gguf {
       infos.insert(name.to_string(), Info { dims: dims.to_vec(), ty: Ok(ty), offset, size });
       head.extend_from_slice(data);
     }
-    Self { path: None, head, meta: HashMap::new(), tensors: infos, data: 0 }
+    Self { file: None, head, meta: HashMap::new(), tensors: infos, data: 0 }
   }
 }
 
@@ -1752,7 +1814,15 @@ impl<'a> Reader<'a> {
         let len = usize::try_from(self.u64()?).unwrap_or(usize::MAX);
         Value::Array { item, len }
       }
-      10 => Value::Int(self.u64()? as i64),
+      10 => {
+        let v = self.u64()?;
+        // `Value::Int` is an i64: a larger u64 would wrap to a negative number, which `Meta for
+        // i32` could accept.
+        let Ok(v) = i64::try_from(v) else {
+          bad!("metadata u64 {v} at {} is past i64::MAX", self.pos - 8)
+        };
+        Value::Int(v)
+      }
       11 => Value::Int(i64::from_le_bytes(self.array()?)),
       12 => Value::Float(f64::from_le_bytes(self.array()?)),
       _ => bad!("unknown GGUF value type {ty}"),
@@ -1788,6 +1858,11 @@ pub(crate) mod tests {
 
     pub(crate) fn u32(mut self, key: &str, v: u32) -> Self {
       self.key(key, 4).extend(v.to_le_bytes());
+      self
+    }
+
+    pub(crate) fn u64(mut self, key: &str, v: u64) -> Self {
+      self.key(key, 10).extend(v.to_le_bytes());
       self
     }
 
@@ -1934,6 +2009,55 @@ pub(crate) mod tests {
     let mut pieces = Vec::new();
     q.read(16, |offset, piece| pieces.push((offset, piece.len()))).unwrap();
     assert_eq!(pieces, [(0, 16), (16, 16), (32, 2)]);
+  }
+
+  /// A u64 metadata value is an i64: `i64::MAX` reads, one more is an error, not a negative.
+  #[test]
+  fn u64_metadata_past_i64_max() {
+    let g = parse(Builder::default().u64("a.max", i64::MAX as u64).build()).unwrap();
+    assert!(matches!(g.value("a.max").unwrap().1, Value::Int(v) if v == i64::MAX));
+
+    let g = parse(Builder::default().u64("a.over", i64::MAX as u64 + 1).build()).unwrap();
+    let e = g.value("a.over").err().unwrap().to_string();
+    assert!(e.contains("past i64::MAX"), "{e}");
+  }
+
+  /// One descriptor serves parallel readers: each thread reads its tensor's exact bytes, past
+  /// the header read, by position.
+  #[test]
+  fn concurrent_positioned_reads() {
+    const N: usize = 8;
+    const BYTES: usize = 200_000;
+    let data = |i: usize| -> Vec<u8> { (0..BYTES).map(|j| (i * 37 + j * 13) as u8).collect() };
+    let mut f = Builder::default();
+    for i in 0..N {
+      f = f.raw(&format!("t{i}"), &[BYTES / 4], 0, data(i));
+    }
+    let path = std::env::temp_dir().join(format!("wavo-{}-concurrent.gguf", std::process::id()));
+    std::fs::write(&path, f.build()).unwrap();
+    let g = std::sync::Arc::new(Gguf::open(&path).unwrap());
+
+    fn check<T: Send + Sync>() {}
+    check::<Gguf>();
+    // The last tensor is past the header read, so its reads use the file.
+    assert!(g.data + g.tensors["t7"].offset >= g.head.len());
+
+    let threads: Vec<_> = (0..N)
+      .map(|i| {
+        let g = g.clone();
+        std::thread::spawn(move || {
+          let mut got = Vec::new();
+          let t = g.tensor(&format!("t{i}"), &[BYTES / 4]).unwrap();
+          t.read(4096, |_, piece| got.extend_from_slice(piece)).unwrap();
+          assert_eq!(got, data(i), "tensor {i}");
+        })
+      })
+      .collect();
+    for t in threads {
+      t.join().unwrap();
+    }
+    drop(g);
+    std::fs::remove_file(&path).unwrap();
   }
 
   /// One Q5_0 block: f16 scale, high bits of `codes`, then the low nibbles. `codes` are 0..31.
@@ -2240,6 +2364,7 @@ pub(crate) mod tests {
     assert_eq!(g.tensor("kept", &[32]).unwrap().ty, Type::Q8_0);
     assert_eq!(g.tensor("kept", &[32]).unwrap().to_f32().unwrap(), &expected[..32]);
     assert_eq!(g.tensor("bias", &[2]).unwrap().to_f32().unwrap(), floats);
+    drop(g);
     std::fs::remove_file(src).unwrap();
     std::fs::remove_file(dst).unwrap();
   }
@@ -2306,9 +2431,7 @@ pub(crate) mod tests {
       assert_eq!(wrote.src_bytes, std::fs::metadata(&src).unwrap().len());
       assert_eq!(wrote.dst_bytes, std::fs::metadata(&dst).unwrap().len());
       assert!(wrote.dst_bytes < wrote.src_bytes);
-      std::fs::remove_file(src).unwrap();
-      std::fs::remove_file(dst).unwrap();
-      (wrote, g)
+      (wrote, g, src, dst)
     };
 
     let mixed = build(&[
@@ -2318,7 +2441,7 @@ pub(crate) mod tests {
       ("kept", &[32], 8, &q8),
       ("bias", &[2], 0, &floats.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()),
     ]);
-    let (wrote, g) = open(&mixed, "mix", |name| name == "wide");
+    let (wrote, g, src, dst) = open(&mixed, "mix", |name| name == "wide");
     assert_eq!((wrote.q4, wrote.q4_elements), (1, 256));
     assert_eq!((wrote.q5, wrote.q5_elements), (2, 256 + 64));
     assert_eq!(g.get::<u32>("general.file_type").unwrap(), 15);
@@ -2333,10 +2456,14 @@ pub(crate) mod tests {
     assert_eq!(g.tensor("bias", &[2]).unwrap().to_f32().unwrap(), floats);
 
     let only = build(&[("narrow", &[32, 8], 8, &weights)]);
-    let (wrote, g) = open(&only, "q4", |_| false);
+    let (wrote, g, only_src, only_dst) = open(&only, "q4", |_| false);
     assert_eq!((wrote.q4, wrote.q5), (1, 0));
     assert_eq!(g.get::<u32>("general.file_type").unwrap(), 14);
     assert_eq!(g.tensor("narrow", &[32, 8]).unwrap().ty, Type::Q4_K);
+    drop(g);
+    for p in [src, dst, only_src, only_dst] {
+      std::fs::remove_file(p).unwrap();
+    }
   }
 
   #[test]
@@ -2657,6 +2784,9 @@ pub(crate) mod tests {
       std::fs::write(&path, bytes).unwrap();
       assert!(Gguf::open(&path).is_err());
     }
+    // `without_data` took `g` above when the hub feature is on, closing its file already.
+    #[cfg(not(feature = "hub"))]
+    drop(g);
     std::fs::remove_file(&path).unwrap();
   }
 
