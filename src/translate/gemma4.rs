@@ -1137,25 +1137,29 @@ impl GpuModel {
     })
   }
 
-  pub fn cache(
+  /// Returns the cached single-cue GPU buffers and whether the existing KV cache was retained.
+  /// When the cache fits `reuse_rows` and `cols` it is kept (`true`); otherwise fresh buffers are
+  /// allocated for `full_rows` and `cols` (`false`), so the caller must start at position 0.
+  pub fn cache_reused(
     &self,
     gpu: &Gpu,
-    rows: usize,
+    reuse_rows: usize,
+    full_rows: usize,
     cols: usize,
-  ) -> std::sync::MutexGuard<'_, Option<GpuCache>> {
+  ) -> (std::sync::MutexGuard<'_, Option<GpuCache>>, bool) {
     let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
     let fits = guard
       .as_ref()
-      .is_some_and(|c| c.buffers.scratch.rows >= rows && c.buffers.scratch.cols >= cols);
+      .is_some_and(|c| c.buffers.scratch.rows >= reuse_rows && c.buffers.scratch.cols >= cols);
     if !fits {
       *guard = Some(GpuCache {
-        buffers: self.alloc_buffers(gpu, rows, cols),
+        buffers: self.alloc_buffers(gpu, full_rows, cols),
         pre_groups: Groups::new(),
         step_groups: Groups::new(),
         ple: Vec::new(),
       });
     }
-    guard
+    (guard, fits)
   }
 
   fn alloc_scratch(&self, gpu: &Gpu, rows: usize, cols: usize) -> GpuScratch {
