@@ -1638,7 +1638,7 @@ impl Gpu {
   ) -> Result<Vec<f32>> {
     let busy = self.busy();
     let (r, _) = self.record_call(groups, out, read, len, record);
-    self.complete(busy, r, read, || ())
+    self.complete(busy, r, || ())
   }
 
   /// `run` in two halves, so the CPU can record the next call while the GPU runs this one: records
@@ -1657,9 +1657,10 @@ impl Gpu {
   }
 
   /// Submits a call from `record`, runs `meanwhile` while the GPU works, then waits for it and
-  /// returns its output, read through `read` (the buffer given to `record`).
+  /// returns its output, read through the buffer `record` copied into (which `read` must be).
   pub fn finish(&self, r: Recorded, read: &Buffer, meanwhile: impl FnOnce()) -> Result<Vec<f32>> {
-    self.complete(self.busy(), r, read, meanwhile)
+    assert_eq!(read, &r.read, "Gpu::finish was given a buffer Gpu::record did not read through");
+    self.complete(self.busy(), r, meanwhile)
   }
 
   fn busy(&self) -> MutexGuard<'_, ()> {
@@ -1682,17 +1683,17 @@ impl Gpu {
     let (size, marks) = ((len * 4) as u64, marked as u64 * 4);
     encoder.copy_buffer_to_buffer(out, 0, read, 0, size);
     encoder.copy_buffer_to_buffer(&self.marks, 0, &self.marks_read, 0, marks);
-    (Recorded { commands: encoder.finish(), call, size, marks }, queued)
+    let read = read.clone();
+    (Recorded { commands: encoder.finish(), call, size, marks, read }, queued)
   }
 
   fn complete(
     &self,
     _busy: MutexGuard<'_, ()>,
     r: Recorded,
-    read: &Buffer,
     meanwhile: impl FnOnce(),
   ) -> Result<Vec<f32>> {
-    let Recorded { commands, call, size, marks } = r;
+    let Recorded { commands, call, size, marks, read } = r;
     self.queue.submit([commands]);
     meanwhile();
 
@@ -1705,7 +1706,7 @@ impl Gpu {
     // The buffers are mapped or being mapped from here: every exit path, be it a failed poll, a
     // map error, a failed `get_mapped_range` or a panic, must unmap them or `marks_read` stays
     // mapped and wedges every later call on this `Gpu`.
-    let _unmap_read = MappedGuard(read);
+    let _unmap_read = MappedGuard(&read);
     let _unmap_marks = MappedGuard(&self.marks_read);
     self.device.poll(wgpu::PollType::wait_indefinitely())?;
     for _ in &slices {
@@ -1740,6 +1741,8 @@ pub struct Recorded {
   /// Bytes to read back: the output and the marks.
   size: u64,
   marks: u64,
+  /// The buffer the output was copied into, and is read back from.
+  read: Buffer,
 }
 
 /// A weight buffer being written (see `Gpu::fill`).
