@@ -601,8 +601,13 @@ pub(super) struct ProbeSpec<'a> {
 }
 
 impl<'a> ProbeSpec<'a> {
+  pub(super) const GEMM_PARAMS: usize = 8;
+  pub(super) const CONV_GLU_PARAMS: usize = 6;
+  pub(super) const FLASH_PARAMS: usize = 7;
+  pub(super) const RELATIVE_PARAMS: usize = 8;
+
   pub(super) const fn gemm(pipeline: &'a Pipeline) -> Self {
-    Self { pipeline: Some(pipeline), bindings: 5, output: 2, params: 6 }
+    Self { pipeline: Some(pipeline), bindings: 5, output: 2, params: Self::GEMM_PARAMS }
   }
 
   pub(super) const fn layer_norm(pipeline: Option<&'a Pipeline>) -> Self {
@@ -610,15 +615,15 @@ impl<'a> ProbeSpec<'a> {
   }
 
   pub(super) const fn conv_glu(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 6, output: 5, params: 6 }
+    Self { pipeline, bindings: 6, output: 5, params: Self::CONV_GLU_PARAMS }
   }
 
   pub(super) const fn flash(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 3, output: 2, params: 7 }
+    Self { pipeline, bindings: 3, output: 2, params: Self::FLASH_PARAMS }
   }
 
   pub(super) const fn relative(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 4, output: 3, params: 8 }
+    Self { pipeline, bindings: 4, output: 3, params: Self::RELATIVE_PARAMS }
   }
 }
 
@@ -659,4 +664,24 @@ pub(super) enum MetalGemm {
 pub(super) struct TensorGemm {
   pub(super) cast: Pipeline,
   pub(super) gemm: ByWeight<Pipeline>,
+}
+
+#[cfg(test)]
+mod probe_tests {
+  use super::ProbeSpec;
+
+  fn params_fields(wgsl: &str) -> usize {
+    let start = wgsl.find("struct Params {").expect("Params struct present");
+    let body = &wgsl[start..];
+    let body = &body[..body.find('}').expect("Params struct closes")];
+    body.lines().filter(|l| l.contains(':') && !l.trim_start().starts_with("//")).count()
+  }
+
+  #[test]
+  fn probe_param_counts_match_shader_structs() {
+    assert_eq!(ProbeSpec::GEMM_PARAMS, params_fields(include_str!("gemm_fast.wgsl")));
+    assert_eq!(ProbeSpec::CONV_GLU_PARAMS, params_fields(include_str!("ops_fast.wgsl")));
+    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(include_str!("flash.wgsl")));
+    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(include_str!("attention_fast.wgsl")));
+  }
 }
