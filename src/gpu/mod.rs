@@ -1809,8 +1809,8 @@ fn compile_msl(
     let module = unsafe { device.create_shader_module_passthrough(desc) };
     // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
     let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
-      let read_only: Vec<_> = (0..bindings).map(|binding| binding != out).collect();
-      let (_, layout) = shared_pipeline_layout(device, entry, &read_only, immediates);
+      let bound: Vec<_> = (0..bindings).map(|binding| (binding != out, None)).collect();
+      let (_, layout) = shared_pipeline_layout(device, entry, &bound, immediates);
       device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(&layout),
@@ -1835,27 +1835,30 @@ fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
 }
 
 /// An explicit bind-group layout and matching pipeline layout for storage buffers at bindings
-/// `0..read_only.len()`, writable where `read_only` is false, with `immediates` bytes of push
-/// constants.
+/// `0..bindings.len()`, writable where a binding's `bool` is false, with `immediates` bytes of
+/// push constants.
+///
+/// A binding's `min_binding_size` lets `wgpu-core` validate a buffer once, at bind-group creation,
+/// instead of tracking a late-bound size on every bind and dispatch; `None` accepts any size.
 ///
 /// Pipelines that share one layout also share `wgpu-core`'s binder, so their bind groups stay
 /// valid across transitions.
 pub(super) fn shared_pipeline_layout(
   device: &wgpu::Device,
   label: &str,
-  read_only: &[bool],
+  bindings: &[(bool, Option<u64>)],
   immediates: u32,
 ) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
-  let entries: Vec<_> = read_only
+  let entries: Vec<_> = bindings
     .iter()
     .enumerate()
-    .map(|(binding, &read_only)| wgpu::BindGroupLayoutEntry {
+    .map(|(binding, &(read_only, min_binding_size))| wgpu::BindGroupLayoutEntry {
       binding: binding as u32,
       visibility: wgpu::ShaderStages::COMPUTE,
       ty: wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only },
         has_dynamic_offset: false,
-        min_binding_size: None,
+        min_binding_size: min_binding_size.and_then(wgpu::BufferSize::new),
       },
       count: None,
     })
