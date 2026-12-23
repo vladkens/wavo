@@ -498,18 +498,30 @@ impl Forced {
   }
 }
 
-/// Reads the GPU's usable memory for `info`: total dedicated VRAM from Linux DRM sysfs when a
-/// card's PCI vendor and device IDs match (for example AMD GPUs exposing `mem_info_vram_total`),
-/// or a conservative share of physical memory on a unified-memory Mac or a Windows integrated
-/// GPU. Returns `None` for a discrete Mac or Windows GPU, and on other platforms or drivers, so
-/// callers fall back to a conservative budget.
-pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
+/// Usable GPU memory estimate from the OS, preserving whether every matching adapter reported it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Vram {
+  /// Exact reading (unique card, or the smallest total when every matching card is readable).
+  Known(u64),
+  /// At least one matching card had unreadable VRAM; the value is the smallest readable total, so
+  /// consumers must not budget above their unknown-VRAM fallback.
+  AtMost(u64),
+  #[default]
+  Unknown,
+}
+
+/// Reads the GPU's usable memory for `info`: dedicated VRAM from Linux DRM sysfs when PCI vendor
+/// and device IDs match (taking the smallest reported total when multiple cards share those IDs,
+/// and marking it [`Vram::AtMost`] if any matching card is unreadable), or a conservative share of
+/// physical memory on a unified-memory Mac or a Windows integrated GPU. Returns [`Vram::Unknown`]
+/// for a discrete Mac or Windows GPU, and on other platforms or drivers.
+pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Vram {
   #[cfg(target_os = "linux")]
   {
     if info.device_type != wgpu::DeviceType::DiscreteGpu || info.vendor == 0 || info.device == 0 {
-      return None;
+      return Vram::Unknown;
     }
-    unique_vram_from_drm_dir(std::path::Path::new("/sys/class/drm"), info.vendor, info.device)
+    min_vram_from_drm_dir(std::path::Path::new("/sys/class/drm"), info.vendor, info.device)
   }
   #[cfg(target_os = "macos")]
   {
@@ -517,9 +529,9 @@ pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
     // working set is a share of it. A discrete Mac's VRAM is only known to Metal, which this
     // crate does not bind, so it keeps the conservative budget.
     if info.device_type != wgpu::DeviceType::IntegratedGpu {
-      return None;
+      return Vram::Unknown;
     }
-    Some(unified_working_set(physical_memory()?))
+    physical_memory().map_or(Vram::Unknown, |bytes| Vram::Known(unified_working_set(bytes)))
   }
   #[cfg(windows)]
   {
@@ -527,24 +539,28 @@ pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
     // by default. A discrete card's VRAM is only known to DXGI, which this crate does not bind,
     // so it keeps the conservative budget.
     if info.device_type != wgpu::DeviceType::IntegratedGpu {
-      return None;
+      return Vram::Unknown;
     }
-    Some(shared_working_set(physical_memory()?))
+    physical_memory().map_or(Vram::Unknown, |bytes| Vram::Known(shared_working_set(bytes)))
   }
   #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
   {
     let _ = info;
-    None
+    Vram::Unknown
   }
 }
 
-/// Reads dedicated VRAM for `(vendor, device)` from a DRM sysfs directory, returning `None`
-/// when no card matches, a matching card has unreadable VRAM, or two matching cards disagree on
-/// total VRAM (since `wgpu::AdapterInfo` carries no PCI bus address).
+/// Reads dedicated VRAM for `(vendor, device)` from a DRM sysfs directory. Because
+/// `wgpu::AdapterInfo` carries no PCI bus address, multiple matching cards take the smallest
+/// readable total: [`Vram::Known`] when every match is readable, [`Vram::AtMost`] when at least
+/// one match is unreadable, and [`Vram::Unknown`] when no readable match exists.
 #[cfg(any(target_os = "linux", test))]
-fn unique_vram_from_drm_dir(dir: &std::path::Path, vendor: u32, device: u32) -> Option<u64> {
-  let entries = std::fs::read_dir(dir).ok()?;
-  let mut found = None;
+fn min_vram_from_drm_dir(dir: &std::path::Path, vendor: u32, device: u32) -> Vram {
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return Vram::Unknown;
+  };
+  let mut min_readable: Option<u64> = None;
+  let mut any_unreadable = false;
   for entry in entries.flatten() {
     let name = entry.file_name();
     let name = name.to_string_lossy();
@@ -559,15 +575,22 @@ fn unique_vram_from_drm_dir(dir: &std::path::Path, vendor: u32, device: u32) -> 
     if parse_hex("vendor") != Some(vendor) || parse_hex("device") != Some(device) {
       continue;
     }
-    let total = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok()?;
-    let bytes = total.trim().parse::<u64>().ok().filter(|&b| b > 0)?;
-    match found {
-      Some(prev) if prev != bytes => return None,
-      Some(_) => {}
-      None => found = Some(bytes),
+    let parsed = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+      .ok()
+      .and_then(|total| total.trim().parse::<u64>().ok())
+      .filter(|&b| b > 0);
+    match parsed {
+      Some(bytes) => {
+        min_readable = Some(min_readable.map_or(bytes, |prev| prev.min(bytes)));
+      }
+      None => any_unreadable = true,
     }
   }
-  found
+  match (min_readable, any_unreadable) {
+    (Some(bytes), false) => Vram::Known(bytes),
+    (Some(bytes), true) => Vram::AtMost(bytes),
+    (None, _) => Vram::Unknown,
+  }
 }
 
 /// `num/den` of `total`, rounded down. `den` must be positive and `num` must not exceed `den`, so
@@ -659,7 +682,7 @@ mod tests {
   }
 
   #[test]
-  fn drm_lookup_rejects_ambiguous_matching_cards() {
+  fn drm_lookup_takes_min_and_marks_unreadable_matches() {
     let root = std::env::temp_dir().join(format!("wavo-drm-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let write_card = |name: &str, vendor: &str, device: &str, vram: Option<&str>| {
@@ -671,21 +694,23 @@ mod tests {
         std::fs::write(dev.join("mem_info_vram_total"), v).unwrap();
       }
     };
-    write_card("card0", "0x1002\n", "0x731f\n", Some("8589934592\n"));
-    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), Some(8 << 30));
+    assert_eq!(min_vram_from_drm_dir(&root, 0x1002, 0x731f), Vram::Unknown);
 
-    // A second identical-ID card with the same VRAM stays unambiguous.
-    write_card("card1", "0x1002\n", "0x731f\n", Some("8589934592\n"));
-    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), Some(8 << 30));
+    write_card("card0", "0x1002\n", "0x731f\n", Some("17179869184\n"));
+    assert_eq!(min_vram_from_drm_dir(&root, 0x1002, 0x731f), Vram::Known(16 << 30));
 
-    // Disagreement (e.g. 8 GiB vs 16 GiB) falls back to None.
-    write_card("card2", "0x1002\n", "0x731f\n", Some("17179869184\n"));
-    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), None);
+    // A smaller matching card clamps to its total instead of falling back to a larger default.
+    write_card("card1", "0x1002\n", "0x731f\n", Some("4294967296\n"));
+    assert_eq!(min_vram_from_drm_dir(&root, 0x1002, 0x731f), Vram::Known(4 << 30));
 
-    // Missing VRAM on any matching card also falls back to None.
+    // An unreadable matching card keeps the smallest readable bound as `AtMost`.
     write_card("card2", "0x1002\n", "0x731f\n", None);
     let _ = std::fs::remove_file(root.join("card2/device/mem_info_vram_total"));
-    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), None);
+    assert_eq!(min_vram_from_drm_dir(&root, 0x1002, 0x731f), Vram::AtMost(4 << 30));
+
+    // Only a 16 GiB card plus an unreadable card still stays `AtMost(16 GiB)` (capped to fallback).
+    let _ = std::fs::remove_dir_all(root.join("card1"));
+    assert_eq!(min_vram_from_drm_dir(&root, 0x1002, 0x731f), Vram::AtMost(16 << 30));
 
     let _ = std::fs::remove_dir_all(&root);
   }
