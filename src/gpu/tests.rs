@@ -372,11 +372,20 @@ fn f16_range_checks() {
 
   let src = shader::gemm_source(WtStaging::F32, Reduction::Portable, false);
   let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+  assert!(code.contains("var<workgroup> at: array<vec4<f32>, 576>;"));
   assert!(code.contains("var<workgroup> wt: array<vec4<f32>, WT>;"));
+  assert!(code.contains("at[i] = v;"));
   assert!(code.contains("wt[i] = v;"));
+  assert!(code.contains("return at[i];"));
   assert!(code.contains("return wt[i];"));
-  assert!(!code.contains("wt16"));
+  assert!(!code.contains("at16") && !code.contains("wt16"));
   assert!(!code.contains("(pack2x16float("));
+
+  let src16 = shader::gemm_source(WtStaging::F16, Reduction::Portable, false);
+  let code16: String = src16.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+  assert!(code16.contains("var<workgroup> at16: array<vec2<u32>, 576>;"));
+  assert!(code16.contains("var<workgroup> wt16: array<vec2<u32>, WT>;"));
+  assert!(code16.contains("fn exact_dot("));
 }
 
 /// Mirrors `gemm.wgsl`'s `to_half` for values with `|x| >= 2^-14`.
