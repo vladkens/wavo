@@ -566,11 +566,17 @@ pub(crate) const TRIM: Bar =
 /// The length of the shortest block repeating at the end of `ids` under `bar`.
 pub(crate) fn repeating(ids: &[u32], bar: Bar) -> Option<usize> {
   let n = ids.len();
-  (1..=bar.max_block).find(|&block| {
+  let last = *ids.last()?;
+  let max_block = bar.max_block.min(n / bar.min_copies.max(1));
+  (1..=max_block).find(|&block| {
+    // Reject on the final token first so non-repeating decode steps skip the span scan.
+    if ids[n - 1 - block] != last {
+      return false;
+    }
     let span = (bar.copies * block).max(bar.min_tokens).min(bar.max_tokens);
     let copies = bar.min_copies.max(span.div_ceil(block));
     let span = block * copies;
-    span <= n && (n - span + block..n).all(|i| ids[i] == ids[i - block])
+    span <= n && (n - span + block..n).rev().all(|i| ids[i] == ids[i - block])
   })
 }
 
