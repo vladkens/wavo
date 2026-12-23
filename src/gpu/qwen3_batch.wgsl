@@ -237,7 +237,8 @@ var<workgroup> rv1: array<vec2<f32>, 256>;
 // GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache.
 // Compact row `wg.z` maps to the `wg.z`-th set bit of `p.g`.
 // Each workgroup processes `tpw * KEYS` keys (`tpw = max(p.h >> 16, 1)`) via online softmax so
-// medium contexts (`<= 1024` keys at `tpw = 4`) finish in a single part without `combine_b`.
+// short contexts (`<= 3 * KEYS`) finish in one part without `combine_b`, while full grids split
+// up to 3 parts (see `attend_tpw` in `src/gpu/pass/qwen3_batch.rs`).
 // For `group == 2` (MOSS / Qwen3), each workgroup loads a KV head once and computes both Q heads
 // `2*kv` and `2*kv + 1` in registers (cutting KV DRAM traffic in half).
 // a: max_n, b: hd (<= 128), c: scale bits, d: cols, e: group (1 or 2), f: stride,

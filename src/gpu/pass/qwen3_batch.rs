@@ -3,6 +3,29 @@
 use super::super::{ATTEND_KEYS, Buffer, Gpu, Pipeline, module, pipeline, shader};
 use super::{HeadNormMode, Pass};
 
+/// Most parts `attend_b`/`attend_b_q8` split a lane's keys into once the grid already fills a
+/// 40-CU GPU: beyond three, the extra `combine_b` work outweighs the parallelism.
+const ATTEND_PARTS: usize = 3;
+
+/// Online-softmax tiles per workgroup of `attend_b`/`attend_b_q8` (each `ATTEND_KEYS` keys) for
+/// `max_n` keys and `workgroups = lanes * kv_heads` per part.
+///
+/// `tpw = 1` splits the keys as far as possible, which is what a grid below the GPU's size
+/// needs; `tpw = tiles` keeps a lane in one part and skips `combine_b`. A grid that already
+/// fills the GPU (40 workgroups on 40 CUs) gains nothing past [`ATTEND_PARTS`] parts, and a
+/// short cache (up to [`ATTEND_PARTS`] tiles) stays whole to spare it the combine. Past
+/// `8 * ATTEND_KEYS` (a full 60 s MOSS window) four tiles per workgroup keep parts small.
+fn attend_tpw(max_n: usize, workgroups: usize) -> usize {
+  let tiles = max_n.div_ceil(ATTEND_KEYS);
+  if workgroups < 40 {
+    return 1;
+  }
+  if tiles <= ATTEND_PARTS {
+    return tiles;
+  }
+  if max_n <= 8 * ATTEND_KEYS { tiles.div_ceil(ATTEND_PARTS) } else { 4 }
+}
+
 /// Borrowed KV cache storage for batched Qwen3/MOSS attention kernels.
 #[derive(Clone, Copy)]
 pub(crate) enum KvCacheRef<'a> {
@@ -114,14 +137,7 @@ impl<'a> Pass<'a> {
     }
     let group = heads / kv_heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    // When `batch * kv_heads` already fills a 40-CU GPU, run `ceil(max_n / 256)` online-softmax
-    // tiles per workgroup up to `8 * ATTEND_KEYS` (2048 keys, covering a full 60 s MOSS window)
-    // so `parts == 1` (zero `combine_b` dispatches/barriers); beyond that use 4 tiles/wg.
-    let tpw: usize = if max_n > ATTEND_KEYS && batch * kv_heads >= 40 {
-      if max_n <= 8 * ATTEND_KEYS { max_n.div_ceil(ATTEND_KEYS) } else { 4 }
-    } else {
-      1
-    };
+    let tpw = attend_tpw(max_n, batch * kv_heads);
     let part_keys = tpw * ATTEND_KEYS;
     let params = [
       max_n as u32,
@@ -181,5 +197,56 @@ impl<'a> Pass<'a> {
       &params,
       [rows, 2 * kv_heads * sc_pairs, 1],
     );
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn parts(max_n: usize, workgroups: usize) -> usize {
+    max_n.div_ceil(attend_tpw(max_n, workgroups) * ATTEND_KEYS)
+  }
+
+  #[test]
+  fn attend_tpw_splits_a_full_grid_into_a_few_parts() {
+    // 5-8 lanes over 8 KV heads: 40-64 workgroups on a 40-CU GPU.
+    for workgroups in [40, 48, 64] {
+      for max_n in [1024, 1536, 2048, 2816] {
+        let (tpw, parts) = (attend_tpw(max_n, workgroups), parts(max_n, workgroups));
+        assert!(
+          (2..=3).contains(&parts),
+          "{max_n} keys, {workgroups} wgs: tpw {tpw}, {parts} parts"
+        );
+        assert!(workgroups * parts >= 80, "{max_n} keys, {workgroups} wgs: {parts} parts");
+      }
+    }
+  }
+
+  #[test]
+  fn attend_tpw_keeps_short_caches_whole() {
+    for max_n in [1, 256, 512, 768] {
+      assert_eq!(attend_tpw(max_n, 64), max_n.div_ceil(ATTEND_KEYS), "{max_n} keys");
+      assert_eq!(parts(max_n, 64), 1, "{max_n} keys");
+    }
+    assert_eq!(attend_tpw(1024, 64), 2);
+  }
+
+  #[test]
+  fn attend_tpw_splits_far_for_a_tiny_grid() {
+    // A grid below the GPU keeps one tile per workgroup: every extra part is parallelism.
+    for workgroups in [1, 4, 8, 39] {
+      assert_eq!(attend_tpw(2048, workgroups), 1, "{workgroups} wgs");
+      assert_eq!(attend_tpw(8192, workgroups), 1, "{workgroups} wgs");
+    }
+    assert_eq!(attend_tpw(2048, 40), 3);
+  }
+
+  #[test]
+  fn attend_tpw_bounds_parts_for_long_caches() {
+    for max_n in [2048, 4096, 16384] {
+      assert!(parts(max_n, 64) <= 16, "{max_n} keys");
+    }
+    assert_eq!(parts(16384, 64), 16);
   }
 }
