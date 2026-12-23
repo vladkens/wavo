@@ -321,6 +321,7 @@ impl ModelInfo {
     match self.family {
       "Cohere" => "cohere_v2".into(),
       "Qwen3-ASR" => "qwen3_asr".into(),
+      "Canary-Qwen" => "canary_qwen".into(),
       "MOSS" => "moss_transcribe_diarize".into(),
       family => family.to_lowercase(),
     }

@@ -18,10 +18,12 @@ struct Params {
 
 var<immediate> p: Params;
 
-@group(0) @binding(0) var<storage, read> g4_a: array<f32>;
+@group(0) @binding(0) var<storage, read_write> g4_a: array<f32>;
 @group(0) @binding(1) var<storage, read_write> g4_b: array<f32>;
 @group(0) @binding(2) var<storage, read_write> g4_c: array<f32>;
 @group(0) @binding(3) var<storage, read_write> g4_d: array<f32>;
+// Per-row positions of a batched decode step, as u32 bits (written as f32 bits from the CPU).
+@group(0) @binding(4) var<storage, read> g4_pos: array<u32>;
 
 var<workgroup> g4_red: array<f32, 64>;
 /// Keys per tile of `g4_attend_rows`, and the softmax weights of one tile.
@@ -87,22 +89,59 @@ fn g4_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   }
 }
 
-// Causal attention of p.b query rows over an F16 KV cache, one workgroup per (head, row).
-// p.a head_dim (<= 512), p.b heads, p.c kv_heads, p.d cache columns, p.e first query position,
-// p.f sliding window (0: none); head = wg.x, row = wg.y.
+// Like g4_pack, one row per lane at its own position: dst[(row · p.c + pos[row]) · p.a + i] =
+// the F16 pair of src[row · p.b + 2i], pos read from g4_c. p.a pairs per row, p.b source row
+// length, p.c rows per lane (cache columns). src is g4_a, dst g4_b.
+@compute @workgroup_size(256)
+fn g4_pack_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let i = wg.x * 256u + lid;
+  if (i < p.a) {
+    let row = wg.y;
+    let s = row * p.b + i * 2u;
+    let at = (row * p.c + bitcast<u32>(g4_c[row])) * p.a + i;
+    g4_b[at] = bitcast<f32>(pack2x16float(vec2<f32>(g4_a[s], g4_a[s + 1u])));
+  }
+}
+
+// Head wg.x of row wg.y in place: the RMS norm over hd values with w from p.e, then the NeoX
+// pairs (i, i + hd/2) rotated by the table row of this row's position, read from g4_d.
+// p.a: floats per row, p.b: the first head's first float, p.c: hd, p.d: eps bits, p.e: w offset.
+@compute @workgroup_size(64)
+fn g4_head_norm_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let hd = p.c;
+  let half = hd / 2u;
+  let at = wg.y * p.a + p.b + wg.x * hd;
+  var s = 0.0;
+  for (var i = lid; i < hd; i += 64u) {
+    let v = g4_a[at + i];
+    s += v * v;
+  }
+  let r = 1.0 / sqrt(g4_sum(s, lid) / f32(hd) + bitcast<f32>(p.d));
+  let t = bitcast<u32>(g4_d[wg.y]) * hd;
+  for (var i = lid; i < half; i += 64u) {
+    let w0 = g4_b[p.e + i];
+    let w1 = g4_b[p.e + half + i];
+    let x0 = g4_a[at + i] * r * w0;
+    let x1 = g4_a[at + half + i] * r * w1;
+    let cs = g4_c[t + i];
+    let sn = g4_c[t + half + i];
+    g4_a[at + i] = x0 * cs - x1 * sn;
+    g4_a[at + half + i] = x1 * cs + x0 * sn;
+  }
+}
+
+// One (head, row) of causal attention over an F16 KV cache: `pos` is the query's position and
+// `base` the first cache row of its lane. p.a head_dim (<= 512), p.b heads, p.c kv_heads,
+// p.f sliding window (0: none).
 //
 // Keys come in tiles of G4_TILE: one thread per key computes its full vec2 dot, the tile's max
 // folds into an online softmax (running max, sum and a register-held output rescaled when it
 // rises), then the tile's weights are applied to the output. Every K and V word is read once and
 // the output stays in registers: hd <= 512 gives each thread at most four vec2 pairs.
-@compute @workgroup_size(64)
-fn g4_attend_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn g4_attend_row(row: u32, h: u32, pos: u32, base: u32, lid: u32) {
   let hd = p.a;
   let heads = p.b;
   let kvh = p.c;
-  let row = wg.y;
-  let pos = p.e + row;
-  let h = wg.x;
   let kh = h / (heads / kvh);
   let qb = row * heads * hd + h * hd;
   let ob = qb;
@@ -131,7 +170,7 @@ fn g4_attend_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let tn = min(G4_TILE, count - t0);
     // Scores of the tile, one thread per key, each K word read once.
     for (var t = lid; t < tn; t += 64u) {
-      let kw = (((start + t0 + t) * kvh + kh) * hd) / 2u;
+      let kw = (((base + start + t0 + t) * kvh + kh) * hd) / 2u;
       var s = 0.0;
       for (var i = 0u; i < pairs; i++) {
         let kp = unpack2x16float(bitcast<u32>(g4_b[kw + i]));
@@ -162,7 +201,7 @@ fn g4_attend_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     // Apply the tile's weights to this thread's pairs, each V word read once.
     for (var t = 0u; t < tn; t++) {
       let w = g4_w[t];
-      let vw = (((start + t0 + t) * kvh + kh) * hd) / 2u;
+      let vw = (((base + start + t0 + t) * kvh + kh) * hd) / 2u;
       if (c0 < pairs) {
         o0 += w * unpack2x16float(bitcast<u32>(g4_c[vw + c0]));
       }
@@ -200,4 +239,18 @@ fn g4_attend_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     g4_d[ob + 2u * c3] = o3.x * s;
     g4_d[ob + 2u * c3 + 1u] = o3.y * s;
   }
+}
+
+// Causal attention of p.b query rows, one workgroup per (head, row): row r sits at position
+// p.e + r and reads the cache from row p.h on.
+@compute @workgroup_size(64)
+fn g4_attend_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  g4_attend_row(wg.y, wg.x, p.e + wg.y, p.h, lid);
+}
+
+// Causal attention of p.b rows, each lane its own cache: row r sits at g4_pos[r] and reads its
+// cache rows from r * p.h (p.h: cache columns per lane).
+@compute @workgroup_size(64)
+fn g4_attend_rows_pos(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  g4_attend_row(wg.y, wg.x, g4_pos[wg.y], wg.y * p.h, lid);
 }

@@ -276,6 +276,64 @@ mod tests {
   }
 
   #[test]
+  fn two_to_five_turn_windows_reuse_the_stable_prefix() {
+    for turns in 2..=5usize {
+      let mut session = SessionPrefix::new(budget(64));
+      let k = key();
+      let mut prompt: Vec<u32> = Vec::new();
+      for turn in 0..turns {
+        prompt.extend([turn as u32 + 10, turn as u32 + 20]);
+        // Everything but the final token is shared with the previous turn.
+        let want = prompt.len() - 2;
+        assert_eq!(session.plan(&k, &prompt), reuse(want), "{turns} turns, turn {turn}");
+        session.commit(k.clone(), &prompt);
+      }
+    }
+  }
+
+  #[test]
+  fn eos_in_the_prompt_is_just_another_token() {
+    let mut session = SessionPrefix::new(budget(16));
+    let k = key();
+    let eos = 2u32;
+
+    session.commit(k.clone(), &[1, 5, 6, eos]);
+    // An identical prompt recomputes the final EOS position from its own token.
+    assert_eq!(session.plan(&k, &[1, 5, 6, eos]), reuse(3));
+    // A prompt continuing past EOS reuses through EOS, which is part of its own prefix.
+    assert_eq!(session.plan(&k, &[1, 5, 6, eos, 9, 10]), reuse(4));
+  }
+
+  #[test]
+  fn cancelled_run_rolls_back_to_the_common_prefix() {
+    let mut session = SessionPrefix::new(budget(16));
+    let k = key();
+    session.commit(k.clone(), &[1, 2, 3, 4, 5]);
+
+    let plan = session.plan(&k, &[1, 2, 3, 8, 9]);
+    assert_eq!(plan, reuse(3));
+    // The run was cancelled: drop the rows it would have written.
+    session.rollback(plan.truncate_to);
+
+    // The next prompt is measured against the surviving prefix, never the cancelled suffix.
+    assert_eq!(session.plan(&k, &[1, 2, 3, 4, 5, 6]), reuse(3));
+    assert_eq!(session.plan(&k, &[1, 2, 9]), reuse(2));
+  }
+
+  #[test]
+  fn prefill_saving_is_the_reused_prefix() {
+    let mut session = SessionPrefix::new(budget(32));
+    let k = key();
+    session.commit(k.clone(), &[1, 2, 3, 4, 5, 6]);
+
+    let prompt = [1, 2, 3, 4, 9, 7, 8];
+    let plan = session.plan(&k, &prompt);
+    assert_eq!(plan, reuse(4));
+    // The final token is always computed, so only the rest can be saved.
+    assert_eq!((prompt.len() - 1) - plan.prefill_from, 2);
+  }
+
+  #[test]
   fn rollback_and_clear_drop_invalid_suffixes() {
     let mut session = SessionPrefix::new(budget(8));
     let k = key();

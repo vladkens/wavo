@@ -67,9 +67,10 @@ fn scale(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
 }
 
 // --- kv_pack -----------------------------------------------------------------
-// a: kv_heads, b: hd, c: cols, d: first position. Grid: (kv_heads, rows, 1).
+// a: kv_heads, b: hd, c: cols, d: first position, e: source row. Grid: (kv_heads, rows, 1).
 // Packs K then V, by position, as pairs of F16: K at [pos][head][pair], V after
-// cols * kv_heads * hd / 2 words.
+// cols * kv_heads * hd / 2 words. Row `row` of the source starts at `(e + row)` rows in, so a
+// batched lane packs its own row without copying it out first.
 
 @group(0) @binding(0) var<storage, read> kp_k: array<f32>;
 @group(0) @binding(1) var<storage, read> kp_v: array<f32>;
@@ -82,7 +83,7 @@ fn kv_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   let pairs = hd / 2u;
   let h = wg.x;
   let row = wg.y;
-  let src = row * kvh * hd + h * hd;
+  let src = (p.e + row) * kvh * hd + h * hd;
   let k_len = p.c * kvh * pairs;
   let dst = (p.d + row) * kvh * pairs + h * pairs;
   for (var i = lid; i < pairs; i += 64u) {

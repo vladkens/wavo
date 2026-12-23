@@ -1048,24 +1048,22 @@ struct BatchCache {
   cols: usize,
   /// Activation buffers shared by the lanes.
   scratch: GpuScratch,
-  /// `[lane][slot]` dense F16-packed K/V caches for owned layers.
-  lanes_kv: Vec<Vec<KvCache<Buffer>>>,
-  /// One lane's rows for the per-lane attention: q, k, v and its attention output.
-  q1: Buffer,
-  k1: Buffer,
-  v1: Buffer,
-  att1: Buffer,
+  /// Dense F16-packed K/V caches for owned layers, `[lane][cols]` positions each: lane `l`'s
+  /// cache starts at row `l * cols`, so one dispatch packs or attends every lane.
+  lanes_kv: Vec<KvCache<Buffer>>,
+  /// Staging buffer for copying a shared prefix from one lane's K/V slice into another's without
+  /// aliasing source and destination in `copy_buffer_to_buffer` (rejected by `wgpu`).
+  copy_tmp: Buffer,
   /// Every lane's logits, `[lane][embed.width()]`.
   logits: Buffer,
-  /// The lanes' current token ids (as u32 bits), the argmax results and their readback.
+  /// The lanes' current token ids (as u32 bits), their positions, the argmax results and their
+  /// readback.
   ids: Buffer,
+  pos: Buffer,
   out_ids: Buffer,
   read: Buffer,
   /// CPU scratch: the PLE rows of the batch, `lanes * layers * ple_dim`.
   ple: Vec<f32>,
-  /// The tokens prefilled into lane 0's KV cache at positions `0..len`, still valid there: a
-  /// later call sharing them skips even lane 0's prefix prefill.
-  prefix_tokens: Vec<u32>,
   pre_groups: Groups,
   step_groups: Groups,
 }
@@ -1270,6 +1268,7 @@ impl GpuModel {
     li: usize,
     rows: usize,
     pos: usize,
+    kv_base: usize,
   ) {
     let c = &self.cfg;
     let l = &self.layers[li];
@@ -1289,12 +1288,12 @@ impl GpuModel {
       p.head_norm(&s.k, (k_norm, 0), rows, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, Some(rope));
       p.head_norm(&s.v, (&s.ones, 0), rows, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, None);
       let cache = &kv[*slot];
-      p.g4_pack(&s.k, &cache.k, kv_dim, rows, pos);
-      p.g4_pack(&s.v, &cache.v, kv_dim, rows, pos);
+      p.g4_pack(&s.k, &cache.k, kv_dim, rows, kv_base + pos);
+      p.g4_pack(&s.v, &cache.v, kv_dim, rows, kv_base + pos);
     }
     let cache = &kv[l.kv.slot()];
     let window = if l.sliding { c.sliding_window } else { 0 };
-    p.g4_attend(
+    p.g4_attend_from(
       &s.q,
       &cache.k,
       &cache.v,
@@ -1304,6 +1303,7 @@ impl GpuModel {
       pos,
       window,
       rows,
+      kv_base,
     );
     Self::mm(p, &s.att, &l.o, &s.out, rows, Epilogue::Bias);
     p.g4_rms_add_scale(&s.out, &l.post_attn_norm, &s.x, &s.scratch, rows, d, c.rms_eps, 1.0);
@@ -1325,6 +1325,7 @@ impl GpuModel {
 
   /// Records the prompt rows `ids[i..i + rows]` at positions `pos..` into `kv`, leaving the
   /// residual stream in `s.x` (no logits).
+  #[allow(clippy::too_many_arguments)]
   fn record_rows_kv(
     &self,
     p: &mut Pass,
@@ -1333,13 +1334,14 @@ impl GpuModel {
     (ids, i): (&Buffer, usize),
     rows: usize,
     pos: usize,
+    kv_base: usize,
   ) {
     let c = &self.cfg;
     p.embed_rows(&self.embed, &s.zeros, (&s.x, 0), (ids, i), rows, 0);
     p.scale2(&s.x, &s.scratch, rows * c.d, (c.d as f32).sqrt(), 0.0);
     self.record_ple(p, s, rows);
     p.layers_range(self.layers.len(), |p, li| {
-      self.record_layer(p, s, kv, li, rows, pos);
+      self.record_layer(p, s, kv, li, rows, pos, kv_base);
       &s.x
     });
   }
@@ -1354,7 +1356,7 @@ impl GpuModel {
     rows: usize,
     pos: usize,
   ) {
-    self.record_rows_kv(p, &b.scratch, &b.kv, (ids, i), rows, pos);
+    self.record_rows_kv(p, &b.scratch, &b.kv, (ids, i), rows, pos, 0);
   }
 
   /// Records one token `ids[i]` at position `pos`, its logits into `b.logits`.
@@ -1365,7 +1367,7 @@ impl GpuModel {
     p.scale2(&s.x, &s.scratch, c.d, (c.d as f32).sqrt(), 0.0);
     self.record_ple(p, s, 1);
     for li in 0..c.layers {
-      self.record_layer(p, s, &b.kv, li, 1, pos);
+      self.record_layer(p, s, &b.kv, li, 1, pos, 0);
     }
     p.rms_norm(&s.x, &self.norm, &s.y, None, 1, c.d, c.rms_eps);
     // Greedy decode argmaxes the logits, and the softcap is strictly monotonic: skip it.
@@ -1400,9 +1402,9 @@ impl GpuModel {
   }
 
   /// Records one batched decode step: one token per lane, `lanes` rows, each lane attending its
-  /// own KV cache at its own position `pos[r]`. The winning token of each lane lands in
+  /// own KV cache at its own position (in `bc.pos`). The winning token of each lane lands in
   /// `bc.out_ids[r]` (no softcap: greedy argmax is monotonic under it).
-  fn record_step_batch(&self, p: &mut Pass, bc: &BatchCache, lanes: usize, pos: &[usize]) {
+  fn record_step_batch(&self, p: &mut Pass, bc: &BatchCache, lanes: usize) {
     let c = &self.cfg;
     let s = &bc.scratch;
     let d = c.d;
@@ -1424,49 +1426,45 @@ impl GpuModel {
         Self::mm_batch(p, &s.y, k, &s.k, lanes, Epilogue::Bias);
         Self::mm_batch(p, &s.y, v, &s.v, lanes, Epilogue::Bias);
       }
-      // Each lane has its own position, so its norm, RoPE, KV row and attention run alone;
-      // only `hd`-wide rows move, against `b_len` times fewer weight reads.
-      for (r, &at) in pos.iter().enumerate().take(lanes) {
-        p.copy_rows(&s.q, &bc.q1, &[(r, 0, 1)], q_dim);
-        p.head_norm(
-          &bc.q1,
-          (&l.q_norm, 0),
-          1,
-          [q_dim, 0, c.heads, hd],
+      // Every lane has its own position, so the norm, RoPE, KV row and attention of all lanes
+      // read their position from `bc.pos`: one dispatch each, against `lanes` times fewer.
+      p.g4_head_norm_rows(
+        &s.q,
+        &l.q_norm,
+        rope,
+        &bc.pos,
+        lanes,
+        [q_dim, 0, c.heads, hd],
+        c.rms_eps,
+      );
+      if let LayerKv::Own { slot, k_norm, .. } = &l.kv {
+        p.g4_head_norm_rows(
+          &s.k,
+          k_norm,
+          rope,
+          &bc.pos,
+          lanes,
+          [kv_dim, 0, c.kv_heads, hd],
           c.rms_eps,
-          Some((rope, at)),
         );
-        if let LayerKv::Own { slot, k_norm, .. } = &l.kv {
-          p.copy_rows(&s.k, &bc.k1, &[(r, 0, 1)], kv_dim);
-          p.copy_rows(&s.v, &bc.v1, &[(r, 0, 1)], kv_dim);
-          p.head_norm(
-            &bc.k1,
-            (k_norm, 0),
-            1,
-            [kv_dim, 0, c.kv_heads, hd],
-            c.rms_eps,
-            Some((rope, at)),
-          );
-          p.head_norm(&bc.v1, (&s.ones, 0), 1, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, None);
-          let cache = &bc.lanes_kv[r][*slot];
-          p.g4_pack(&bc.k1, &cache.k, kv_dim, 1, at);
-          p.g4_pack(&bc.v1, &cache.v, kv_dim, 1, at);
-        }
-        let cache = &bc.lanes_kv[r][l.kv.slot()];
-        let window = if l.sliding { c.sliding_window } else { 0 };
-        p.g4_attend(
-          &bc.q1,
-          &cache.k,
-          &cache.v,
-          &bc.att1,
-          [c.heads, c.kv_heads, hd],
-          bc.cols,
-          at,
-          window,
-          1,
-        );
-        p.copy_rows(&bc.att1, &s.att, &[(0, r, 1)], q_dim);
+        p.head_norm(&s.v, (&s.ones, 0), lanes, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, None);
+        let cache = &bc.lanes_kv[*slot];
+        p.g4_pack_rows(&s.k, &cache.k, &bc.pos, kv_dim, lanes, bc.cols);
+        p.g4_pack_rows(&s.v, &cache.v, &bc.pos, kv_dim, lanes, bc.cols);
       }
+      let cache = &bc.lanes_kv[l.kv.slot()];
+      let window = if l.sliding { c.sliding_window } else { 0 };
+      p.g4_attend_pos(
+        &s.q,
+        &cache.k,
+        &cache.v,
+        &s.att,
+        &bc.pos,
+        [c.heads, c.kv_heads, hd],
+        bc.cols,
+        window,
+        lanes,
+      );
       Self::mm_batch(p, &s.att, &l.o, &s.out, lanes, Epilogue::Bias);
       p.g4_rms_add_scale(&s.out, &l.post_attn_norm, &s.x, &s.scratch, lanes, d, c.rms_eps, 1.0);
 
@@ -1514,35 +1512,37 @@ impl GpuModel {
   }
 
   fn alloc_batch(&self, gpu: &Gpu, lanes: usize, rows: usize, cols: usize) -> BatchCache {
-    let c = &self.cfg;
-    let max_hd = c.hd_full.max(c.hd_swa);
-    let q_max = c.heads * max_hd;
-    let kv_max = c.kv_heads * max_hd;
+    let max_kv_width = self
+      .layers
+      .iter()
+      .filter_map(|l| match l.kv {
+        LayerKv::Own { .. } => Some(self.cfg.kv_heads * l.hd / 2),
+        LayerKv::Shared { .. } => None,
+      })
+      .max()
+      .unwrap_or(1);
     BatchCache {
       lanes,
       rows,
       cols,
       scratch: self.alloc_scratch(gpu, rows, cols),
-      lanes_kv: (0..lanes).map(|_| self.alloc_kv(gpu, cols)).collect(),
-      q1: gpu.buffer(q_max),
-      k1: gpu.buffer(kv_max),
-      v1: gpu.buffer(kv_max),
-      att1: gpu.buffer(q_max),
+      lanes_kv: self.alloc_kv(gpu, cols * lanes),
+      copy_tmp: gpu.buffer(rows * max_kv_width),
       logits: gpu.buffer(lanes * self.embed.width()),
       ids: gpu.buffer(rows),
+      pos: gpu.buffer(lanes),
       out_ids: gpu.buffer(lanes),
       read: gpu.readback(lanes),
       ple: Vec::new(),
-      prefix_tokens: Vec::new(),
       pre_groups: Groups::new(),
       step_groups: Groups::new(),
     }
   }
 
   /// Generates tokens for independent prompts, up to `max_lanes` of them per GPU pass: one read
-  /// of the weights serves every lane of a batch. Each lane keeps its own F16 KV cache and stops
-  /// on `is_stop`, at its cap, or at the end of its columns; a stopped lane keeps its last
-  /// position, so its writes stay in bounds and only running lanes append. Results come back in
+  /// of the weights serves every lane of a batch. Each lane keeps its own F16 KV cache slice and
+  /// stops on `is_stop`, at its cap, or at the end of its columns; its slot is then refilled with
+  /// the next pending prompt, so a long cue does not hold finished lanes. Results come back in
   /// caller order.
   pub fn generate_batch_stream(
     &self,
@@ -1576,8 +1576,7 @@ impl GpuModel {
         bail!("gemma4 prompt ({} tokens) exceeds context limit ({cols})", p.len());
       }
     }
-    // Empty prompts and zero caps have nothing to decode: leave them out before planning, so a
-    // group is not underfilled by lanes that would stop at once.
+    // Empty prompts and zero caps have nothing to decode: leave them out before planning.
     let runnable: Vec<usize> = (0..prompts.len())
       .filter(|&i| {
         !prompts[i].is_empty()
@@ -1590,115 +1589,176 @@ impl GpuModel {
     let lanes = runnable.len().min(max_lanes.clamp(1, 8)).max(1);
     let max_prompt = runnable.iter().map(|&i| prompts[i].len()).max().unwrap_or(1);
     let rows = max_prompt.saturating_sub(1).max(lanes).max(1);
-    let keys: Vec<usize> = runnable
-      .iter()
-      .map(|&i| prompts[i].len() + max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len())))
-      .collect();
-    let groups = plan_batches(&keys, lanes);
+    let mut order = runnable;
+    // Longest first, so a long cue starts early and short cues free their slots for the rest.
+    let key = |i: usize| {
+      prompts[i].len() + max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len()))
+    };
+    order.sort_by(|&a, &b| key(b).cmp(&key(a)).then(a.cmp(&b)));
+    let mut queue: std::collections::VecDeque<usize> = order.into_iter().collect();
 
     let mut batch_guard = self.batch_cache(gpu, lanes, rows, cols);
     let bc = batch_guard.as_mut().unwrap();
+    let mut pre_groups = std::mem::take(&mut bc.pre_groups);
+    let mut step_groups = std::mem::take(&mut bc.step_groups);
+    let mut ple = std::mem::take(&mut bc.ple);
+    let mut slots: Vec<Option<LaneRun>> = vec![None; lanes];
 
-    for group in groups {
-      let mut runs: Vec<LaneRun> = group
-        .iter()
-        .map(|&at| {
-          let item = runnable[at];
-          LaneRun::new(item, prompts[item], max_new_per_prompt[item], cols)
-        })
-        .collect();
-      let b_len = runs.len();
+    self.refill_slots(
+      gpu,
+      bc,
+      &mut pre_groups,
+      &mut ple,
+      &mut slots,
+      &mut queue,
+      prompts,
+      max_new_per_prompt,
+      cols,
+    )?;
 
-      // Prefill every lane's prompt before its last token into its own KV cache. Every cue's
-      // prompt opens with the same system message, so the prefix all lanes share runs once into
-      // lane 0 and the other lanes copy its K/V rows instead of recomputing them.
-      let mut pre_groups = std::mem::take(&mut bc.pre_groups);
-      let mut scratch = std::mem::take(&mut bc.ple);
-      let group_prompts: Vec<&[u32]> = runs.iter().map(|run| prompts[run.item]).collect();
-      let prefix = common_prefix_len(&group_prompts);
-      let shared = &group_prompts[0][..prefix];
-      // Lane 0's cache still holds these positions from an earlier call: skip its prefill too.
-      let reuse = prefix > 0 && bc.prefix_tokens.starts_with(shared);
-      if prefix > 0 && !reuse {
-        let bits: Vec<f32> = shared.iter().map(|&t| f32::from_bits(t)).collect();
-        gpu.write(&bc.ids, &bits);
-        self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, shared, &mut scratch);
-        gpu.run(&mut pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
-          self.record_rows_kv(pass, &bc.scratch, &bc.lanes_kv[0], (&bc.ids, 0), prefix, 0);
-        })?;
+    let total = c.layers * c.ple_dim;
+    let mut bits = vec![0f32; lanes];
+    let mut positions = vec![0f32; lanes];
+    loop {
+      if slots.iter().all(Option::is_none) {
+        let filled = self.refill_slots(
+          gpu,
+          bc,
+          &mut pre_groups,
+          &mut ple,
+          &mut slots,
+          &mut queue,
+          prompts,
+          max_new_per_prompt,
+          cols,
+        )?;
+        if !filled {
+          break;
+        }
       }
-      // Each lane's suffix starts at `prefix`, so nothing below it is written again: the cached
-      // prefix stays valid up to it, and only that much may be reused next time.
-      bc.prefix_tokens.clear();
-      bc.prefix_tokens.extend_from_slice(shared);
-      if prefix > 0 && b_len > 1 {
-        // One row range per layer and lane: lane 0's cache into each other lane's, distinct
-        // buffers, so a plain buffer copy.
-        gpu.run(&mut pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
-          for r in 1..b_len {
-            for layer in &self.layers {
-              let LayerKv::Own { slot, .. } = &layer.kv else { continue };
-              let width = c.kv_heads * layer.hd / 2;
-              let rows = &[(0, 0, prefix)];
-              let (src, dst) = (&bc.lanes_kv[0][*slot], &bc.lanes_kv[r][*slot]);
-              pass.copy_rows(&src.k, &dst.k, rows, width);
-              pass.copy_rows(&src.v, &dst.v, rows, width);
-            }
-          }
-        })?;
-      }
-      for (r, run) in runs.iter().enumerate() {
-        let prompt = prompts[run.item];
-        let last = prompt.len() - 1;
-        let rows = last - prefix;
-        if rows == 0 {
+      ple.resize(lanes * total, 0.0);
+      for (lane, slot) in slots.iter().enumerate() {
+        let Some(run) = slot else {
+          bits[lane] = 0.0;
+          positions[lane] = 0.0;
           continue;
-        }
-        let bits: Vec<f32> = prompt[..last].iter().map(|&t| f32::from_bits(t)).collect();
-        gpu.write(&bc.ids, &bits);
-        self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, &prompt[prefix..last], &mut scratch);
-        gpu.run(&mut pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
-          self.record_rows_kv(pass, &bc.scratch, &bc.lanes_kv[r], (&bc.ids, prefix), rows, prefix);
-        })?;
+        };
+        bits[lane] = f32::from_bits(run.cur);
+        positions[lane] = f32::from_bits(run.pos as u32);
+        self.ple_tok.row_into(run.cur as usize, &mut ple[lane * total..(lane + 1) * total]);
       }
-      bc.pre_groups = pre_groups;
-      bc.ple = scratch;
+      gpu.write(&bc.ids, &bits);
+      gpu.write(&bc.pos, &positions);
+      gpu.write(&bc.scratch.ple_tok, &ple[..lanes * total]);
+      let got = gpu.run(&mut step_groups, &bc.out_ids, &bc.read, lanes, |pass| {
+        self.record_step_batch(pass, bc, lanes);
+      })?;
+      for (lane, slot) in slots.iter_mut().enumerate() {
+        if let Some(run) = slot
+          && !run.advance(got[lane].to_bits(), &is_stop, cols)
+        {
+          out[run.item] = std::mem::take(&mut run.out);
+          *slot = None;
+        }
+      }
+      self.refill_slots(
+        gpu,
+        bc,
+        &mut pre_groups,
+        &mut ple,
+        &mut slots,
+        &mut queue,
+        prompts,
+        max_new_per_prompt,
+        cols,
+      )?;
+    }
+    bc.pre_groups = pre_groups;
+    bc.step_groups = step_groups;
+    bc.ple = ple;
+    Ok(out)
+  }
 
-      // Decode the lane together, step by step, until each has stopped.
-      let mut step_groups = std::mem::take(&mut bc.step_groups);
-      let mut ple = std::mem::take(&mut bc.ple);
-      {
-        let bc = &*bc;
-        let total = c.layers * c.ple_dim;
-        // Reused each step: the lanes' token ids and positions.
-        let mut bits = vec![0f32; b_len];
-        let mut pos = vec![0usize; b_len];
-        while runs.iter().any(|r| !r.done) {
-          ple.resize(b_len * total, 0.0);
-          for (r, run) in runs.iter().enumerate() {
-            bits[r] = f32::from_bits(run.cur);
-            pos[r] = run.pos;
-            self.ple_tok.row_into(run.cur as usize, &mut ple[r * total..(r + 1) * total]);
+  /// Fills empty `slots` from `queue` and prefills those prompts into their lanes' KV caches.
+  /// Prompts that share a prefix run it once into the first filled lane and copy its K/V rows to
+  /// the others. Returns whether any slot was filled.
+  #[allow(clippy::too_many_arguments)]
+  fn refill_slots(
+    &self,
+    gpu: &Gpu,
+    bc: &mut BatchCache,
+    pre_groups: &mut Groups,
+    scratch: &mut Vec<f32>,
+    slots: &mut [Option<LaneRun>],
+    queue: &mut std::collections::VecDeque<usize>,
+    prompts: &[&[u32]],
+    caps: &[usize],
+    cols: usize,
+  ) -> Result<bool> {
+    let filled = schedule_fill(slots, queue, prompts, caps, cols);
+    if filled.is_empty() {
+      return Ok(false);
+    }
+    let ps: Vec<&[u32]> =
+      filled.iter().map(|&l| prompts[slots[l].as_ref().unwrap().item]).collect();
+    let prefix = common_prefix_len(&ps);
+    let src = filled[0];
+    if prefix > 0 {
+      let shared = &ps[0][..prefix];
+      let bits: Vec<f32> = shared.iter().map(|&t| f32::from_bits(t)).collect();
+      gpu.write(&bc.ids, &bits);
+      self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, shared, scratch);
+      gpu.run(pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
+        let base = src * bc.cols;
+        self.record_rows_kv(pass, &bc.scratch, &bc.lanes_kv, (&bc.ids, 0), prefix, 0, base);
+      })?;
+      if filled.len() > 1 {
+        // Stage through `bc.copy_tmp` so source and destination are always distinct buffers.
+        gpu.run(pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
+          for layer in &self.layers {
+            let LayerKv::Own { slot, .. } = &layer.kv else { continue };
+            let width = self.cfg.kv_heads * layer.hd / 2;
+            copy_kv_prefix(
+              pass,
+              &bc.lanes_kv[*slot].k,
+              &bc.copy_tmp,
+              src,
+              &filled,
+              bc.cols,
+              prefix,
+              width,
+            );
+            copy_kv_prefix(
+              pass,
+              &bc.lanes_kv[*slot].v,
+              &bc.copy_tmp,
+              src,
+              &filled,
+              bc.cols,
+              prefix,
+              width,
+            );
           }
-          gpu.write(&bc.ids, &bits);
-          gpu.write(&bc.scratch.ple_tok, &ple[..b_len * total]);
-          let got = gpu.run(&mut step_groups, &bc.out_ids, &bc.read, b_len, |pass| {
-            self.record_step_batch(pass, bc, b_len, &pos);
-          })?;
-          for (r, run) in runs.iter_mut().enumerate() {
-            if !run.done {
-              run.advance(got[r].to_bits(), &is_stop, cols);
-            }
-          }
-        }
-      }
-      bc.step_groups = step_groups;
-      bc.ple = ple;
-      for run in runs {
-        out[run.item] = run.out;
+        })?;
       }
     }
-    Ok(out)
+    for &lane in &filled {
+      let prompt = prompts[slots[lane].as_ref().unwrap().item];
+      let last = prompt.len() - 1;
+      let rows = last - prefix;
+      if rows == 0 {
+        continue;
+      }
+      let bits: Vec<f32> = prompt[..last].iter().map(|&t| f32::from_bits(t)).collect();
+      gpu.write(&bc.ids, &bits);
+      self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, &prompt[prefix..last], scratch);
+      gpu.run(pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
+        let base = lane * bc.cols;
+        let (ids, s) = ((&bc.ids, prefix), &bc.scratch);
+        self.record_rows_kv(pass, s, &bc.lanes_kv, ids, rows, prefix, base);
+      })?;
+    }
+    Ok(true)
   }
 }
 
@@ -1706,11 +1766,10 @@ impl GpuModel {
 // Batched decode bookkeeping
 // ============================================================================
 
-use super::lanes::{accept_token, common_prefix_len, plan_lpt as plan_batches};
+use super::lanes::{accept_token, common_prefix_len, refill_slots};
 
 /// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
-/// what it has emitted. A stopped lane keeps `pos` and `cur`, so re-running it writes the same
-/// KV row again and only running lanes advance.
+/// what it has emitted. A stopped lane's slot is freed for the next prompt.
 #[derive(Clone, Debug)]
 struct LaneRun {
   /// The caller's index of this prompt.
@@ -1754,6 +1813,47 @@ impl LaneRun {
     self.pos += 1;
     true
   }
+}
+
+/// Copies `prefix` K or V rows from lane `src` of `kv` to every other lane in `filled` via the
+/// distinct staging buffer `tmp` (`wgpu` rejects `copy_buffer_to_buffer` on identical buffers even
+/// when ranges are disjoint).
+#[allow(clippy::too_many_arguments)]
+fn copy_kv_prefix(
+  pass: &mut Pass,
+  kv: &Buffer,
+  tmp: &Buffer,
+  src: usize,
+  filled: &[usize],
+  cols: usize,
+  prefix: usize,
+  width: usize,
+) {
+  if prefix == 0 || filled.iter().all(|&l| l == src) {
+    return;
+  }
+  pass.copy_rows(kv, tmp, &[(src * cols, 0, prefix)], width);
+  for &dst in filled.iter().filter(|&&l| l != src) {
+    pass.copy_rows(tmp, kv, &[(0, dst * cols, prefix)], width);
+  }
+}
+
+/// Fills the empty `slots` from `queue`, skipping prompts with nothing to decode (empty, or no
+/// room left in the columns). Returns the lanes filled.
+fn schedule_fill(
+  slots: &mut [Option<LaneRun>],
+  queue: &mut std::collections::VecDeque<usize>,
+  prompts: &[&[u32]],
+  caps: &[usize],
+  cols: usize,
+) -> Vec<usize> {
+  refill_slots(slots, queue, |_, item| {
+    let prompt = prompts[item];
+    if prompt.is_empty() || caps[item].min(cols.saturating_sub(prompt.len())) == 0 {
+      return None;
+    }
+    Some(LaneRun::new(item, prompt, caps[item], cols))
+  })
 }
 
 // ============================================================================
@@ -1845,6 +1945,76 @@ mod tests {
     c.hd_full = MAX_HEAD + 2;
     let err = c.validate().unwrap_err();
     assert!(err.to_string().contains("max 512"), "{err}");
+    let mut c = config(10, 0);
+    c.hd_swa = MAX_HEAD + 2;
+    let err = c.validate().unwrap_err();
+    assert!(err.to_string().contains("key_length_swa"), "{err}");
+  }
+
+  #[test]
+  fn schedule_fill_refills_freed_slots_longest_first() {
+    let prompts_v: Vec<Vec<u32>> =
+      vec![vec![1; 10], vec![1; 40], vec![1; 20], vec![1; 40], vec![1; 5]];
+    let prompts: Vec<&[u32]> = prompts_v.iter().map(|p| p.as_slice()).collect();
+    let caps = vec![4usize; prompts.len()];
+    let cols = 64;
+    let mut order: Vec<usize> = (0..prompts.len()).collect();
+    order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
+    assert_eq!(order, vec![1, 3, 2, 0, 4]);
+    let mut queue: std::collections::VecDeque<usize> = order.into_iter().collect();
+
+    let mut slots = vec![None; 2];
+    let fill = |slots: &mut Vec<Option<LaneRun>>, queue: &mut std::collections::VecDeque<usize>| {
+      schedule_fill(slots, queue, &prompts, &caps, cols)
+    };
+    assert_eq!(fill(&mut slots, &mut queue), vec![0, 1]);
+    assert_eq!(slots[0].as_ref().unwrap().item, 1);
+    assert_eq!(slots[1].as_ref().unwrap().item, 3);
+
+    // The shorter cue finishes: its slot takes the next prompt, the long cue keeps its lane.
+    slots[0] = None;
+    assert_eq!(fill(&mut slots, &mut queue), vec![0]);
+    assert_eq!(slots[0].as_ref().unwrap().item, 2);
+    assert_eq!(slots[1].as_ref().unwrap().item, 3);
+
+    slots[0] = None;
+    assert_eq!(fill(&mut slots, &mut queue), vec![0]);
+    assert_eq!(slots[0].as_ref().unwrap().item, 0);
+    slots[0] = None;
+    assert_eq!(fill(&mut slots, &mut queue), vec![0]);
+    assert_eq!(slots[0].as_ref().unwrap().item, 4);
+
+    // Nothing is left: an empty slot stays empty.
+    slots[0] = None;
+    assert!(fill(&mut slots, &mut queue).is_empty());
+    assert!(slots[0].is_none());
+  }
+
+  #[test]
+  fn copy_kv_prefix_copies_between_lanes_without_self_aliasing_gpu() {
+    let Ok(gpu) = Gpu::new(true, None) else { return };
+    let (lanes, cols, prefix, width) = (3usize, 6usize, 4usize, 8usize);
+    let mut data = vec![0.0f32; lanes * cols * width];
+    for r in 0..prefix {
+      for c in 0..width {
+        data[r * width + c] = (r * 100 + c + 1) as f32;
+      }
+    }
+    let kv = gpu.buffer(lanes * cols * width);
+    gpu.write(&kv, &data);
+    let tmp = gpu.buffer(prefix * width);
+    let read = gpu.readback(lanes * cols * width);
+    let mut groups = Groups::new();
+    let got = gpu
+      .run(&mut groups, &kv, &read, lanes * cols * width, |pass| {
+        copy_kv_prefix(pass, &kv, &tmp, 0, &[0, 2], cols, prefix, width);
+      })
+      .unwrap();
+    let src_slice = &data[..prefix * width];
+    // Lane 0 keeps its prefix, lane 1 stays zero, lane 2 gets lane 0's prefix.
+    assert_eq!(&got[..prefix * width], src_slice);
+    assert_eq!(&got[cols * width..(cols + prefix) * width], &vec![0.0f32; prefix * width][..]);
+    assert_eq!(&got[2 * cols * width..(2 * cols + prefix) * width], src_slice);
   }
 
   #[test]

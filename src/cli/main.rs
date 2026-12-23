@@ -956,7 +956,7 @@ fn run(args: &[&str]) -> Result<()> {
     matches!(arch.as_deref(), Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary_qwen"))
   };
   let words = match known {
-    Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR"),
+    Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen"),
     None => !untimed(models::architecture(Path::new(model))),
   };
   let (diarizer, detector, translator_model) = match known {

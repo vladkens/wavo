@@ -81,7 +81,25 @@ impl<'a> Pass<'a> {
     hd: usize,
     cols: usize,
   ) {
-    let params = [kv_heads as u32, hd as u32, cols as u32, pos as u32, 0, 0, 0, 0];
+    self.g3_kv_pack_at(k, v, cache, rows, pos, kv_heads, hd, cols, 0);
+  }
+
+  /// [`g3_kv_pack`](Self::g3_kv_pack) reading the source rows from `src_row` on, so a batched
+  /// lane packs straight out of the batch's K/V without copying its row first.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_kv_pack_at(
+    &mut self,
+    k: &Buffer,
+    v: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    pos: usize,
+    kv_heads: usize,
+    hd: usize,
+    cols: usize,
+    src_row: usize,
+  ) {
+    let params = [kv_heads as u32, hd as u32, cols as u32, pos as u32, src_row as u32, 0, 0, 0];
     self.run(&Gemma3::get(self.gpu).kv_pack, &[k, v, cache], &params, [kv_heads, rows, 1]);
   }
 

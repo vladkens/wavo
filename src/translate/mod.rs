@@ -18,6 +18,7 @@ pub(crate) mod sampler;
 pub(crate) mod tekken;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::Device;
@@ -189,7 +190,7 @@ impl Translator {
     }
     let opts = ValidatedOptions::try_from(options)?;
     let prompt = self.format_prompt_for(text, &opts);
-    self.0.translate_formatted(&prompt, opts.max_new)
+    self.0.translate_formatted_for(opts.source, opts.target, &prompt, opts.max_new)
   }
 
   /// Translates `texts` into `target` (an ISO 639-1 code such as `"en"`, `"ru"`, or `"es"`)
@@ -1388,7 +1389,7 @@ impl Engine {
       return Ok(String::new());
     }
     let prompt = format_prompt(text, source, target, context);
-    self.translate_prompt(&prompt, max_new)
+    self.translate_formatted_for(Some(source), target, &FormattedPrompt::Single(prompt), max_new)
   }
 
   pub fn translate_prompt(&self, prompt: &str, max_new: usize) -> Result<String> {
@@ -1396,7 +1397,22 @@ impl Engine {
   }
 
   fn translate_formatted(&self, prompt: &FormattedPrompt, max_new: usize) -> Result<String> {
+    // Direction is unknown here (e.g., `translate_prompt` and batch fallbacks), so never reuse
+    // session KV across potentially different language pairs.
     self.translate_prompt_with_prefix(None, prompt, max_new)
+  }
+
+  /// [`Self::translate_formatted`] with the language pair in the prefix key, so a change of
+  /// direction can never reuse the previous direction's KV.
+  fn translate_formatted_for(
+    &self,
+    source: Option<&str>,
+    target: &str,
+    prompt: &FormattedPrompt,
+    max_new: usize,
+  ) -> Result<String> {
+    let key = self.prefix_key(source, target, &client_scope());
+    self.translate_prompt_with_prefix(Some(&key), prompt, max_new)
   }
 
   fn encode_prompt(&self, prompt: &FormattedPrompt) -> Vec<u32> {
@@ -1852,7 +1868,7 @@ impl Engine {
           _ => prefix::PrefixReusePlan::default(),
         };
         // The final position is always computed fresh, since its logits depend on its token.
-        let mut reuse = plan.reuse_tokens.min(last_slot);
+        let mut reuse = plan.prefill_from.min(last_slot);
         // `Cache::ensure` grows it, so only the reused positions must already be stored.
         let cached = state.as_mut().and_then(|s| s.cpu_dense.take());
         let mut cache = match cached {
@@ -1862,6 +1878,11 @@ impl Engine {
             lm.cache(prefill + max_new)
           }
         };
+        if let Some(s) = state.as_mut() {
+          // Only the exact common prefix stays valid: the suffix is rewritten now, and a cache
+          // that could not be reused leaves nothing behind.
+          s.session.rollback(reuse);
+        }
         let mut scratch = lm.scratch();
         let mut out = Vec::new();
         if prefill - 1 > reuse {
@@ -1994,7 +2015,7 @@ impl Engine {
           _ => prefix::PrefixReusePlan::default(),
         };
         // The final position is always computed fresh, since its logits depend on its token.
-        let mut reuse = plan.reuse_tokens.min(last_slot);
+        let mut reuse = plan.prefill_from.min(last_slot);
         // `Buffers` are reusable only while they still cover this call: `x`, `y`, `qkv`, ... are
         // sized from the `rows` given at creation and the KV cache from `cols`, so reusing a
         // smaller one would write out of bounds. Dropping it also drops its KV, so no prefix is
@@ -2007,6 +2028,11 @@ impl Engine {
             lm.buffers(gpu, prefill.max(1), cols, self.rope())
           }
         };
+        if let Some(s) = state.as_mut() {
+          // Only the exact common prefix stays valid: the suffix is rewritten now, and a buffer
+          // set that could not be reused leaves nothing behind.
+          s.session.rollback(reuse);
+        }
         let prefill_rows = last_slot - reuse;
         let out = decode(
           &|pass| {
@@ -2156,6 +2182,27 @@ fn dense_batch_lanes(geom: &ModelGeom, prompts: usize) -> usize {
   prompts.min(max).max(1)
 }
 
+static NEXT_CLIENT_SCOPE: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+  /// The client scope of this thread's translations, part of a [`prefix::PrefixKey`].
+  ///
+  /// One thread is one client here: `serve` handles each connection on its own thread, so two
+  /// clients never share a cached prefix, while a CLI's consecutive cues run on one thread and
+  /// reuse theirs. Ids come from a counter and are never reused, so a later thread can never
+  /// read an earlier client's KV; an empty scope would disable reuse entirely.
+  static CLIENT_SCOPE: String = {
+    let n = NEXT_CLIENT_SCOPE.fetch_add(1, Ordering::Relaxed);
+    format!("thread-{n}")
+  };
+}
+
+fn client_scope() -> String {
+  // During thread teardown the scope is already gone; an empty scope disables reuse, never
+  // panics.
+  CLIENT_SCOPE.try_with(Clone::clone).unwrap_or_default()
+}
+
 fn prefix_key_for(
   geom: &ModelGeom,
   arch: Arch,
@@ -2178,3 +2225,17 @@ fn prefix_key_for(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod client_scope_tests {
+  use super::client_scope;
+
+  #[test]
+  fn client_scope_is_stable_per_thread_and_distinct_across_threads() {
+    let here = client_scope();
+    assert_eq!(here, client_scope());
+    assert!(!here.is_empty());
+    let other = std::thread::spawn(client_scope).join().unwrap();
+    assert_ne!(here, other);
+  }
+}

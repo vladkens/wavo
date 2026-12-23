@@ -9,7 +9,10 @@ pub(in crate::gpu) struct Gemma4 {
   pub(super) ple: Pipeline,
   pub(super) rms_add_scale: Pipeline,
   pub(super) pack: Pipeline,
+  pub(super) pack_rows: Pipeline,
+  pub(super) head_norm_rows: Pipeline,
   pub(super) attend: Pipeline,
+  pub(super) attend_pos: Pipeline,
 }
 
 impl Gemma4 {
@@ -21,7 +24,10 @@ impl Gemma4 {
       ple: k("g4_ple"),
       rms_add_scale: k("g4_rms_add_scale"),
       pack: k("g4_pack"),
+      pack_rows: k("g4_pack_rows"),
+      head_norm_rows: k("g4_head_norm_rows"),
       attend: k("g4_attend_rows"),
+      attend_pos: k("g4_attend_rows_pos"),
     }
   }
 
@@ -85,11 +91,69 @@ impl<'a> Pass<'a> {
     self.run(&Gemma4::get(self.gpu).pack, &[src, dst], &p, [pairs.div_ceil(256), rows, 1]);
   }
 
+  /// Like [`g4_pack`](Self::g4_pack), one row per lane at its own position `pos[row]`, each lane's
+  /// cache `stride` rows apart: `dst[(row · stride + pos[row]) · pairs + i]`.
+  pub(crate) fn g4_pack_rows(
+    &mut self,
+    src: &Buffer,
+    dst: &Buffer,
+    pos: &Buffer,
+    len: usize,
+    rows: usize,
+    stride: usize,
+  ) {
+    let pairs = len / 2;
+    let p = [pairs as u32, len as u32, stride as u32, 0, 0, 0, 0, 0];
+    self.run(
+      &Gemma4::get(self.gpu).pack_rows,
+      &[src, dst, pos],
+      &p,
+      [pairs.div_ceil(256), rows, 1],
+    );
+  }
+
+  /// The RMS norm of each head of `rows` rows followed by NeoX RoPE, at each row's own position
+  /// `pos[row]`: `x[row][head][..hd]`, `heads` heads from float `first`, `hd` wide, norm weights
+  /// `w[offset..]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_head_norm_rows(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    table: &Buffer,
+    pos: &Buffer,
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    eps: f32,
+  ) {
+    let p = [stride as u32, first as u32, hd as u32, eps.to_bits(), 0, 0, 0, 0];
+    let kernel = &Gemma4::get(self.gpu).head_norm_rows;
+    self.run(kernel, &[x, w, table, pos], &p, [heads, rows, 1]);
+  }
+
   /// Causal attention of `rows` query rows over the F16-packed caches `k` and `v` of `cols`
   /// positions, `window` keys at most (0: all), one workgroup per (head, row); row `r` sits at
   /// position `pos + r`.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn g4_attend(
+    &mut self,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    o: &Buffer,
+    dims: [usize; 3],
+    cols: usize,
+    pos: usize,
+    window: usize,
+    rows: usize,
+  ) {
+    self.g4_attend_from(q, k, v, o, dims, cols, pos, window, rows, 0);
+  }
+
+  /// [`g4_attend`](Self::g4_attend) reading the cache from row `base` on (a batch lane's slice).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_attend_from(
     &mut self,
     q: &Buffer,
     k: &Buffer,
@@ -100,10 +164,41 @@ impl<'a> Pass<'a> {
     pos: usize,
     window: usize,
     rows: usize,
+    base: usize,
+  ) {
+    assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
+    let p = [
+      hd as u32,
+      heads as u32,
+      kv_heads as u32,
+      cols as u32,
+      pos as u32,
+      window as u32,
+      0,
+      base as u32,
+    ];
+    self.run(&Gemma4::get(self.gpu).attend, &[q, k, v, o], &p, [heads, rows, 1]);
+  }
+
+  /// [`g4_attend`](Self::g4_attend) of a batched decode step: row `r` is lane `r`, at position
+  /// `pos[r]`, its cache `stride` rows into the shared buffer.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_attend_pos(
+    &mut self,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    o: &Buffer,
+    pos: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    stride: usize,
+    window: usize,
+    rows: usize,
   ) {
     assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
     let p =
-      [hd as u32, heads as u32, kv_heads as u32, cols as u32, pos as u32, window as u32, 0, 0];
-    self.run(&Gemma4::get(self.gpu).attend, &[q, k, v, o], &p, [heads, rows, 1]);
+      [hd as u32, heads as u32, kv_heads as u32, stride as u32, 0, window as u32, 0, stride as u32];
+    let kernel = &Gemma4::get(self.gpu).attend_pos;
+    self.run(kernel, &[q, k, v, o, pos], &p, [heads, rows, 1]);
   }
 }

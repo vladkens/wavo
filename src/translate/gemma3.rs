@@ -5,10 +5,11 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use half::f16;
 
+use super::lanes::refill_slots;
 use crate::cpu::gemm::{Linear as CpuLinear, Out, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm_order, rms_norm as cpu_rms_norm, softmax_row};
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
@@ -643,9 +644,6 @@ pub(crate) struct GpuBuffers {
   rope_local: Buffer,
   /// Per-lane F16 K/V cache, `[lane][layer]`, K then V by position.
   kv: Vec<Vec<Buffer>>,
-  /// One K and one V row, for packing one lane of a batched step.
-  k_row: Buffer,
-  v_row: Buffer,
 }
 
 impl GpuModel {
@@ -751,8 +749,6 @@ impl GpuModel {
       rope_global,
       rope_local,
       kv,
-      k_row: gpu.buffer(kv_dim),
-      v_row: gpu.buffer(kv_dim),
     }
   }
 
@@ -884,15 +880,14 @@ impl GpuModel {
     p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }
 
-  /// Records one batched decode step for `lanes` rows: lane `r` reads its token from
-  /// `tokens.0[tokens.1 + r]`, attends over its own cache `b.kv[r]` at `pos[r]`, and writes its
-  /// argmax token to `out.0[out.1 + r]`. Lanes past their stop still run, frozen at their last
-  /// position, and their output is ignored by the caller.
+  /// Records one batched decode step for the active lanes `active` (physical slot per compact
+  /// row): row `r` reads its token from `tokens.0[tokens.1 + r]`, attends over slot `active[r]`'s
+  /// cache at `pos[r]`, and writes its argmax token to `out.0[out.1 + r]`.
   fn record_step_batch(
     &self,
     p: &mut Pass,
     b: &GpuBuffers,
-    lanes: usize,
+    active: &[usize],
     tokens: (&Buffer, usize),
     pos: &[usize],
     out: (&Buffer, usize),
@@ -901,6 +896,7 @@ impl GpuModel {
     let (d, f, hd) = (c.d, c.d_ff, c.hd);
     let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
     let group = c.group();
+    let lanes = active.len();
     assert!(lanes <= b.lanes && pos.len() >= lanes, "batch lanes fit the buffers");
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), tokens, lanes, 0);
     p.g3_scale(&b.x, 0, lanes * d, self.scale_d);
@@ -911,7 +907,7 @@ impl GpuModel {
       p.gemv_batch(&b.y, &l.q, &b.q, lanes, Epilogue::Bias);
       p.gemv_batch(&b.y, &l.k, &b.k, lanes, Epilogue::Bias);
       p.gemv_batch(&b.y, &l.v, &b.v, lanes, Epilogue::Bias);
-      for r in 0..lanes {
+      for (r, &slot) in active.iter().enumerate() {
         let lane = r * q_dim;
         let k_lane = r * kv_dim;
         p.head_norm(
@@ -930,12 +926,10 @@ impl GpuModel {
           c.rms_eps,
           Some((rope, pos[r])),
         );
-        p.copy_rows(&b.k, &b.k_row, &[(r, 0, 1)], kv_dim);
-        p.copy_rows(&b.v, &b.v_row, &[(r, 0, 1)], kv_dim);
-        p.g3_kv_pack(&b.k_row, &b.v_row, &b.kv[r][li], 1, pos[r], c.kv_heads, hd, b.cols);
+        p.g3_kv_pack_at(&b.k, &b.v, &b.kv[slot][li], 1, pos[r], c.kv_heads, hd, b.cols, r);
         p.g3_attend_lane(
           &b.q,
-          &b.kv[r][li],
+          &b.kv[slot][li],
           &b.part,
           &b.att,
           [pos[r] + 1, b.cols],
@@ -964,10 +958,11 @@ impl GpuModel {
   /// Greedy decode of independent prompts in up to `max_lanes` parallel lanes, each with its own
   /// F16 K/V cache, returning tokens in caller order.
   ///
-  /// Prompts are scheduled longest first in groups of at most `max_lanes`; a group prefills each
-  /// lane, then decodes all its lanes in lockstep so every weight matrix is read once per step.
-  /// A lane stops at `is_stop`, its cap or its context, while the group's other lanes continue.
-  /// `table` is the global-layer RoPE table (`[max_pos][hd]`), as for single-cue runs.
+  /// Prompts enter slots longest first; a slot that finishes takes the next queued prompt at
+  /// once, so no cue waits for the longest one of its group to stop. Every step reads each weight
+  /// matrix once for all active lanes. Prompts that share a prefix reuse the K/V rows already in
+  /// a slot's cache instead of prefilling them again. `table` is the global-layer RoPE table
+  /// (`[max_pos][hd]`), as for single-cue runs.
   pub fn generate_batch_stream(
     &self,
     gpu: &Gpu,
@@ -984,16 +979,15 @@ impl GpuModel {
     let limits: Vec<usize> = (0..n_prompts)
       .map(|i| max_new_per_prompt[i].min(max_ctx.saturating_sub(prompts[i].len())))
       .collect();
-    let runnable: Vec<usize> =
+    let mut order: Vec<usize> =
       (0..n_prompts).filter(|&i| !prompts[i].is_empty() && limits[i] > 0).collect();
-    if runnable.is_empty() {
+    if order.is_empty() {
       return Ok(out);
     }
+    // Longest first, so a long cue starts early instead of waiting behind short refills.
+    order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
     const MAX_LANES: usize = 8;
-    let lanes = max_lanes.clamp(1, MAX_LANES).min(runnable.len());
-    let keys: Vec<usize> = runnable.iter().map(|&i| prompts[i].len()).collect();
-    let order: Vec<usize> =
-      plan_lpt(&keys, lanes).into_iter().flatten().map(|at| runnable[at]).collect();
+    let lanes = max_lanes.clamp(1, MAX_LANES).min(order.len());
     let max_cols = order.iter().map(|&i| prompts[i].len() + limits[i]).max().unwrap().min(max_ctx);
     let max_prefill = order.iter().map(|&i| prompts[i].len() - 1).max().unwrap_or(0);
     let rows = max_prefill.max(lanes).max(1);
@@ -1002,83 +996,94 @@ impl GpuModel {
     const AHEAD: usize = 4;
     let chain = gpu.buffer((AHEAD + 1) * lanes);
     let read = gpu.readback((AHEAD + 1) * lanes);
-    let mut groups = Groups::new();
-    let mut tok = [0.0f32; MAX_LANES];
-    let mut pos = [0usize; MAX_LANES];
-    let mut limit = [0usize; MAX_LANES];
-    let mut owner = [None; MAX_LANES];
-    let mut ranges = [(0usize, 0usize); MAX_LANES];
-    let mut step_pos = [[0usize; MAX_LANES]; AHEAD];
+    let id_buf = gpu.buffer((lanes * max_prefill).max(1));
+    let mut pre_groups = Groups::new();
+    let mut step_groups = Groups::new();
+    let mut queue: VecDeque<usize> = order.into_iter().collect();
+    let mut slots: Vec<Option<Slot>> = vec![None; lanes];
+    let mut prefix = PrefixCache::default();
+    let width = self.cfg.kv_heads * self.cfg.pairs();
 
-    for group in order.chunks(lanes) {
-      let b_len = group.len();
-      // Prefill every lane's own cache (all but its last token) in one call.
-      let mut pre_ids: Vec<f32> = Vec::new();
-      for (r, &i) in group.iter().enumerate() {
-        let ids = prompts[i];
-        let last = ids.len() - 1;
-        let start = pre_ids.len();
-        pre_ids.extend(ids[..last].iter().map(|&id| f32::from_bits(id)));
-        ranges[r] = (start, last);
-        owner[r] = Some(i);
-        tok[r] = f32::from_bits(ids[last]);
-        pos[r] = last;
-        limit[r] = limits[i];
-      }
-      let id_buf = gpu.buffer(pre_ids.len().max(1));
-      if !pre_ids.is_empty() {
-        gpu.write(&id_buf, &pre_ids);
-      }
-      let _ = gpu.run(&mut groups, &b.x, &read, 1, |pass| {
-        for (r, &(start, n)) in ranges[..b_len].iter().enumerate() {
-          if n > 0 {
-            self.record_embed(pass, &b, (&id_buf, start), n, 0);
-            self.record_rows_kv(pass, &b, &b.kv[r], n, 0);
+    while !queue.is_empty() || slots.iter().any(Option::is_some) {
+      // Refill every free slot before decoding, so a finished lane never idles the batch.
+      let plan = plan_refill(&mut slots, &mut queue, prompts, &limits, &prefix);
+      if !plan.starts.is_empty() {
+        let work = !plan.copies.is_empty() || plan.starts.iter().any(|&(_, _, n, _)| n > 0);
+        if work {
+          if !plan.ids.is_empty() {
+            gpu.write(&id_buf, &plan.ids);
           }
+          gpu.run(&mut pre_groups, &b.x, &read, 1, |pass| {
+            for &(owner, slot, n) in &plan.copies {
+              for li in 0..self.cfg.layers {
+                let (src, dst) = (&b.kv[owner][li], &b.kv[slot][li]);
+                pass.copy_rows(src, dst, &[(0, 0, n)], width);
+                pass.copy_rows(src, dst, &[(max_cols, max_cols, n)], width);
+              }
+            }
+            for &(slot, start, n, pos) in &plan.starts {
+              if n > 0 {
+                self.record_embed(pass, &b, (&id_buf, start), n, 0);
+                self.record_rows_kv(pass, &b, &b.kv[slot], n, pos);
+              }
+            }
+          })?;
+        }
+        // Only now are the wave's suffix rows on the GPU: a later wave may reuse them.
+        for (slot, item, last) in plan.offers {
+          prefix.offer(slot, prompts[item], last);
+        }
+      }
+
+      let active: Vec<usize> = (0..lanes).filter(|&r| slots[r].is_some()).collect();
+      if active.is_empty() {
+        continue;
+      }
+      let steps = active
+        .iter()
+        .map(|&r| {
+          let s = slots[r].unwrap();
+          s.limit.saturating_sub(out[s.item].len())
+        })
+        .min()
+        .unwrap()
+        .min(AHEAD);
+      if steps == 0 {
+        break;
+      }
+      let na = active.len();
+      let toks: Vec<f32> = active.iter().map(|&r| f32::from_bits(slots[r].unwrap().tok)).collect();
+      let base: Vec<usize> = active.iter().map(|&r| slots[r].unwrap().pos).collect();
+      gpu.write(&chain, &toks);
+      let data = gpu.run(&mut step_groups, &chain, &read, (steps + 1) * na, |pass| {
+        for i in 0..steps {
+          let pos_i: Vec<usize> = base.iter().map(|&p| p + i).collect();
+          self.record_step_batch(
+            pass,
+            &b,
+            &active,
+            (&chain, i * na),
+            &pos_i,
+            (&chain, (i + 1) * na),
+          );
         }
       })?;
-
-      let mut done = [false; MAX_LANES];
-      let mut left = b_len;
-      while left > 0 {
-        let max_pos = (0..b_len).filter(|&r| !done[r]).map(|r| pos[r]).max().unwrap();
-        let steps = AHEAD.min(max_cols - max_pos);
-        if steps == 0 {
-          break;
+      for (r, &slot) in active.iter().enumerate() {
+        let mut s = slots[slot].unwrap();
+        let mut retire = false;
+        for i in 0..steps {
+          let t = data[(i + 1) * na + r].to_bits();
+          if !accept_token(&mut out[s.item], t, s.limit, &is_stop) {
+            retire = true;
+            break;
+          }
+          s.pos += 1;
+          s.tok = t;
+          slots[slot] = Some(s);
         }
-        for (i, pos_i) in step_pos[..steps].iter_mut().enumerate() {
-          for (r, slot) in pos_i[..b_len].iter_mut().enumerate() {
-            *slot = if done[r] { pos[r] } else { pos[r] + i };
-          }
-        }
-        gpu.write(&chain, &tok[..b_len]);
-        let data = gpu.run(&mut groups, &chain, &read, (steps + 1) * b_len, |pass| {
-          for (i, pos_i) in step_pos[..steps].iter().enumerate() {
-            self.record_step_batch(
-              pass,
-              &b,
-              b_len,
-              (&chain, i * b_len),
-              &pos_i[..b_len],
-              (&chain, (i + 1) * b_len),
-            );
-          }
-        })?;
-        for r in 0..b_len {
-          if done[r] {
-            continue;
-          }
-          let generated = &mut out[owner[r].unwrap()];
-          for i in 0..steps {
-            let t = data[(i + 1) * b_len + r].to_bits();
-            if !accept_token(generated, t, limit[r], &is_stop) {
-              done[r] = true;
-              left -= 1;
-              break;
-            }
-            pos[r] += 1;
-            tok[r] = f32::from_bits(t);
-          }
+        if retire {
+          slots[slot] = None;
+          prefix.drop_slot(slot);
         }
       }
     }
@@ -1086,7 +1091,93 @@ impl GpuModel {
   }
 }
 
-use super::lanes::{accept_token, plan_lpt};
+/// One prompt's decode slot: its item, the token the next step computes, that token's cache
+/// position, and how many tokens it may emit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slot {
+  item: usize,
+  tok: u32,
+  pos: usize,
+  limit: usize,
+}
+
+/// The GPU work and the prefix bookkeeping of one refill wave.
+#[derive(Debug, Default, PartialEq)]
+struct RefillPlan {
+  /// Token ids of every started slot's suffix, to embed from row 0.
+  ids: Vec<f32>,
+  /// `(slot, id offset, rows, position)` per started slot's suffix prefill.
+  starts: Vec<(usize, usize, usize, usize)>,
+  /// `(owner slot, slot, rows)` K/V copies from a prefix committed by an earlier wave.
+  copies: Vec<(usize, usize, usize)>,
+  /// `(slot, item, rows)` prefixes to commit once the wave's prefill has run.
+  offers: Vec<(usize, usize, usize)>,
+}
+
+/// Takes queued prompts into free `slots` and plans their prefill. Copies only read the prefix
+/// committed by an earlier wave: this wave's own writes are not on the GPU yet, so its offers
+/// stay pending until the caller has run them.
+fn plan_refill(
+  slots: &mut [Option<Slot>],
+  queue: &mut VecDeque<usize>,
+  prompts: &[&[u32]],
+  limits: &[usize],
+  prefix: &PrefixCache,
+) -> RefillPlan {
+  let mut plan = RefillPlan::default();
+  refill_slots(slots, queue, |slot, item| {
+    let ids = prompts[item];
+    let last = ids.len() - 1;
+    let from = prefix.reuse(ids);
+    if from > 0 {
+      let owner = prefix.slot.expect("a reused prefix has an owner slot");
+      plan.copies.push((owner, slot, from));
+    }
+    let start = plan.ids.len();
+    plan.ids.extend(ids[from..last].iter().map(|&t| f32::from_bits(t)));
+    plan.starts.push((slot, start, last - from, from));
+    plan.offers.push((slot, item, last));
+    Some(Slot { item, tok: ids[last], pos: last, limit: limits[item] })
+  });
+  plan
+}
+
+/// The longest prefilled prefix still valid in one slot's K/V cache, for reuse by a new prompt.
+#[derive(Default)]
+struct PrefixCache {
+  slot: Option<usize>,
+  tokens: Vec<u32>,
+  /// Rows below `tokens.len()` the owner has written.
+  rows: usize,
+}
+
+impl PrefixCache {
+  /// Rows of `prompt` a new slot may copy from the owner: the shared prefix, never its final
+  /// token (the decode step recomputes it), and no further than the owner's written rows.
+  fn reuse(&self, prompt: &[u32]) -> usize {
+    common_prefix_len(&[self.tokens.as_slice(), prompt]).min(self.rows)
+  }
+
+  /// Offers a slot's freshly prefilled prefix, keeping the longest one.
+  fn offer(&mut self, slot: usize, prompt: &[u32], rows: usize) {
+    if rows == 0 || (self.slot.is_some() && rows <= self.rows) {
+      return;
+    }
+    self.slot = Some(slot);
+    self.tokens.clear();
+    self.tokens.extend_from_slice(prompt);
+    self.rows = rows;
+  }
+
+  /// Forgets the owner when its slot is refilled with another prompt.
+  fn drop_slot(&mut self, slot: usize) {
+    if self.slot == Some(slot) {
+      *self = Self::default();
+    }
+  }
+}
+
+use super::lanes::{accept_token, common_prefix_len};
 
 #[cfg(test)]
 mod tests {
@@ -1208,6 +1299,74 @@ mod tests {
     assert_eq!(t.encode("?"), vec![byte_id(b'?')]);
     assert_eq!(t.decode(&[10, 11, byte_id(b'?')]), "Hello world?");
     assert_eq!(t.decode(&[4, 7, 9, 5]), "user\n");
+  }
+
+  #[test]
+  fn refill_keeps_queue_order_and_takes_freed_slots() {
+    let mut slots: Vec<Option<usize>> = vec![Some(0), None, Some(1)];
+    let mut queue: VecDeque<usize> = [2, 3, 4].into_iter().collect();
+    assert_eq!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)), vec![1]);
+    assert_eq!(slots, vec![Some(0), Some(2), Some(1)]);
+
+    slots[0] = None;
+    assert_eq!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)), vec![0]);
+    assert_eq!(slots, vec![Some(3), Some(2), Some(1)]);
+    slots[1] = None;
+    assert_eq!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)), vec![1]);
+    assert_eq!(slots, vec![Some(3), Some(4), Some(1)]);
+    assert!(queue.is_empty());
+    assert!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)).is_empty());
+  }
+
+  fn slot(item: usize) -> Option<Slot> {
+    Some(Slot { item, tok: 0, pos: 0, limit: 4 })
+  }
+
+  #[test]
+  fn same_wave_refill_copies_only_from_committed_prefixes() {
+    let mut prefix = PrefixCache::default();
+    prefix.offer(0, &[1, 2, 3, 4], 3);
+    let mut slots: Vec<Option<Slot>> = vec![slot(0), None, None];
+    let prompts: Vec<&[u32]> = vec![&[9], &[1, 2, 3, 4, 5, 6], &[1, 2, 3, 4, 5, 7, 8]];
+    let mut queue: VecDeque<usize> = [1, 2].into_iter().collect();
+    let plan = plan_refill(&mut slots, &mut queue, &prompts, &[4; 3], &prefix);
+
+    // Both copy slot 0's committed prefix, never each other's not-yet-written rows.
+    assert_eq!(plan.copies, vec![(0, 1, 3), (0, 2, 3)]);
+    assert_eq!(plan.offers, vec![(1, 1, 5), (2, 2, 6)]);
+
+    for (slot, item, last) in plan.offers {
+      prefix.offer(slot, prompts[item], last);
+    }
+    assert_eq!(prefix.slot, Some(2), "the longest committed prefix wins");
+    assert_eq!(prefix.reuse(&[1, 2, 3, 4, 5, 7, 8, 9]), 6);
+  }
+
+  #[test]
+  fn prefix_reuse_stops_at_owner_rows_and_the_final_token() {
+    let mut cache = PrefixCache::default();
+    assert_eq!(cache.reuse(&[1, 2, 3]), 0);
+
+    cache.offer(2, &[1, 2, 3, 4], 3);
+    assert_eq!(cache.reuse(&[1, 2, 3, 4, 5]), 3, "never past the owner's rows");
+    assert_eq!(cache.reuse(&[1, 2, 9]), 2);
+    assert_eq!(cache.reuse(&[1, 2]), 1, "the prompt's final token is recomputed");
+    assert_eq!(cache.reuse(&[]), 0);
+  }
+
+  #[test]
+  fn prefix_owner_keeps_the_longest_and_drops_with_its_slot() {
+    let mut cache = PrefixCache::default();
+    cache.offer(3, &[1, 2, 3, 4], 3);
+    cache.offer(0, &[1, 2], 1);
+    assert_eq!(cache.slot, Some(3), "a shorter prefix does not replace a longer one");
+    cache.offer(1, &[1, 2, 3, 4, 5], 4);
+    assert_eq!(cache.slot, Some(1));
+
+    cache.drop_slot(3);
+    assert_eq!(cache.reuse(&[1, 2, 3, 4, 5]), 4);
+    cache.drop_slot(1);
+    assert_eq!(cache.reuse(&[1, 2, 3, 4, 5]), 0);
   }
 
   #[test]
