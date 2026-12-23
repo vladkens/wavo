@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use crate::error::{Error, Result};
 use crate::whisper::tokenizer::pieces;
 
 pub struct Tokenizer {
@@ -68,11 +69,31 @@ impl Tokenizer {
 
   /// With what [`encode`](Self::encode) needs: `tokenizer.ggml.token_type` and
   /// `tokenizer.ggml.scores`, one per token.
+  ///
+  /// A `scores` list that is short of the vocabulary leaves it unspellable rather than
+  /// half-scored: a loader that can fail calls [`try_spelling`](Self::try_spelling) instead.
   pub fn spelling(mut self, types: &[i32], scores: Vec<f32>) -> Self {
+    if self.try_spelling(types, scores).is_err() {
+      self.spells.clear();
+    }
+    self
+  }
+
+  /// [`spelling`](Self::spelling), but a `scores` list that is neither empty nor one per token
+  /// is an error: [`encode`](Self::encode) reads a piece's score by its id, so a truncated
+  /// `tokenizer.ggml.scores` would index past its end.
+  pub fn try_spelling(&mut self, types: &[i32], scores: Vec<f32>) -> Result<()> {
+    if !scores.is_empty() && scores.len() < self.len() {
+      return Err(Error::Model(format!(
+        "tokenizer.ggml.scores has {} entries for {} tokens",
+        scores.len(),
+        self.len()
+      )));
+    }
     // SentencePiece token types 1 and 4: normal and user-defined.
     self.spells = types.iter().map(|t| matches!(t, 1 | 4)).collect();
     self.scores = scores;
-    self
+    Ok(())
   }
 
   pub fn len(&self) -> usize {
@@ -143,7 +164,10 @@ impl Tokenizer {
     let bounds: Vec<usize> =
       spelled.char_indices().map(|(i, _)| i).chain([spelled.len()]).collect();
     if s.unigram {
-      return viterbi(&bounds, s.longest, |r| piece(r).map(|id| (id, self.scores[id as usize])));
+      return viterbi(&bounds, s.longest, |r| {
+        let id = piece(r)?;
+        Some((id, *self.scores.get(id as usize)?))
+      });
     }
 
     let mut symbols: Vec<Range<usize>> = bounds.windows(2).map(|w| w[0]..w[1]).collect();
@@ -283,6 +307,26 @@ mod tests {
     assert_eq!(t.encode("должны"), Some(vec![8, 9]));
     assert!(!t.cased());
     assert_eq!(t.separator(), None, "▁до carries the ▁");
+  }
+
+  #[test]
+  fn truncated_scores_are_an_error_not_a_panic() {
+    let vocab = ["▁", "до", "л", "ж", "н", "ы", "д", "о", "▁до", "лжны", "▁должны"];
+    let types = vec![1; vocab.len()];
+
+    let mut t = Tokenizer::new(&vocab);
+    let err = t.try_spelling(&types, vec![-1.0, -2.5]).unwrap_err();
+    assert!(err.to_string().contains("2 entries for 11 tokens"), "{err}");
+
+    // The infallible form drops the short list, so `encode` has nothing to index past.
+    let t = Tokenizer::new(&vocab).spelling(&types, vec![-1.0, -2.5]);
+    assert_eq!(t.encode("должны"), None);
+    assert_eq!(t.encode("до"), None);
+
+    // An empty list is not truncated: a BPE vocabulary has no scores.
+    let mut t = Tokenizer::new(&vocab);
+    assert!(t.try_spelling(&types, Vec::new()).is_ok());
+    assert_eq!(t.separator(), None);
   }
 
   #[test]

@@ -16,6 +16,7 @@ use frontend::Frontend;
 
 use crate::ane::{Backend, Target};
 use crate::conformer::{Attention, Config as EncConfig};
+use crate::cpu::argmax;
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, Recorded};
@@ -273,7 +274,7 @@ impl CanaryQwen {
     on.lm.rows(&mut cache, x, self.prefix.len(), &table, false);
     let last = *self.suffix.last().unwrap_or(&self.eos);
     self.greedy(last, prompt_len - 1, budget, |token, pos, _| {
-      Ok(vec![argmax(&on.lm.step(&mut cache, token, pos, &table))])
+      Ok(vec![argmax(&on.lm.step(&mut cache, token, pos, &table)) as u32])
     })
   }
 
@@ -389,11 +390,6 @@ fn prompt_segments(g: &Gguf, im_start: u32, im_end: u32) -> Result<(Vec<u32>, Ve
   suffix.push(im_start);
   suffix.extend(merges.encode("assistant\n"));
   Ok((prefix, suffix))
-}
-
-/// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-fn argmax(logits: &[f32]) -> u32 {
-  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best }) as u32
 }
 
 /// Reads and checks `stt.canary_qwen.*`.

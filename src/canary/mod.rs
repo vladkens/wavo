@@ -18,6 +18,7 @@ mod runner;
 use std::path::Path;
 
 use crate::ane::{Backend, Target};
+use crate::cpu::argmax;
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::parakeet::frontend::{Frontend, MELS, check as check_frontend};
@@ -35,17 +36,6 @@ type Languages = Vec<(String, usize)>;
 fn encoder_frames(mel_frames: usize) -> usize {
   let half = crate::gpu::half;
   half(half(half(mel_frames.saturating_sub(1))))
-}
-
-/// The index of the highest logit, the first of equal ones.
-fn argmax(logits: &[f32]) -> usize {
-  let mut best = 0;
-  for (i, &v) in logits.iter().enumerate() {
-    if v > logits[best] {
-      best = i;
-    }
-  }
-  best
 }
 
 /// The dims of the model, checked against what the kernels take.
