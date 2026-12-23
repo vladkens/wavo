@@ -551,7 +551,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
     let _ = writeln!(
       out,
       "  let gq0 = group_sum(q0, lid);\n\
-  if (lane == 0u) {{ q_red[0u][grp] = gq0; }}"
+  if (lane == 0u) {{ q_red[grp] = gq0; }}"
     );
     for slot in 1..4usize {
       let guard = slot * 2;
@@ -559,7 +559,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
         out,
         "  if (M_MAX > {guard}u) {{\n\
     let gq{slot} = group_sum(q{slot}, lid);\n\
-    if (lane == 0u) {{ q_red[{slot}u][grp] = gq{slot}; }}\n\
+    if (lane == 0u) {{ q_red[{slot}u * 4u + grp] = gq{slot}; }}\n\
   }}"
       );
     }
@@ -568,9 +568,8 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       "  workgroupBarrier();\n\
   let inv_k = 1.0 / f32(p.k);\n\
   if (lid < M_MAX) {{\n\
-    let qv = q_red[lid >> 1u];\n\
-    let ss = select(qv.x + qv.y, qv.z + qv.w, (lid & 1u) != 0u);\n\
-    q_red[M_MAX + (lid >> 2u)][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);\n\
+    let ss = q_red[lid * 2u] + q_red[lid * 2u + 1u];\n\
+    q_red[16u + lid] = inverseSqrt(ss * inv_k + p.alpha);\n\
   }}\n\
   workgroupBarrier();"
     );
@@ -578,10 +577,9 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
     let _ = writeln!(out, "  let bv0 = bias[r0w];\n  let bv1 = bias[r1w];");
   }
 
-  const COMPS: [&str; 4] = ["x", "y", "z", "w"];
   for i in 0..8usize {
     let rr = if i == 0 { "r0".to_string() } else { format!("(r0 + {i}u)") };
-    let iv_expr = format!("q_red[M_MAX + {}u].{}", i / 4, COMPS[i % 4]);
+    let iv_expr = format!("q_red[{}u]", 16 + i);
     let emit_store = |out: &mut String, pad: &str| match kind {
       B8Kind::Plain => {
         let _ = writeln!(

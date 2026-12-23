@@ -117,6 +117,17 @@ pub struct Pass<'a> {
   queued: Option<wgpu::SubmissionIndex>,
 }
 
+/// What multi-head attention reads besides `qk`.
+pub(crate) enum AttentionInput<'a> {
+  /// A separate value projection `v` `[t][heads · head_dim]`; `qk` is `[t][q | k]`.
+  Split(&'a Buffer),
+  /// `qk` `[t][q | k | v]`: its third part is the value.
+  Packed,
+  /// Relative positions `pos` `[pos_rows(t)][heads · head_dim]`; `qk` is
+  /// `[t][q + u | k | v | q + v]`.
+  Relative(&'a Buffer),
+}
+
 impl<'a> Pass<'a> {
   pub(super) fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
     let (encoder, pass) = gpu.begin();
@@ -916,19 +927,19 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// Multi-head attention over `qk` `[t][q | k]` and `v` `[t][heads · head_dim]` into `o`, or
-  /// without `v` over `qk` `[t][q | k | v]`. With relative positions `pos`, the projected positions
-  /// `[pos_rows(t)][heads · head_dim]` (row r is position t + 15 − r), it is over `qk`
-  /// `[t][q + u | k | v | q + v]` (no `v`): score (i, j) is then `((q + u)_i·k_j + (q + v)_i·pos[j
-  /// − i + t + 15]) / √head_dim`. `s` holds `scores_len` floats. Apple's fast path reads rows of
-  /// `qk` and `v` up to `t` rounded up to 64, which must be finite, and with heads of 4·(2k + 1)
-  /// dims 4 floats past the last row of `v`.
+  /// Multi-head attention over `qk` into `o`, the input saying where the value and positions
+  /// come from: [`AttentionInput::Split`] reads `v` `[t][heads · head_dim]` beside `qk`
+  /// `[t][q | k]`, [`AttentionInput::Packed`] reads all three from `qk` `[t][q | k | v]`, and
+  /// [`AttentionInput::Relative`] reads positions `[pos_rows(t)][heads · head_dim]` (row r is
+  /// position t + 15 − r) over `qk` `[t][q + u | k | v | q + v]`: score (i, j) is then
+  /// `((q + u)_i·k_j + (q + v)_i·pos[j − i + t + 15]) / √head_dim`. `s` holds `scores_len` floats.
+  /// Apple's fast path reads rows of `qk` and `v` up to `t` rounded up to 64, which must be
+  /// finite, and with heads of 4·(2k + 1) dims 4 floats past the last row of `v`.
   #[allow(clippy::too_many_arguments)]
-  pub fn attention(
+  pub(crate) fn attention(
     &mut self,
     qk: &Buffer,
-    v: Option<&Buffer>,
-    pos: Option<&Buffer>,
+    input: AttentionInput<'_>,
     s: &Buffer,
     o: &Buffer,
     t: usize,
@@ -938,14 +949,13 @@ impl<'a> Pass<'a> {
     let ch = (heads * head_dim) as u32;
     // attention.wgsl's params: stride, v_stride, v_offset and relative after t, ch, head_dim and
     // the scale.
-    let (v, [a, b, c, d]) = match (v, pos) {
-      (Some(v), _) => (v, [2 * ch, ch, 0, 0]),
-      (None, None) => (qk, [3 * ch, 3 * ch, 2 * ch, 0]),
-      (None, Some(_)) => (qk, [4 * ch, 4 * ch, 2 * ch, 1]),
+    let (v, pos, [a, b, c, d]) = match input {
+      AttentionInput::Split(v) => (v, qk, [2 * ch, ch, 0, 0]),
+      AttentionInput::Packed => (qk, qk, [3 * ch, 3 * ch, 2 * ch, 0]),
+      AttentionInput::Relative(pos) => (qk, pos, [4 * ch, 4 * ch, 2 * ch, 1]),
     };
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
     let params = [t as u32, ch, head_dim as u32, scale, a, b, c, d];
-    let pos = pos.unwrap_or(qk);
     if let Some((tier, k)) = self.gpu.flash(head_dim, d == 1) {
       let buffers: &[&Buffer] = if d == 1 { &[qk, v, pos, o] } else { &[qk, v, o] };
       let blocks = if d == 1 { 1 } else { head_dim.div_ceil(64) };
@@ -960,6 +970,21 @@ impl<'a> Pass<'a> {
     self.run(&k.scores, &[qk, pos, s], &params, [tiles, tiles, heads]);
     self.run(&k.softmax, &[s], &params[..1], [t, heads, 1]);
     self.run(&k.values, &[s, v, o], &params, [tiles, heads, 1]);
+  }
+
+  /// [`AttentionInput`] for a separate value projection `v`.
+  pub(crate) fn attention_split(v: &Buffer) -> AttentionInput<'_> {
+    AttentionInput::Split(v)
+  }
+
+  /// [`AttentionInput`] for a `qk` that packs the value.
+  pub(crate) fn attention_packed() -> AttentionInput<'static> {
+    AttentionInput::Packed
+  }
+
+  /// [`AttentionInput`] for relative positions `pos`.
+  pub(crate) fn attention_relative(pos: &Buffer) -> AttentionInput<'_> {
+    AttentionInput::Relative(pos)
   }
 
   /// Self-attention of `chunks` independent sequences of `t` frames stacked in `qk`

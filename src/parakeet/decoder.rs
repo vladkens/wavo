@@ -9,7 +9,7 @@
 //! (some converted models) are kept as f32. Hotwords rank the token logits again when the model
 //! picks a token (`hotwords`).
 
-use crate::cpu::{Matrix, matvecs_into};
+use crate::cpu::{Matrix, argmax, matvecs_into};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::hotwords::Boost;
@@ -213,16 +213,6 @@ fn choose(
   };
 
   (token, argmax(durations))
-}
-
-fn argmax(v: &[f32]) -> usize {
-  let mut best = 0;
-  for (i, &x) in v.iter().enumerate() {
-    if x > v[best] {
-      best = i;
-    }
-  }
-  best
 }
 
 /// TDT greedy search over `frames`, as `decode_tdt_greedy` in transcribe.cpp's

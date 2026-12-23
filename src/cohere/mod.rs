@@ -14,7 +14,6 @@ mod cpu;
 mod encoder;
 
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
 
 use encoder::Encoder;
 
@@ -23,7 +22,7 @@ use crate::conformer::{self, Attention, Buffers};
 use crate::cpu::transformer as on_cpu;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, half};
+use crate::gpu::{ArenaSlot, Buffer, ConvNorm, Gpu, Groups, half};
 use crate::parakeet::frontend::{self, Frontend, HOP, MELS};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::split::chinese_or_japanese;
@@ -69,7 +68,7 @@ struct OnGpu {
   /// None with the encoder on the Neural Engine.
   encoder: Option<Encoder>,
   decoder: Decoder,
-  arena: Mutex<Option<Arena>>,
+  arena: ArenaSlot<Arena>,
 }
 
 struct OnCpu {
@@ -247,7 +246,7 @@ impl Cohere {
         None => Some(Encoder::load(gpu, g, enc, ch, d)?),
       };
       let decoder = Decoder::load(gpu, g, dec, vocab.len(), context)?;
-      Ok(OnGpu { encoder, decoder, arena: Mutex::new(None) })
+      Ok(OnGpu { encoder, decoder, arena: ArenaSlot::new() })
     };
     let cpu = || {
       let encoder = cpu::Encoder::load(g, enc, ch, d)?;
@@ -393,16 +392,12 @@ impl Cohere {
       None => None,
     };
     let mel_frames = mel.len() / MELS;
-    let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
     // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
     let all = half(half(half(mel_frames)));
-    let a = match arena.take() {
-      Some(a) if a.frames >= all => arena.insert(a),
-      old => {
-        drop(old);
-        arena.insert(self.arena(gpu, on, all.next_multiple_of(64)))
-      }
-    };
+    let mut arena = on
+      .arena
+      .get_or_rebuild(|a| a.frames >= all, || self.arena(gpu, on, all.next_multiple_of(64)));
+    let a = arena.as_mut().expect("the arena is built when missing");
     match (&a.enc, &encoded) {
       (Some((_, buffer)), _) => gpu.write(buffer, mel),
       (None, Some(x)) => gpu.write(&a.out, x),
@@ -513,9 +508,7 @@ impl Chunks {
 }
 
 /// The index of the largest logit, the lowest on a tie, as the GPU's `argmax`.
-fn argmax(logits: &[f32]) -> usize {
-  (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
-}
+use crate::cpu::argmax;
 
 /// Whether the model has a Neural Engine program: the nano (768 wide), not yet the 2B, whose one
 /// program (1.8 GB with 8-bit weights) is over the ~1 GiB an M2's Neural Engine takes.

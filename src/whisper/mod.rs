@@ -40,6 +40,8 @@ pub struct Whisper {
   sot: usize,
   transcribe: usize,
   no_speech: usize,
+  /// The decoder's context, `decoder.max_target_positions`: no position past it.
+  context: usize,
   languages: Vec<usize>,
   mels: usize,
   backend: Backend<OnGpu, OnCpu>,
@@ -73,6 +75,39 @@ struct Arena {
   steps: Groups,
   /// The step at a position, recorded while the GPU ran the one before.
   next: Option<(usize, Recorded)>,
+}
+
+/// The attention shape and decoder token ids of a whisper model, checked before anything divides
+/// or indexes by them: a crafted GGUF is a clear error at load, not a panic or an underflow in a
+/// search.
+fn check(
+  d: usize,
+  heads: [usize; 2],
+  vocab: usize,
+  no_timestamps: usize,
+  ids: &[(&str, usize)],
+) -> Result<()> {
+  if d == 0 {
+    bail!("d_model is 0");
+  }
+  for (part, &h) in ["encoder", "decoder"].iter().zip(&heads) {
+    if h == 0 {
+      bail!("the {part} has 0 heads");
+    }
+    if !d.is_multiple_of(h) {
+      bail!("d_model {d} is not a multiple of the {part}'s {h} heads");
+    }
+  }
+  // The no-speech token is the one before it.
+  if no_timestamps == 0 {
+    bail!("no_timestamps_token_id is 0");
+  }
+  for &(name, id) in ids {
+    if id >= vocab {
+      bail!("{name} {id} is outside the vocabulary of {vocab}");
+    }
+  }
+  Ok(())
 }
 
 impl Whisper {
@@ -119,10 +154,19 @@ impl Whisper {
     };
     let (enc, dec) = (config("encoder")?, config("decoder")?);
     let (vocab, context) = (u("decoder.vocab_size")?, u("decoder.max_target_positions")?);
+    let (sot, transcribe) = (u("sot_token_id")?, u("transcribe_token_id")?);
+    let no_timestamps = u("no_timestamps_token_id")?;
+    check(
+      d,
+      [enc.heads, dec.heads],
+      vocab,
+      no_timestamps,
+      &[("sot_token_id", sot), ("transcribe_token_id", transcribe)],
+    )?;
     // The flash kernel takes a head of up to 64.
     for heads in [enc.heads, dec.heads] {
-      let hd = d / heads.max(1);
-      if dec.d != d || hd * heads != d || hd > 64 || !hd.is_multiple_of(8) {
+      let hd = d / heads;
+      if dec.d != d || hd > 64 || !hd.is_multiple_of(8) {
         bail!("unsupported shape: d_model {d}, {heads} heads");
       }
     }
@@ -133,7 +177,6 @@ impl Whisper {
     // transcribe.cpp's converter writes a suppress list only when it isn't empty.
     let list =
       |key: &str| g.optional_array::<i32>(key).map(|v| v.iter().map(|&i| i as usize).collect());
-    let no_timestamps = u("no_timestamps_token_id")?;
     let ids = Ids {
       eot: g.get::<u32>("tokenizer.ggml.eos_token_id")? as usize,
       no_timestamps,
@@ -176,9 +219,10 @@ impl Whisper {
       Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, config("decoder")?, vocab, context)? })
     };
     Ok(Self {
-      sot: u("sot_token_id")?,
-      transcribe: u("transcribe_token_id")?,
+      sot,
+      transcribe,
       no_speech: no_timestamps - 1,
+      context,
       languages,
       frontend,
       tok,
@@ -235,10 +279,14 @@ impl Whisper {
         false => vec![self.sot],
       };
       let logits = if prompt.len() > 1 { self.steps(&mut a, &prompt[1..], 1)? } else { sot };
-      let (generated, logprob) =
-        search::decode(&self.ids, logits, prompt.len(), no_speech > NO_SPEECH, |token, pos| {
-          self.steps(&mut a, &[token], pos)
-        })?;
+      let (generated, logprob) = search::decode(
+        &self.ids,
+        self.context,
+        logits,
+        prompt.len(),
+        no_speech > NO_SPEECH,
+        |token, pos| self.steps(&mut a, &[token], pos),
+      )?;
       if no_speech > NO_SPEECH && logprob < LOGPROB {
         seek += frames;
         continue;
@@ -341,4 +389,33 @@ impl Whisper {
 /// The index of the highest logit, the first of equal ones, as transcribe.cpp picks a language.
 fn best(logits: &[f32]) -> usize {
   (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn crafted_configs_are_errors() {
+    let ids = [("sot_token_id", 1), ("transcribe_token_id", 2)];
+    assert!(check(8, [2, 2], 20, 3, &ids).is_ok());
+
+    // The no-speech token is `no_timestamps - 1`: 0 would underflow it.
+    let err = check(8, [2, 2], 20, 0, &ids).unwrap_err().to_string();
+    assert!(err.contains("no_timestamps_token_id is 0"), "{err}");
+
+    // SOT and transcribe past the vocabulary would index the logits out of bounds.
+    for (name, id) in [("sot_token_id", 20), ("transcribe_token_id", 21)] {
+      let err = check(8, [2, 2], 20, 3, &[(name, id)]).unwrap_err().to_string();
+      assert!(err.contains(name), "{err}");
+    }
+
+    // A model with no width or no heads would divide by zero.
+    let err = check(0, [0, 0], 20, 3, &ids).unwrap_err().to_string();
+    assert!(err.contains("d_model is 0"), "{err}");
+    let err = check(8, [0, 2], 20, 3, &ids).unwrap_err().to_string();
+    assert!(err.contains("0 heads"), "{err}");
+    let err = check(8, [3, 2], 20, 3, &ids).unwrap_err().to_string();
+    assert!(err.contains("not a multiple"), "{err}");
+  }
 }

@@ -316,13 +316,13 @@ impl Block {
         p.layer_norm(x, &self.norm_attn, y, t, d, Some((&b.pos, &b.yr, hd)));
         p.gemm(&b.yr, qk, &b.qk, t, Epilogue::Bias);
         p.gemm(y, v, &b.h, t, Epilogue::Bias);
-        p.attention(&b.qk, Some(&b.h), None, &b.s, y, t, c.heads, hd);
+        p.attention(&b.qk, Pass::attention_split(&b.h), &b.s, y, t, c.heads, hd);
       }
       Mhsa::Relative { qkv, pos } => {
         p.layer_norm(x, &self.norm_attn, y, t, d, None);
         p.gemm(y, qkv, &b.qk, t, Epilogue::Bias);
         p.gemm(&b.pos, pos, &b.yr, pos_rows(t), Epilogue::Bias);
-        p.attention(&b.qk, None, Some(&b.yr), &b.s, y, t, c.heads, hd);
+        p.attention(&b.qk, Pass::attention_relative(&b.yr), &b.s, y, t, c.heads, hd);
       }
       Mhsa::Normed { qkv, norms } => {
         norm(p, &self.norm_attn);
@@ -330,7 +330,7 @@ impl Block {
         let eps = c.rms.unwrap_or(0.0);
         let rope = Some((&b.pos, 0));
         p.qk_norm(&b.qk, norms, t, [3 * d, c.heads, c.heads, hd], eps, rope);
-        p.attention(&b.qk, None, None, &b.s, y, t, c.heads, hd);
+        p.attention(&b.qk, Pass::attention_packed(), &b.s, y, t, c.heads, hd);
       }
     }
     p.gemm(y, &self.out, x, t, Epilogue::Residual(1.0));

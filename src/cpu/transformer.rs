@@ -160,11 +160,36 @@ struct Layer {
 }
 
 /// The caches of a decoding, per layer K then V, each `[heads][positions][head_dim]` (the
-/// self-attention's of its K/V heads).
+/// self-attention's of its K/V heads), and the scratch of a step, reused across tokens.
 pub struct Cache {
   own: Vec<Vec<f32>>,
   cross: Vec<Vec<f32>>,
   frames: usize,
+  step: Step,
+}
+
+/// The scratch of one `Decoder::step`, kept and reused so a warm step allocates nothing.
+#[derive(Default)]
+struct Step {
+  /// The residual stream, the token's embedding at first.
+  x: Vec<f32>,
+  /// The norm output.
+  y: Vec<f32>,
+  /// `[q | k | v]`.
+  qkv: Vec<f32>,
+  /// The attention output.
+  att: Vec<f32>,
+  /// The feed-forward's hidden row (`[x | gate]` when gated).
+  h: Vec<f32>,
+}
+
+impl Step {
+  /// `v` as `n` zeroed floats: no allocation once it has the capacity.
+  fn take(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
+    v.clear();
+    v.resize(n, 0.0);
+    v
+  }
 }
 
 impl Decoder {
@@ -243,7 +268,7 @@ impl Decoder {
       })
       .collect();
     let own = (0..c.layers).map(|_| vec![0.0; self.context * 2 * c.kv_dim()]).collect();
-    Cache { own, cross, frames: t }
+    Cache { own, cross, frames: t, step: Step::default() }
   }
 
   /// The decoder on `token` at position `pos`; returns the logits, or nothing without `logits`.
@@ -258,7 +283,10 @@ impl Decoder {
   ) -> Vec<f32> {
     let cfg = &self.cfg;
     let (d, heads, hd, f, kv) = (cfg.d, cfg.heads, cfg.head_dim(), cfg.d_ff, cfg.kv_dim());
-    let mut x = self.embed.row(token);
+    let frames = c.frames;
+    let s = &mut c.step;
+    let x = Step::take(&mut s.x, d);
+    self.embed.row_into(token, x);
     if cfg.rot == 0 {
       x.iter_mut().zip(&self.positions[pos * d..]).for_each(|(x, p)| *x += p);
     }
@@ -268,52 +296,52 @@ impl Decoder {
       None => layer_norm(x, n(w), y, None),
     };
     let eps = cfg.rms.unwrap_or(0.0);
-    let (mut y, mut qkv, mut att) = (vec![0.0; d], vec![0.0; d + 2 * kv], vec![0.0; d]);
-    let mut h = vec![0.0; if cfg.gated { 2 * f } else { f }];
+    let y = Step::take(&mut s.y, d);
+    let qkv = Step::take(&mut s.qkv, d + 2 * kv);
+    let att = Step::take(&mut s.att, d);
+    let h = Step::take(&mut s.h, if cfg.gated { 2 * f } else { f });
     for (l, (own, cross)) in self.layers.iter().zip(c.own.iter_mut().zip(&c.cross)) {
-      norm(&x, &l.norm_self, &mut y);
-      gemv(&y, &l.qkv, &mut qkv, Epilogue::Bias);
+      norm(x, &l.norm_self, y);
+      gemv(y, &l.qkv, qkv, Epilogue::Bias);
       match (&l.heads, table) {
         (Some(w), table) => {
           let table = table.map(|t| &t[pos * hd..]);
-          head_norm(&mut qkv, [d + 2 * kv, 0, heads], &w[0], eps, table);
-          head_norm(&mut qkv, [d + 2 * kv, d, cfg.kv_heads], &w[1], eps, table);
+          head_norm(qkv, [d + 2 * kv, 0, heads], &w[0], eps, table);
+          head_norm(qkv, [d + 2 * kv, d, cfg.kv_heads], &w[1], eps, table);
         }
-        (None, Some(table)) => {
-          rope(&mut qkv, &table[pos * cfg.rot..], [heads, hd, cfg.rot], cfg.neox)
-        }
+        (None, Some(table)) => rope(qkv, &table[pos * cfg.rot..], [heads, hd, cfg.rot], cfg.neox),
         (None, None) => {}
       }
 
       pack(&qkv[d..], own, [self.context, pos], kv, hd);
       let group = heads / cfg.kv_heads;
-      attend(&qkv[..d], own, [self.context, pos + 1], &mut att, heads, group);
-      gemv(&att, &l.self_out, &mut x, Epilogue::Residual(1.0));
-      norm(&x, &l.norm_cross, &mut y);
-      gemv(&y, &l.cross_q, &mut qkv[..d], Epilogue::Bias);
+      attend(&qkv[..d], own, [self.context, pos + 1], att, heads, group);
+      gemv(att, &l.self_out, x, Epilogue::Residual(1.0));
+      norm(x, &l.norm_cross, y);
+      gemv(y, &l.cross_q, &mut qkv[..d], Epilogue::Bias);
       if let Some(w) = &l.heads {
         head_norm(&mut qkv[..d], [d, 0, heads], &w[2], eps, None);
       }
-      attend(&qkv[..d], cross, [c.frames, c.frames], &mut att, heads, 1);
-      gemv(&att, &l.cross_out, &mut x, Epilogue::Residual(1.0));
-      norm(&x, &l.norm_ffn, &mut y);
-      gemv(&y, &l.fc1, &mut h, if cfg.gated { Epilogue::Bias } else { Epilogue::Gelu });
+      attend(&qkv[..d], cross, [frames, frames], att, heads, 1);
+      gemv(att, &l.cross_out, x, Epilogue::Residual(1.0));
+      norm(x, &l.norm_ffn, y);
+      gemv(y, &l.fc1, h, if cfg.gated { Epilogue::Bias } else { Epilogue::Gelu });
       if cfg.gated {
         // SwiGLU: [x | gate] to SiLU(gate) · x.
         let (x, gate) = h.split_at_mut(f);
         x.iter_mut().zip(&*gate).for_each(|(x, g)| *x *= silu(*g));
       }
 
-      gemv(&h[..f], &l.fc2, &mut x, Epilogue::Residual(1.0));
+      gemv(&h[..f], &l.fc2, x, Epilogue::Residual(1.0));
     }
 
     if !logits {
       return Vec::new();
     }
 
-    norm(&x, &self.norm, &mut y);
+    norm(x, &self.norm, y);
     let mut logits = vec![0.0; self.vocab];
-    gemv(&y, &self.embed, &mut logits, Epilogue::Bias);
+    gemv(y, &self.embed, &mut logits, Epilogue::Bias);
     logits
   }
 }

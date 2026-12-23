@@ -1,8 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! MODEL arguments: a name from `wavo::hub::MODELS` or a path to a `.gguf`.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use wavo::hub::ModelInfo;
 
@@ -73,15 +75,34 @@ pub fn translation(path: &Path) -> bool {
   )
 }
 
-/// The string `key` of a GGUF's metadata: the key-value pairs are read in order, skipping other
+/// The metadata read so far: per file and key, its string value.
+type Cached = Mutex<HashMap<(PathBuf, String), String>>;
+
+/// The string `key` of a GGUF's metadata, read once per file and key: one `wavo run` asks about
+/// the same model several times.
+fn meta(path: &Path, key: &str) -> Option<String> {
+  static CACHE: OnceLock<Cached> = OnceLock::new();
+  let cache = CACHE.get_or_init(Default::default);
+  let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+  let slot = (path.to_owned(), key.to_owned());
+  if let Some(value) = cache.get(&slot) {
+    return Some(value.clone());
+  }
+  let value = read_meta(path, key)?;
+  cache.insert(slot, value.clone());
+  Some(value)
+}
+
+/// The string `key` of a GGUF v3's metadata: the key-value pairs are read in order, skipping other
 /// values, until the key turns up. A file from anywhere: keys and the value are read up to 64 KiB,
 /// other values skipped without reading them into memory, arrays of arrays refused.
-fn meta(path: &Path, key: &str) -> Option<String> {
+fn read_meta(path: &Path, key: &str) -> Option<String> {
   let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
   let mut magic = [0; 4];
   f.read_exact(&mut magic).ok()?;
   (magic == *b"GGUF").then_some(())?;
-  let (_version, _tensors, kvs) = (int::<4>(&mut f)?, int::<8>(&mut f)?, int::<8>(&mut f)?);
+  let (version, _tensors, kvs) = (int::<4>(&mut f)?, int::<8>(&mut f)?, int::<8>(&mut f)?);
+  (version == 3).then_some(())?;
   for _ in 0..kvs {
     let name = string(&mut f)?;
     let ty = int::<4>(&mut f)?;
@@ -124,24 +145,39 @@ fn string(f: &mut impl Read) -> Option<Vec<u8>> {
   Some(s)
 }
 
+/// Skips `n` bytes without reading them into memory.
+fn skip_bytes(f: &mut impl Read, n: u64) -> Option<()> {
+  (std::io::copy(&mut f.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
+}
+
 /// Skips one GGUF value of type `ty`: scalars 0–7 and 10–12, a string 8, an array 9 (at the `top`
-/// only).
+/// only), an array of scalars in one read rather than item by item.
 fn skip(f: &mut impl Read, ty: u64, top: bool) -> Option<()> {
-  match ty {
-    0 | 1 | 7 => int::<1>(f).map(drop),
-    2 | 3 => int::<2>(f).map(drop),
-    4..=6 => int::<4>(f).map(drop),
-    10..=12 => int::<8>(f).map(drop),
+  let size = match ty {
+    0 | 1 | 7 => 1,
+    2 | 3 => 2,
+    4..=6 => 4,
+    10..=12 => 8,
     8 => {
       let n = int::<8>(f)?;
-      (std::io::copy(&mut f.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
+      return skip_bytes(f, n);
     }
     9 if top => {
-      let (ty, n) = (int::<4>(f)?, int::<8>(f)?);
-      (0..n).try_for_each(|_| skip(f, ty, false))
+      let (item, n) = (int::<4>(f)?, int::<8>(f)?);
+      let size = match item {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4..=6 => 4,
+        10..=12 => 8,
+        8 => return (0..n).try_for_each(|_| skip(f, 8, false)),
+        _ => return None,
+      };
+      return skip_bytes(f, n.checked_mul(size)?);
     }
-    _ => None,
-  }
+    _ => return None,
+  };
+  let mut b = [0; 8];
+  f.read_exact(&mut b[..size]).ok()
 }
 
 /// A size as `0.27 GB`, or `2.91 MB` under 10 MB.
@@ -160,6 +196,10 @@ mod tests {
 
   #[test]
   fn architecture_from_the_header() {
+    // A path per case: the header of a file is read once.
+    let path = |name: &str| {
+      std::env::temp_dir().join(format!("wavo-arch-{}-{name}.gguf", std::process::id()))
+    };
     let mut gguf = b"GGUF\x03\0\0\0".to_vec();
     gguf.extend(0u64.to_le_bytes()); // tensors
     gguf.extend(2u64.to_le_bytes()); // keys
@@ -174,25 +214,31 @@ mod tests {
     gguf.extend(8u32.to_le_bytes());
     gguf.extend(7u64.to_le_bytes());
     gguf.extend(b"whisper");
-    let path = std::env::temp_dir().join(format!("wavo-arch-{}.gguf", std::process::id()));
-    std::fs::write(&path, &gguf).unwrap();
-    assert_eq!(architecture(&path).as_deref(), Some("whisper"));
-    std::fs::write(&path, b"GGUF").unwrap();
-    assert_eq!(architecture(&path), None);
+    let full = path("full");
+    std::fs::write(&full, &gguf).unwrap();
+    assert_eq!(architecture(&full).as_deref(), Some("whisper"));
+    std::fs::remove_file(full).unwrap();
+    let short = path("short");
+    std::fs::write(&short, b"GGUF").unwrap();
+    assert_eq!(architecture(&short), None);
     // A crafted length: neither an allocation of it nor a panic.
     let mut crafted = gguf[..24].to_vec();
     crafted.extend(u64::MAX.to_le_bytes());
-    std::fs::write(&path, &crafted).unwrap();
-    assert_eq!(architecture(&path), None);
+    let crafted_path = path("crafted");
+    std::fs::write(&crafted_path, &crafted).unwrap();
+    assert_eq!(architecture(&crafted_path), None);
     let mut nested = gguf[..24].to_vec();
     nested.extend(1u64.to_le_bytes());
     nested.push(b'a');
     nested.extend(9u32.to_le_bytes());
     nested.extend(9u32.to_le_bytes());
     nested.extend(u64::MAX.to_le_bytes());
-    std::fs::write(&path, &nested).unwrap();
-    assert_eq!(architecture(&path), None);
-    std::fs::remove_file(path).unwrap();
+    let nested_path = path("nested");
+    std::fs::write(&nested_path, &nested).unwrap();
+    assert_eq!(architecture(&nested_path), None);
+    std::fs::remove_file(short).unwrap();
+    std::fs::remove_file(crafted_path).unwrap();
+    std::fs::remove_file(nested_path).unwrap();
   }
 
   /// A GGUF holding only `general.architecture = arch`, at a path unique to it.

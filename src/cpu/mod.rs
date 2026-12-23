@@ -47,6 +47,20 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
   acc[0] + a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum::<f32>()
 }
 
+/// The index of the largest value, the first of equal ones, and 0 for an empty slice.
+///
+/// It compares with `>`, like the decoders' own argmax did: a NaN never beats a number, and as
+/// the first value it stays, since nothing compares greater than it.
+pub(crate) fn argmax(values: &[f32]) -> usize {
+  let mut best = 0;
+  for (i, &v) in values.iter().enumerate() {
+    if v > values[best] {
+      best = i;
+    }
+  }
+  best
+}
+
 /// The VNNI the encoders' GEMM takes, for `device`: `", AVX-VNNI"`, `", AVX512-VNNI"` or none.
 fn vnni() -> &'static str {
   #[cfg(target_arch = "x86_64")]
@@ -120,14 +134,6 @@ mod macos {
       newlen: usize,
     ) -> c_int;
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    #[cfg(test)]
-    fn pthread_self() -> *mut c_void;
-    #[cfg(test)]
-    fn pthread_get_qos_class_np(
-      pthread: *mut c_void,
-      qos_class: *mut u32,
-      relative_priority: *mut i32,
-    ) -> c_int;
   }
 
   fn set_user_initiated_qos() {
@@ -153,14 +159,6 @@ mod macos {
       set_user_initiated_qos();
       *qos = WorkerQos::UserInitiated;
     }
-  }
-
-  #[cfg(test)]
-  pub fn current_qos() -> u32 {
-    let (mut qos, mut rel) = (0u32, 0i32);
-    // SAFETY: `pthread_self()` returns the calling thread handle and output pointers are valid.
-    let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel) };
-    if rc == 0 { qos } else { 0 }
   }
 
   fn sysctl_pos_u32(name: &CStr) -> Option<u32> {
@@ -831,6 +829,7 @@ impl Q8 {
     Ok(Self { k, q, d })
   }
 
+  #[cfg(any(not(target_arch = "aarch64"), test))]
   fn row(&self, r: usize) -> Vec<f32> {
     let mut out = vec![0.0; self.k];
     self.row_into(r, &mut out);
@@ -1727,6 +1726,19 @@ mod tests {
   use half::f16;
 
   use crate::gguf::{Gguf, Type};
+
+  #[test]
+  fn argmax_takes_the_first_maximum() {
+    assert_eq!(super::argmax(&[]), 0);
+    assert_eq!(super::argmax(&[1.0]), 0);
+    assert_eq!(super::argmax(&[1.0, 3.0, 3.0, 2.0]), 1);
+    assert_eq!(super::argmax(&[-3.0, -1.0, -2.0]), 1);
+    assert_eq!(super::argmax(&[f32::NEG_INFINITY; 3]), 0);
+    // `>`: a later NaN never wins, and a first NaN keeps the index since nothing beats it.
+    assert_eq!(super::argmax(&[1.0, f32::NAN, 0.5]), 0);
+    assert_eq!(super::argmax(&[f32::NAN, 0.0, 1.0]), 0);
+    assert_eq!(super::argmax(&[f32::NAN, f32::NAN]), 0);
+  }
 
   #[test]
   fn quantized_matrices_require_block_aligned_rows() {

@@ -505,6 +505,7 @@ pub(crate) enum Vram {
   Known(u64),
   /// At least one matching card had unreadable VRAM; the value is the smallest readable total, so
   /// consumers must not budget above their unknown-VRAM fallback.
+  #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
   AtMost(u64),
   #[default]
   Unknown,

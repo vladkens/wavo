@@ -190,7 +190,7 @@ impl Encoder {
       if let Some(table) = rope {
         p.rope(table, &b.qkv, t, 0, [heads, hd, self.cfg.rot], self.cfg.neox);
       }
-      p.attention(&b.qkv, None, None, &b.s, &b.y, t, heads, hd);
+      p.attention(&b.qkv, Pass::attention_packed(), &b.s, &b.y, t, heads, hd);
       p.gemm(&b.y, &k.out, &b.x, t, Epilogue::Residual(1.0));
       p.layer_norm(&b.x, &k.norm_ffn, &b.y, t, d, None);
       p.gemm(&b.y, &k.fc1, &b.h, t, Epilogue::Gelu);
