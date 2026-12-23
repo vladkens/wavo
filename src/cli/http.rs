@@ -1037,9 +1037,9 @@ mod tests {
     .concat();
     let req = form_request(&body);
     let mut r = &req[..];
-    let head = head(&mut r).unwrap().unwrap();
+    let req_head = self::head(&mut r).unwrap().unwrap();
     let mut w = Vec::new();
-    let mut form = Form::new(&mut r, &mut w, &head, 1 << 20).unwrap();
+    let mut form = Form::new(&mut r, &mut w, &req_head, 1 << 20).unwrap();
     assert!(form.next_part().unwrap());
     assert_eq!(form.headers().unwrap().0, "file");
     let mut got = Vec::new();
@@ -1052,6 +1052,35 @@ mod tests {
       got.extend_from_slice(&one[..n]);
     }
     assert_eq!(got, payload);
+    assert!(!form.next_part().unwrap());
+
+    // Compaction across FORM_BUFFER with small reads and a fake prefix near the wrap seam.
+    let mut big = vec![b'a'; FORM_BUFFER + 17];
+    big[FORM_BUFFER - 10..FORM_BUFFER - 4].copy_from_slice(b"\r\n--Xy");
+    let big_body = [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n".as_slice(),
+      &big,
+      b"\r\n--XyZ--\r\n",
+    ]
+    .concat();
+    let req = form_request(&big_body);
+    let mut r = &req[..];
+    let req_head = self::head(&mut r).unwrap().unwrap();
+    let mut w = Vec::new();
+    let mut form = Form::new(&mut r, &mut w, &req_head, 1 << 20).unwrap();
+    assert!(form.next_part().unwrap());
+    assert_eq!(form.headers().unwrap().0, "file");
+    let mut out = Vec::with_capacity(big.len());
+    let mut chunk = [0u8; 777];
+    loop {
+      let n = form.read_part(&mut chunk).unwrap();
+      if n == 0 {
+        break;
+      }
+      out.extend_from_slice(&chunk[..n]);
+      assert_eq!(form.buf.len(), FORM_BUFFER);
+    }
+    assert_eq!(out, big);
     assert!(!form.next_part().unwrap());
   }
 }

@@ -29,8 +29,65 @@ const WEIGHT_TYPES: usize = GemmWeight::ALL.len();
 type Pipeline = wgpu::ComputePipeline;
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+
+/// Minimal non-cryptographic hasher for internal `BindGroup` lookups (avoids `SipHasher13`
+/// overhead on every dispatch; collisions are still resolved by full key + buffer comparison).
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+  const K: u64 = 0x517c_c1b7_2722_0a95;
+
+  #[inline]
+  fn word(&mut self, w: u64) {
+    self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(Self::K);
+  }
+}
+
+impl Hasher for FxHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  fn write(&mut self, mut bytes: &[u8]) {
+    while bytes.len() >= 8 {
+      let (head, rest) = bytes.split_at(8);
+      self.word(u64::from_ne_bytes(head.try_into().expect("8 bytes")));
+      bytes = rest;
+    }
+    if bytes.len() >= 4 {
+      let (head, rest) = bytes.split_at(4);
+      self.word(u32::from_ne_bytes(head.try_into().expect("4 bytes")) as u64);
+      bytes = rest;
+    }
+    if bytes.len() >= 2 {
+      let (head, rest) = bytes.split_at(2);
+      self.word(u16::from_ne_bytes(head.try_into().expect("2 bytes")) as u64);
+      bytes = rest;
+    }
+    if let Some(&b) = bytes.first() {
+      self.word(b as u64);
+    }
+  }
+
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.word(i as u64);
+  }
+
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.word(i);
+  }
+
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.word(i as u64);
+  }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum GroupKey {
@@ -39,14 +96,15 @@ enum GroupKey {
 }
 
 impl GroupKey {
-  fn hash_into(&self, hasher: &mut impl Hasher) {
+  #[inline]
+  fn hash_into(&self, hasher: &mut FxHasher) {
     match self {
       Self::Pipeline(p) => {
-        0u8.hash(hasher);
+        hasher.write_u8(0);
         p.hash(hasher);
       }
       Self::Shared(l) => {
-        1u8.hash(hasher);
+        hasher.write_u8(1);
         l.hash(hasher);
       }
     }
@@ -72,10 +130,11 @@ impl Groups {
     self.entries = 0;
   }
 
+  #[inline]
   fn hash_key(key: &GroupKey, buffers: &[&Buffer]) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FxHasher::default();
     key.hash_into(&mut h);
-    buffers.len().hash(&mut h);
+    h.write_usize(buffers.len());
     for b in buffers {
       b.hash(&mut h);
     }
