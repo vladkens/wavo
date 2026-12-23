@@ -322,6 +322,9 @@ struct Server {
   key: Option<String>,
   /// Open connections.
   open: AtomicUsize,
+  /// Active transcription uploads/requests (capped so concurrent uploads cannot pile up huge
+  /// staging buffers behind the single GPU and reset on client timeout).
+  uploads: AtomicUsize,
   /// The short-clip batching of `WAVO_BATCH_SHORT`, always off unless asked for.
   batch: Arc<ShortBatcher>,
 }
@@ -479,6 +482,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
   };
   let translator = Slot::new(tr_name, None);
   let open = AtomicUsize::new(0);
+  let uploads = AtomicUsize::new(0);
   // Opt-in and internal until the batched kernels land: an environment variable keeps it out of
   // `wavo --help`.
   let batching = batch_short(std::env::var("WAVO_BATCH_SHORT").ok().as_deref());
@@ -497,6 +501,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
     clean,
     key,
     open,
+    uploads,
     batch,
   };
 
@@ -618,6 +623,25 @@ impl Drop for Conn<'_> {
   }
 }
 
+/// Atomically takes one slot below `limit`, releasing it when the returned guard drops.
+fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> Option<Conn<'_>> {
+  counter.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1)).ok()?;
+  Some(Conn(counter))
+}
+
+/// Appends `samples` to `buf`, growing geometrically up to `limit` (when set) so a rolling
+/// staging buffer does not double to 2× `limit` right before handing off to `Stream`.
+fn extend_capped(buf: &mut Vec<f32>, samples: &[f32], limit: Option<usize>) {
+  if let Some(limit) = limit {
+    let need = buf.len().saturating_add(samples.len());
+    if need > buf.capacity() {
+      let grow = buf.capacity().max(65_536).saturating_mul(2).min(limit).max(need);
+      buf.reserve_exact(grow - buf.len());
+    }
+  }
+  buf.extend_from_slice(samples);
+}
+
 impl Server {
   /// Serves one request, with `open` others open (503 from `MAX_CONNECTIONS` on), and logs it:
   /// method, path, status, time and a note or the error. Then drains what the client still sends
@@ -732,6 +756,14 @@ impl Server {
     }
   }
 
+  /// Admits one active transcription upload/request (1 running + 1 uploading/prefetching by
+  /// default, or a full short batch + 1 when `WAVO_BATCH_SHORT` is enabled).
+  fn acquire_upload(&self) -> Res<Conn<'_>> {
+    let limit = if self.batch.enabled { SHORT_BATCH + 1 } else { MAX_CONCURRENCY + 1 };
+    try_acquire_slot(&self.uploads, limit)
+      .ok_or_else(|| fail(503, format!("busy with {limit} transcriptions; retry later")))
+  }
+
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
   /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, `clean`, `vad`,
   /// `diarize`, `window_ms` (or `segment` in seconds; `0` runs one pass), and optional `channel`
@@ -743,6 +775,7 @@ impl Server {
     r: &mut (impl BufRead + Send + Sync),
     w: &mut impl Write,
   ) -> Res<Reply> {
+    let _upload = self.acquire_upload()?;
     let query_channel = http::query(&head.query, "channel").filter(|v| !v.is_empty());
     let channel = parse_channel(query_channel)?;
     let mut fields = Vec::new();
@@ -784,13 +817,17 @@ impl Server {
             }
             return ControlFlow::Continue(());
           }
-          pending.extend_from_slice(samples);
-          let Some(limit) = cap else { return ControlFlow::Continue(()) };
-          if give_up || pending.len() <= limit {
+          let Some(limit) = cap else {
+            pending.extend_from_slice(samples);
+            return ControlFlow::Continue(());
+          };
+          if give_up || pending.len().saturating_add(samples.len()) <= limit {
+            extend_capped(&mut pending, samples, (!give_up).then_some(limit));
             return ControlFlow::Continue(());
           }
 
-          // Past two windows: transcribe as it arrives, with the fields sent before the file.
+          // Past two windows: hand `pending` off before appending `samples` so the staging
+          // buffer stays within `limit` instead of doubling to 2x `limit`.
           match self.stream_start(seen) {
             Ok(Some(start)) => {
               rolling_model = Some(start.model);
@@ -806,10 +843,17 @@ impl Server {
                 failure = Some(transcribe_error(e));
                 return ControlFlow::Break(());
               }
+              if let Err(e) = stream.push(model, samples) {
+                failure = Some(transcribe_error(e));
+                return ControlFlow::Break(());
+              }
               rolling = Some(stream);
               used = Some(start.used);
             }
-            Ok(None) => give_up = true,
+            Ok(None) => {
+              give_up = true;
+              pending.extend_from_slice(samples);
+            }
             Err(e) => {
               failure = Some(e);
               return ControlFlow::Break(());
@@ -944,6 +988,7 @@ impl Server {
     r: &mut (impl BufRead + Send + Sync),
     w: &mut impl Write,
   ) -> Res<Reply> {
+    let _upload = self.acquire_upload()?;
     let raw_query = |key| http::query(&head.query, key).map(unescape_query);
     let query = |key| raw_query(key).filter(|v| !v.is_empty());
     let task = query("task").unwrap_or_else(|| "transcribe".to_string());
@@ -3396,6 +3441,33 @@ mod tests {
     assert_eq!(lens, vec![3 * 16_000, 16_000]);
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].samples, 5 * 16_000);
+  }
+
+  /// Rolling staging buffers grow geometrically up to `limit` without doubling to 2× `limit`.
+  #[test]
+  fn extend_capped_never_doubles_past_limit() {
+    let limit = 3_840_000usize; // 2 * 120s * 16 kHz = 15.36 MiB of f32
+    let chunk = vec![0.25f32; 16_000];
+    let mut buf = Vec::new();
+    for _ in 0..(limit / chunk.len()) {
+      extend_capped(&mut buf, &chunk, Some(limit));
+    }
+    assert_eq!(buf.len(), limit);
+    assert!(buf.capacity() <= limit, "capacity {} exceeded limit {limit}", buf.capacity());
+  }
+
+  /// Upload concurrency gate admits up to `limit` holders and releases slots on drop.
+  #[test]
+  fn upload_gate_bounds_concurrency_and_releases() {
+    let counter = AtomicUsize::new(0);
+    let a = try_acquire_slot(&counter, 2).expect("slot 1");
+    let b = try_acquire_slot(&counter, 2).expect("slot 2");
+    assert!(try_acquire_slot(&counter, 2).is_none());
+    drop(a);
+    let _c = try_acquire_slot(&counter, 2).expect("slot released");
+    assert!(try_acquire_slot(&counter, 2).is_none());
+    drop((b, _c));
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
   }
 
   /// Only `1`, `true` or `yes`, any case, turn the opt-in on.
