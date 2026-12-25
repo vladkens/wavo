@@ -5,8 +5,10 @@
 # the `dev` pre-release, on the same runner, 4 runs of 5 warm calls per side in the order ref, PR,
 # PR, ref, twice. Compares the medians of the runs' warm medians and warns, never fails, when the
 # PR is over 25% slower: this protocol's A/A noise on CI runners reaches ~12%, as their GPUs
-# switch speed within seconds. Skipped while there is no dev build, before anything is built.
+# switch speed within seconds. Skipped on a push to main, whose build the next `dev` is, and while
+# there is no dev build.
 set -eu
+[ "${GITHUB_EVENT_NAME:-pull_request}" = pull_request ] || exit 0
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 tmp=$(mktemp -d)
 asset=wavo-dev-aarch64-apple-darwin.tar.gz
