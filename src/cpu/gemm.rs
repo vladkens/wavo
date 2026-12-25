@@ -125,9 +125,14 @@ impl Linear {
 /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`.
 pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) {
   let k = l.k;
+  // Transformer `fc2` down-projections (`k > 2n` into `Residual(1.0)`) follow GELU with large
+  // activation outliers, where per-32 i16 quantization pushes `ivrit he-long` across its
+  // near-tie; leave them to the f16-rounded f32 tile while keeping Conformer `Residual(0.5)`
+  // down-projections on VNNI.
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
+    && !(k > 2 * l.n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
   {
     let (q, d) = (&mut vec![0; m * k], &mut vec![0.0; m * k / 32]);
     let rows = m.div_ceil(4 * super::threads());
