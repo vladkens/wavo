@@ -248,8 +248,10 @@ struct Portable {
   layer_norm: Pipeline,
   im2col: Pipeline,
   conv_glu: Pipeline,
-  flash: Pipeline,
-  relative: Pipeline,
+  /// `None` when the adapter's workgroup memory can't hold them (16 KiB GPUs): attention then
+  /// keeps the scores in memory, as it already does for wider heads.
+  flash: Option<Pipeline>,
+  relative: Option<Pipeline>,
   scores: Pipeline,
   softmax: Pipeline,
   values: Pipeline,
@@ -293,30 +295,30 @@ struct Cohere {
 
 impl Portable {
   fn new(device: &wgpu::Device, gemm_tile: [usize; 2]) -> Self {
+    let max_lds = device.limits().max_compute_workgroup_storage_size;
     let cpu = gemm_tile[0] == 64;
-    let gemm = match cpu {
-      true => module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat()),
-      false => module(device, include_str!("gemm.wgsl")),
+    let (entry, extra) = match cpu {
+      true => ("gemm64", include_str!("gemm_cpu.wgsl")),
+      false if max_lds < GEMM_LDS => ("gemm_compact", include_str!("gemm_compact.wgsl")),
+      false => ("gemm", ""),
     };
+    let gemm = module(device, &[include_str!("gemm.wgsl"), extra].concat());
     let ops = module(device, include_str!("ops.wgsl"));
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
     Self {
       gemm: (0..3)
-        .map(|ty| match cpu {
-          true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
-          false => {
-            let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
-            pipeline(device, &gemm, "gemm", &constants)
-          }
+        .map(|ty| {
+          let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
+          pipeline(device, &gemm, entry, &constants[..if cpu { 1 } else { 2 }])
         })
         .collect(),
       gemm_tile,
       layer_norm: pipeline(device, &ops, "layer_norm", &[]),
       im2col: pipeline(device, &ops, "im2col", &[]),
       conv_glu: pipeline(device, &ops, "conv_glu", &[]),
-      flash: pipeline(device, &attention, "flash", &[]),
-      relative: pipeline(device, &attention, "relative", &[]),
+      flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
+      relative: (max_lds >= RELATIVE_LDS).then(|| pipeline(device, &attention, "relative", &[])),
       scores: pipeline(device, &attention, "scores", &[]),
       softmax: pipeline(device, &ops, "softmax", &[]),
       values: pipeline(device, &attention, "values", &[]),
@@ -334,6 +336,14 @@ impl Portable {
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
     }
+  }
+
+  /// The flash kernel for heads of `head_dim`, when this adapter could compile it.
+  fn portable_flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
+    if head_dim > if relative { 128 } else { 64 } || !head_dim.is_multiple_of(4) {
+      return None;
+    }
+    if relative { self.relative.as_ref() } else { self.flash.as_ref() }
   }
 }
 
@@ -524,6 +534,8 @@ impl Gpu {
         max_immediate_size: 32,
         max_buffer_size: supported.max_buffer_size,
         max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+        // The default asks 16; PowerVR (BXM-8-256) offers 15, and wgpu rejects a request past it.
+        max_inter_stage_shader_variables: 16.min(supported.max_inter_stage_shader_variables),
         max_compute_workgroup_storage_size: supported.max_compute_workgroup_storage_size,
         ..Default::default()
       },
@@ -946,15 +958,12 @@ impl Gpu {
     k.as_ref().filter(|_| wide || (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
   }
 
-  /// Whether the portable path has a flash kernel for heads of `head_dim`.
-  fn portable_flash(head_dim: usize, relative: bool) -> bool {
-    head_dim <= if relative { 128 } else { 64 } && head_dim.is_multiple_of(4)
-  }
-
   /// Floats of attention scratch for `t` frames: the portable path without flash attention keeps
   /// all scores.
   pub fn scores_len(&self, t: usize, heads: usize, head_dim: usize, relative: bool) -> usize {
-    match self.flash(head_dim, relative).is_some() || Self::portable_flash(head_dim, relative) {
+    match self.flash(head_dim, relative).is_some()
+      || self.kernels.portable_flash(head_dim, relative).is_some()
+    {
       true => 1,
       false => heads * t * t,
     }
@@ -1347,6 +1356,14 @@ fn pipeline(
   })
 }
 
+/// Workgroup storage of the full F32-staged `gemm.wgsl` tile (`at` 576 + `wt` 1,024 vec4<f32>s).
+const GEMM_LDS: u32 = (576 + 1024) * 16;
+
+/// Workgroup storage of `attention.wgsl`'s `flash` (`fq` 8 KiB + `fk` 8 KiB + `fp` 4 KiB + `fx`
+/// 1 KiB) and `relative` (`rq` 8 KiB + `rk` 4 KiB + `rr` 8 KiB + `fp` 4 KiB + `fx` 1 KiB).
+const FLASH_LDS: u32 = 1024 * 8 + 512 * 16 + 512 * 8 + 256 * 4;
+const RELATIVE_LDS: u32 = 512 * 16 + 512 * 8 + 1024 * 8 + 512 * 8 + 256 * 4;
+
 /// The `entry` specialized for each weight type.
 fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> Vec<Pipeline> {
   (0..3).map(|ty| pipeline(device, module, entry, &[("WTYPE", ty as f64)])).collect()
@@ -1710,9 +1727,9 @@ impl<'a> Pass<'a> {
       return self.run(k, buffers, &params[..7 + d as usize], size);
     }
     let (k, tiles) = (&self.gpu.kernels, t.div_ceil(16));
-    if Gpu::portable_flash(head_dim, d == 1) {
-      let (k, buffers) = if d == 1 { (&k.relative, [qk, pos, o]) } else { (&k.flash, [qk, v, o]) };
-      return self.run(k, &buffers, &params[..7], [t.div_ceil(32), heads, 1]);
+    if let Some(flash) = k.portable_flash(head_dim, d == 1) {
+      let buffers: &[&Buffer] = if d == 1 { &[qk, pos, o] } else { &[qk, v, o] };
+      return self.run(flash, buffers, &params[..7], [t.div_ceil(32), heads, 1]);
     }
     self.run(&k.scores, &[qk, pos, s], &params, [tiles, tiles, heads]);
     self.run(&k.softmax, &[s], &params[..1], [t, heads, 1]);
@@ -2244,6 +2261,121 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn gemm_past_half() {
+    // Values past f16's range keep their exponent: gemm.wgsl recomputes them in F32 rather than
+    // pack them, which RADV clamps to 65504 and others turn into inf. Covers ROWS=64 `f.a1`,
+    // F32/Q8_0 overflow, the 65504/65519/65520 boundary, Residual (single write), and dual cols.
+    let (n, k, m, dual) = (64usize, 32usize, 35usize, 8usize);
+    // gemm.wgsl's to_half.
+    let to_half = |x: f32| {
+      let b = x.to_bits();
+      let normal = f32::from_bits((b.wrapping_add(0xfff + ((b >> 13) & 1))) & 0xffffe000);
+      if x.abs() < 6.103_515_6e-5 { (x * 16_777_216.0).round() * 5.960_464_5e-8 } else { normal }
+    };
+    let mut w = vec![0.0f32; n * k];
+    w[0] = 1.0;
+    w[k + 1] = 2.0;
+    w[2 * k] = 65536.0;
+    let bias: Vec<f32> = (0..n + dual).map(|i| (i as f32) * 0.25).collect();
+    let mut a = vec![0.0f32; m * k];
+    a[0] = 65504.0;
+    a[1] = 1.0;
+    a[k] = 65519.0;
+    a[2 * k] = 65520.0;
+    a[3 * k] = 1.0;
+    a[34 * k] = -1.0e20;
+    a[34 * k + 1] = 1.0;
+    let bytes: &[u8] = bytemuck::cast_slice(&w);
+    let file = Gguf::with_tensors(&[("w", &[k, n], Type::F32, bytes)]);
+    let wf: Vec<f32> = w.iter().map(|x| to_half(*x)).collect();
+    let ar: Vec<f32> = a.iter().map(|x| to_half(*x)).collect();
+    let stride = n + dual;
+    let want = |r: usize, j: usize| {
+      let col = if j < n { j } else { j - n };
+      (0..k).map(|x| ar[r * k + x] * wf[col * k + x]).sum::<f32>() + bias[j]
+    };
+    let mut w_q8 = vec![0u8; n * 34];
+    w_q8[..2].copy_from_slice(&half::f16::from_f32(1024.0).to_le_bytes());
+    w_q8[2] = 64u8;
+    let q8_file = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &w_q8)]);
+    let mut a_one = vec![0.0f32; k];
+    a_one[0] = 1.0;
+    // The portable path only: the fast GEMMs compute in f16, where these values are inf.
+    for gpu in &gpus()[..1] {
+      let t = file.tensor("w", &[k, n]).unwrap();
+      let l = gpu.linear(&[t], &bias).unwrap();
+      let ab = up(gpu, &a);
+      let got_b =
+        run(gpu, &vec![0.0; m * stride], |p, out| p.gemm(&ab, &l, out, m, Epilogue::Bias));
+      assert_eq!(got_b[0], want(0, 0));
+      assert_eq!(got_b[1], want(0, 1));
+      assert_eq!(got_b[2], want(0, 2));
+      assert_eq!(got_b[n], want(0, n));
+      assert_eq!(got_b[stride], want(1, 0));
+      assert_eq!(got_b[2 * stride], want(2, 0));
+      assert_eq!(got_b[3 * stride + 2], want(3, 2));
+      assert_eq!(got_b[34 * stride], want(34, 0));
+      assert_eq!(got_b[34 * stride + 1], want(34, 1));
+      assert_eq!(got_b[34 * stride + 2], want(34, 2));
+
+      let got_r = run(gpu, &vec![10.0; m * stride], |p, out| {
+        p.gemm(&ab, &l, out, m, Epilogue::Residual(0.5))
+      });
+      assert_eq!(got_r[0], 10.0 + 0.5 * want(0, 0));
+      assert_eq!(got_r[n], want(0, n));
+      assert_eq!(got_r[34 * stride], 10.0 + 0.5 * want(34, 0));
+      assert_eq!(got_r[34 * stride + 2], 10.0 + 0.5 * want(34, 2));
+
+      let lq = gpu.linear(&[q8_file.tensor("w", &[k, n]).unwrap()], &[]).unwrap();
+      let ab1 = up(gpu, &a_one);
+      let got_q = run(gpu, &vec![0.0; n], |p, out| p.gemm(&ab1, &lq, out, 1, Epilogue::Bias));
+      assert_eq!(got_q[0], 65536.0, "Q8_0 weight overflow");
+      assert!(got_q[1..].iter().all(|&x| x == 0.0));
+    }
+
+    // gemm_compact.wgsl, which only GPUs with little workgroup memory take, on this one.
+    let gpu = &gpus()[0];
+    let compact = [include_str!("gemm.wgsl"), include_str!("gemm_compact.wgsl")].concat();
+    let compact = module(&gpu.device, &compact);
+    let pipe_f32 =
+      pipeline(&gpu.device, &compact, "gemm_compact", &[("WTYPE", 0.0), ("ROWS", 64.0)]);
+    let pipe_q8 =
+      pipeline(&gpu.device, &compact, "gemm_compact", &[("WTYPE", 2.0), ("ROWS", 64.0)]);
+    let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
+    let ab = up(gpu, &a);
+    let params_b = [m as u32, l.cols as u32, l.k as u32, 0, 0, l.dual as u32, 0];
+    let got_cb = run(gpu, &vec![0.0; m * stride], |p, out| {
+      p.run(&pipe_f32, &[&ab, &l.bias, out, &l.weight, &l.bias], &params_b, [1, 1, 1]);
+    });
+    assert_eq!(got_cb[0], want(0, 0));
+    assert_eq!(got_cb[1], want(0, 1));
+    assert_eq!(got_cb[2], want(0, 2));
+    assert_eq!(got_cb[n], want(0, n));
+    assert_eq!(got_cb[stride], want(1, 0));
+    assert_eq!(got_cb[2 * stride], want(2, 0));
+    assert_eq!(got_cb[3 * stride + 2], want(3, 2));
+    assert_eq!(got_cb[34 * stride], want(34, 0));
+    assert_eq!(got_cb[34 * stride + 2], want(34, 2));
+    let params_r = [m as u32, l.cols as u32, l.k as u32, 3, 0.5f32.to_bits(), l.dual as u32, 0];
+    let got_cr = run(gpu, &vec![10.0; m * stride], |p, out| {
+      p.run(&pipe_f32, &[&ab, &l.bias, out, &l.weight, &l.bias], &params_r, [1, 1, 1]);
+    });
+    assert_eq!(got_cr[0], 10.0 + 0.5 * want(0, 0));
+    assert_eq!(got_cr[n], want(0, n));
+    assert_eq!(got_cr[34 * stride], 10.0 + 0.5 * want(34, 0));
+    assert_eq!(got_cr[34 * stride + 2], 10.0 + 0.5 * want(34, 2));
+    let lq = gpu.linear(&[q8_file.tensor("w", &[k, n]).unwrap()], &[]).unwrap();
+    let ab1 = up(gpu, &a_one);
+    let params_q = [1u32, lq.cols as u32, lq.k as u32, 0, 0, 0, 0];
+    let got_cq = run(gpu, &vec![0.0; n], |p, out| {
+      let sc = lq.scales.as_ref().unwrap();
+      p.run(&pipe_q8, &[&ab1, &lq.bias, out, &lq.weight, sc], &params_q, [1, 1, 1]);
+    });
+    assert_eq!(got_cq[0], 65536.0, "compact Q8_0 weight overflow");
+    assert!(got_cq[1..].iter().all(|&x| x == 0.0));
   }
 
   #[test]
