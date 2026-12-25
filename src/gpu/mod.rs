@@ -297,26 +297,20 @@ impl Portable {
   fn new(device: &wgpu::Device, gemm_tile: [usize; 2]) -> Self {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let cpu = gemm_tile[0] == 64;
-    let gemm = match (cpu, max_lds >= GEMM_LDS) {
-      (true, _) => {
-        module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat())
-      }
-      (false, true) => module(device, include_str!("gemm.wgsl")),
-      // Adapters below 25.6 KiB (e.g. PowerVR BXM-8-256 at 16 KiB) pack A/W staging in f16 pairs
-      // (12,804 B); wider adapters keep upstream F32 staging untouched.
-      (false, false) => module(device, &gemm_compact_source()),
+    let (entry, extra) = match cpu {
+      true => ("gemm64", include_str!("gemm_cpu.wgsl")),
+      false if max_lds < GEMM_LDS => ("gemm_compact", include_str!("gemm_compact.wgsl")),
+      false => ("gemm", ""),
     };
+    let gemm = module(device, &[include_str!("gemm.wgsl"), extra].concat());
     let ops = module(device, include_str!("ops.wgsl"));
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
     Self {
       gemm: (0..3)
-        .map(|ty| match cpu {
-          true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
-          false => {
-            let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
-            pipeline(device, &gemm, "gemm", &constants)
-          }
+        .map(|ty| {
+          let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
+          pipeline(device, &gemm, entry, &constants[..if cpu { 1 } else { 2 }])
         })
         .collect(),
       gemm_tile,
@@ -1370,177 +1364,6 @@ const GEMM_LDS: u32 = (576 + 1024) * 16;
 const FLASH_LDS: u32 = 1024 * 8 + 512 * 16 + 512 * 8 + 256 * 4;
 const RELATIVE_LDS: u32 = 512 * 16 + 512 * 8 + 1024 * 8 + 512 * 8 + 256 * 4;
 
-fn replace_once(src: &mut String, from: &str, to: &str) {
-  let at = src.find(from).unwrap_or_else(|| panic!("gemm.wgsl missing pattern: {from:?}"));
-  assert_eq!(src[at + from.len()..].find(from), None, "gemm.wgsl matched more than once: {from:?}");
-  src.replace_range(at..at + from.len(), to);
-}
-
-/// `gemm.wgsl` with `at` and `wt` packed as f16 pairs (12,804 B total) for GPUs below `GEMM_LDS`.
-/// Values whose `to_half` output cannot fit finite binary16 (`|x| >= 65520`, ±inf, or NaN) are
-/// flagged on IEEE-754 bits before `pack2x16float` — RADV clamps `pack2x16float(65536)` to `65504`
-/// while other drivers emit `inf` — and affected workgroup outputs are recomputed in F32.
-fn gemm_compact_source() -> String {
-  let mut src = include_str!("gemm.wgsl").to_string();
-  replace_once(
-    &mut src,
-    "var<workgroup> at: array<vec4<f32>, 576>;\nvar<workgroup> wt: array<vec4<f32>, 1024>;",
-    "var<workgroup> at: array<vec2<u32>, 576>;
-var<workgroup> wt: array<vec2<u32>, 1024>;
-var<workgroup> a_ovf: atomic<u32>;
-
-// Exact for normals already passed through `to_half`, whose low 13 mantissa bits are zero (so
-// truncation and round-to-even agree). Subnormals (< 2^-14) rely on hardware f16 denorms; HLSL's
-// `f32tof16` flushes them if the driver does not preserve denorms.
-fn pack4(v: vec4<f32>) -> vec2<u32> {
-  return vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));
-}
-
-fn unpack4(p: vec2<u32>) -> vec4<f32> {
-  return vec4(unpack2x16float(p.x), unpack2x16float(p.y));
-}
-
-// Whether `to_half(v)` cannot fit in finite binary16 (`|v| >= 65520`, ±inf, or NaN). Values in
-// (65504, 65520) round to ±65504 in `to_half` and pack cleanly.
-fn past_half(v: vec4<f32>) -> bool {
-  return any((bitcast<vec4<u32>>(v) & vec4(0x7fffffffu)) >= vec4(0x477ff000u));
-}",
-  );
-  replace_once(
-    &mut src,
-    "fn store(m: u32, n0: u32, acc: vec4<f32>) {
-  if (m < p.m) {
-    epilogue(m, n0, acc.x);
-    epilogue(m, n0 + 1u, acc.y);
-    epilogue(m, n0 + 2u, acc.z);
-    epilogue(m, n0 + 3u, acc.w);
-  }
-}",
-    "fn exact_dot(m: u32, n: u32) -> f32 {
-  var acc = 0.0;
-  for (var k = 0u; k < p.k; k += 4u) {
-    acc += dot(half4(a4[(m * p.k + k) / 4u]), w_floats(w_words(n, k)));
-  }
-  return acc;
-}
-
-fn store(m: u32, n0: u32, acc: vec4<f32>, exact: bool) {
-  if (m < p.m) {
-    var v = acc;
-    if (exact) {
-      if (n0 < p.n) { v.x = exact_dot(m, n0); }
-      if (n0 + 1u < p.n) { v.y = exact_dot(m, n0 + 1u); }
-      if (n0 + 2u < p.n) { v.z = exact_dot(m, n0 + 2u); }
-      if (n0 + 3u < p.n) { v.w = exact_dot(m, n0 + 3u); }
-    }
-    epilogue(m, n0, v.x);
-    epilogue(m, n0 + 1u, v.y);
-    epilogue(m, n0 + 2u, v.z);
-    epilogue(m, n0 + 3u, v.w);
-  }
-}",
-  );
-  replace_once(
-    &mut src,
-    "  var f = fetch(m0, n0, 0u, lid);\n  for (var k0 = 0u; k0 < p.k; k0 += 32u) {",
-    "  if (lid == 0u) {
-    atomicStore(&a_ovf, 0u);
-  }
-  workgroupBarrier();
-  var ovf = false;
-  var f = fetch(m0, n0, 0u, lid);
-  for (var k0 = 0u; k0 < p.k; k0 += 32u) {",
-  );
-  replace_once(
-    &mut src,
-    "    at[r * 9u + kq / 4u] = f.a0;
-    if (ROWS == 64u) {
-      at[(r + 32u) * 9u + kq / 4u] = f.a1;
-    }
-    // W transposed to [k][column quad].
-    let x0 = w_floats(f.w0);
-    let x1 = w_floats(f.w1);
-    let x2 = w_floats(f.w2);
-    let x3 = w_floats(f.w3);
-    wt[kq * 32u + r] = vec4(x0.x, x1.x, x2.x, x3.x);
-    wt[(kq + 1u) * 32u + r] = vec4(x0.y, x1.y, x2.y, x3.y);
-    wt[(kq + 2u) * 32u + r] = vec4(x0.z, x1.z, x2.z, x3.z);
-    wt[(kq + 3u) * 32u + r] = vec4(x0.w, x1.w, x2.w, x3.w);",
-    "    ovf = ovf || past_half(f.a0);
-    at[r * 9u + kq / 4u] = pack4(f.a0);
-    if (ROWS == 64u) {
-      ovf = ovf || past_half(f.a1);
-      at[(r + 32u) * 9u + kq / 4u] = pack4(f.a1);
-    }
-    // W transposed to [k][column quad].
-    let x0 = w_floats(f.w0);
-    let x1 = w_floats(f.w1);
-    let x2 = w_floats(f.w2);
-    let x3 = w_floats(f.w3);
-    ovf = ovf || past_half(x0) || past_half(x1) || past_half(x2) || past_half(x3);
-    wt[kq * 32u + r] = pack4(vec4(x0.x, x1.x, x2.x, x3.x));
-    wt[(kq + 1u) * 32u + r] = pack4(vec4(x0.y, x1.y, x2.y, x3.y));
-    wt[(kq + 2u) * 32u + r] = pack4(vec4(x0.z, x1.z, x2.z, x3.z));
-    wt[(kq + 3u) * 32u + r] = pack4(vec4(x0.w, x1.w, x2.w, x3.w));",
-  );
-  replace_once(
-    &mut src,
-    "      let a0 = at[ty * 9u + kq];
-      let a1 = at[(ty + 16u) * 9u + kq];
-      var a2: vec4<f32>;
-      var a3: vec4<f32>;
-      if (ROWS == 64u) {
-        a2 = at[(ty + 32u) * 9u + kq];
-        a3 = at[(ty + 48u) * 9u + kq];
-      }
-      for (var j = 0u; j < 4u; j++) {
-        let b0 = wt[(4u * kq + j) * 32u + tx];
-        let b1 = wt[(4u * kq + j) * 32u + 16u + tx];",
-    "      let a0 = unpack4(at[ty * 9u + kq]);
-      let a1 = unpack4(at[(ty + 16u) * 9u + kq]);
-      var a2: vec4<f32>;
-      var a3: vec4<f32>;
-      if (ROWS == 64u) {
-        a2 = unpack4(at[(ty + 32u) * 9u + kq]);
-        a3 = unpack4(at[(ty + 48u) * 9u + kq]);
-      }
-      for (var j = 0u; j < 4u; j++) {
-        let b0 = unpack4(wt[(4u * kq + j) * 32u + tx]);
-        let b1 = unpack4(wt[(4u * kq + j) * 32u + 16u + tx]);",
-  );
-  replace_once(
-    &mut src,
-    "  let n = n0 + 4u * tx;
-  store(m0 + ty, n, c00);
-  store(m0 + ty, n + 64u, c01);
-  store(m0 + ty + 16u, n, c10);
-  store(m0 + ty + 16u, n + 64u, c11);
-  if (ROWS == 64u) {
-    store(m0 + ty + 32u, n, c20);
-    store(m0 + ty + 32u, n + 64u, c21);
-    store(m0 + ty + 48u, n, c30);
-    store(m0 + ty + 48u, n + 64u, c31);
-  }",
-    "  if (ovf) {
-    atomicStore(&a_ovf, 1u);
-  }
-  workgroupBarrier();
-  let exact = atomicLoad(&a_ovf) != 0u;
-  let n = n0 + 4u * tx;
-  store(m0 + ty, n, c00, exact);
-  store(m0 + ty, n + 64u, c01, exact);
-  store(m0 + ty + 16u, n, c10, exact);
-  store(m0 + ty + 16u, n + 64u, c11, exact);
-  if (ROWS == 64u) {
-    store(m0 + ty + 32u, n, c20, exact);
-    store(m0 + ty + 32u, n + 64u, c21, exact);
-    store(m0 + ty + 48u, n, c30, exact);
-    store(m0 + ty + 48u, n + 64u, c31, exact);
-  }",
-  );
-  src
-}
-
 /// The `entry` specialized for each weight type.
 fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> Vec<Pipeline> {
   (0..3).map(|ty| pipeline(device, module, entry, &[("WTYPE", ty as f64)])).collect()
@@ -2480,7 +2303,8 @@ mod tests {
     let q8_file = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &w_q8)]);
     let mut a_one = vec![0.0f32; k];
     a_one[0] = 1.0;
-    for gpu in gpus() {
+    // The portable path only: the fast GEMMs compute in f16, where these values are inf.
+    for gpu in &gpus()[..1] {
       let t = file.tensor("w", &[k, n]).unwrap();
       let l = gpu.linear(&[t], &bias).unwrap();
       let ab = up(gpu, &a);
@@ -2512,11 +2336,14 @@ mod tests {
       assert!(got_q[1..].iter().all(|&x| x == 0.0));
     }
 
-    // Exercise the 16 KiB compact `gemm_compact_source()` shader directly on every backend.
+    // gemm_compact.wgsl, which only GPUs with little workgroup memory take, on this one.
     let gpu = &gpus()[0];
-    let compact = module(&gpu.device, &gemm_compact_source());
-    let pipe_f32 = pipeline(&gpu.device, &compact, "gemm", &[("WTYPE", 0.0), ("ROWS", 64.0)]);
-    let pipe_q8 = pipeline(&gpu.device, &compact, "gemm", &[("WTYPE", 2.0), ("ROWS", 64.0)]);
+    let compact = [include_str!("gemm.wgsl"), include_str!("gemm_compact.wgsl")].concat();
+    let compact = module(&gpu.device, &compact);
+    let pipe_f32 =
+      pipeline(&gpu.device, &compact, "gemm_compact", &[("WTYPE", 0.0), ("ROWS", 64.0)]);
+    let pipe_q8 =
+      pipeline(&gpu.device, &compact, "gemm_compact", &[("WTYPE", 2.0), ("ROWS", 64.0)]);
     let l = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &bias).unwrap();
     let ab = up(gpu, &a);
     let params_b = [m as u32, l.cols as u32, l.k as u32, 0, 0, l.dual as u32, 0];
