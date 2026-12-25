@@ -7,7 +7,8 @@ pub mod gemm;
 pub mod ops;
 pub mod transformer;
 
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
 
 use half::f16;
 
@@ -16,30 +17,59 @@ use crate::gguf::{Tensor, Type};
 use crate::{Api, Device, DeviceKind, Kernels};
 
 /// Dot product with 16 independent accumulators (four FMA vectors in flight), summed pairwise so
-/// the final reduction also vectorizes.
+/// the final reduction also vectorizes. Panics if the slices have different lengths.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+  assert_eq!(a.len(), b.len(), "dot product slices must have equal lengths");
   #[cfg(target_arch = "x86_64")]
   if x86::avx2() {
     // SAFETY: the CPU has AVX2 and FMA.
     return unsafe { x86::dot(a, b) };
   }
 
-  let ((a16, a_tail), (b16, b_tail)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
-  let mut acc = [0f32; 16];
-  for (x, y) in a16.iter().zip(b16) {
-    for ((s, x), y) in acc.iter_mut().zip(x).zip(y) {
-      *s = x.mul_add(*y, *s);
-    }
+  #[cfg(target_arch = "aarch64")]
+  {
+    use std::arch::aarch64::*;
+    let len = a.len();
+    let n = len / 16 * 16;
+    // SAFETY: NEON is part of aarch64 and every load reads 4 floats below `n` <= `len`.
+    let head = unsafe {
+      let (mut a0, mut a1, mut a2, mut a3) =
+        (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+      let (ap, bp) = (a.as_ptr(), b.as_ptr());
+      let mut i = 0;
+      while i < n {
+        a0 = vfmaq_f32(a0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        a1 = vfmaq_f32(a1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+        a2 = vfmaq_f32(a2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+        a3 = vfmaq_f32(a3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+        i += 16;
+      }
+      let lanes = vaddq_f32(vaddq_f32(a0, a2), vaddq_f32(a1, a3));
+      let pair = vadd_f32(vget_low_f32(lanes), vget_high_f32(lanes));
+      vget_lane_f32::<0>(pair) + vget_lane_f32::<1>(pair)
+    };
+    return head + a[n..len].iter().zip(&b[n..len]).map(|(x, y)| x * y).sum::<f32>();
   }
 
-  for n in [8, 4, 2, 1] {
-    let (lo, hi) = acc.split_at_mut(n);
-    for (l, h) in lo.iter_mut().zip(&*hi) {
-      *l += h;
+  #[allow(unreachable_code)]
+  {
+    let ((a16, a_tail), (b16, b_tail)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    let mut acc = [0f32; 16];
+    for (x, y) in a16.iter().zip(b16) {
+      for ((s, x), y) in acc.iter_mut().zip(x).zip(y) {
+        *s = ops::fma(*x, *y, *s);
+      }
     }
-  }
 
-  acc[0] + a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum::<f32>()
+    for n in [8, 4, 2, 1] {
+      let (lo, hi) = acc.split_at_mut(n);
+      for (l, h) in lo.iter_mut().zip(&*hi) {
+        *l += h;
+      }
+    }
+
+    acc[0] + a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum::<f32>()
+  }
 }
 
 /// The VNNI the encoders' GEMM takes, for `device`: `", AVX-VNNI"`, `", AVX512-VNNI"` or none.
@@ -76,6 +106,154 @@ pub fn device() -> &'static Device {
   })
 }
 
+/// Sums physical core counts of non-Efficiency performance levels (level 0 unless named
+/// `"Efficiency"`, plus any further level whose name is present and not `"Efficiency"`).
+#[cfg(any(target_os = "macos", test))]
+fn perf_core_count(levels: &[(u32, Option<&str>)]) -> Option<usize> {
+  let mut total = 0usize;
+  for (i, &(cpus, name)) in levels.iter().enumerate() {
+    if cpus == 0 {
+      continue;
+    }
+    let include = match name {
+      Some(name) => !name.eq_ignore_ascii_case("Efficiency"),
+      None => i == 0,
+    };
+    if include {
+      total = total.saturating_add(cpus as usize);
+    }
+  }
+  (total > 0).then_some(total)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+  use std::ffi::{CStr, c_char, c_int, c_void};
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  static CLI_USER_INITIATED: AtomicBool = AtomicBool::new(false);
+
+  /// `QOS_CLASS_USER_INITIATED` from `<sys/qos.h>`.
+  pub const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+
+  unsafe extern "C" {
+    fn sysctlbyname(
+      name: *const c_char,
+      oldp: *mut c_void,
+      oldlenp: *mut usize,
+      newp: *const c_void,
+      newlen: usize,
+    ) -> c_int;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    #[cfg(test)]
+    fn pthread_self() -> *mut c_void;
+    #[cfg(test)]
+    fn pthread_get_qos_class_np(
+      pthread: *mut c_void,
+      qos_class: *mut u32,
+      relative_priority: *mut i32,
+    ) -> c_int;
+  }
+
+  fn set_user_initiated_qos() {
+    // SAFETY: libSystem FFI call with a valid constant QoS class and relative priority 0.
+    unsafe {
+      let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+  }
+
+  pub fn user_initiated() {
+    CLI_USER_INITIATED.store(true, Ordering::Relaxed);
+    set_user_initiated_qos();
+  }
+
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  pub enum WorkerQos {
+    Default,
+    UserInitiated,
+  }
+
+  pub fn apply_cli_qos(qos: &mut WorkerQos) {
+    if *qos == WorkerQos::Default && CLI_USER_INITIATED.load(Ordering::Relaxed) {
+      set_user_initiated_qos();
+      *qos = WorkerQos::UserInitiated;
+    }
+  }
+
+  #[cfg(test)]
+  pub fn current_qos() -> u32 {
+    let (mut qos, mut rel) = (0u32, 0i32);
+    // SAFETY: `pthread_self()` returns the calling thread handle and output pointers are valid.
+    let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel) };
+    if rc == 0 { qos } else { 0 }
+  }
+
+  fn sysctl_pos_u32(name: &CStr) -> Option<u32> {
+    let mut val: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>();
+    // SAFETY: `name` is NUL-terminated and `oldp`/`oldlenp` point to `val`.
+    let rc = unsafe {
+      sysctlbyname(name.as_ptr(), (&mut val as *mut c_int).cast(), &mut len, std::ptr::null(), 0)
+    };
+    (rc == 0 && len == std::mem::size_of::<c_int>() && val > 0).then_some(val as u32)
+  }
+
+  fn sysctl_str<'a>(name: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let mut len = buf.len();
+    // SAFETY: `name` is NUL-terminated and `oldp`/`oldlenp` describe `buf`.
+    let rc = unsafe {
+      sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0)
+    };
+    if rc != 0 || len == 0 || len > buf.len() {
+      return None;
+    }
+    let bytes = &buf[..len];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).ok()
+  }
+
+  pub fn p_cores() -> Option<usize> {
+    const LEVELS: [(&CStr, &CStr); 4] = [
+      (c"hw.perflevel0.physicalcpu", c"hw.perflevel0.name"),
+      (c"hw.perflevel1.physicalcpu", c"hw.perflevel1.name"),
+      (c"hw.perflevel2.physicalcpu", c"hw.perflevel2.name"),
+      (c"hw.perflevel3.physicalcpu", c"hw.perflevel3.name"),
+    ];
+    let n = sysctl_pos_u32(c"hw.nperflevels").unwrap_or(1).min(LEVELS.len() as u32) as usize;
+    let mut names = [[0u8; 64]; 4];
+    let mut levels = [(0u32, None::<&str>); 4];
+    for (i, (slot, name_buf)) in levels.iter_mut().zip(&mut names).enumerate().take(n) {
+      let (cpu_key, name_key) = LEVELS[i];
+      let Some(cpus) = sysctl_pos_u32(cpu_key) else { continue };
+      *slot = (cpus, sysctl_str(name_key, name_buf));
+    }
+    super::perf_core_count(&levels[..n])
+  }
+}
+
+/// Non-efficiency physical core count on Apple Silicon (`hw.perflevel*.{physicalcpu,name}`), or
+/// `threads()` elsewhere.
+pub fn p_cores() -> usize {
+  static PCORES: OnceLock<usize> = OnceLock::new();
+  *PCORES.get_or_init(|| {
+    #[cfg(target_os = "macos")]
+    if let Some(n) = macos::p_cores() {
+      return n.min(threads());
+    }
+    threads()
+  })
+}
+
+/// Mark a CLI transcription request as user initiated so macOS can schedule it appropriately.
+///
+/// On Apple Silicon, QoS influences performance-core placement, but macOS controls core placement
+/// and does not guarantee a specific core. This is a no-op on other operating systems.
+#[doc(hidden)]
+pub fn cli_user_initiated_qos() {
+  #[cfg(target_os = "macos")]
+  macos::user_initiated();
+}
+
 /// Threads for the encoders' kernels: the CPUs this process may run on (`taskset` and cgroup
 /// limits count).
 pub fn threads() -> usize {
@@ -83,14 +261,268 @@ pub fn threads() -> usize {
   *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
-/// `f(scratch, item)` for each item, on `threads` scoped threads (no more than there can be
-/// items) that take the next item as they come free, each with its own `scratch` from `init`.
-pub fn par_each<T: Send, S>(
+#[derive(Clone, Copy)]
+struct PoolJob {
+  func: fn(*const ()),
+  data: *const (),
+  expected: usize,
+}
+
+// SAFETY: `run_threads` waits until every woken worker finishes before `data` can go out of scope.
+unsafe impl Send for PoolJob {}
+
+#[derive(Clone, Copy)]
+enum WorkerState {
+  Idle,
+  Run(PoolJob),
+  Stopped,
+}
+
+struct WorkerSlot {
+  generation: usize,
+  state: WorkerState,
+}
+
+enum Dispatch {
+  Ran,
+  Busy,
+}
+
+struct Worker {
+  slot: Mutex<WorkerSlot>,
+  wake: Condvar,
+  thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct Done {
+  count: AtomicUsize,
+  waiting: AtomicBool,
+  lock: Mutex<()>,
+  ready: Condvar,
+}
+
+struct Pool {
+  workers: Mutex<Vec<Arc<Worker>>>,
+  done: Arc<Done>,
+}
+
+fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
+  let worker = Arc::new(Worker {
+    slot: Mutex::new(WorkerSlot { generation: 0, state: WorkerState::Idle }),
+    wake: Condvar::new(),
+    thread: Mutex::new(None),
+  });
+  let w = Arc::clone(&worker);
+  let thread = std::thread::Builder::new()
+    .name(format!("wavo-cpu-{id}"))
+    .spawn(move || {
+      let mut seen = 0usize;
+      #[cfg(target_os = "macos")]
+      let mut qos = macos::WorkerQos::Default;
+      loop {
+        let job = {
+          let mut guard = w.slot.lock().unwrap_or_else(PoisonError::into_inner);
+          loop {
+            match guard.state {
+              WorkerState::Stopped => return,
+              WorkerState::Run(job) if guard.generation != seen => {
+                seen = guard.generation;
+                break job;
+              }
+              WorkerState::Idle | WorkerState::Run(_) => {
+                guard = w.wake.wait(guard).unwrap_or_else(PoisonError::into_inner);
+              }
+            }
+          }
+        };
+        #[cfg(target_os = "macos")]
+        macos::apply_cli_qos(&mut qos);
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          (job.func)(job.data);
+        })) {
+          // The job wrapper normally catches user panics. Keep the worker alive if it itself
+          // panics, and don't let dropping a panicking payload terminate this worker.
+          std::mem::forget(payload);
+        }
+        let finished = done.count.fetch_add(1, Ordering::SeqCst) + 1;
+        if finished == job.expected && done.waiting.load(Ordering::SeqCst) {
+          let _guard = done.lock.lock().unwrap_or_else(PoisonError::into_inner);
+          done.ready.notify_one();
+        }
+      }
+    })
+    .ok()?;
+  *worker.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
+  Some(worker)
+}
+
+impl Pool {
+  fn new() -> Self {
+    Self {
+      workers: Mutex::new(Vec::new()),
+      done: Arc::new(Done {
+        count: AtomicUsize::new(0),
+        waiting: AtomicBool::new(false),
+        lock: Mutex::new(()),
+        ready: Condvar::new(),
+      }),
+    }
+  }
+
+  fn try_run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) -> Dispatch {
+    let n = n.min(threads());
+    if n <= 1 {
+      work();
+      return Dispatch::Ran;
+    }
+    let extra = n - 1;
+    let Some(mut workers) = (match self.workers.try_lock() {
+      Ok(guard) => Some(guard),
+      Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+      Err(TryLockError::WouldBlock) => None,
+    }) else {
+      return Dispatch::Busy;
+    };
+    while workers.len() < extra {
+      let Some(worker) = spawn_worker(workers.len(), Arc::clone(&self.done)) else { break };
+      workers.push(worker);
+    }
+    let active = extra.min(workers.len());
+    if active == 0 {
+      drop(workers);
+      work();
+      return Dispatch::Ran;
+    }
+    struct Runner<'a, F: Fn() + Sync> {
+      work: &'a F,
+      panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    }
+    fn invoke<F: Fn() + Sync>(ptr: *const ()) {
+      // SAFETY: `ptr` points to `Runner<F>` alive until `WaitGuard::drop` completes.
+      let r = unsafe { &*ptr.cast::<Runner<'_, F>>() };
+      if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(r.work)) {
+        let mut slot = r.panic.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+          *slot = Some(e);
+        } else if let Err(payload) =
+          std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(e)))
+        {
+          // A second user panic is not rethrown, but a panic while dropping its payload must not
+          // strand the worker before it increments the completion count.
+          std::mem::forget(payload);
+        }
+      }
+    }
+    struct WaitGuard<'a> {
+      done: &'a Done,
+      expected: usize,
+    }
+    impl Drop for WaitGuard<'_> {
+      fn drop(&mut self) {
+        for _ in 0..256 {
+          if self.done.count.load(Ordering::Acquire) >= self.expected {
+            return;
+          }
+          std::hint::spin_loop();
+        }
+        let mut guard = self.done.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.done.waiting.store(true, Ordering::SeqCst);
+        while self.done.count.load(Ordering::SeqCst) < self.expected {
+          guard = self.done.ready.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+      }
+    }
+
+    let runner = Runner { work, panic: Mutex::new(None) };
+    let data = (&runner as *const Runner<'_, _>).cast();
+    let job = PoolJob { func: invoke::<F>, data, expected: active };
+    self.done.count.store(0, Ordering::Relaxed);
+    self.done.waiting.store(false, Ordering::Relaxed);
+    for worker in &workers[..active] {
+      {
+        let mut guard = worker.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state = WorkerState::Run(job);
+        guard.generation = guard.generation.wrapping_add(1);
+      }
+      worker.wake.notify_one();
+    }
+    let wait = WaitGuard { done: &self.done, expected: active };
+    work();
+    drop(wait);
+    drop(workers);
+    if let Some(e) = runner.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
+      std::panic::resume_unwind(e);
+    }
+    Dispatch::Ran
+  }
+
+  #[cfg(test)]
+  fn run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) {
+    match self.try_run_threads(n, work) {
+      Dispatch::Ran => {}
+      Dispatch::Busy => work(),
+    }
+  }
+}
+
+impl Drop for Pool {
+  fn drop(&mut self) {
+    let workers = self.workers.get_mut().unwrap_or_else(PoisonError::into_inner);
+    for worker in workers.iter() {
+      let mut slot = worker.slot.lock().unwrap_or_else(PoisonError::into_inner);
+      slot.state = WorkerState::Stopped;
+      slot.generation = slot.generation.wrapping_add(1);
+    }
+    for worker in workers.iter() {
+      worker.wake.notify_one();
+    }
+    for worker in workers.iter() {
+      if let Some(thread) = worker.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let _ = thread.join();
+      }
+    }
+  }
+}
+
+const POOL_SLOTS: usize = 2;
+
+fn pools() -> &'static [OnceLock<Pool>; POOL_SLOTS] {
+  static POOLS: [OnceLock<Pool>; POOL_SLOTS] = [const { OnceLock::new() }; POOL_SLOTS];
+  &POOLS
+}
+
+fn run_threads_on<F: Fn() + Sync>(slots: &[OnceLock<Pool>], n: usize, work: &F) {
+  let n = n.min(threads());
+  if n <= 1 {
+    work();
+    return;
+  }
+  for slot in slots {
+    match slot.get_or_init(Pool::new).try_run_threads(n, work) {
+      Dispatch::Ran => return,
+      Dispatch::Busy => {}
+    }
+  }
+  work();
+}
+
+/// Runs `work` on up to `n` threads (including the caller), using an uncontended persistent pool.
+/// If pools are busy or worker creation fails, it runs `work` on the caller instead of spawning
+/// more threads.
+pub fn run_threads<F: Fn() + Sync>(n: usize, work: &F) {
+  run_threads_on(pools(), n, work);
+}
+
+/// `f(scratch, item)` for each item, on at most `max_threads` worker threads (no more than there
+/// can be items) that take the next item as they come free, each with its own `scratch` from
+/// `init`.
+pub fn par_each_n<T: Send, S>(
+  max_threads: usize,
   items: impl Iterator<Item = T> + Send,
   init: impl Fn() -> S + Sync,
   f: impl Fn(&mut S, T) + Sync,
 ) {
-  let spawn = threads().min(items.size_hint().1.unwrap_or(usize::MAX));
+  let spawn = max_threads.max(1).min(items.size_hint().1.unwrap_or(usize::MAX));
   let items = Mutex::new(items);
   let next = || items.lock().unwrap_or_else(PoisonError::into_inner).next();
   let work = || {
@@ -101,13 +533,17 @@ pub fn par_each<T: Send, S>(
       f(&mut scratch, item);
     }
   };
-  std::thread::scope(|s| {
-    for _ in 1..spawn {
-      s.spawn(work);
-    }
+  run_threads(spawn, &work);
+}
 
-    work();
-  });
+/// `f(scratch, item)` for each item, on `threads` worker threads (no more than there can be
+/// items) that take the next item as they come free, each with its own `scratch` from `init`.
+pub fn par_each<T: Send, S>(
+  items: impl Iterator<Item = T> + Send,
+  init: impl Fn() -> S + Sync,
+  f: impl Fn(&mut S, T) + Sync,
+) {
+  par_each_n(threads(), items, init, f);
 }
 
 /// `w` (`k`-long rows) padded with zero rows to a multiple of 4, as `matmul` takes it.
@@ -172,12 +608,17 @@ fn tile<const R: usize, const F: usize>(w: &[f32], z: &[f32], k: usize) -> [[f32
       })
     })
   };
-  std::array::from_fn(|f| {
-    std::array::from_fn(|r| {
-      let (w, z) = (&w[r * k + n..][..k - n], &z[f * k + n..][..k - n]);
-      acc[f][r] + w.iter().zip(z).map(|(x, y)| x * y).sum::<f32>()
-    })
-  })
+  let mut out = acc;
+  if n < k {
+    for f in 0..F {
+      let zt = &z[f * k + n..][..k - n];
+      for r in 0..R {
+        let wt = &w[r * k + n..][..k - n];
+        out[f][r] += wt.iter().zip(zt).map(|(x, y)| x * y).sum::<f32>();
+      }
+    }
+  }
+  out
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -207,6 +648,7 @@ impl Matrix {
     })
   }
 
+  #[cfg(test)]
   pub fn row(&self, r: usize) -> Vec<f32> {
     match self {
       Self::Q8(q8) => q8.row(r),
@@ -214,7 +656,15 @@ impl Matrix {
     }
   }
 
-  fn len(&self) -> usize {
+  /// Writes row `r` into `out` without allocating.
+  pub fn row_into(&self, r: usize, out: &mut [f32]) {
+    match self {
+      Self::Q8(q8) => q8.row_into(r, out),
+      Self::F32 { k, w } => out.copy_from_slice(&w[r * k..][..*k]),
+    }
+  }
+
+  pub(crate) fn len(&self) -> usize {
     match self {
       Self::Q8(q8) => q8.q.len() / q8.k,
       Self::F32 { k, w } => w.len() / k,
@@ -261,32 +711,68 @@ impl Q8 {
   }
 
   fn row(&self, r: usize) -> Vec<f32> {
-    let (q, d) = (&self.q[r * self.k..][..self.k], &self.d[r * self.k / 32..]);
-    q.iter().enumerate().map(|(i, &q)| q as f32 * d[i / 32]).collect()
+    let mut out = vec![0.0; self.k];
+    self.row_into(r, &mut out);
+    out
   }
 
-  /// Rows from `r0` times `x` into `out`, four rows per pass over x.
+  fn row_into(&self, r: usize, out: &mut [f32]) {
+    let (q, d) = (&self.q[r * self.k..][..self.k], &self.d[r * self.k / 32..]);
+    for (i, (o, &q)) in out.iter_mut().zip(q).enumerate() {
+      *o = q as f32 * d[i / 32];
+    }
+  }
+
+  /// Rows from `r0` times `x` into `out`, four rows per pass over x, stepping by full 32-weight
+  /// Q8 blocks so each scale is loaded once with no inner bounds checks.
   #[cfg(target_arch = "aarch64")]
   fn rows(&self, r0: usize, x: &[f32], out: &mut [f32]) {
     use std::arch::aarch64::*;
     let k = self.k;
-    let (q, d, x) = (&self.q[r0 * k..][..out.len() * k], &self.d[r0 * k / 32..], &x[..k]);
-    // SAFETY: NEON is part of aarch64; the loads read 16 int8 of a row of `q` and 4 floats of `x`
-    // below k, and a short last group repeats its last row, so every row is inside `q`.
+    let blocks = k / 32;
+    let (q, d, x) =
+      (&self.q[r0 * k..][..out.len() * k], &self.d[r0 * blocks..][..out.len() * blocks], &x[..k]);
+    // SAFETY: NEON is part of aarch64; `k` is a multiple of 32 (`blocks = k / 32`), so every
+    // 32-byte load of `q`, 32-float load of `x`, and scale load of `d` stays in bounds; a short
+    // last group repeats its last row.
     unsafe {
       for (g, out) in out.chunks_mut(4).enumerate() {
-        let row = |j: usize| 4 * g + j.min(out.len() - 1);
+        let last = out.len() - 1;
+        let rows = [4 * g, 4 * g + 1.min(last), 4 * g + 2.min(last), 4 * g + 3.min(last)];
+        let q_ptrs = [
+          q.as_ptr().add(rows[0] * k),
+          q.as_ptr().add(rows[1] * k),
+          q.as_ptr().add(rows[2] * k),
+          q.as_ptr().add(rows[3] * k),
+        ];
+        let d_ptrs = [
+          d.as_ptr().add(rows[0] * blocks),
+          d.as_ptr().add(rows[1] * blocks),
+          d.as_ptr().add(rows[2] * blocks),
+          d.as_ptr().add(rows[3] * blocks),
+        ];
         let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
-        for i in (0..k).step_by(16) {
-          let xs = [0, 1, 2, 3].map(|c| vld1q_f32(x.as_ptr().add(i + 4 * c)));
-          for (j, acc) in acc.iter_mut().enumerate() {
-            let at = row(j) * k + i;
-            let v = vld1q_s8(q.as_ptr().add(at));
-            let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
-            let w = [vget_low_s16(lo), vget_high_s16(lo), vget_low_s16(hi), vget_high_s16(hi)];
-            for (a, (w, x)) in acc.iter_mut().zip(w.into_iter().zip(xs)) {
-              let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w)), d[at / 32]);
-              *a = vfmaq_f32(*a, w, x);
+        for blk in 0..blocks {
+          let xp = x.as_ptr().add(blk * 32);
+          let xs0 =
+            [vld1q_f32(xp), vld1q_f32(xp.add(4)), vld1q_f32(xp.add(8)), vld1q_f32(xp.add(12))];
+          let xs1 = [
+            vld1q_f32(xp.add(16)),
+            vld1q_f32(xp.add(20)),
+            vld1q_f32(xp.add(24)),
+            vld1q_f32(xp.add(28)),
+          ];
+          for j in 0..4 {
+            let scale = *d_ptrs[j].add(blk);
+            let qp = q_ptrs[j].add(blk * 32);
+            for (off, xs) in [(0, &xs0), (16, &xs1)] {
+              let v = vld1q_s8(qp.add(off));
+              let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
+              let w = [vget_low_s16(lo), vget_high_s16(lo), vget_low_s16(hi), vget_high_s16(hi)];
+              for c in 0..4 {
+                let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w[c])), scale);
+                acc[j][c] = vfmaq_f32(acc[j][c], w, xs[c]);
+              }
             }
           }
         }
@@ -444,27 +930,66 @@ mod x86 {
   }
 }
 
-/// `w · x` for each job `(w, x)`. Blocks of 64 rows go to four scoped threads (an M1/M2 has four
-/// performance cores) as they come free, so a thread on an efficiency core takes fewer.
-pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
-  let mut out = jobs.map(|(w, _)| vec![0.0; w.len()]);
-  let blocks = out.iter_mut().zip(jobs).flat_map(|(out, (w, x))| {
-    out.chunks_mut(64).enumerate().map(move |(i, out)| (w, x, 64 * i, out))
+/// `w · x` into each caller-owned `out` buffer. Blocks of 64 rows go to up to four pool threads
+/// (an M1/M2 has four performance cores) as they come free, so a thread on an efficiency core takes
+/// fewer.
+pub fn matvecs_into<const N: usize>(mut jobs: [(&Matrix, &[f32], &mut [f32]); N]) {
+  struct OutPtr(*mut f32);
+  // SAFETY: each atomic block index maps to a unique disjoint 64-row slice of one job's `out`.
+  unsafe impl Sync for OutPtr {}
+
+  struct Job<'a> {
+    w: &'a Matrix,
+    x: &'a [f32],
+    out: OutPtr,
+    len: usize,
+    blocks: usize,
+  }
+
+  let mut total = 0usize;
+  let jobs: [Job<'_>; N] = jobs.each_mut().map(|(w, x, out)| {
+    assert_eq!(out.len(), w.len());
+    let blocks = out.len().div_ceil(64);
+    total += blocks;
+    Job { w, x, out: OutPtr(out.as_mut_ptr()), len: out.len(), blocks }
   });
-  let blocks = Mutex::new(blocks);
-  let next = || blocks.lock().unwrap_or_else(PoisonError::into_inner).next();
+  if total == 0 {
+    return;
+  }
+  let next = AtomicUsize::new(0);
   let work = || {
-    while let Some((w, x, r0, out)) = next() {
-      w.rows(r0, x, out);
+    loop {
+      let mut idx = next.fetch_add(1, Ordering::Relaxed);
+      if idx >= total {
+        break;
+      }
+      let mut j = 0;
+      while j + 1 < N && idx >= jobs[j].blocks {
+        idx -= jobs[j].blocks;
+        j += 1;
+      }
+      let job = &jobs[j];
+      let r0 = 64 * idx;
+      let take = 64.min(job.len - r0);
+      // SAFETY: `(j, idx)` is claimed by at most one thread and `r0 + take <= job.len`.
+      let slice = unsafe { std::slice::from_raw_parts_mut(job.out.0.add(r0), take) };
+      job.w.rows(r0, job.x, slice);
     }
   };
-  std::thread::scope(|s| {
-    for _ in 1..4 {
-      s.spawn(work);
-    }
+  run_threads(p_cores().min(4).min(total), &work);
+}
 
-    work();
+/// `w · x` for each job `(w, x)`. Blocks of 64 rows go to up to four pool threads (an M1/M2 has
+/// four performance cores) as they come free, so a thread on an efficiency core takes fewer.
+#[cfg(test)]
+pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
+  let mut out = jobs.map(|(w, _)| vec![0.0; w.len()]);
+  let mut it = out.iter_mut().zip(jobs);
+  let refs: [_; N] = std::array::from_fn(|_| {
+    let (o, (w, x)) = it.next().unwrap();
+    (w, x, o.as_mut_slice())
   });
+  matvecs_into(refs);
   out
 }
 
@@ -473,6 +998,12 @@ mod tests {
   use half::f16;
 
   use crate::gguf::{Gguf, Type};
+
+  #[test]
+  #[should_panic(expected = "dot product slices must have equal lengths")]
+  fn dot_rejects_mismatched_slices() {
+    super::dot(&[1.0], &[]);
+  }
 
   #[test]
   fn matmul_matches_dot() {
@@ -523,5 +1054,157 @@ mod tests {
       let [got] = super::matvecs([(&w, &x)]);
       assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want, "{ty:?}");
     }
+  }
+
+  #[test]
+  fn pool_blocks_and_recovers_after_panics() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if super::threads() < 2 {
+      return;
+    }
+    let pool = super::Pool::new();
+    let is_worker = || std::thread::current().name().is_some_and(|n| n.starts_with("wavo-cpu-"));
+
+    // Hold the worker until the caller enters the blocking Condvar wait (`done.waiting == true`).
+    let blocked = AtomicBool::new(false);
+    pool.run_threads(2, &|| {
+      if is_worker() {
+        while !pool.done.waiting.load(Ordering::Acquire) {
+          std::thread::yield_now();
+        }
+        // Caller holds `done.lock` while publishing `waiting`; acquiring it proves it entered
+        // `wait`.
+        drop(pool.done.lock.lock().unwrap());
+        blocked.store(true, Ordering::Relaxed);
+      }
+    });
+    assert!(blocked.load(Ordering::Relaxed));
+    assert_eq!(pool.workers.lock().unwrap().len(), 1, "pool should grow lazily");
+
+    // Caller panic on the pool poisons its lock, and later calls still recover it.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      pool.run_threads(2, &|| {
+        if !is_worker() {
+          panic!("caller boom");
+        }
+      });
+    }));
+    assert!(res.is_err());
+
+    // Worker panic propagates to the caller and leaves the pool reusable.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      pool.run_threads(2, &|| {
+        if is_worker() {
+          panic!("worker boom");
+        }
+      });
+    }));
+    assert!(res.is_err());
+
+    // Subsequent work still runs on the persistent worker thread (not inline fallback).
+    let reused = AtomicBool::new(false);
+    pool.run_threads(2, &|| {
+      if is_worker() {
+        reused.store(true, Ordering::Relaxed);
+      }
+    });
+    assert!(reused.load(Ordering::Relaxed), "expected pool worker reuse after panics");
+  }
+
+  #[test]
+  fn concurrent_run_threads_reuse_pools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, OnceLock};
+    if super::threads() < 2 {
+      return;
+    }
+    let slots: [OnceLock<super::Pool>; super::POOL_SLOTS] =
+      [const { OnceLock::new() }; super::POOL_SLOTS];
+    let is_worker = || std::thread::current().name().is_some_and(|n| n.starts_with("wavo-cpu-"));
+    let callers = super::POOL_SLOTS;
+    let barrier = Barrier::new(callers);
+    let worker_hits = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+      for _ in 0..callers {
+        s.spawn(|| {
+          let caller = std::thread::current().id();
+          super::run_threads_on(&slots, 2, &|| {
+            if std::thread::current().id() != caller {
+              if is_worker() {
+                worker_hits.fetch_add(1, Ordering::Relaxed);
+              }
+              barrier.wait();
+            }
+          });
+        });
+      }
+    });
+    assert_eq!(worker_hits.load(Ordering::Relaxed), callers);
+  }
+
+  #[test]
+  fn run_threads_clamps_above_available_parallelism() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let slots: [OnceLock<super::Pool>; 1] = [OnceLock::new()];
+    let ran = AtomicUsize::new(0);
+    super::run_threads_on(&slots, super::threads() + 4, &|| {
+      ran.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(ran.load(Ordering::Relaxed), super::threads());
+  }
+
+  #[test]
+  fn perf_core_count_across_apple_silicon_tiers() {
+    assert_eq!(
+      super::perf_core_count(&[(4, Some("Performance")), (4, Some("Efficiency"))]),
+      Some(4)
+    );
+    assert_eq!(
+      super::perf_core_count(&[(12, Some("Performance")), (4, Some("Efficiency"))]),
+      Some(12)
+    );
+    assert_eq!(super::perf_core_count(&[(6, Some("Super")), (12, Some("Performance"))]), Some(18));
+    assert_eq!(
+      super::perf_core_count(&[
+        (6, Some("Super")),
+        (12, Some("Performance")),
+        (4, Some("Efficiency")),
+      ]),
+      Some(18)
+    );
+    assert_eq!(
+      super::perf_core_count(&[(4, Some("Efficiency")), (8, Some("Performance"))]),
+      Some(8)
+    );
+    assert_eq!(super::perf_core_count(&[(8, None)]), Some(8));
+    assert_eq!(super::perf_core_count(&[(4, None), (4, None)]), Some(4));
+    assert_eq!(super::perf_core_count(&[(4, Some("Efficiency"))]), None);
+    assert_eq!(super::perf_core_count(&[]), None);
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn cli_qos_reaches_caller_and_existing_pool_workers() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let pool = super::Pool::new();
+    pool.run_threads(2, &|| {});
+
+    super::cli_user_initiated_qos();
+    assert_eq!(super::macos::current_qos(), super::macos::QOS_CLASS_USER_INITIATED);
+    if super::threads() < 2 {
+      return;
+    }
+
+    let caller = std::thread::current().id();
+    let worker_qos = AtomicU32::new(0);
+    pool.run_threads(2, &|| {
+      if std::thread::current().id() != caller {
+        worker_qos.store(super::macos::current_qos(), Ordering::Relaxed);
+      }
+    });
+    assert_eq!(worker_qos.load(Ordering::Relaxed), super::macos::QOS_CLASS_USER_INITIATED);
   }
 }
