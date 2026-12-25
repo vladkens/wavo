@@ -240,6 +240,50 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-30, Radeon 760M (RADV PHOENIX): schedule two output row tiles together so adjacent
+  workgroups read the same weights. Enable for cooperative GEMMs when N and K are both at least
+  1024. `wavo bench -n 10` A/B/A against the Wave64 staging branch, Q8_0 warm medians in ms:
+  Parakeet Ultra `jfk` 131.1 / 112.9 / 130.3 and `dots` 394.2 / 366.6 / 398.7, GigaAM v3
+  `ru-long` 192.0 / 192.4 / 193.1. All three transcripts matched byte for byte.
+
+- 2026-11-30, all models, AMD Radeon 760M (RADV PHOENIX, Wave64): padded `gemm_fast.wgsl` shared
+  fragment stride on wide tiles (`TF = F + 4 = 20` halfs when `WIDE`) to eliminate LDS bank
+  conflicts, halved `ct` to `8 * F * F` floats flushed in two quadrant halves (`flush2`, keeping
+  total LDS at 28 KiB, 2 workgroups/WGP), and widened `KS >= 32` staging to 8 activations (`stage_a8`),
+  16 `Q8_0`/`F16` weights (`stage_q8_16`/`stage_w16_f16`), or 8 `F32` weights (`stage_f32_8`) per thread. `wavo bench -n 10`
+  A/B/A against `feat/radv-wave64-wmma` (`--device 1`): Parakeet Ultra `dots` `466.9 / 402.2 / 465.0`
+  (−13.7%), `jfk` `185.7 / 159.7 / 184.7` (−13.8%); GigaAM v3 `ru-long` `232.4 / 199.8 / 236.4`
+  (−14.8%); Whisper Turbo `jfk` `1251.9 / 1094.2 / 1287.7` (−13.8%) ms. Rejected on 760M: `TF = F + 2`
+  (36-byte unaligned stride, Q8 `244 -> 369` ms), `pa[4]+pw[4]` software prefetch (232 VGPRs, Q8
+  `244 -> 390` ms), `ct = 4 * F * F` (81 KiB L1I overflow, Q8 `244 -> 266` ms), `ROWS = 64, KS = 64`
+  (doubled W reads, Q8 `244 -> 317` ms), and `subgroupShuffle` on `Q8_0` scales (`190 -> 203` ms in
+  `--profile`). Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, all models, AMD Radeon 760M Graphics (RADV PHOENIX, Mesa 26.3.1, GFX1103): enabled
+  16×16 F16→F32 cooperative matrices (`gemm_fast.wgsl`, `flash_f16.wgsl`) in Wave64 (`WG = 256`,
+  probe `[64.0, 4.0]`), made `subgroup.wgsl` (`group_sums` via 5-step `subgroupShuffleXor`,
+  `reduce` via `subgroupAdd(1u)` and subgroup-reduced partials when `count <= width`) safe on
+  64-lane waves, set `KS = 32` at `F = 16, wave = 64`, and tuned `tile_rows` for 8-CU
+  `IntegratedGpu` (`cols * m4 < 8` fallback, `ROWS = 128` when `m8 * cols >= 16 && m8 * 4 <= m4 * 3`). `wavo bench -n 10` A/B/A against `main` (`--device 1`):
+  Parakeet Ultra `jfk` `210.0 / 158.7 / 213.8`, `dots` `626.8 / 473.1 / 626.0`; GigaAM v3 `ru-short`
+  `120.8 / 84.9 / 117.6`, `ru-long` `346.0 / 233.3 / 345.9`; Whisper Turbo `jfk` `1886.8 / 1160.7 /
+  1859.0`; Moonshine Base `dots` `299.3 / 266.6 / 298.7` ms. Transcripts on 760M match `main`
+  byte-for-byte across all four families. Kept.
+
+- 2026-11-21, Apple M1 (Metal), `gemm_fast.wgsl` cooperative staging:
+  - Keeping F16 weights directly in `f16` via a dedicated `gemm_f16` module variant reading
+    `@group(0) @binding(3) wf16: array<vec4<f16>>` instead of `unpack2x16float` + `f16(...)`
+    (Naga 30.0.2 rejects `bitcast<vec2<f16>>(u32)` because `bitcast` preserves 32-bit element
+    width): `gpu::tests::gemm` and smoke + `whisper_large_v3_turbo` fixtures exact; M1 warm
+    medians within noise (`gigaam-v3` `ru-long` 409.5 vs 409.6 ms; `parakeet-v3` `jfk` 285.5 /
+    291.8 / 276.7 ms, min 272.4 / 271.8 / 262.4 ms). Kept (avoids redundant f16→f32→f16
+    conversions in `stage_w_f16`).
+  - Contiguous K staging (`STRIDE = KS + 8` row stride, `coopLoad<BM>` transpose for W instead of
+    scalar scatter in `stage_w`): fixtures exact, but slower on M1 Metal (`gigaam-v3` `ru-long`
+    A/B/A 458.2 / 482.2 / 457.0 ms, +5.2%; `parakeet-v3` `jfk` 293.4 / 305.9 / 281.2 ms, min
+    273.0 / 285.5 / 273.7 ms). Rejected on M1 Metal (`simdgroup_load` with transpose and padded
+    shared-memory stride cost more than the pre-transposed fragment staging).
+
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
   the rejection of rounding `a` in the 2026-10-09 entry on rounding W below, now that a fixture
@@ -386,6 +430,28 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
   pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
   vs 197, `dots` 669 vs 689 ms.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): replaced
+  `flash_f16.wgsl`'s per-key conditional `sc` loads and second `sc` read in the softmax loop with
+  branchless `vec4<f32>` LDS loads into `sv: array<vec4<f32>, KEYS / 4>`, `select` masking by
+  `lim`, and contiguous 4-half `kv` writes (removing the per-key `s_cbranch_execz` / `lgkmcnt(0)`
+  stalls in RADV's ISA), and narrowed `KS`/`KV` from `72`/`40` to `68`/`36` (`VT = 2304`,
+  `kv: array<f16, 4608>`, 1 KiB less LDS) for 16-row conflict-free 8-byte strides. `wavo bench`
+  A/B/A (`--device 760M`): GigaAM v3 Q8_0 `ru-long` (`-n 10`) `174.9 / 168.9 / 175.5` (min
+  `173.1 / 166.9 / 173.7`), Moonshine Base `dots` (`-n 10`) `243.8 / 229.5 / 252.8` (min
+  `233.0 / 227.6 / 234.1`) ms. Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
+  `flash_f16.wgsl` from 64-key to 32-key blocks (`KV = 40`, `SS = 36`), aliased `kt`/
+  `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
+  to 3 workgroups/WGP; 104 VGPRs), changed `put_v` to write transposed `[64][KV]` so `pv()` reads
+  columns contiguously with `coopLoad<BM>`, and switched softmax to `exp2` with pre-scaled logits
+  and a `j0 > 0` rescale guard. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  `whisper-turbo` `jfk` `1332.2 / 1211.1 / 1303.6` (min `1321.2 / 1205.4 / 1297.8`, −8.1%),
+  `gigaam-v3` `ru-long` `231.3 / 221.7 / 231.6` (min `227.9 / 218.0 / 226.2`, −4.2%),
+  `moonshine-base` `dots` `258.4 / 253.6 / 261.5` (min `257.3 / 251.3 / 258.4`, −2.4%) ms. A 24 KiB
+  2-WGP layout regressed Whisper `flash` (`277 -> 402` ms in `--profile`). Byte-identical transcripts
+  across Whisper Turbo, GigaAM v3, GigaAM v3 e2e-ctc, and Moonshine Base. Kept.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and

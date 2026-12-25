@@ -95,7 +95,7 @@ pub enum Kernels {
   Portable,
   /// Subgroup kernels on 8×8 cooperative matrices of F32 and F16: Apple GPUs.
   Matrix8,
-  /// The GEMM and flash attention on 16×16 F16 cooperative matrices: NVIDIA GPUs.
+  /// The GEMM and flash attention on 16×16 F16 cooperative matrices: NVIDIA and RADV Wave64 GPUs.
   Matrix16,
   /// [`Matrix8`](Self::Matrix8) with the GEMM on the Metal 4 tensor API: Apple M5 / A19 and newer.
   Tensor,
@@ -151,12 +151,7 @@ fn adapter_at(index: Option<usize>) -> Result<wgpu::Adapter> {
 
 /// The kernels `adapter`'s features allow, before their probes.
 fn kernels(adapter: &wgpu::Adapter) -> Kernels {
-  match fast_size(adapter) {
-    Some(8) if tensor_gpu(adapter) => Kernels::Tensor,
-    Some(8) => Kernels::Matrix8,
-    Some(_) => Kernels::Matrix16,
-    None => Kernels::Portable,
-  }
+  choose_kernels(&AdapterFacts::from(adapter)).kernels()
 }
 
 impl Device {
@@ -337,44 +332,279 @@ impl Portable {
   }
 }
 
-/// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, conv_glu, flash attention and
-/// relative attention, before their probes. With F = 16 only the GEMM and flash attention (its own
-/// kernel on f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast
-/// LayerNorm and conv_glu were slower.
-type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 4]);
+/// Compiled fast GEMM pipelines: 4F-row (`short`) and 8F-row (`tall`) tiles per weight type.
+#[derive(Clone)]
+struct FastGemm {
+  size: MatrixSize,
+  short: [Pipeline; 3],
+  tall: [Pipeline; 3],
+}
 
-/// Compiles the fast kernels for F×F cooperative matrices; `None` if any fails.
-fn compile_fast(device: &wgpu::Device, f: usize) -> Option<FastPipelines> {
+/// Compiled fast kernels (before their subgroup layout probes).
+///
+/// With F = 16 only the GEMM and flash attention (its own kernel on f16 operands) are compiled:
+/// relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast `LayerNorm` and
+/// `conv_glu` were slower.
+#[derive(Clone)]
+struct FastPipelines {
+  gemm: FastGemm,
+  layer_norm: Option<Pipeline>,
+  conv_glu: Option<Pipeline>,
+  attention: Option<Pipeline>,
+  relative: Option<Pipeline>,
+}
+
+/// Cooperative-matrix tile edge length for fast kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixSize {
+  /// 8×8 cooperative matrices (Apple GPUs).
+  M8,
+  /// 16×16 cooperative matrices (NVIDIA and AMD RADV GPUs).
+  M16,
+}
+
+impl MatrixSize {
+  const fn dim(self) -> u16 {
+    match self {
+      Self::M8 => 8,
+      Self::M16 => 16,
+    }
+  }
+}
+
+/// Weight storage types compiled into `gemm_fast.wgsl`, matching `WTYPE` overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum GemmWeight {
+  F32 = 0,
+  F16 = 1,
+  Q8_0 = 2,
+}
+
+impl GemmWeight {
+  const ALL: [Self; 3] = [Self::F32, Self::F16, Self::Q8_0];
+}
+
+/// PCI hardware vendor reported by `wgpu::AdapterInfo::vendor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vendor {
+  Amd,
+  Nvidia,
+  Intel,
+  Llvmpipe,
+  Other(u32),
+}
+
+impl From<u32> for Vendor {
+  fn from(id: u32) -> Self {
+    match id {
+      0x1002 => Self::Amd,
+      0x10de => Self::Nvidia,
+      0x8086 => Self::Intel,
+      0x10005 => Self::Llvmpipe,
+      other => Self::Other(other),
+    }
+  }
+}
+
+impl Vendor {
+  const fn id(self) -> u32 {
+    match self {
+      Self::Amd => 0x1002,
+      Self::Nvidia => 0x10de,
+      Self::Intel => 0x8086,
+      Self::Llvmpipe => 0x10005,
+      Self::Other(id) => id,
+    }
+  }
+}
+
+/// GPU driver implementation parsed from `wgpu::AdapterInfo` (separate from `wgpu::Backend` and
+/// `Vendor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Driver {
+  Metal,
+  Dx12,
+  Radv,
+  Nvidia,
+  Nvk,
+  AmdProprietary,
+  Amd,
+  Intel,
+  Llvmpipe,
+  MoltenVk,
+  Other,
+}
+
+impl Driver {
+  /// Maps Vulkan's `VkPhysicalDeviceDriverPropertiesKHR::driverName` (`wgpu::AdapterInfo::driver`)
+  /// to a known driver.
+  fn from_vulkan_name(name: &str) -> Option<Self> {
+    match name {
+      "radv" => Some(Self::Radv),
+      "NVIDIA" => Some(Self::Nvidia),
+      "NVK" => Some(Self::Nvk),
+      "AMD proprietary driver" => Some(Self::AmdProprietary),
+      "AMD open-source driver" => Some(Self::Amd),
+      "Intel open-source Mesa driver" | "Intel Corporation" => Some(Self::Intel),
+      "llvmpipe" => Some(Self::Llvmpipe),
+      "MoltenVK" => Some(Self::MoltenVk),
+      _ => None,
+    }
+  }
+}
+
+impl From<&wgpu::AdapterInfo> for Driver {
+  fn from(info: &wgpu::AdapterInfo) -> Self {
+    match info.backend {
+      wgpu::Backend::Metal => Self::Metal,
+      wgpu::Backend::Dx12 => Self::Dx12,
+      wgpu::Backend::Vulkan => {
+        Self::from_vulkan_name(&info.driver).unwrap_or_else(|| match Vendor::from(info.vendor) {
+          Vendor::Llvmpipe => Self::Llvmpipe,
+          Vendor::Nvidia => Self::Nvidia,
+          Vendor::Amd => Self::AmdProprietary,
+          Vendor::Intel => Self::Intel,
+          Vendor::Other(_) => Self::Other,
+        })
+      }
+      _ => Self::Other,
+    }
+  }
+}
+
+/// Whether the 16×16 Wave64 cooperative GEMM pairs two row tiles per workgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowTiling {
+  Single,
+  Paired,
+}
+
+/// 16×16 cooperative-matrix subgroup width and GEMM row tiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Matrix16 {
+  /// 32-lane subgroups (NVIDIA Vulkan).
+  Wave32,
+  /// 64-lane subgroups (AMD RADV Vulkan).
+  Wave64(RowTiling),
+}
+
+impl Matrix16 {
+  const fn flash_f16_prelude(self) -> &'static str {
+    match self {
+      Self::Wave32 => {
+        concat!("enable f16;\n", "enable wgpu_cooperative_matrix;\n", "const WG: u32 = 128u;\n")
+      }
+      Self::Wave64(_) => {
+        concat!("enable f16;\n", "enable wgpu_cooperative_matrix;\n", "const WG: u32 = 256u;\n")
+      }
+    }
+  }
+}
+
+/// Supported cooperative-matrix tile size and subgroup layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastTier {
+  /// 8×8 cooperative matrices on 32-lane subgroups (Apple GPUs).
+  Matrix8,
+  /// 16×16 cooperative matrices on 32- or 64-lane subgroups.
+  Matrix16(Matrix16),
+}
+
+impl FastTier {
+  const fn matrix_size(self) -> MatrixSize {
+    match self {
+      Self::Matrix8 => MatrixSize::M8,
+      Self::Matrix16(_) => MatrixSize::M16,
+    }
+  }
+
+  const fn wave(self) -> u16 {
+    match self {
+      Self::Matrix8 | Self::Matrix16(Matrix16::Wave32) => 32,
+      Self::Matrix16(Matrix16::Wave64(_)) => 64,
+    }
+  }
+
+  const fn gemm_prelude(self) -> &'static str {
+    match self {
+      Self::Matrix8 => concat!(
+        "enable f16;\n",
+        "enable wgpu_cooperative_matrix;\n",
+        "const F: u32 = 8u;\n",
+        "alias AM = coop_mat8x8<f16, A>;\n",
+        "alias BM = coop_mat8x8<f16, B>;\n",
+        "alias CM = coop_mat8x8<f32, C>;\n",
+      ),
+      Self::Matrix16(_) => concat!(
+        "enable f16;\n",
+        "enable wgpu_cooperative_matrix;\n",
+        "const F: u32 = 16u;\n",
+        "alias AM = coop_mat16x16<f16, A>;\n",
+        "alias BM = coop_mat16x16<f16, B>;\n",
+        "alias CM = coop_mat16x16<f32, C>;\n",
+      ),
+    }
+  }
+
+  const fn gemm_overrides(self) -> &'static [(&'static str, f64)] {
+    match self {
+      Self::Matrix8 | Self::Matrix16(Matrix16::Wave32) => &[],
+      Self::Matrix16(Matrix16::Wave64(RowTiling::Single)) => &[("WG", 256.0), ("KS", 32.0)],
+      Self::Matrix16(Matrix16::Wave64(RowTiling::Paired)) => {
+        &[("WG", 256.0), ("KS", 32.0), ("PAIR_ROWS", 1.0)]
+      }
+    }
+  }
+}
+
+/// Compiles the fast kernels for `tier`; `None` if any fails.
+fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> {
   // Error scopes are per thread.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
-  let source = include_str!("gemm_fast.wgsl")
-    .replace("F: u32 = 8u", &format!("F: u32 = {f}u"))
-    .replace("8x8", &format!("{f}x{f}"));
-  let gemm = module(device, &source);
-  let gemm: Vec<_> = (0..6)
-    .map(|i| {
-      let constants = [("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
-      pipeline(device, &gemm, "gemm", &constants)
+  let size = tier.matrix_size();
+  let f = size.dim();
+  let source = format!("{}{}", tier.gemm_prelude(), include_str!("gemm_fast.wgsl"));
+  let packed_module = module(device, &source);
+  // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed view
+  // (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL forbids one
+  // entry point from statically referencing both bindings at the same slot, so compile a separate
+  // module calling `stage_wf16_tile` rather than duplicating the ~90-line `fn gemm` body.
+  let f16_module =
+    module(device, &source.replace("stage_w_tile(n0, k0, lane)", "stage_wf16_tile(n0, k0, lane)"));
+  let compile_row = |rows: u16| {
+    GemmWeight::ALL.map(|ty| {
+      let shader = match ty {
+        GemmWeight::F16 => &f16_module,
+        GemmWeight::F32 | GemmWeight::Q8_0 => &packed_module,
+      };
+      let mut constants = vec![("WTYPE", f64::from(ty as u8)), ("ROWS", f64::from(rows))];
+      constants.extend_from_slice(tier.gemm_overrides());
+      pipeline(device, shader, "gemm", &constants)
     })
-    .collect();
-  let kernels = (f == 8).then(|| {
-    let ops = module(device, include_str!("ops_fast.wgsl"));
-    let relative = module(device, include_str!("attention_fast.wgsl"));
-    let flash = module(device, include_str!("flash.wgsl"));
-    [
-      pipeline(device, &ops, "layer_norm", &[]),
-      pipeline(device, &ops, "conv_glu", &[]),
-      pipeline(device, &flash, "flash", &[]),
-      pipeline(device, &relative, "attention", &[]),
-    ]
-  });
-  let kernels = kernels.map(|k| k.map(Some)).unwrap_or_else(|| {
-    let flash = module(device, include_str!("flash_f16.wgsl"));
-    [None, None, Some(pipeline(device, &flash, "flash", &[])), None]
-  });
+  };
+  let gemm = FastGemm { size, short: compile_row(4 * f), tall: compile_row(8 * f) };
+  let (layer_norm, conv_glu, attention, relative) = match tier {
+    FastTier::Matrix8 => {
+      let ops = module(device, include_str!("ops_fast.wgsl"));
+      let relative = module(device, include_str!("attention_fast.wgsl"));
+      let flash = module(device, include_str!("flash.wgsl"));
+      (
+        Some(pipeline(device, &ops, "layer_norm", &[])),
+        Some(pipeline(device, &ops, "conv_glu", &[])),
+        Some(pipeline(device, &flash, "flash", &[])),
+        Some(pipeline(device, &relative, "attention", &[])),
+      )
+    }
+    FastTier::Matrix16(m16) => {
+      let source = format!("{}{}", m16.flash_f16_prelude(), include_str!("flash_f16.wgsl"));
+      let flash = module(device, &source);
+      (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
+    }
+  };
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some((gemm, kernels))
+  (errors == 0).then_some(FastPipelines { gemm, layer_norm, conv_glu, attention, relative })
 }
 
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`
@@ -391,16 +621,13 @@ struct Decoder {
 
 #[derive(Default)]
 struct Fast {
-  /// F of the GEMM's F×F cooperative matrices: 8 (Apple) or 16; 0 without the fast GEMM.
-  size: usize,
-  gemm: Option<Vec<Pipeline>>,
+  /// Kept fast GEMM pipelines paired with their cooperative-matrix tile size.
+  gemm: Option<FastGemm>,
   layer_norm: Option<Pipeline>,
   conv_glu: Option<Pipeline>,
-  /// Flash attention: `flash.wgsl` (F = 8, head_dim 32..64) or `flash_f16.wgsl` (F = 16,
-  /// head_dim ≤ 64), both in steps of 4.
-  attention: Option<Pipeline>,
-  /// F of the kept flash attention, independent of the GEMM's probe; 0 without it.
-  attention_size: usize,
+  /// Flash attention: `flash.wgsl` (`M8`, `head_dim` 32..64) or `flash_f16.wgsl` (`M16`,
+  /// `head_dim` ≤ 64), both in steps of 4, paired with its tile size independently of `gemm`.
+  attention: Option<(MatrixSize, Pipeline)>,
   /// Flash attention with relative positions for head_dim ≤ 128.
   relative: Option<Pipeline>,
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
@@ -499,16 +726,19 @@ impl Gpu {
       forced.check(&adapter)?;
     }
 
-    let info = Device::new(&adapter.get_info(), Kernels::Portable);
-    let portable = matches!(forced, Some(Forced::Portable(_)));
-    let size = if fast && !portable { fast_size(&adapter) } else { None };
-    let fast = size.is_some();
-    let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
-    let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-    let mappable = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+    let adapter_info = adapter.get_info();
+    let info = Device::new(&adapter_info, Kernels::Portable);
+    let choice = choose_kernels(&AdapterFacts::from(&adapter));
+    let (tier, tensor) = match (fast, forced) {
+      (false, _) | (_, Some(Forced::Portable(_))) => (None, false),
+      (true, Some(Forced::Matrix8)) => (choice.fast_tier(), false),
+      (true, Some(Forced::Tensor) | None) => (choice.fast_tier(), choice.uses_tensor()),
+    };
+    let cpu = adapter_info.device_type == wgpu::DeviceType::Cpu;
+    let mappable = adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
     let mut features = wgpu::Features::IMMEDIATES;
-    if fast {
+    if tier.is_some() {
       features |= COOP;
     }
     if mappable {
@@ -528,7 +758,7 @@ impl Gpu {
         ..Default::default()
       },
       // SAFETY: cooperative matrices are only used by the bundled kernels, after a probe.
-      experimental_features: if fast {
+      experimental_features: if tier.is_some() {
         unsafe { wgpu::ExperimentalFeatures::enabled() }
       } else {
         wgpu::ExperimentalFeatures::disabled()
@@ -547,13 +777,13 @@ impl Gpu {
     // The fast kernels compile on a second thread meanwhile.
     let (kernels, (compiled, tensor)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
-        let fast = size.and_then(|f| compile_fast(&device, f));
+        let fast = tier.and_then(|t| compile_fast(&device, t));
         (fast, if tensor { compile_tensor(&device) } else { None })
       });
-      let tile = match (forced, size, cpu) {
+      let tile = match (forced, tier, cpu) {
         (Some(Forced::Portable(tile)), ..) => tile,
         (_, _, true) => [64, 64],
-        (_, Some(16), _) => [128, 32],
+        (_, Some(FastTier::Matrix16(_)), _) => [128, 32],
         _ => [128, 64],
       };
       (Portable::new(&device, tile), compiled.join().unwrap())
@@ -587,8 +817,8 @@ impl Gpu {
       failure,
       halves: Mutex::new(None),
     };
-    if let (Some(size), Some(compiled)) = (size, compiled) {
-      gpu.fast = gpu.probe(size, compiled);
+    if let (Some(tier), Some(compiled)) = (tier, compiled) {
+      gpu.fast = gpu.probe(tier, compiled);
     }
     gpu.fast.tensor = tensor;
     if gpu.fast.tensor.is_some() && !gpu.probe_tensor() {
@@ -600,11 +830,11 @@ impl Gpu {
     }
 
     // The tensor GEMM runs even when the 8×8 one failed its probe.
-    gpu.info.kernels = match gpu.fast.size {
+    gpu.info.kernels = match gpu.fast.gemm.as_ref().map(|g| g.size) {
       _ if gpu.fast.tensor.is_some() => Kernels::Tensor,
-      8 => Kernels::Matrix8,
-      16 => Kernels::Matrix16,
-      _ => Kernels::Portable,
+      Some(MatrixSize::M8) => Kernels::Matrix8,
+      Some(MatrixSize::M16) => Kernels::Matrix16,
+      None => Kernels::Portable,
     };
     Ok(gpu)
   }
@@ -647,12 +877,15 @@ impl Gpu {
   }
 
   /// Keeps each fast kernel whose probe reports its subgroup layout. With all params zero a
-  /// kernel sees an empty problem and writes its layout, `subgroups` of 32 lanes, to its output.
-  /// The probes run in one submission; a device error turns them all off.
-  fn probe(&self, size: usize, compiled: FastPipelines) -> Fast {
-    let (gemm, [layer_norm, conv_glu, attention, relative]) = compiled;
+  /// kernel sees an empty problem and writes its layout, `subgroups` of `tier.wave()` lanes, to
+  /// its output. The probes run in one submission; a device error turns them all off.
+  fn probe(&self, tier: FastTier, compiled: FastPipelines) -> Fast {
+    let size = tier.matrix_size();
+    let wave = f32::from(tier.wave());
+    let FastPipelines { gemm, layer_norm, conv_glu, attention, relative } = compiled;
     // Per kernel: bindings, the output's, params and subgroups.
-    let mut probes: Vec<_> = gemm.into_iter().map(|k| (Some(k), 5, 2, 6, 4.0)).collect();
+    let mut probes: Vec<_> =
+      gemm.short.into_iter().chain(gemm.tall).map(|k| (Some(k), 5, 2, 6, 4.0)).collect();
     probes.extend([
       (layer_norm, 6, 3, 4, 4.0),
       (conv_glu, 6, 5, 6, 4.0),
@@ -685,23 +918,21 @@ impl Gpu {
     let range = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten();
     let got: Vec<f32> = range.map(|r| bytemuck::cast_slice(&r).to_vec()).unwrap_or_default();
     let mut kept = (probes.into_iter().enumerate()).map(|(i, (k, .., subgroups))| {
-      k.filter(|_| got.get(2 * i..2 * i + 2) == Some(&[32.0, subgroups][..]))
+      k.filter(|_| got.get(2 * i..2 * i + 2) == Some(&[wave, subgroups][..]))
     });
     let mut next = || kept.next().flatten();
     // All six GEMMs are taken before any is checked, so the kernels after them stay in place.
-    let gemm: Vec<_> = (0..6).map(|_| next()).collect();
-    let gemm: Option<Vec<_>> = gemm.into_iter().collect();
+    let short = [next(), next(), next()];
+    let tall = [next(), next(), next()];
+    let gemm = match (short, tall) {
+      ([Some(s0), Some(s1), Some(s2)], [Some(t0), Some(t1), Some(t2)]) => {
+        Some(FastGemm { size: gemm.size, short: [s0, s1, s2], tall: [t0, t1, t2] })
+      }
+      _ => None,
+    };
     let (layer_norm, conv_glu, attention, relative) = (next(), next(), next(), next());
-    Fast {
-      size: if gemm.is_some() { size } else { 0 },
-      gemm,
-      layer_norm,
-      conv_glu,
-      attention_size: if attention.is_some() { size } else { 0 },
-      attention,
-      relative,
-      tensor: None,
-    }
+    let attention = attention.map(|k| (size, k));
+    Fast { gemm, layer_norm, conv_glu, attention, relative, tensor: None }
   }
 
   /// An uninitialized storage buffer of `len` f32s.
@@ -873,7 +1104,7 @@ impl Gpu {
   fn decoder(&self) -> &Decoder {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
-      let fast = self.fast.size != 0;
+      let fast = self.fast.gemm.is_some();
       let source =
         |s: &str| if fast { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
       let gemm = match fast {
@@ -921,29 +1152,45 @@ impl Gpu {
     })
   }
 
-  /// The rows of the fast GEMM's tile for `m` rows of `n` outputs, or `None` for the portable GEMM.
-  fn tile_rows(&self, n: usize, m: usize) -> Option<usize> {
-    self.fast.gemm.as_ref()?;
-    let short = 4 * self.fast.size;
-    let (cols, m8, m4) = (n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));
-    // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64 ones
-    // on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
-    if short == 64 && cols * m4 < 16 {
+  /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.
+  fn fast_gemm(&self, l: &Linear, m: usize) -> Option<(&Pipeline, [usize; 3])> {
+    let g = self.fast.gemm.as_ref()?;
+    let short = 4 * usize::from(g.size.dim());
+    let (cols, m8, m4) = (l.n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));
+    let (min_wgs, row_wgs, row_num, row_den) = match (g.size, self.info.kind) {
+      (MatrixSize::M16, DeviceKind::IntegratedGpu) => (8, 16, 4, 3),
+      // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64
+      // ones on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
+      (MatrixSize::M16, _) => (16, 64, 20, 11),
+      (MatrixSize::M8, _) => (0, 64, 20, 11),
+    };
+    if cols * m4 < min_wgs {
       return None;
     }
     // 8F-row tiles unless they leave few workgroups or pad more rows than 4F-row ones.
-    Some(if m8 * cols >= 64 && m8 * 20 <= m4 * 11 { 2 * short } else { short })
+    let (k, row_tiles) = if m8 * cols >= row_wgs && m8 * row_num <= m4 * row_den {
+      (&g.tall[l.ty], m8)
+    } else {
+      (&g.short[l.ty], m4)
+    };
+    Some((k, [cols, row_tiles, 1]))
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
-    let (k, min, max, step) = match (relative, self.fast.attention_size) {
-      (true, _) => (&self.fast.relative, 8, 128, 8),
-      (false, 8) => (&self.fast.attention, 32, 64, 4),
-      (false, _) => (&self.fast.attention, 4, 64, 4),
-    };
+    if relative {
+      return self
+        .fast
+        .relative
+        .as_ref()
+        .filter(|_| (8..=128).contains(&head_dim) && head_dim.is_multiple_of(8));
+    }
+    let (size, k) = self.fast.attention.as_ref()?;
     // Apple's kernel takes wider heads in blocks of 64 v columns.
-    let wide = !relative && self.fast.attention_size == 8 && head_dim.is_multiple_of(32);
-    k.as_ref().filter(|_| wide || (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
+    let (min, wide) = match size {
+      MatrixSize::M8 => (32, head_dim.is_multiple_of(32)),
+      MatrixSize::M16 => (4, false),
+    };
+    (wide || (min..=64).contains(&head_dim) && head_dim.is_multiple_of(4)).then_some(k)
   }
 
   /// Whether the portable path has a flash kernel for heads of `head_dim`.
@@ -1165,38 +1412,227 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
   wgpu::Instance::new(desc)
 }
 
-/// F of the F×F cooperative matrices the fast kernels use on `adapter`, which needs 32-lane
-/// subgroups: 8 with 8×8 matrices of F32 and of F16 into F32 (Apple GPUs; all fast kernels), else
-/// 16 with 16×16 F16 into F32 (the GEMM and flash attention), on NVIDIA only so far. AMD's Windows
-/// driver (25.10, Radeon 610M) reports the same 16×16 shape but crashes the process while compiling
-/// any shader that uses it, which no probe can catch; other drivers are untested.
-fn fast_size(adapter: &wgpu::Adapter) -> Option<usize> {
-  use wgpu::CooperativeScalarType::{F16, F32};
-  let info = adapter.get_info();
-  let matrices = adapter.cooperative_matrix_properties();
-  let has = |f, ab| {
-    let shape = (f, f, f, ab, F32);
-    matrices.iter().any(|p| (p.m_size, p.n_size, p.k_size, p.ab_type, p.cr_type) == shape)
-  };
-  if !adapter.features().contains(COOP)
-    || !(info.subgroup_min_size..=info.subgroup_max_size).contains(&32)
-  {
-    return None;
-  }
-  const NVIDIA: u32 = 0x10de;
-  if has(8, F32) && has(8, F16) {
-    Some(8)
-  } else {
-    (has(16, F16) && info.vendor == NVIDIA).then_some(16)
+/// GPU silicon whose fast-kernel tuning differs from its driver's default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Silicon {
+  /// Apple M5 / A19 and newer, with Metal 4 neural accelerators.
+  AppleM5OrNewer,
+  /// AMD Phoenix (Radeon 760M/780M, PCI device `0x15bf`), where paired GEMM row tiles win.
+  AmdPhoenix,
+  Generic,
+}
+
+impl From<&wgpu::AdapterInfo> for Silicon {
+  fn from(info: &wgpu::AdapterInfo) -> Self {
+    const AMD_PHOENIX: u32 = 0x15bf;
+    match (Vendor::from(info.vendor), info.device) {
+      (Vendor::Amd, AMD_PHOENIX) => Self::AmdPhoenix,
+      _ if tensor_chip(&info.name) => Self::AppleM5OrNewer,
+      _ => Self::Generic,
+    }
   }
 }
 
-/// Whether `adapter` may take the tensor GEMM: Apple M5 / A19 and newer, whose GPU cores have
-/// neural accelerators (ggml's rule). On an M2 the tensor API ran 25–30% slower than the 8×8 GEMM.
-/// The compile check and the probe guard the rest.
-fn tensor_gpu(adapter: &wgpu::Adapter) -> bool {
-  adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
-    && tensor_chip(&adapter.get_info().name)
+/// What kernel tier selection depends on, from an adapter's info and features.
+struct AdapterFacts {
+  backend: wgpu::Backend,
+  driver: Driver,
+  vendor: Vendor,
+  silicon: Silicon,
+  device_type: wgpu::DeviceType,
+  features: wgpu::Features,
+  subgroups: [u32; 2],
+  matrices: Vec<wgpu::CooperativeMatrixProperties>,
+}
+
+impl From<&wgpu::Adapter> for AdapterFacts {
+  fn from(adapter: &wgpu::Adapter) -> Self {
+    let info = adapter.get_info();
+    Self {
+      backend: info.backend,
+      driver: Driver::from(&info),
+      vendor: Vendor::from(info.vendor),
+      silicon: Silicon::from(&info),
+      device_type: info.device_type,
+      features: adapter.features(),
+      subgroups: [info.subgroup_min_size, info.subgroup_max_size],
+      matrices: adapter.cooperative_matrix_properties(),
+    }
+  }
+}
+
+/// Why an 8×8 adapter does not also run the Metal 4 tensor GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TensorSkip {
+  NoPassthroughShaders,
+  ChipTooOld,
+}
+
+/// Why an adapter stays on the portable kernels instead of a cooperative-matrix tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortableReason {
+  Cpu,
+  MissingFeatures(wgpu::Features),
+  SubgroupWidth,
+  Matrix8NeedsWave32,
+  RadvNeedsWave64,
+  NvidiaNeedsWave32,
+  UnsupportedMatrix16Driver(Vendor),
+  NoMatrixShapes,
+}
+
+impl PortableReason {
+  fn describe(self) -> String {
+    use wgpu::Features;
+    match self {
+      Self::Cpu => "portable, CPU tiles".into(),
+      Self::MissingFeatures(missing) => {
+        let names = [
+          (Features::SUBGROUP, "subgroups"),
+          (Features::SUBGROUP_BARRIER, "subgroup barriers"),
+          (Features::SHADER_F16, "shader-f16"),
+          (Features::EXPERIMENTAL_COOPERATIVE_MATRIX, "cooperative matrices"),
+        ];
+        let list: Vec<_> =
+          names.into_iter().filter(|(flag, _)| missing.contains(*flag)).map(|(_, s)| s).collect();
+        format!("portable: no {}", list.join(", "))
+      }
+      Self::SubgroupWidth => "portable: the fast kernels need 32- or 64-lane subgroups".into(),
+      Self::Matrix8NeedsWave32 => "portable: the 8x8 fast kernels need 32-lane subgroups".into(),
+      Self::RadvNeedsWave64 => "portable: RADV 16x16 matrices need 64-lane subgroups".into(),
+      Self::NvidiaNeedsWave32 => "portable: NVIDIA 16x16 matrices need 32-lane subgroups".into(),
+      Self::UnsupportedMatrix16Driver(vendor) => {
+        format!(
+          "portable: 16x16 matrices run on NVIDIA and RADV only so far, vendor 0x{:04x}",
+          vendor.id()
+        )
+      }
+      Self::NoMatrixShapes => "portable: no 8x8 or 16x16 matrices into f32".into(),
+    }
+  }
+}
+
+/// Pure outcome of kernel tier selection for an adapter, before probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelChoice {
+  Tensor,
+  Matrix8(TensorSkip),
+  Matrix16(Matrix16),
+  Portable(PortableReason),
+}
+
+impl KernelChoice {
+  const fn kernels(self) -> Kernels {
+    match self {
+      Self::Tensor => Kernels::Tensor,
+      Self::Matrix8(_) => Kernels::Matrix8,
+      Self::Matrix16(_) => Kernels::Matrix16,
+      Self::Portable(_) => Kernels::Portable,
+    }
+  }
+
+  const fn fast_tier(self) -> Option<FastTier> {
+    match self {
+      Self::Tensor | Self::Matrix8(_) => Some(FastTier::Matrix8),
+      Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
+      Self::Portable(_) => None,
+    }
+  }
+
+  const fn uses_tensor(self) -> bool {
+    match self {
+      Self::Tensor => true,
+      Self::Matrix8(_) | Self::Matrix16(_) | Self::Portable(_) => false,
+    }
+  }
+
+  fn describe(self) -> String {
+    match self {
+      Self::Tensor => "8x8 matrices, Metal 4 tensor GEMM".into(),
+      Self::Matrix8(TensorSkip::NoPassthroughShaders) => {
+        "8x8 matrices: no passthrough shaders for the tensor GEMM".into()
+      }
+      Self::Matrix8(TensorSkip::ChipTooOld) => {
+        "8x8 matrices: the tensor GEMM is for Apple M5 / A19 and newer".into()
+      }
+      Self::Matrix16(_) => "16x16 matrices".into(),
+      Self::Portable(reason) => reason.describe(),
+    }
+  }
+}
+
+/// Chooses the kernel tier for `f`, recording why a faster tier is not selected.
+///
+/// `Matrix8` uses 8×8 matrices of F32 and of F16 into F32 on 32-lane subgroups (Apple GPUs; all
+/// fast kernels), upgraded to `Tensor` on Apple M5 / A19 and newer with passthrough shaders.
+/// `Matrix16` uses 16×16 F16 into F32 on RADV Wave64 or NVIDIA Wave32 (the GEMM and flash
+/// attention). AMD's Windows driver (25.10, Radeon 610M) reports the same 16×16 shape but crashes
+/// the process while compiling any shader that uses it, which no probe can catch; other drivers
+/// stay gated.
+fn choose_kernels(f: &AdapterFacts) -> KernelChoice {
+  use wgpu::CooperativeScalarType::{F16, F32};
+  use wgpu::Features;
+  if f.device_type == wgpu::DeviceType::Cpu {
+    return KernelChoice::Portable(PortableReason::Cpu);
+  }
+  let missing = COOP.difference(f.features);
+  if !missing.is_empty() {
+    return KernelChoice::Portable(PortableReason::MissingFeatures(missing));
+  }
+  let [min, max] = f.subgroups;
+  let has_wave32 = (min..=max).contains(&32);
+  let has_wave64 = (min..=max).contains(&64);
+  if !has_wave32 && !has_wave64 {
+    return KernelChoice::Portable(PortableReason::SubgroupWidth);
+  }
+  let has = |n, ab| {
+    let shape = (n, n, n, ab, F32);
+    f.matrices.iter().any(|p| (p.m_size, p.n_size, p.k_size, p.ab_type, p.cr_type) == shape)
+  };
+  if has(8, F32) && has(8, F16) {
+    if !has_wave32 {
+      return KernelChoice::Portable(PortableReason::Matrix8NeedsWave32);
+    }
+    return match (f.features.contains(Features::PASSTHROUGH_SHADERS), f.silicon) {
+      (true, Silicon::AppleM5OrNewer) => KernelChoice::Tensor,
+      (false, _) => KernelChoice::Matrix8(TensorSkip::NoPassthroughShaders),
+      (true, Silicon::AmdPhoenix | Silicon::Generic) => {
+        KernelChoice::Matrix8(TensorSkip::ChipTooOld)
+      }
+    };
+  }
+  if has(16, F16) {
+    return match (f.backend, f.driver) {
+      (wgpu::Backend::Vulkan, Driver::Radv) if has_wave64 => {
+        let tiling = match f.silicon {
+          Silicon::AmdPhoenix => RowTiling::Paired,
+          Silicon::AppleM5OrNewer | Silicon::Generic => RowTiling::Single,
+        };
+        KernelChoice::Matrix16(Matrix16::Wave64(tiling))
+      }
+      (wgpu::Backend::Vulkan, Driver::Radv) => {
+        KernelChoice::Portable(PortableReason::RadvNeedsWave64)
+      }
+      (wgpu::Backend::Vulkan, Driver::Nvidia) if has_wave32 => {
+        KernelChoice::Matrix16(Matrix16::Wave32)
+      }
+      (wgpu::Backend::Vulkan, Driver::Nvidia) => {
+        KernelChoice::Portable(PortableReason::NvidiaNeedsWave32)
+      }
+      _ => KernelChoice::Portable(PortableReason::UnsupportedMatrix16Driver(f.vendor)),
+    };
+  }
+  KernelChoice::Portable(PortableReason::NoMatrixShapes)
+}
+
+/// Cooperative-matrix tier the fast kernels use on `adapter`.
+fn fast_tier(adapter: &wgpu::Adapter) -> Option<FastTier> {
+  choose_kernels(&AdapterFacts::from(adapter)).fast_tier()
+}
+
+/// The kernel tier `wavo debug` prints for `adapter`, and why it is not a faster tier.
+pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
+  choose_kernels(&AdapterFacts::from(adapter)).describe()
 }
 
 /// Whether an adapter name's first `M<n>` or `A<n>` word ("Apple M5 Pro") is M5 / A19 or newer.
@@ -1244,24 +1680,27 @@ impl Forced {
     let allowed = match self {
       Self::Portable([128, _]) => info.device_type != wgpu::DeviceType::Cpu,
       Self::Portable(_) => true,
-      Self::Matrix8 => fast_size(adapter) == Some(8),
+      Self::Matrix8 => fast_tier(adapter) == Some(FastTier::Matrix8),
       Self::Tensor => kernels(adapter) == Kernels::Tensor,
     };
 
-    match allowed {
-      true => Ok(()),
-      false => Err(Error::Gpu(format!("WAVO_KERNELS: {self:?} can't run on {}", info.name))),
+    if allowed {
+      Ok(())
+    } else {
+      Err(Error::Gpu(format!("WAVO_KERNELS: {self:?} can't run on {}", info.name)))
     }
   }
 
   /// Whether the probes left all of the tier in `fast`.
   fn kept(self, fast: &Fast) -> bool {
-    let ops = [&fast.layer_norm, &fast.conv_glu, &fast.attention, &fast.relative];
     match self {
       Self::Portable(_) => true,
-      _ => {
+      Self::Matrix8 | Self::Tensor => {
         fast.gemm.is_some()
-          && ops.iter().all(|k| k.is_some())
+          && fast.layer_norm.is_some()
+          && fast.conv_glu.is_some()
+          && fast.attention.is_some()
+          && fast.relative.is_some()
           && fast.tensor.is_some() == (self == Self::Tensor)
       }
     }
@@ -1387,7 +1826,7 @@ impl<'a> Pass<'a> {
   /// most two are queued. Errors show in `Gpu::run`'s last poll. With Apple's fast kernels (F = 8)
   /// a call stays one submission: splitting costs ~1% there, and a 20 s call ran fine.
   fn flush(&mut self, after: &Buffer) {
-    if self.gpu.fast.size == 8 {
+    if self.gpu.fast.gemm.as_ref().is_some_and(|g| g.size == MatrixSize::M8) {
       return;
     }
     self.mark(after);
@@ -1469,22 +1908,12 @@ impl<'a> Pass<'a> {
       return self.run(&t.gemm[l.ty], &[&h, &l.bias, c, &l.weight, scales], &params, size);
     }
     let buffers = [a, &l.bias, c, &l.weight, scales];
-    let f = gpu.fast.size;
-    match (&gpu.fast.gemm, gpu.tile_rows(l.n, m)) {
-      (Some(k), Some(rows)) => {
-        let tall = rows > 4 * f;
-        self.run(
-          &k[2 * l.ty + tall as usize],
-          &buffers,
-          &params,
-          [l.n.div_ceil(8 * f), m.div_ceil(rows), 1],
-        )
-      }
-      _ => {
-        let [cols, rows] = gpu.kernels.gemm_tile;
-        let size = [l.n.div_ceil(cols), m.div_ceil(rows), 1];
-        self.run(&gpu.kernels.gemm[l.ty], &buffers, &params, size)
-      }
+    if let Some((k, grid)) = gpu.fast_gemm(l, m) {
+      self.run(k, &buffers, &params, grid);
+    } else {
+      let [cols, rows] = gpu.kernels.gemm_tile;
+      let size = [l.n.div_ceil(cols), m.div_ceil(rows), 1];
+      self.run(&gpu.kernels.gemm[l.ty], &buffers, &params, size);
     }
   }
 
@@ -1991,17 +2420,20 @@ mod tests {
     GPUS.get_or_init(|| {
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
-      let ops = [&f.layer_norm, &f.conv_glu, &f.attention, &f.relative];
       // With 16×16 matrices only the GEMM and flash attention.
       let adapter = adapter().unwrap();
-      if let Some(size) = fast_size(&adapter) {
-        let want = [size == 8, size == 8, true, size == 8];
+      let choice = choose_kernels(&AdapterFacts::from(&adapter));
+      if let Some(tier) = choice.fast_tier() {
+        let expect_m8 = tier == FastTier::Matrix8;
         assert!(
-          f.gemm.is_some() && ops.iter().zip(want).all(|(k, w)| k.is_some() == w),
+          f.gemm.is_some()
+            && f.layer_norm.is_some() == expect_m8
+            && f.conv_glu.is_some() == expect_m8
+            && f.attention.is_some()
+            && f.relative.is_some() == expect_m8,
           "a fast kernel failed its probe"
         );
-        let tensor = size == 8 && tensor_gpu(&adapter);
-        assert_eq!(f.tensor.is_some(), tensor, "the tensor GEMM failed its probe");
+        assert_eq!(f.tensor.is_some(), choice.uses_tensor(), "the tensor GEMM failed its probe");
       }
       [Gpu::new(false, None).unwrap(), fast]
     })
@@ -2166,15 +2598,22 @@ mod tests {
   fn failed_gemm_probe() {
     // A GEMM that fails its probe turns the fast GEMM off and leaves the kernels after it in place.
     let gpu = &gpus()[1];
-    let Some(size) = fast_size(&adapter().unwrap()) else { return };
-    let (mut gemm, kernels) = compile_fast(&gpu.device, size).unwrap();
+    let Some(tier) = fast_tier(&adapter().unwrap()) else { return };
+    let mut compiled = compile_fast(&gpu.device, tier).unwrap();
+    let expected = compiled.clone();
     // The portable GEMM writes nothing for m = 0.
-    gemm[0] = gpu.kernels.gemm[0].clone();
-    let fast = gpu.probe(size, (gemm, kernels.clone()));
-    assert!(fast.gemm.is_none() && fast.size == 0);
-    // Flash attention keeps its own F, which picks its head sizes.
-    assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
-    assert!([fast.layer_norm, fast.conv_glu, fast.attention, fast.relative] == kernels);
+    compiled.gemm.short[0] = gpu.kernels.gemm[0].clone();
+    let fast = gpu.probe(tier, compiled);
+    assert!(fast.gemm.is_none());
+    // Flash attention keeps its own tile size, which picks its head sizes.
+    assert_eq!(
+      fast.attention.as_ref().map(|(s, _)| *s),
+      expected.attention.as_ref().map(|_| tier.matrix_size())
+    );
+    assert_eq!(fast.layer_norm, expected.layer_norm);
+    assert_eq!(fast.conv_glu, expected.conv_glu);
+    assert_eq!(fast.attention.map(|(_, k)| k), expected.attention);
+    assert_eq!(fast.relative, expected.relative);
   }
 
   #[test]
@@ -2578,7 +3017,8 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, Some(&vb), None, &s, o, t, heads, hd)
         });
-        let wide = gpu.fast.attention_size == 16 && gpu.flash(hd, false).is_some();
+        let wide = gpu.fast.attention.as_ref().is_some_and(|(s, _)| *s == MatrixSize::M16)
+          && gpu.flash(hd, false).is_some();
         assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
@@ -2747,5 +3187,201 @@ mod tests {
       let got = run(gpu, &[0.0; 3], |p, out| p.argmax(&lb, (out, 2), 500));
       assert_eq!((got[0], got[1], got[2].to_bits()), (0.0, 0.0, 300));
     }
+  }
+
+  #[test]
+  fn driver_from_adapter_info() {
+    use wgpu::{AdapterInfo, Backend, DeviceType};
+    let info = |backend, vendor, driver: &str| AdapterInfo {
+      vendor,
+      driver: driver.into(),
+      ..AdapterInfo::new(DeviceType::DiscreteGpu, backend)
+    };
+    let cases = [
+      (Backend::Metal, 0, "", Driver::Metal),
+      (Backend::Dx12, 0x1002, "32.0.15.9144", Driver::Dx12),
+      (Backend::Vulkan, 0x1002, "radv", Driver::Radv),
+      (Backend::Vulkan, 0x1002, "AMD proprietary driver", Driver::AmdProprietary),
+      (Backend::Vulkan, 0x1002, "AMD open-source driver", Driver::Amd),
+      (Backend::Vulkan, 0x1002, "?", Driver::AmdProprietary),
+      (Backend::Vulkan, 0x10de, "NVIDIA", Driver::Nvidia),
+      (Backend::Vulkan, 0x10de, "NVK", Driver::Nvk),
+      (Backend::Vulkan, 0x10de, "?", Driver::Nvidia),
+      (Backend::Vulkan, 0x8086, "Intel open-source Mesa driver", Driver::Intel),
+      (Backend::Vulkan, 0x8086, "Intel Corporation", Driver::Intel),
+      (Backend::Vulkan, 0x8086, "?", Driver::Intel),
+      (Backend::Vulkan, 0x10005, "llvmpipe", Driver::Llvmpipe),
+      (Backend::Vulkan, 0x10005, "?", Driver::Llvmpipe),
+      (Backend::Vulkan, 0x106b, "MoltenVK", Driver::MoltenVk),
+      (Backend::Vulkan, 0x9999, "?", Driver::Other),
+      (Backend::Gl, 0x1002, "radv", Driver::Other),
+    ];
+    for (backend, vendor, driver, want) in cases {
+      assert_eq!(Driver::from(&info(backend, vendor, driver)), want);
+    }
+
+    let silicon = |vendor, device, name: &str| {
+      Silicon::from(&AdapterInfo {
+        name: name.into(),
+        vendor,
+        device,
+        ..AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan)
+      })
+    };
+    assert_eq!(silicon(0x1002, 0x15bf, "AMD Radeon 760M"), Silicon::AmdPhoenix);
+    assert_eq!(silicon(0x10de, 0x15bf, "Other"), Silicon::Generic);
+    assert_eq!(silicon(0, 0, "Apple M5 Pro"), Silicon::AppleM5OrNewer);
+    assert_eq!(silicon(0, 0, "Apple M2"), Silicon::Generic);
+  }
+
+  fn coop_matrix(
+    n: u32,
+    ab_type: wgpu::CooperativeScalarType,
+  ) -> wgpu::CooperativeMatrixProperties {
+    wgpu::CooperativeMatrixProperties {
+      m_size: n,
+      n_size: n,
+      k_size: n,
+      ab_type,
+      cr_type: wgpu::CooperativeScalarType::F32,
+      saturating_accumulation: false,
+    }
+  }
+
+  fn check_tier(facts: &AdapterFacts, want_choice: KernelChoice, want_desc: &str) {
+    let got = choose_kernels(facts);
+    assert_eq!(got, want_choice);
+    assert_eq!(got.describe(), want_desc);
+  }
+
+  #[test]
+  fn tier_selection_metal_and_dx12() {
+    use wgpu::{Backend, CooperativeScalarType as Scalar, DeviceType, Features};
+    let pass = COOP | Features::PASSTHROUGH_SHADERS;
+    let apple = [coop_matrix(8, Scalar::F32), coop_matrix(8, Scalar::F16)];
+    let metal = |silicon, features, subgroups| AdapterFacts {
+      backend: Backend::Metal,
+      driver: Driver::Metal,
+      vendor: Vendor::Other(0),
+      silicon,
+      device_type: DeviceType::IntegratedGpu,
+      features,
+      subgroups,
+      matrices: apple.to_vec(),
+    };
+    check_tier(
+      &metal(Silicon::AppleM5OrNewer, pass, [4, 64]),
+      KernelChoice::Tensor,
+      "8x8 matrices, Metal 4 tensor GEMM",
+    );
+    check_tier(
+      &metal(Silicon::Generic, pass, [4, 64]),
+      KernelChoice::Matrix8(TensorSkip::ChipTooOld),
+      "8x8 matrices: the tensor GEMM is for Apple M5 / A19 and newer",
+    );
+    check_tier(
+      &metal(Silicon::Generic, COOP, [4, 64]),
+      KernelChoice::Matrix8(TensorSkip::NoPassthroughShaders),
+      "8x8 matrices: no passthrough shaders for the tensor GEMM",
+    );
+    // Wave64-only adapter with 8×8 matrices cannot run 32-lane Matrix8 kernels
+    check_tier(
+      &metal(Silicon::Generic, COOP, [64, 64]),
+      KernelChoice::Portable(PortableReason::Matrix8NeedsWave32),
+      "portable: the 8x8 fast kernels need 32-lane subgroups",
+    );
+    // DX12 on Windows
+    check_tier(
+      &AdapterFacts {
+        backend: Backend::Dx12,
+        driver: Driver::Dx12,
+        vendor: Vendor::Amd,
+        silicon: Silicon::Generic,
+        device_type: DeviceType::DiscreteGpu,
+        features: Features::SUBGROUP | Features::SHADER_F16,
+        subgroups: [4, 128],
+        matrices: vec![],
+      },
+      KernelChoice::Portable(PortableReason::MissingFeatures(
+        Features::SUBGROUP_BARRIER | Features::EXPERIMENTAL_COOPERATIVE_MATRIX,
+      )),
+      "portable: no subgroup barriers, cooperative matrices",
+    );
+  }
+
+  #[test]
+  fn tier_selection_vulkan() {
+    use wgpu::{Backend, CooperativeScalarType as Scalar, DeviceType};
+    let m16 = [coop_matrix(16, Scalar::F16)];
+    let vk = |driver, vendor, silicon, device_type, subgroups, matrices: &[_]| AdapterFacts {
+      backend: Backend::Vulkan,
+      driver,
+      vendor,
+      silicon,
+      device_type,
+      features: COOP,
+      subgroups,
+      matrices: matrices.to_vec(),
+    };
+    let nv = |subgroups| {
+      vk(Driver::Nvidia, Vendor::Nvidia, Silicon::Generic, DeviceType::DiscreteGpu, subgroups, &m16)
+    };
+    let radv = |silicon, device_type, subgroups, matrices: &[_]| {
+      vk(Driver::Radv, Vendor::Amd, silicon, device_type, subgroups, matrices)
+    };
+    check_tier(&nv([32, 32]), KernelChoice::Matrix16(Matrix16::Wave32), "16x16 matrices");
+    // Wave64-only NVIDIA cannot run Wave32 16×16 kernels
+    check_tier(
+      &nv([64, 64]),
+      KernelChoice::Portable(PortableReason::NvidiaNeedsWave32),
+      "portable: NVIDIA 16x16 matrices need 32-lane subgroups",
+    );
+    // AMD GCN
+    check_tier(
+      &radv(Silicon::Generic, DeviceType::DiscreteGpu, [64, 64], &[]),
+      KernelChoice::Portable(PortableReason::NoMatrixShapes),
+      "portable: no 8x8 or 16x16 matrices into f32",
+    );
+    // AMD RDNA on Windows, whose driver crashes compiling 16×16 matrices
+    check_tier(
+      &vk(
+        Driver::AmdProprietary,
+        Vendor::Amd,
+        Silicon::Generic,
+        DeviceType::DiscreteGpu,
+        [32, 64],
+        &m16,
+      ),
+      KernelChoice::Portable(PortableReason::UnsupportedMatrix16Driver(Vendor::Amd)),
+      "portable: 16x16 matrices run on NVIDIA and RADV only so far, vendor 0x1002",
+    );
+    // AMD Phoenix (Radeon 760M) on Linux RADV gets paired row tiles
+    check_tier(
+      &radv(Silicon::AmdPhoenix, DeviceType::IntegratedGpu, [32, 64], &m16),
+      KernelChoice::Matrix16(Matrix16::Wave64(RowTiling::Paired)),
+      "16x16 matrices",
+    );
+    // Other AMD RDNA 3/4 on Linux RADV uses single row tiles
+    check_tier(
+      &radv(Silicon::Generic, DeviceType::DiscreteGpu, [32, 64], &m16),
+      KernelChoice::Matrix16(Matrix16::Wave64(RowTiling::Single)),
+      "16x16 matrices",
+    );
+    // Wave32-only RADV cannot run Wave64 16×16 kernels
+    check_tier(
+      &radv(Silicon::AmdPhoenix, DeviceType::IntegratedGpu, [32, 32], &m16),
+      KernelChoice::Portable(PortableReason::RadvNeedsWave64),
+      "portable: RADV 16x16 matrices need 64-lane subgroups",
+    );
+    check_tier(
+      &vk(Driver::Intel, Vendor::Intel, Silicon::Generic, DeviceType::IntegratedGpu, [8, 32], &[]),
+      KernelChoice::Portable(PortableReason::NoMatrixShapes),
+      "portable: no 8x8 or 16x16 matrices into f32",
+    );
+    check_tier(
+      &vk(Driver::Llvmpipe, Vendor::Llvmpipe, Silicon::Generic, DeviceType::Cpu, [8, 8], &[]),
+      KernelChoice::Portable(PortableReason::Cpu),
+      "portable, CPU tiles",
+    );
   }
 }
