@@ -176,6 +176,16 @@ macro_rules! packed_formats {
         }
       }
 
+      /// C++ constant name generated for MSL sources (`WTYPE_F32`, `WTYPE_Q8_0`, ...).
+      pub(super) const fn msl_const(self) -> &'static str {
+        match self {
+          Self::F32 => "WTYPE_F32",
+          Self::F16 => "WTYPE_F16",
+          Self::Q8_0 => "WTYPE_Q8_0",
+          $(Self::$variant => concat!("WTYPE_", stringify!($variant)),)*
+        }
+      }
+
       /// Whether this format is a 256-weight K-quant (`Q4_K`, `Q5_K`, or `Q6_K`).
       pub(super) const fn is_kquant(self) -> bool {
         matches!(self, Self::Q4_K | Self::Q5_K | Self::Q6_K)

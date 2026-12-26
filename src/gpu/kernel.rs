@@ -119,6 +119,21 @@ impl Caps {
     Self(needed.0 & !self.0)
   }
 
+  /// Human-readable comma-separated capability names (for `wavo debug`).
+  pub fn describe(self) -> String {
+    let mut names = Vec::new();
+    if self.has(Self::SUBGROUP) {
+      names.push("subgroup");
+    }
+    if self.has(Self::F16) {
+      names.push("f16");
+    }
+    if self.has(Self::COOP) {
+      names.push("coop");
+    }
+    if names.is_empty() { "portable".into() } else { names.join("+") }
+  }
+
   pub fn from_features(features: wgpu::Features) -> Self {
     let mut bits = 0u8;
     if features.contains(wgpu::Features::SUBGROUP) {
@@ -287,8 +302,40 @@ impl<K: Kernel> Slots<K> {
     layout: &wgpu::PipelineLayout,
     variant: K::Axis,
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
+    self.get_cached(device, layout, variant, None)
+  }
+
+  pub fn get_cached(
+    &self,
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    variant: K::Axis,
+    cache: Option<&wgpu::PipelineCache>,
+  ) -> std::result::Result<&Pipeline, &RejectionReason> {
     let i = variant.index();
-    self.pipes[i].get_or_init(|| compile_def(device, layout, K::DEF, &self.module, i)).as_ref()
+    self.pipes[i]
+      .get_or_init(|| compile_def_cached(device, layout, K::DEF, &self.module, i, cache))
+      .as_ref()
+  }
+
+  /// Synchronously compiles `variants` into the cache without spawning threads.
+  /// Returns the count of newly compiled variants or the first compilation error.
+  pub fn prewarm(
+    &self,
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    cache: Option<&wgpu::PipelineCache>,
+    variants: impl IntoIterator<Item = K::Axis>,
+  ) -> std::result::Result<usize, RejectionReason> {
+    let mut newly = 0usize;
+    for variant in variants {
+      let was_cached = self.pipes[variant.index()].get().is_some();
+      self.get_cached(device, layout, variant, cache).map_err(Clone::clone)?;
+      if !was_cached {
+        newly += 1;
+      }
+    }
+    Ok(newly)
   }
 
   #[cfg(test)]
@@ -298,17 +345,27 @@ impl<K: Kernel> Slots<K> {
 }
 
 /// Compiles a single [`Kernel`] against a fresh explicit [`Abi`] layout inside wgpu error scopes.
+#[cfg(test)]
 pub(super) fn compile_kernel<K: Kernel>(device: &wgpu::Device) -> CompileResult<Pipeline> {
-  let abi = Abi::<K::Abi>::new(device);
-  compile_def(device, &abi.layout, K::DEF, &OnceLock::new(), 0)
+  compile_kernel_cached::<K>(device, None)
 }
 
-pub(super) fn compile_def(
+/// Like [`compile_kernel`], forwarding an optional driver [`wgpu::PipelineCache`].
+pub(super) fn compile_kernel_cached<K: Kernel>(
+  device: &wgpu::Device,
+  cache: Option<&wgpu::PipelineCache>,
+) -> CompileResult<Pipeline> {
+  let abi = Abi::<K::Abi>::new(device);
+  compile_def_cached(device, &abi.layout, K::DEF, &OnceLock::new(), 0, cache)
+}
+
+pub(super) fn compile_def_cached(
   device: &wgpu::Device,
   layout: &wgpu::PipelineLayout,
   def: &Def,
   module: &OnceLock<CompileResult<wgpu::ShaderModule>>,
   variant: usize,
+  cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<Pipeline> {
   let compiled_module = module.get_or_init(|| {
     try_compile(device, || {
@@ -324,7 +381,7 @@ pub(super) fn compile_def(
   let mut constants = Vec::new();
   (def.constants)(variant, &mut constants);
   try_compile(device, || {
-    super::pipeline_with_layout(device, shader, "main", &constants, Some(layout))
+    super::pipeline_with_layout(device, shader, "main", &constants, Some(layout), cache)
   })
 }
 
@@ -412,10 +469,62 @@ impl<I: Interface> ActiveOp<I> {
   }
 }
 
+/// Outcome of evaluating one [`Op`] candidate against adapter facts (or live compilation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TierOutcome {
+  Selected,
+  MissingCaps(Caps),
+  DoesNotFit(&'static str),
+  #[cfg(test)]
+  Compile(String),
+}
+
+/// One row of a typed tier-selection report for `wavo debug` and tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TierEntry {
+  pub op: &'static str,
+  pub kernel: &'static str,
+  pub outcome: TierOutcome,
+}
+
+impl std::fmt::Display for TierEntry {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.outcome {
+      TierOutcome::Selected => write!(f, "{} -> {}: selected", self.op, self.kernel),
+      TierOutcome::MissingCaps(caps) => {
+        write!(f, "{} -> {}: missing caps ({})", self.op, self.kernel, caps.describe())
+      }
+      TierOutcome::DoesNotFit(why) => {
+        write!(f, "{} -> {}: does not fit ({why})", self.op, self.kernel)
+      }
+      #[cfg(test)]
+      TierOutcome::Compile(err) => {
+        let one_line = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        write!(f, "{} -> {}: compile error ({one_line})", self.op, self.kernel)
+      }
+    }
+  }
+}
+
 /// Ordered candidate kernels for one op, fastest first with the portable tier last.
 pub(super) struct Op<I: Interface>(pub &'static [Candidate<I>]);
 
 impl<I: Interface> Op<I> {
+  /// Evaluates each candidate's capability and `fits` checks without creating a device or
+  /// compiling any shader, appending typed [`TierEntry`] rows to `out`.
+  pub fn evaluate(&self, op_name: &'static str, facts: &Facts, out: &mut Vec<TierEntry>) {
+    for c in self.0 {
+      let outcome = if !facts.caps.has(c.def.needs) {
+        TierOutcome::MissingCaps(facts.caps.missing(c.def.needs))
+      } else if let Err(why) = (c.fits)(facts) {
+        TierOutcome::DoesNotFit(why)
+      } else {
+        TierOutcome::Selected
+      };
+      out.push(TierEntry { op: op_name, kernel: c.def.name, outcome });
+    }
+  }
+
   /// Compiles every candidate allowed by `facts`, pushing each skipped or failed candidate and
   /// its typed [`Rejection`] into `rejected`. Returns `None` without allocating a layout when no
   /// candidate compiles.
@@ -423,6 +532,17 @@ impl<I: Interface> Op<I> {
     &self,
     device: &wgpu::Device,
     facts: &Facts,
+    rejected: &mut Vec<(&'static Def, Rejection)>,
+  ) -> Option<ActiveOp<I>> {
+    self.choose_cached(device, facts, None, rejected)
+  }
+
+  /// Like [`Self::choose`], forwarding an optional driver [`wgpu::PipelineCache`].
+  pub fn choose_cached(
+    &self,
+    device: &wgpu::Device,
+    facts: &Facts,
+    cache: Option<&wgpu::PipelineCache>,
     rejected: &mut Vec<(&'static Def, Rejection)>,
   ) -> Option<ActiveOp<I>> {
     let mut abi = None;
@@ -437,7 +557,7 @@ impl<I: Interface> Op<I> {
         continue;
       }
       let abi = abi.get_or_insert_with(|| Abi::<I>::new(device));
-      match compile_def(device, &abi.layout, c.def, &OnceLock::new(), 0) {
+      match compile_def_cached(device, &abi.layout, c.def, &OnceLock::new(), 0, cache) {
         Ok(pipeline) => tiers.push(Selected { candidate: c, pipeline }),
         Err(reason) => rejected.push((c.def, Rejection::Compile { id: c.id, reason })),
       }

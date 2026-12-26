@@ -149,6 +149,14 @@ fn facts(a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
     ("buffer", format!("{}, storage binding {binding}", bytes(limits.max_buffer_size))),
     ("immediates", has(Features::IMMEDIATES, bytes(limits.max_immediate_size.into()))),
   ]
+  .into_iter()
+  .chain(tier_rows(a))
+  .collect()
+}
+
+/// One `tier` row per declarative `Op<I>` candidate (device-free, no shader compilation).
+fn tier_rows(a: &wgpu::Adapter) -> impl Iterator<Item = (&'static str, String)> {
+  wavo::debug_tiers(a).into_iter().map(|line| ("tier", line))
 }
 
 /// One `rejected` row per tier or pipeline rejection, collapsed onto a single line; empty when
@@ -455,6 +463,35 @@ mod tests {
     let apple = vec![matrix(8, Scalar::F32), matrix(8, Scalar::F16)];
     assert_eq!(shapes(&apple), "8x8x8 f32>f32, 8x8x8 f16>f32");
     assert_eq!(shapes(&[]), "none");
+  }
+
+  #[test]
+  fn tier_summary_runs_device_free() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+      backends: wgpu::Backends::NOOP,
+      backend_options: wgpu::BackendOptions {
+        noop: wgpu::NoopBackendOptions {
+          enable: true,
+          features: Some(Features::IMMEDIATES | Features::SUBGROUP | Features::SHADER_F16),
+          limits: Some(wgpu::Limits {
+            max_compute_workgroup_storage_size: 32768,
+            ..wgpu::Limits::default()
+          }),
+          subgroup_min_size: Some(32),
+          subgroup_max_size: Some(32),
+          ..Default::default()
+        },
+        ..Default::default()
+      },
+      ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter =
+      pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .expect("noop adapter");
+    let rows: Vec<_> = tier_rows(&adapter).collect();
+    assert!(rows.iter().any(|(k, v)| *k == "tier" && v == "flash -> flash_portable: selected"));
+    assert!(rows.iter().any(|(k, v)| *k == "tier" && v.contains("missing caps")));
+    assert!(rows.iter().any(|(k, v)| *k == "tier" && v.contains("does not fit")));
   }
 
   #[test]

@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
+mod cache;
 mod device;
 mod formats;
 mod kernel;
@@ -13,8 +14,8 @@ mod kernel;
 pub(crate) mod kernel_tests;
 mod kernels;
 pub(crate) use device::Vram;
-pub use device::debug_kernels;
 use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
+pub use device::{debug_kernels, debug_tiers};
 use formats::{PackedWeight, WeightClass};
 #[cfg(test)]
 pub(crate) use kernel_tests as shader_checks;
@@ -761,6 +762,9 @@ pub struct Gpu {
   subgroups: [u32; 2],
   /// Dedicated VRAM reported by the OS for this adapter, when available (Linux DRM sysfs).
   vram_bytes: Vram,
+  /// Opt-in Vulkan driver pipeline cache (saved atomically on drop when `WAVO_PIPELINE_CACHE` is
+  /// enabled).
+  pipeline_cache: Option<cache::PipelineCacheHandle>,
   /// Linear uploads, when a test asked for them before this device was created.
   #[cfg(all(test, feature = "hub"))]
   packed: Option<Arc<Mutex<Vec<WeightBytes>>>>,
@@ -964,18 +968,32 @@ pub enum Epilogue {
 }
 
 impl Epilogue {
+  /// Shared MSL epilogue mode constant names and integer values.
+  pub(in crate::gpu) const MSL_MODES: [(&'static str, u32); 9] = [
+    ("EPI_BIAS", 0),
+    ("EPI_SILU", 1),
+    ("EPI_RELU", 2),
+    ("EPI_RESIDUAL", 3),
+    ("EPI_GELU", 4),
+    ("EPI_GELU_RESIDUAL", 5),
+    ("EPI_TANH", 6),
+    ("EPI_SWISH_R", 7),
+    ("EPI_SWISH_L", 8),
+  ];
+
   /// The kernels' mode and alpha.
   fn params(self) -> [u32; 2] {
+    let mode = |i: usize| Self::MSL_MODES[i].1;
     match self {
-      Epilogue::Bias => [0, 0],
-      Epilogue::Silu => [1, 0],
-      Epilogue::Relu => [2, 0],
-      Epilogue::Residual(alpha) => [3, alpha.to_bits()],
-      Epilogue::Gelu => [4, 0],
-      Epilogue::GeluResidual => [5, 0],
-      Epilogue::Tanh => [6, 0],
-      Epilogue::SwishR => [7, 0],
-      Epilogue::SwishL => [8, 0],
+      Epilogue::Bias => [mode(0), 0],
+      Epilogue::Silu => [mode(1), 0],
+      Epilogue::Relu => [mode(2), 0],
+      Epilogue::Residual(alpha) => [mode(3), alpha.to_bits()],
+      Epilogue::Gelu => [mode(4), 0],
+      Epilogue::GeluResidual => [mode(5), 0],
+      Epilogue::Tanh => [mode(6), 0],
+      Epilogue::SwishR => [mode(7), 0],
+      Epilogue::SwishL => [mode(8), 0],
     }
   }
 }
@@ -1005,9 +1023,13 @@ impl Gpu {
   ) -> Result<Self> {
     let info = Device::new(adapter_info, Kernels::Portable);
     let mappable = facts.mappable();
+    let cache_dir = cache::resolve_cache_dir(std::env::var_os("WAVO_PIPELINE_CACHE").as_deref());
     let mut features = plan.required_features();
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    }
+    if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+      features |= wgpu::Features::PIPELINE_CACHE;
     }
     let supported = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -1037,6 +1059,13 @@ impl Gpu {
     device.on_uncaptured_error(Arc::new(move |e| fail(&f, e.to_string())));
     let f = failure.clone();
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
+    let pipeline_cache = cache_dir.as_deref().and_then(|dir| {
+      let src_hash = cache::fnv1a_64(
+        format!("{}:{}", env!("CARGO_PKG_VERSION"), cache::SCHEMA_VERSION).as_bytes(),
+      );
+      cache::PipelineCacheHandle::open(&device, adapter_info, src_hash, Some(dir))
+    });
+    let pipe_cache = pipeline_cache.as_ref().map(cache::PipelineCacheHandle::get);
 
     // The fast kernels compile on a second thread meanwhile.
     let (portable, (compiled, mut fast_rejected)) = std::thread::scope(|s| {
@@ -1048,19 +1077,19 @@ impl Gpu {
           }
           KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
             relative: keep_or_reject(
-              kernel::compile_kernel::<kernels::RelativeF16Kernel>(&device),
+              kernel::compile_kernel_cached::<kernels::RelativeF16Kernel>(&device, pipe_cache),
               KernelId::RelativeF16,
               &mut rejected,
             ),
             flash: keep_or_reject(
-              kernel::compile_kernel::<kernels::FlashSgKernel>(&device),
+              kernel::compile_kernel_cached::<kernels::FlashSgKernel>(&device, pipe_cache),
               KernelId::FlashSg,
               &mut rejected,
             ),
           },
           KernelPlan::Matrix8(gemm) => {
             let fast = keep_or_reject(
-              compile_fast(&device, FastTier::Matrix8),
+              compile_fast(&device, FastTier::Matrix8, pipe_cache),
               KernelId::FastMatrix8,
               &mut rejected,
             )
@@ -1068,12 +1097,12 @@ impl Gpu {
             let metal_gemm = match gemm {
               Metal8Gemm::Coop => None,
               Metal8Gemm::Tensor => keep_or_reject(
-                compile_tensor(&device).map(MetalGemm::Tensor),
+                compile_tensor(&device, pipe_cache).map(MetalGemm::Tensor),
                 KernelId::GemmTensor,
                 &mut rejected,
               ),
               Metal8Gemm::Simd => keep_or_reject(
-                compile_simd(&device).map(MetalGemm::Simd),
+                compile_simd(&device, pipe_cache).map(MetalGemm::Simd),
                 KernelId::GemmSimd,
                 &mut rejected,
               ),
@@ -1083,7 +1112,7 @@ impl Gpu {
           KernelPlan::Matrix16(m16) => CompiledFast::Coop {
             tier: FastTier::Matrix16(m16),
             fast: keep_or_reject(
-              compile_fast(&device, FastTier::Matrix16(m16)),
+              compile_fast(&device, FastTier::Matrix16(m16), pipe_cache),
               KernelId::FastMatrix16,
               &mut rejected,
             )
@@ -1093,7 +1122,7 @@ impl Gpu {
         };
         (compiled, rejected)
       });
-      (Portable::new(&device, plan.portable_gemm_mode()), compiled.join().unwrap())
+      (Portable::new(&device, plan.portable_gemm_mode(), pipe_cache), compiled.join().unwrap())
     });
     let (kernels, mut rejected) = portable?;
     rejected.append(&mut fast_rejected);
@@ -1111,7 +1140,7 @@ impl Gpu {
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
-    let compact_ovf = kernels.gemm.is_compact().then(|| OverflowGuard::new(&device));
+    let compact_ovf = kernels.gemm.is_compact().then(|| OverflowGuard::new(&device, pipe_cache));
     let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
@@ -1133,6 +1162,7 @@ impl Gpu {
       halves: ArenaSlot::new(),
       subgroups: facts.subgroups,
       vram_bytes,
+      pipeline_cache,
       #[cfg(all(test, feature = "hub"))]
       packed: armed_weights(),
     };
@@ -1253,7 +1283,9 @@ impl Gpu {
       .map(|spec| {
         let mut buffers: Vec<Buffer> = (0..spec.bindings).map(|_| self.buffer(16)).collect();
         if let Some(k) = spec.pipeline {
-          p.run(k, &buffers.iter().collect::<Vec<_>>(), &[0; 8][..spec.params], [1, 1, 1]);
+          let bufs: Vec<_> = buffers.iter().collect();
+          let zeros = [0u32; 8];
+          p.run_with_bytes(k, None, &bufs, bytemuck::cast_slice(&zeros[..spec.params]), [1, 1, 1]);
         }
         buffers.swap_remove(spec.output)
       })
@@ -1608,7 +1640,15 @@ impl Gpu {
       let shader = g.module_for(&self.device, ty, |kernel, reason| {
         self.record_lazy_rejected(KernelRejection::new(kernel, reason));
       })?;
-      let pair = self.keep_lazy(KernelId::GemmFast, g.compile_pair(&self.device, shader, ty))?;
+      let pair = self.keep_lazy(
+        KernelId::GemmFast,
+        g.compile_pair(
+          &self.device,
+          shader,
+          ty,
+          self.pipeline_cache.as_ref().map(cache::PipelineCacheHandle::get),
+        ),
+      )?;
       let mut rejected = Vec::new();
       let probed = self.probe_gemm_pair(g.tier, pair, &mut rejected);
       for entry in rejected {
@@ -1635,6 +1675,46 @@ impl Gpu {
     let mut all = self.info.rejected.clone();
     all.extend(self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned());
     all
+  }
+
+  /// Typed tier-selection report combining declarative `Op<I>` evaluation with any live
+  /// load/lazy compilation or probe rejections recorded on this `Gpu`.
+  #[cfg(test)]
+  fn tier_report(&self) -> Vec<kernel::TierEntry> {
+    let facts = kernel::Facts::from_device(&self.device, self.subgroups);
+    let mut out = Vec::new();
+    device::evaluate_all_ops(&facts, &mut out);
+    for r in self.rejected() {
+      let kernel = match r.kernel {
+        KernelId::GemmF16 => "gemm_f16",
+        KernelId::GemmF16Compact => "gemm_f16_compact",
+        KernelId::Relative16k => "relative_16k",
+        KernelId::RelativeF16 => "relative_f16",
+        KernelId::FlashSg => "flash_sg",
+        KernelId::FastMatrix8 => "fast(matrix8)",
+        KernelId::FastMatrix16 => "fast(matrix16)",
+        KernelId::GemmFast => "gemm_fast",
+        KernelId::GemmTensor => "gemm_tensor",
+        KernelId::GemmSimd => "gemm_simd",
+        KernelId::LayerNormFast => "layer_norm_fast",
+        KernelId::ConvGluFast => "conv_glu_fast",
+        KernelId::FlashFast => "flash_fast",
+        KernelId::RelativeFast => "relative_fast",
+        KernelId::OpsSg => "ops_sg",
+        KernelId::LayerNormSg => "layer_norm_sg",
+        KernelId::ConvGluLnSg => "conv_glu_ln_sg",
+        KernelId::FlashCausal => "flash_causal",
+        KernelId::DecoderLayerNormSg => "decoder.layer_norm_sg",
+        KernelId::NonCoopProbe => "non_coop probe",
+        KernelId::FastProbe => "fast probe",
+      };
+      out.push(kernel::TierEntry {
+        op: "load",
+        kernel,
+        outcome: kernel::TierOutcome::Compile(r.reason.to_string()),
+      });
+    }
+    out
   }
 
   #[cfg(test)]
@@ -2445,10 +2525,13 @@ enum CompiledFast {
 }
 
 /// Compiles `gemm_tensor.metal` from source; returns the error text if it fails.
-fn compile_tensor(device: &wgpu::Device) -> CompileResult<TensorGemm> {
+fn compile_tensor(
+  device: &wgpu::Device,
+  cache: Option<&wgpu::PipelineCache>,
+) -> CompileResult<TensorGemm> {
   // One instantiation per weight type, generated from the registry.
   let source = kernels::gemm_tensor_source(&GemmWeight::ALL);
-  let (cast, gemm) = compile_msl(device, &source, true, &GemmWeight::ALL)?;
+  let (cast, gemm) = compile_msl(device, cache, &source, true, &GemmWeight::ALL)?;
   let cast = cast.ok_or_else(|| RejectionReason::Compile("missing cast pipeline".to_owned()))?;
   Ok(TensorGemm { cast, gemm })
 }
@@ -2458,14 +2541,19 @@ fn compile_tensor(device: &wgpu::Device) -> CompileResult<TensorGemm> {
 const SIMD_WEIGHTS: [GemmWeight; 3] = [GemmWeight::F32, GemmWeight::F16, GemmWeight::Q8_0];
 
 /// Compiles `gemm_simd.metal`'s three weight kernels; returns the error text if it fails.
-fn compile_simd(device: &wgpu::Device) -> CompileResult<ByWeight<Pipeline>> {
-  compile_msl(device, &kernels::gemm_simd_source(), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
+fn compile_simd(
+  device: &wgpu::Device,
+  cache: Option<&wgpu::PipelineCache>,
+) -> CompileResult<ByWeight<Pipeline>> {
+  let source = kernels::gemm_simd_source(&SIMD_WEIGHTS);
+  compile_msl(device, cache, &source, false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
 }
 
 /// Compiles `source`'s GEMMs for `weights` (and `cast`, if `cast`); returns the error text if it
 /// fails.
 fn compile_msl(
   device: &wgpu::Device,
+  cache: Option<&wgpu::PipelineCache>,
   source: &str,
   cast: bool,
   weights: &[GemmWeight],
@@ -2498,7 +2586,7 @@ fn compile_msl(
         module: &module,
         entry_point: Some(entry),
         compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
+        cache,
       })
     };
     let first = cast.then(|| pipeline("cast", 2, 1, 4));
@@ -2572,7 +2660,7 @@ fn pipeline(
   entry: &str,
   constants: &[(&str, f64)],
 ) -> Pipeline {
-  pipeline_with_layout(device, module, entry, constants, None)
+  pipeline_with_layout(device, module, entry, constants, None, None)
 }
 
 fn pipeline_with_layout(
@@ -2581,6 +2669,7 @@ fn pipeline_with_layout(
   entry: &str,
   constants: &[(&str, f64)],
   layout: Option<&wgpu::PipelineLayout>,
+  cache: Option<&wgpu::PipelineCache>,
 ) -> Pipeline {
   device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
     label: Some(entry),
@@ -2591,7 +2680,7 @@ fn pipeline_with_layout(
       constants,
       zero_initialize_workgroup_memory: false,
     },
-    cache: None,
+    cache,
   })
 }
 
@@ -2656,7 +2745,7 @@ mod metal_simd_tests {
   /// exactly [`SIMD_WEIGHTS`].
   #[test]
   fn simd_weights_match_the_metal_exports() {
-    let source = super::kernels::gemm_simd_source();
+    let source = super::kernels::gemm_simd_source(&SIMD_WEIGHTS);
     let exports: Vec<&str> = source
       .split("host_name(\"")
       .skip(1)

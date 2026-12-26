@@ -16,17 +16,17 @@ mod qwen35;
 mod qwen3_batch;
 mod tiger;
 mod zap;
+pub(super) use attention::{
+  ATTENTION_FAST, AttentionFast, AttentionFastBind, FLASH_COOP8, FLASH_F16, FLASH_PORTABLE,
+  FLASH_SG, FlashCoop8, FlashCoop8Bind, FlashF16, FlashF16Bind, FlashParams, FlashVec4,
+  FlashVec4Bind, RELATIVE_F16, RELATIVE_PORTABLE, RelativeF16, RelativeF16Bind, RelativeVec4,
+  RelativeVec4Bind, Scores, ScoresBind, ScoresParams, Values, ValuesBind, ValuesParams,
+  probe_flash_params,
+};
 #[cfg(test)]
 pub(super) use attention::{
-  ATTENTION_FAST, ATTENTION_FAST_LDS, FLASH_COOP8, FLASH_COOP8_LDS, FLASH_F16, FLASH_F16_LDS,
-  FLASH_LDS, FLASH_SG, FLASH_SG_LDS, PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2,
-  RELATIVE_16K_LDS, RELATIVE_F16, RELATIVE_F16_LDS, RELATIVE_LDS,
-};
-pub(super) use attention::{
-  AttentionFast, AttentionFastBind, FLASH_PORTABLE, FlashCoop8, FlashCoop8Bind, FlashF16,
-  FlashF16Bind, FlashParams, FlashVec4, FlashVec4Bind, RELATIVE_PORTABLE, RelativeF16,
-  RelativeF16Bind, RelativeVec4, RelativeVec4Bind, Scores, ScoresBind, ScoresParams, Values,
-  ValuesBind, ValuesParams, probe_flash_params,
+  ATTENTION_FAST_LDS, FLASH_COOP8_LDS, FLASH_F16_LDS, FLASH_LDS, FLASH_SG_LDS, PV_ACC_FK_32,
+  PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2, RELATIVE_16K_LDS, RELATIVE_F16_LDS, RELATIVE_LDS,
 };
 use attention::{COOP8_F32_ALIASES, ONLINE_SOFTMAX_FX};
 #[cfg(not(test))]
@@ -42,10 +42,11 @@ pub(super) use decode::{
   DecodePack, DecodePackBind, DecodePackParams,
 };
 pub(super) use gemm::{
-  BatchCap, CompactReset, Embed, EmbedBind, F16Rows, FastRowM8, FastRowM16, FastW64Axis, Gemm,
-  GemmBind, GemmCompactParams, GemmF16Exact, GemmF16F16, GemmF16F16Bind, GemmF16F32,
-  GemmF16F32Bind, GemmF16Ovf, GemmF16OvfBind, GemmF16Q8, GemmF16Q8Bind, GemmKernels, GemmParams,
-  GemmTile, GemvKernels, fast_gemm_constants, fast_gemm_def, gemm_simd_source, gemm_tensor_source,
+  BatchCap, Cast, CastBind, CastParams, CompactReset, Embed, EmbedBind, F16Rows, FastRowM8,
+  FastRowM16, FastW64Axis, Gemm, GemmBind, GemmCompactParams, GemmF16Exact, GemmF16F16,
+  GemmF16F16Bind, GemmF16F32, GemmF16F32Bind, GemmF16Ovf, GemmF16OvfBind, GemmF16Q8, GemmF16Q8Bind,
+  GemmKernels, GemmParams, GemmTile, GemvKernels, fast_gemm_constants, fast_gemm_def,
+  gemm_simd_source, gemm_tensor_source,
 };
 use gemm::{
   COOP8_F16_ALIASES, COOP16_F16_ALIASES, F16_GEMM_HELPERS, F16_Q8_HELPERS, FAST_STAGE_F16,

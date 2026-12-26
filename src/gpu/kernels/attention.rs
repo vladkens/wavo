@@ -1,14 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Attention kernel interfaces, shared fragments, LDS constants, and `Op<I>` tier chains.
 
-#[cfg(test)]
 use super::{
-  AttentionFastKernel, FlashCoop8Kernel, FlashF16W32Kernel, FlashF16W64Kernel, FlashSgKernel,
-  RelativeF16Kernel,
-};
-use super::{
-  FLASH_SG_TILE, FlashPortableKernel, HALF_PACK4, LANE_REDUCE8, PV_OUT, Relative16kKernel,
-  RelativePortableKernel, STORE_FP,
+  AttentionFastKernel, FLASH_SG_TILE, FlashCoop8Kernel, FlashF16W32Kernel, FlashF16W64Kernel,
+  FlashPortableKernel, FlashSgKernel, HALF_PACK4, LANE_REDUCE8, PV_OUT, Relative16kKernel,
+  RelativeF16Kernel, RelativePortableKernel, STORE_FP,
 };
 use crate::gpu::KernelId;
 use crate::gpu::kernel::{Candidate, Facts, Frag, Op, interface};
@@ -129,19 +125,14 @@ pub(in crate::gpu) const RELATIVE_LDS: u32 = 512 * 16 + 512 * 8 + 1024 * 8 + 512
 /// Workgroup storage of compact `relative_16k` (`rr` 1 KiB + `fx` 512 B + `fp` 512 B).
 pub(in crate::gpu) const RELATIVE_16K_LDS: u32 = 128 * 8 + 128 * 4 + 256 * 2;
 /// Workgroup storage of subgroup `flash_sg` (`fk` 4 KiB + `fp` 4 KiB).
-#[cfg(test)]
 pub(in crate::gpu) const FLASH_SG_LDS: u32 = 512 * 8 + 512 * 8;
 /// Workgroup storage of subgroup `relative_f16` (`rk` 2 KiB + `rr2` 4 KiB + `fp` 4 KiB).
-#[cfg(test)]
 pub(in crate::gpu) const RELATIVE_F16_LDS: u32 = 256 * 8 + 512 * 8 + 512 * 8;
 /// Workgroup storage of 8×8 coop `flash_coop8` (`sc` 8 KiB + `xs` 1.5 KiB + `qt` 2 KiB).
-#[cfg(test)]
 pub(in crate::gpu) const FLASH_COOP8_LDS: u32 = 2048 * 4 + 384 * 4 + 512 * 4;
 /// Workgroup storage of 16×16 coop f16 `flash_f16` (`kv` 9 KiB + `sc` 9 KiB + `rows` 512 B).
-#[cfg(test)]
 pub(in crate::gpu) const FLASH_F16_LDS: u32 = (2 * 64 * 36) * 2 + (64 * 36) * 4 + 128 * 4;
 /// Workgroup storage of 8×8 coop `attention_fast` (`sc` 5184 B + `acc` 8 KiB).
-#[cfg(test)]
 pub(in crate::gpu) const ATTENTION_FAST_LDS: u32 = 1296 * 4 + 2048 * 4;
 
 interface! {
@@ -299,7 +290,6 @@ fn relative_takes(p: &FlashParams) -> bool {
   p.head_dim >= 4 && p.head_dim <= 128 && p.head_dim.is_multiple_of(4)
 }
 
-#[cfg(test)]
 fn flash_sg_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   if f.min_subgroup < 8 {
     return Err("min subgroup size under 8 lanes");
@@ -310,7 +300,6 @@ fn flash_sg_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   Ok(())
 }
 
-#[cfg(test)]
 fn relative_f16_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   if f.min_subgroup < 8 {
     return Err("min subgroup size under 8 lanes");
@@ -321,7 +310,6 @@ fn relative_f16_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   Ok(())
 }
 
-#[cfg(test)]
 fn flash_coop8_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   if f.max_lds < FLASH_COOP8_LDS {
     return Err("workgroup storage under 11.5 KiB");
@@ -329,13 +317,11 @@ fn flash_coop8_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   Ok(())
 }
 
-#[cfg(test)]
 fn flash_coop8_takes(p: &FlashParams) -> bool {
   p.head_dim >= 32
     && (p.head_dim.is_multiple_of(32) || (p.head_dim <= 64 && p.head_dim.is_multiple_of(4)))
 }
 
-#[cfg(test)]
 fn flash_f16_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   if f.max_lds < FLASH_F16_LDS {
     return Err("workgroup storage under 18.5 KiB");
@@ -343,7 +329,6 @@ fn flash_f16_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   Ok(())
 }
 
-#[cfg(test)]
 fn attention_fast_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   if f.max_lds < ATTENTION_FAST_LDS {
     return Err("workgroup storage under 13.1 KiB");
@@ -351,7 +336,6 @@ fn attention_fast_fits(f: &Facts) -> std::result::Result<(), &'static str> {
   Ok(())
 }
 
-#[cfg(test)]
 fn attention_fast_takes(p: &FlashParams) -> bool {
   p.head_dim >= 8 && p.head_dim <= 128 && p.head_dim.is_multiple_of(8)
 }
@@ -371,7 +355,6 @@ pub(in crate::gpu) static RELATIVE_PORTABLE: Op<RelativeVec4> = Op(&[
 ]);
 
 /// Fast tier chain for non-cooperative subgroup flash attention (`flash_sg`).
-#[cfg(test)]
 pub(in crate::gpu) static FLASH_SG: Op<FlashVec4> = Op(&[Candidate::of::<FlashSgKernel>(
   Some(KernelId::FlashSg),
   flash_sg_fits,
@@ -379,7 +362,6 @@ pub(in crate::gpu) static FLASH_SG: Op<FlashVec4> = Op(&[Candidate::of::<FlashSg
 )]);
 
 /// Fast tier chain for subgroup relative flash attention (`relative_f16`).
-#[cfg(test)]
 pub(in crate::gpu) static RELATIVE_F16: Op<RelativeF16> =
   Op(&[Candidate::of::<RelativeF16Kernel>(
     Some(KernelId::RelativeF16),
@@ -388,7 +370,6 @@ pub(in crate::gpu) static RELATIVE_F16: Op<RelativeF16> =
   )]);
 
 /// Fast tier chain for 8×8 cooperative flash attention (`flash_coop8`).
-#[cfg(test)]
 pub(in crate::gpu) static FLASH_COOP8: Op<FlashCoop8> = Op(&[Candidate::of::<FlashCoop8Kernel>(
   Some(KernelId::FlashFast),
   flash_coop8_fits,
@@ -396,7 +377,6 @@ pub(in crate::gpu) static FLASH_COOP8: Op<FlashCoop8> = Op(&[Candidate::of::<Fla
 )]);
 
 /// Fast tier chain for 16×16 cooperative f16 flash attention (Wave32 / Wave64).
-#[cfg(test)]
 pub(in crate::gpu) static FLASH_F16: Op<FlashF16> = Op(&[
   Candidate::of::<FlashF16W32Kernel>(
     Some(KernelId::FlashFast),
@@ -411,7 +391,6 @@ pub(in crate::gpu) static FLASH_F16: Op<FlashF16> = Op(&[
 ]);
 
 /// Fast tier chain for 8×8 cooperative relative attention (`attention_fast`).
-#[cfg(test)]
 pub(in crate::gpu) static ATTENTION_FAST: Op<AttentionFast> =
   Op(&[Candidate::of::<AttentionFastKernel>(
     Some(KernelId::RelativeFast),

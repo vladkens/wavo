@@ -332,17 +332,6 @@ impl<'a> Pass<'a> {
     self.last_pipeline = None;
   }
 
-  /// Dispatches `kernel` with `buffers` bound in order and `params` as immediates.
-  pub(super) fn run(
-    &mut self,
-    kernel: &Pipeline,
-    buffers: &[&Buffer],
-    params: &[u32],
-    size: [usize; 3],
-  ) {
-    self.run_with(kernel, None, buffers, params, size);
-  }
-
   /// Dispatches a typed [`Kernel`] through its shared [`Abi`] layout and lazy [`Slots`].
   pub(super) fn run_typed<K: Kernel>(
     &mut self,
@@ -432,7 +421,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Dispatches an already-compiled pipeline with typed `bind`, `params`, and an explicit grid.
-  fn dispatch_typed_pipe<I: Interface>(
+  pub(super) fn dispatch_typed_pipe<I: Interface>(
     &mut self,
     kernel: &Pipeline,
     bind: &I::Bind<'_>,
@@ -464,24 +453,7 @@ impl<'a> Pass<'a> {
     }
   }
 
-  fn run_with(
-    &mut self,
-    kernel: &Pipeline,
-    shared: Option<&wgpu::BindGroupLayout>,
-    buffers: &[&Buffer],
-    params: &[u32],
-    size: [usize; 3],
-  ) {
-    self.run_with_bytes(
-      kernel,
-      shared,
-      buffers,
-      bytemuck::cast_slice(params),
-      size.map(|v| v as u32),
-    );
-  }
-
-  fn run_with_bytes(
+  pub(super) fn run_with_bytes(
     &mut self,
     kernel: &Pipeline,
     shared: Option<&wgpu::BindGroupLayout>,
@@ -579,7 +551,10 @@ impl<'a> Pass<'a> {
       Some(MetalGemm::Tensor(t)) => {
         // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
         let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
-        self.run(&t.cast, &[a, &h], &[n4 as u32], [n4.div_ceil(256).min(65535), 1, 1]);
+        let cast_bind = kernels::CastBind { a, h: &h };
+        let cast_params = kernels::CastParams { n4: n4 as u32 };
+        let cast_grid = [n4.div_ceil(256).min(65535) as u32, 1, 1];
+        self.dispatch_typed_pipe::<kernels::Cast>(&t.cast, &cast_bind, &cast_params, cast_grid);
         let grid = [(l.n / 64) as u32, m.div_ceil(128) as u32, 1];
         let bind = kernels::GemmBind { a4: &h, norm_w4: &l.bias, c, w2: weight, scales };
         return self.dispatch_typed_pipe::<kernels::Gemm>(t.gemm.get(ty), &bind, &params, grid);
