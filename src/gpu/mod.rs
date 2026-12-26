@@ -10,16 +10,14 @@ mod device;
 mod formats;
 mod kernel;
 mod kernels;
-mod pipelines;
 mod shader;
 pub(crate) use device::Vram;
 pub use device::debug_kernels;
 use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
 use formats::{PackedWeight, WeightClass};
-use pipelines::GemvCache;
+use shader::Reduction;
 #[cfg(test)]
 pub(crate) use shader::tests as shader_checks;
-use shader::{Reduction, WtStaging};
 use wgpu::BindGroup;
 pub use wgpu::Buffer;
 
@@ -1115,8 +1113,7 @@ impl Gpu {
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
-    let compact_ovf = matches!(kernels.gemm, PortableGemm::F16 { exact: Some(_), .. })
-      .then(|| OverflowGuard::new(&device));
+    let compact_ovf = kernels.gemm.is_compact().then(|| OverflowGuard::new(&device));
     let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
@@ -1282,10 +1279,10 @@ impl Gpu {
     VALID_LAYOUTS.contains(&got)
   }
 
-  /// Keeps `gemm_f16.wgsl`, `relative_f16.wgsl`, and `flash_sg.wgsl` on a non-cooperative adapter
-  /// in one submission: the attention probes check for a row-aligned >= 8-lane subgroup layout,
-  /// and the `gemm_f16` probe checks that binary16 activation overflow (`>= 65520`) yields `±inf`
-  /// and triggers the exact fallback (`65520 → 65536`, and `inf * 0 + 1 * 2 = 2`).
+  /// Keeps `gemm_f16_*.wgsl`, `relative_f16.wgsl`, and `flash_sg.wgsl` on a non-cooperative
+  /// adapter in one submission: the attention probes check for a row-aligned >= 8-lane subgroup
+  /// layout, and the `gemm_f16` probe checks that binary16 activation overflow (`>= 65520`) yields
+  /// `±inf` and triggers the exact fallback (`65520 → 65536`, and `inf * 0 + 1 * 2 = 2`).
   fn probe_non_coop(
     &self,
     relative: Option<Pipeline>,
@@ -1293,9 +1290,9 @@ impl Gpu {
     rejected: &mut Vec<KernelRejection>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
     let (f16_pipe, f16_exact) = match &self.kernels.gemm {
-      PortableGemm::F16 { rows64, exact: Some(ex), .. } => (rows64.probe_pipe(), Some(ex)),
-      PortableGemm::F16 { rows32, exact: None, .. } => (rows32.probe_pipe(), None),
-      PortableGemm::F32 { .. } => (None, None),
+      PortableGemm::F16Compact(g) => (g.probe_pipe(&self.device), Some(&g.exact)),
+      PortableGemm::F16(g) => (g.probe_pipe(&self.device), None),
+      PortableGemm::F32(_) => (None, None),
     };
     let read = self.readback(6);
     let mut groups = Groups::new();
@@ -1335,20 +1332,31 @@ impl Gpu {
       };
       let bias = self.buffer(64);
       let c = self.buffer(64);
-      let probe_params = [1, 64, 32, 0, 0, 0];
-      if let (Some(ex), Some(guard)) = (f16_exact, &self.compact_ovf)
-        && let Some(ex_pipe) = ex.probe_pipe()
+      let probe_params =
+        kernels::GemmCompactParams { m: 1, n: 64, k: 32, mode: 0, alpha: 0.0, dual: 0 };
+      if let (PortableGemm::F16Compact(g), Some(ex), Some(guard)) =
+        (&self.kernels.gemm, f16_exact, &self.compact_ovf)
+        && let Some(ex_pipe) = ex.probe_pipe(&self.device)
       {
         p.run_guarded(pass::OverflowDispatch {
           main: pipe,
+          main_bgl: &g.ovf_abi.bgl,
           exact: ex_pipe,
-          buffers: &[&a, &bias, &c, &w, &bias],
+          exact_bgl: &ex.abi.bgl,
+          buffers: [&a, &bias, &c, &w, &bias],
           guard,
           params: &probe_params,
           grid: [1, 1, 1],
         });
-      } else {
-        p.run(pipe, &[&a, &bias, &c, &w], &probe_params, [1, 1, 1]);
+      } else if let PortableGemm::F16(g) = &self.kernels.gemm {
+        let bind = kernels::GemmF16F16Bind { a4: &a, bias: &bias, c: &c, wf16: &w };
+        p.dispatch_typed_shared::<kernels::GemmF16F16>(
+          pipe,
+          &g.f16_abi.bgl,
+          &bind,
+          &probe_params,
+          [1, 1, 1],
+        );
       }
       Some(c)
     } else {
@@ -1407,13 +1415,11 @@ impl Gpu {
     flash: Option<Pipeline>,
     rejected: &mut Vec<KernelRejection>,
   ) {
-    let has_f16 = matches!(self.kernels.gemm, PortableGemm::F16 { .. });
+    let has_f16 = self.kernels.gemm.is_f16();
     if has_f16 || relative.is_some() || flash.is_some() {
       let (f16_ok, rel, fl) = self.probe_non_coop(relative, flash, rejected);
       if has_f16 && !f16_ok {
-        let (m, g) = Portable::compile_f32_gemm(&self.device, PortableTile::Rows64);
-        self.kernels.gemm_module = Some(m);
-        self.kernels.gemm = g;
+        self.kernels.gemm = Portable::compile_f32_gemm(&self.device, PortableTile::Rows64);
       }
       self.fast.relative = rel.map(|k| (AttentionTier::Subgroup, k));
       self.fast.attention = fl.map(|k| (AttentionTier::Subgroup, k));
@@ -1561,7 +1567,10 @@ impl Gpu {
     rejected: &mut Vec<KernelRejection>,
   ) -> Option<GemmPair> {
     let expected = SubgroupLayout::new(f32::from(tier.wave()), 4.0);
-    let specs = [ProbeSpec::gemm(&pair.short), ProbeSpec::gemm(&pair.tall)];
+    let specs = [
+      ProbeSpec::of_interface::<kernels::Gemm>(Some(&pair.short)),
+      ProbeSpec::of_interface::<kernels::Gemm>(Some(&pair.tall)),
+    ];
     let got = match self.run_probes_raw(&specs) {
       Ok(got) => got,
       Err(reason) => {
@@ -2098,10 +2107,6 @@ impl Gpu {
       let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
       let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
       let red = if sg { Reduction::Subgroup } else { Reduction::Portable };
-      let gemm_mod = match (sg, &self.kernels.gemm_module) {
-        (false, Some(m)) => m.clone(),
-        _ => module(device, &shader::gemm_source(WtStaging::F16, red, false)),
-      };
       let decode = module(device, &shader::decode_source(red));
       let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
         .then(|| {
@@ -2134,7 +2139,7 @@ impl Gpu {
           });
       Decoder {
         layer_norm_sg,
-        gemvs: GemvCache::new(device, gemm_mod),
+        gemvs: kernels::GemvKernels::new(device, sg),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
         flash_causal,

@@ -161,18 +161,9 @@ macro_rules! packed_formats {
       pub(super) const ALL: [Self; 3 + PACKED_COUNT] =
         [Self::F32, Self::F16, Self::Q8_0, $(Self::$variant,)*];
 
+      #[cfg(test)]
       pub(super) const fn wtype(self) -> f64 {
         self as u8 as f64
-      }
-
-      /// Entry point name in `gemm_f16.wgsl`; `None` for types it doesn't read.
-      pub(super) const fn f16_entry(self) -> Option<&'static str> {
-        match self {
-          Self::F32 => Some("gemm_w_f32"),
-          Self::F16 => Some("gemm_w_f16"),
-          Self::Q8_0 => Some("gemm_q8"),
-          _ => None,
-        }
       }
 
       /// Entry point name in `gemm_tensor.metal`.

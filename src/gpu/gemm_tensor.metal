@@ -5,18 +5,7 @@
 // `cast` writes to device memory, W dequantized to half in threadgroup memory, f32 accumulators.
 // 128 threads compute 128 rows × 64 columns of c. Buffers sit in wgpu-hal's Metal slots for a
 // passthrough module: the immediates at buffer(0), then group 0's bindings in order.
-
-struct Params {
-  uint m;
-  uint n;
-  uint k;
-  uint mode;
-  float alpha;
-  uint dual;
-  uint offset;
-  // Q4 and Q5 conv rows shorter than `k`. 0 means the stored row is already `k` wide.
-  uint src_k;
-};
+// `struct Params` is prepended from `kernels::Gemm::PARAMS` by `kernel::msl_params`.
 
 constant constexpr int ROWS = 128;
 constant constexpr int COLS = 64;

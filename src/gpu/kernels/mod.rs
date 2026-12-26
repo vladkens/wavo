@@ -5,6 +5,7 @@ use super::kernel::{Abi, Candidate, Caps, Facts, Frag, Op, Slots, interface, ker
 use super::{KernelId, shader};
 
 mod attention;
+mod gemm;
 #[cfg(test)]
 pub(super) use attention::{
   ATTENTION_FAST, ATTENTION_FAST_LDS, FLASH_COOP8, FLASH_COOP8_LDS, FLASH_F16, FLASH_F16_LDS,
@@ -20,6 +21,22 @@ pub(super) use attention::{
 use attention::{COOP8_F32_ALIASES, ONLINE_SOFTMAX_FX};
 #[cfg(not(test))]
 use attention::{PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2};
+pub(super) use gemm::{
+  BatchCap, CompactReset, Embed, EmbedBind, F16Rows, FastRowM8, FastRowM16, FastW64Axis, Gemm,
+  GemmBind, GemmCompactParams, GemmF16Exact, GemmF16F16, GemmF16F16Bind, GemmF16F32,
+  GemmF16F32Bind, GemmF16Ovf, GemmF16OvfBind, GemmF16Q8, GemmF16Q8Bind, GemmKernels, GemmParams,
+  GemmTile, GemvKernels, fast_gemm_constants, fast_gemm_def,
+};
+use gemm::{
+  COOP8_F16_ALIASES, COOP16_F16_ALIASES, F16_GEMM_HELPERS, F16_Q8_HELPERS, FAST_STAGE_F16,
+  FAST_STAGE_PACKED, GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_BIND_W, GEMM_DOT_K, GEMM_DOT8,
+  GEMM_EPILOGUE, GEMM_F16_16K_EXACT_TILE, GEMM_F16_16K_TILE, GEMM_F16_TILE, GEMM_LOAD_W8,
+  GEMM_W_WORDS, GEMM_WTYPE, GEMV_B8_LDS, GEMV_B8_Q_RED, STAGING_F16, STAGING_F32, WEIGHTS,
+};
+#[cfg(test)]
+pub(super) use gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
+#[cfg(not(test))]
+use gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
 
 pub(super) static HALF: Frag = Frag { src: shader::HALF, uses: &[] };
 pub(super) static HALF_PACK4: Frag = Frag { src: shader::HALF_PACK4, uses: &[] };
@@ -469,6 +486,412 @@ kernels! {
     wg: 32,
     axis: (),
     grid: |p| [p.t.div_ceil(16), p.ch / p.head_dim, 1],
+  }
+  /// Portable F16-staged tiled GEMM (`gemm_tile.wgsl` + `staging_f16.wgsl`).
+  GemmKernel = "gemm": Gemm {
+    body: "gemm_tile.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS, HALF, STAGING_F16],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (super::GemmWeight, GemmTile),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Portable F32-staged tiled GEMM (`gemm_tile.wgsl` + `staging_f32.wgsl`, no `pack2x16float`).
+  GemmWideKernel = "gemm_wide": Gemm {
+    body: "gemm_tile.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS, HALF, STAGING_F32],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (super::GemmWeight, GemmTile),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Portable 64×64 CPU-adapter GEMM (`gemm_cpu.wgsl`).
+  GemmCpuKernel = "gemm64": Gemm {
+    body: "gemm_cpu.wgsl",
+    uses: [GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: super::GemmWeight,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Portable single-row GEMV (`gemv.wgsl`).
+  GemvKernel = "gemv": Gemm {
+    body: "gemv.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE, GEMM_GROUP_SUM],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: super::GemmWeight,
+    grid: |p| [p.n / 8, 1, 1],
+  }
+  /// Subgroup single-row GEMV (`gemv.wgsl`).
+  GemvSgKernel = "gemv_sg": Gemm {
+    body: "gemv.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE, GEMM_GROUP_SUM_SG],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: super::GemmWeight,
+    grid: |p| [p.n / 8, 1, 1],
+  }
+  /// Portable 64-thread small-N GEMV (`gemv_wide.wgsl`).
+  GemvWideKernel = "gemv_wide": Gemm {
+    body: "gemv_wide.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE, GEMM_SUM64],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: super::GemmWeight,
+    grid: |p| [p.n, 1, 1],
+  }
+  /// Subgroup 64-thread small-N GEMV (`gemv_wide.wgsl`).
+  GemvWideSgKernel = "gemv_wide_sg": Gemm {
+    body: "gemv_wide.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE, GEMM_SUM64_SG],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: super::GemmWeight,
+    grid: |p| [p.n, 1, 1],
+  }
+  /// Portable K-quant GEMV (`gemv_k.wgsl`).
+  GemvKKernel = "gemv_k": Gemm {
+    body: "gemv_k.wgsl",
+    uses: [
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      WEIGHTS,
+      GEMM_DOT_K,
+      GEMM_EPILOGUE,
+      GEMM_GROUP_SUM,
+    ],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: super::GemmWeight,
+    grid: |p| [p.n / 32, 1, 1],
+  }
+  /// Subgroup K-quant GEMV (`gemv_k.wgsl`).
+  GemvKSgKernel = "gemv_k_sg": Gemm {
+    body: "gemv_k.wgsl",
+    uses: [
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      WEIGHTS,
+      GEMM_DOT_K,
+      GEMM_EPILOGUE,
+      GEMM_GROUP_SUM_SG,
+    ],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: super::GemmWeight,
+    grid: |p| [p.n / 32, 1, 1],
+  }
+  /// Portable fused RMSNorm + 64-thread GEMV (`gemv_wide_rms.wgsl`).
+  GemvWideRmsKernel = "gemv_wide_rms": Gemm {
+    body: "gemv_wide_rms.wgsl",
+    uses: [GEMM_DOT8, GEMM_SUM64],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: super::GemmWeight,
+    grid: |p| [p.n, 1, 1],
+  }
+  /// Subgroup fused RMSNorm + 64-thread GEMV (`gemv_wide_rms.wgsl`).
+  GemvWideRmsSgKernel = "gemv_wide_rms_sg": Gemm {
+    body: "gemv_wide_rms.wgsl",
+    uses: [GEMM_DOT8, GEMM_SUM64_SG],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: super::GemmWeight,
+    grid: |p| [p.n, 1, 1],
+  }
+  /// Portable fused RMSNorm + interleaved SwiGLU GEMV (`gemv_wide_rms_swiglu.wgsl`).
+  GemvWideRmsSwiGluKernel = "gemv_wide_rms_swiglu": Gemm {
+    body: "gemv_wide_rms_swiglu.wgsl",
+    uses: [GEMM_DOT8, GEMM_SUM64],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: super::GemmWeight,
+    grid: |p| [p.n / 2, 1, 1],
+  }
+  /// Subgroup fused RMSNorm + interleaved SwiGLU GEMV (`gemv_wide_rms_swiglu.wgsl`).
+  GemvWideRmsSwiGluSgKernel = "gemv_wide_rms_swiglu_sg": Gemm {
+    body: "gemv_wide_rms_swiglu.wgsl",
+    uses: [GEMM_DOT8, GEMM_SUM64_SG],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: super::GemmWeight,
+    grid: |p| [p.n / 2, 1, 1],
+  }
+  /// Portable 8-row batched GEMV (`gemv_b8.wgsl`).
+  GemvB8Kernel = "gemv_b8": Gemm {
+    body: "gemv_b8.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_LOAD_W8, GEMM_EPILOGUE, GEMM_GROUP_SUM, GEMV_B8_LDS],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (super::GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(8);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Subgroup 8-row batched GEMV (`gemv_b8.wgsl`).
+  GemvB8SgKernel = "gemv_b8_sg": Gemm {
+    body: "gemv_b8.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_LOAD_W8, GEMM_EPILOGUE, GEMM_GROUP_SUM_SG, GEMV_B8_LDS],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (super::GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(8);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Portable 8-row batched RMSNorm+GEMV (`gemv_b8_rms.wgsl`).
+  GemvB8RmsKernel = "gemv_b8_rms": Gemm {
+    body: "gemv_b8_rms.wgsl",
+    uses: [GEMM_LOAD_W8, GEMM_GROUP_SUM, GEMV_B8_LDS, GEMV_B8_Q_RED],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (super::GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(8);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Subgroup 8-row batched RMSNorm+GEMV (`gemv_b8_rms.wgsl`).
+  GemvB8RmsSgKernel = "gemv_b8_rms_sg": Gemm {
+    body: "gemv_b8_rms.wgsl",
+    uses: [GEMM_LOAD_W8, GEMM_GROUP_SUM_SG, GEMV_B8_LDS, GEMV_B8_Q_RED],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (super::GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(8);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Portable 8-row batched RMSNorm+SwiGLU GEMV (`gemv_b8_rms_swiglu.wgsl`).
+  GemvB8RmsSwiGluKernel = "gemv_b8_rms_swiglu": Gemm {
+    body: "gemv_b8_rms_swiglu.wgsl",
+    uses: [GEMM_LOAD_W8, GEMM_GROUP_SUM, GEMV_B8_LDS, GEMV_B8_Q_RED],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (super::GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(4);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Subgroup 8-row batched RMSNorm+SwiGLU GEMV (`gemv_b8_rms_swiglu.wgsl`).
+  GemvB8RmsSwiGluSgKernel = "gemv_b8_rms_swiglu_sg": Gemm {
+    body: "gemv_b8_rms_swiglu.wgsl",
+    uses: [GEMM_LOAD_W8, GEMM_GROUP_SUM_SG, GEMV_B8_LDS, GEMV_B8_Q_RED],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (super::GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(4);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Portable embedding row lookup (`embed.wgsl`).
+  EmbedKernel = "embed": Embed {
+    body: "embed.wgsl",
+    uses: [GEMM_WTYPE, GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_BIND_W, WEIGHTS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: super::GemmWeight,
+    grid: |p| [p.k.div_ceil(256), 1, 1],
+  }
+  /// F16-staged Q8_0 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_q8.wgsl`).
+  GemmF16Q8Kernel = "gemm_f16_q8": GemmF16Q8 {
+    body: "gemm_f16_q8.wgsl",
+    uses: [F16_Q8_HELPERS, GEMM_F16_TILE, HALF],
+    needs: Caps::F16,
+    wg: 256,
+    axis: F16Rows,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// F16-staged F16 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_f16.wgsl`).
+  GemmF16F16Kernel = "gemm_f16_f16": GemmF16F16 {
+    body: "gemm_f16_f16.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF],
+    needs: Caps::F16,
+    wg: 256,
+    axis: F16Rows,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// F16-staged F32 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_f32.wgsl`).
+  GemmF16F32Kernel = "gemm_f16_f32": GemmF16F32 {
+    body: "gemm_f16_f32.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF],
+    needs: Caps::F16,
+    wg: 256,
+    axis: F16Rows,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Compact 16 KiB LDS F16-staged Q8_0 GEMM (`gemm_f16_16k_q8.wgsl`).
+  GemmF16CompactQ8Kernel = "gemm_f16_16k_q8": GemmF16Ovf {
+    body: "gemm_f16_16k_q8.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Compact 16 KiB LDS F16-staged F16 GEMM (`gemm_f16_16k_f16.wgsl`).
+  GemmF16CompactF16Kernel = "gemm_f16_16k_f16": GemmF16Ovf {
+    body: "gemm_f16_16k_f16.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE, HALF_PACK4],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Compact 16 KiB LDS F16-staged F32 GEMM (`gemm_f16_16k_f32.wgsl`).
+  GemmF16CompactF32Kernel = "gemm_f16_16k_f32": GemmF16Ovf {
+    body: "gemm_f16_16k_f32.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Indirect exact F32 fallback for compact Q8_0 GEMM (`gemm_f16_16k_exact_q8.wgsl`).
+  GemmF16ExactQ8Kernel = "gemm_f16_16k_exact_q8": GemmF16Exact {
+    body: "gemm_f16_16k_exact_q8.wgsl",
+    uses: [F16_Q8_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Indirect exact F32 fallback for compact F16 GEMM (`gemm_f16_16k_exact_f16.wgsl`).
+  GemmF16ExactF16Kernel = "gemm_f16_16k_exact_f16": GemmF16Exact {
+    body: "gemm_f16_16k_exact_f16.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF, HALF_PACK4],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Indirect exact F32 fallback for compact F32 GEMM (`gemm_f16_16k_exact_f32.wgsl`).
+  GemmF16ExactF32Kernel = "gemm_f16_16k_exact_f32": GemmF16Exact {
+    body: "gemm_f16_16k_exact_f32.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Resets compact overflow indirect dispatch args (`compact_reset.wgsl`).
+  CompactResetKernel = "compact_reset": CompactReset {
+    body: "compact_reset.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 1,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Cooperative 8×8 packed-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM8PackedKernel = "gemm_fast_m8_packed": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [
+      COOP8_F16_ALIASES,
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      GEMM_EPILOGUE,
+      WEIGHTS,
+      FAST_STAGE_PACKED,
+    ],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (super::GemmWeight, FastRowM8),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(32), 1],
+  }
+  /// Cooperative 8×8 native F16-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM8F16Kernel = "gemm_fast_m8_f16": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [
+      COOP8_F16_ALIASES,
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      GEMM_EPILOGUE,
+      WEIGHTS,
+      FAST_STAGE_F16,
+    ],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (super::GemmWeight, FastRowM8),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(32), 1],
+  }
+  /// Cooperative 16×16 Wave32 packed-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W32PackedKernel = "gemm_fast_m16_w32_packed": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [
+      COOP16_F16_ALIASES,
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      GEMM_EPILOGUE,
+      WEIGHTS,
+      FAST_STAGE_PACKED,
+    ],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (super::GemmWeight, FastRowM16),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Cooperative 16×16 Wave32 native F16-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W32F16Kernel = "gemm_fast_m16_w32_f16": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [
+      COOP16_F16_ALIASES,
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      GEMM_EPILOGUE,
+      WEIGHTS,
+      FAST_STAGE_F16,
+    ],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (super::GemmWeight, FastRowM16),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Cooperative 16×16 Wave64 packed-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W64PackedKernel = "gemm_fast_m16_w64_packed": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [
+      COOP16_F16_ALIASES,
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      GEMM_EPILOGUE,
+      WEIGHTS,
+      FAST_STAGE_PACKED,
+    ],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 256,
+    axis: (super::GemmWeight, FastW64Axis),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Cooperative 16×16 Wave64 native F16-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W64F16Kernel = "gemm_fast_m16_w64_f16": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [
+      COOP16_F16_ALIASES,
+      GEMM_WTYPE,
+      GEMM_BIND_BIAS,
+      GEMM_BIND_W,
+      GEMM_EPILOGUE,
+      WEIGHTS,
+      FAST_STAGE_F16,
+    ],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 256,
+    axis: (super::GemmWeight, FastW64Axis),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
   }
 }
 

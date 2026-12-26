@@ -1,20 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// gemm.wgsl on F×F cooperative matrices with f16 operands and F32 accumulators, as ggml-metal's
-// `kernel_mul_mm` (`ggml/src/ggml-metal/kernels/mul_mm.metal`) multiplies (a and W both rounded to
-// f16): WG threads (four subgroups, WG = 4 * wave: 128 at Wave32, 256 at Wave64) compute a
-// ROWS×8F tile of c, each subgroup a (ROWS / 2)×4F quadrant. `compile_fast` prepends `enable`
-// directives, `const F` (8 on Apple, 16 on NVIDIA/RADV) and the `AM`/`BM`/`CM` cooperative-matrix
-// aliases; `WG`, `ROWS`, `KS` and `PAIR_ROWS` are pipeline overrides. ROWS is 4F or 8F, and K
-// advances KS per step (default 8F² / ROWS, overridden to 32 on F = 16 Wave64), so staging takes
-// 2–3 KB of shared memory at F = 8, and the c tile goes out in rounds of 2F rows: shared memory
-// sets occupancy.
-// 4F-row tiles serve short inputs, where 8F-row ones leave too few workgroups or too much padding.
-// A dispatch with m == 0 is a probe: it writes the subgroup size and count to c[0..2].
+// Cooperative-matrix GEMM with f16 operands and F32 accumulators (F = 8 on Apple, F = 16 on
+// NVIDIA/RADV): WG threads (four subgroups: 128 at Wave32, 256 at Wave64) compute a ROWS×8F tile
+// of c, each subgroup a (ROWS / 2)×4F quadrant. A dispatch with m == 0 is a probe: it writes the
+// subgroup size and count to c[0..2].
 
-// Weight type, as gemm.wgsl's WTYPE.
-override WTYPE: u32;
-// Four subgroups per workgroup: 128 threads at Wave32, 256 at Wave64.
-override WG: u32 = 128u;
 override PAIR_ROWS: bool = false;
 // 4F or 8F, and the K step.
 override ROWS: u32;
@@ -24,22 +13,18 @@ override KS: u32 = 8u * F * F / ROWS;
 // which may be a multiple of 32 only) are skipped at any F.
 const WIDE: bool = F > 8u;
 const TF: u32 = select(F, F + 4u, WIDE);
-// Halves of the a tile, where the Wᵀ tile starts.
+// Halves of the a tile, where the Wᵀ tile starts, and total tile length (named so naga 30.0.2
+// keeps every override before `PAIR_ROWS` named during `process_overrides`).
 override AT: u32 = (KS / F) * ROWS * TF;
+override TILE: u32 = AT + (KS / F) * 8u * F * TF;
 
-@group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> bias: array<f32>;
-@group(0) @binding(2) var<storage, read_write> c: array<f32>;
-@group(0) @binding(3) var<storage, read> w: array<u32>;
 // Second view of @binding(3) for native vec4<f16> loads: Naga 30 does not support width-changing
 // `bitcast<vec2<f16>>(u32)`, and `unpack2x16float` would round-trip through f32.
 @group(0) @binding(3) var<storage, read> wf16: array<vec4<f16>>;
-// Q8_0, Q5_0 and Q4_0: one f16 scale per block, two per word. Q4_1 and Q5_1: scale and minimum.
-@group(0) @binding(4) var<storage, read> scales: array<u32>;
 
 // a as F×F row-major fragments [k / F][row / F] at 0, Wᵀ as fragments [k / F][col / F] (k as rows)
 // at AT.
-var<workgroup> tile: array<f16, AT + (KS / F) * 8u * F * TF>;
+var<workgroup> tile: array<f16, TILE>;
 // F rows of two horizontal quadrants at a time, flushed in pairs to keep LDS <= 32 KiB when F = 16.
 var<workgroup> ct: array<f32, 8u * F * F>;
 
@@ -57,7 +42,7 @@ fn stage_a(m0: u32, k0: u32, i: u32) {
   let kk = i % (KS / 4u) * 4u;
   var v = vec4<f32>(0.0);
   if (m0 + r < p.m) {
-    v = a[((m0 + r) * p.k + k0 + kk) / 4u];
+    v = a4[((m0 + r) * p.k + k0 + kk) / 4u];
   }
   put_a4(r, kk, v);
 }
@@ -69,8 +54,8 @@ fn stage_a8(m0: u32, k0: u32, i: u32) {
   var v1 = vec4<f32>(0.0);
   if (m0 + r < p.m) {
     let q = ((m0 + r) * p.k + k0 + kk) / 4u;
-    v0 = a[q];
-    v1 = a[q + 1u];
+    v0 = a4[q];
+    v1 = a4[q + 1u];
   }
   put_a4(r, kk, v0);
   put_a4(r, kk + 4u, v1);
@@ -313,7 +298,7 @@ fn tile_origin(wg: vec3<u32>) -> vec2<u32> {
 }
 
 @compute @workgroup_size(WG)
-fn gemm(
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lane: u32,
   @builtin(subgroup_id) sg: u32,

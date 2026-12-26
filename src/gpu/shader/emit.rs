@@ -20,43 +20,6 @@ struct PvOut {
   b1: vec4<f32>,
 }";
 
-pub(super) const fn emit_gemm_params(full: bool) -> &'static str {
-  if full {
-    "\
-struct Params {
-  m: u32,
-  // Output columns per row of c (before the dual ones); embed: c's first output.
-  n: u32,
-  k: u32,
-  // With v = a·Wᵀ + bias, c = v, 1: SiLU(v), 2: ReLU(v), 3: c + alpha·v, 4: GELU(v), 5: c + GELU(v),
-  // 6: tanh(v), 7: SwishR(v), 8: SwishL(v) (GigaAM Zapformer).
-  mode: u32,
-  alpha: f32,
-  // Rows of c are n + dual wide: outputs j < dual are written again at n + j with bias[n + j].
-  dual: u32,
-  // gemv: c's first output; embed: the first float of the position's row in `a`.
-  offset: u32,
-  // Q4 and Q5 conv rows shorter than `k`: the file's blocks use this stride, and columns from
-  // here to `k` are zero. 0 means the stored row is already `k` wide.
-  src_k: u32,
-}
-
-var<immediate> p: Params;"
-  } else {
-    "\
-struct Params {
-  m: u32,
-  n: u32,
-  k: u32,
-  mode: u32,
-  alpha: f32,
-  dual: u32,
-}
-
-var<immediate> p: Params;"
-  }
-}
-
 pub(super) const fn emit_ops_params(full: bool) -> &'static str {
   if full {
     "\
@@ -136,7 +99,8 @@ pub(super) enum ReduceOp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortableGroupSum {
-  /// Independent 32-lane groups inside a wider workgroup (`gemm.wgsl`).
+  /// Independent 32-lane groups inside a wider workgroup (`gemm_group_sum*.wgsl` parity check).
+  #[cfg(test)]
   PerGroup,
   /// Single 32-thread workgroup (`qwen35.wgsl`).
   WholeGroup,
@@ -248,6 +212,7 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
 /// The 32-lane `red[]` reduction of `group_sum`, for portable adapters and narrow subgroups.
 fn group_sum_portable(mode: PortableGroupSum) -> &'static str {
   match mode {
+    #[cfg(test)]
     PortableGroupSum::PerGroup => {
       "  let lane = lid % 32u;
   red[lid] = s;

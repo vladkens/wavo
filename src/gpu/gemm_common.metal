@@ -1,5 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Shared activations, dense weight load, and epilogue for gemm_tensor.metal and gemm_simd.metal.
+// `struct Params` is prepended from `kernels::Gemm::PARAMS` by `kernel::msl_params`.
 
 // GELU as gemm.wgsl's.
 static float gelu(float x) {

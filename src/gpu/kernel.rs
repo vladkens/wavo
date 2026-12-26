@@ -21,21 +21,18 @@ pub(super) const MAX_IMMEDIATES: usize = 32;
 /// padding and no invalid bit patterns.
 pub(super) unsafe trait Scalar: Copy + 'static {
   const WGSL: &'static str;
-  #[cfg(test)]
   const MSL: &'static str;
 }
 
 // SAFETY: `u32` is a 4-byte plain scalar with no padding or invalid bit patterns.
 unsafe impl Scalar for u32 {
   const WGSL: &'static str = "u32";
-  #[cfg(test)]
   const MSL: &'static str = "uint";
 }
 
 // SAFETY: `f32` is a 4-byte plain scalar with no padding or invalid bit patterns.
 unsafe impl Scalar for f32 {
   const WGSL: &'static str = "f32";
-  #[cfg(test)]
   const MSL: &'static str = "float";
 }
 
@@ -50,7 +47,6 @@ pub(super) struct Frag {
 pub(super) struct Field {
   pub name: &'static str,
   pub wgsl: &'static str,
-  #[cfg(test)]
   pub msl: &'static str,
 }
 
@@ -201,11 +197,14 @@ impl Def {
     if self.needs.has(Caps::COOP) {
       s += "enable wgpu_cooperative_matrix;\n";
     }
-    let _ = writeln!(s, "const WG: u32 = {}u;\n\nstruct Params {{", self.wg);
-    for f in self.params {
-      let _ = writeln!(s, "  {}: {},", f.name, f.wgsl);
+    let _ = writeln!(s, "const WG: u32 = {}u;\n", self.wg);
+    if !self.params.is_empty() {
+      s += "struct Params {\n";
+      for f in self.params {
+        let _ = writeln!(s, "  {}: {},", f.name, f.wgsl);
+      }
+      s += "}\n\nvar<immediate> p: Params;\n\n";
     }
-    s += "}\n\nvar<immediate> p: Params;\n\n";
     for (i, b) in self.binds.iter().enumerate() {
       let _ = writeln!(
         s,
@@ -291,6 +290,11 @@ impl<K: Kernel> Slots<K> {
     let i = variant.index();
     self.pipes[i].get_or_init(|| compile_def(device, layout, K::DEF, &self.module, i)).as_ref()
   }
+
+  #[cfg(test)]
+  pub fn is_cached(&self, variant: K::Axis) -> bool {
+    self.pipes[variant.index()].get().is_some()
+  }
 }
 
 /// Compiles a single [`Kernel`] against a fresh explicit [`Abi`] layout inside wgpu error scopes.
@@ -299,7 +303,7 @@ pub(super) fn compile_kernel<K: Kernel>(device: &wgpu::Device) -> CompileResult<
   compile_def(device, &abi.layout, K::DEF, &OnceLock::new(), 0)
 }
 
-fn compile_def(
+pub(super) fn compile_def(
   device: &wgpu::Device,
   layout: &wgpu::PipelineLayout,
   def: &Def,
@@ -446,7 +450,6 @@ impl<I: Interface> Op<I> {
 }
 
 /// Renders an interface's `Params` struct for a `.metal` kernel.
-#[cfg(test)]
 pub(super) fn msl_params(fields: &[Field]) -> String {
   let body: String = fields.iter().map(|f| format!("  {} {};\n", f.msl, f.name)).collect();
   format!("struct Params {{\n{body}}};\n")
@@ -500,9 +503,45 @@ macro_rules! interface {
       const PARAMS: &'static [crate::gpu::kernel::Field] = &[$(crate::gpu::kernel::Field {
         name: stringify!($f),
         wgsl: <$ft as crate::gpu::kernel::Scalar>::WGSL,
-        #[cfg(test)]
         msl: <$ft as crate::gpu::kernel::Scalar>::MSL,
       }),+];
+      const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
+        name: stringify!($b),
+        access: stringify!($acc),
+        elem: stringify!($elem),
+      }),+];
+
+      fn with_buffers<R>(b: &Self::Bind<'_>, f: impl FnOnce(&[&crate::gpu::Buffer]) -> R) -> R {
+        f(&[$(b.$b),+])
+      }
+    }
+  };
+  ($(#[$doc:meta])* $vis:vis $abi:ident,
+   no_params,
+   $bind:ident { $($(#[$bd:meta])* $b:ident: $acc:ident $elem:ty),+ $(,)? } $(,)?) => {
+    $(#[$doc])*
+    #[derive(Clone, Copy)]
+    $vis struct $abi;
+
+    #[derive(Clone, Copy)]
+    $vis struct $bind<'a> { $($(#[$bd])* pub $b: &'a crate::gpu::Buffer),+ }
+
+    const _: () = {
+      const fn assert_access(acc: &str) {
+        match acc.as_bytes() {
+          b"read" | b"read_write" => {}
+          _ => panic!("binding access must be `read` or `read_write`"),
+        }
+      }
+      $(assert_access(stringify!($acc));)+
+      assert!([$(stringify!($b)),+].len() <= 8);
+    };
+
+    impl crate::gpu::kernel::Interface for $abi {
+      const NAME: &'static str = stringify!($abi);
+      type Params = ();
+      type Bind<'a> = $bind<'a>;
+      const PARAMS: &'static [crate::gpu::kernel::Field] = &[];
       const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
         name: stringify!($b),
         access: stringify!($acc),
@@ -617,7 +656,6 @@ macro_rules! packed {
     // SAFETY: `repr(transparent)` over a single `u32`.
     unsafe impl crate::gpu::kernel::Scalar for $t {
       const WGSL: &'static str = "u32";
-      #[cfg(test)]
       const MSL: &'static str = "uint";
     }
 

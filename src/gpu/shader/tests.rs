@@ -8,8 +8,8 @@ use naga::valid::{Capabilities as Caps, ModuleInfo, ValidationFlags, Validator};
 use super::*;
 use crate::gpu::device::{AdapterFacts, COOP, Driver, KernelPlan, Metal8Gemm, Silicon, Vendor};
 use crate::gpu::tiers::{
-  FastGemm, FastTier, Matrix16, Portable, PortableGemm, PortableTile, RowTiling, compile_fast,
-  compile_pipeline, try_compile, wide_tile,
+  FastGemm, FastTier, Matrix16, Portable, PortableTile, RowTiling, compile_fast, compile_pipeline,
+  try_compile, wide_tile,
 };
 use crate::gpu::{
   GemmWeight, Gpu, KernelId, RejectionReason, compile_simd, compile_tensor, module, pipeline,
@@ -161,85 +161,113 @@ fn check_shader(label: &str, src: &str, caps: Caps, overrides: &[(&str, f64)]) -
 }
 
 pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
+  use crate::gpu::kernel::{Axis, Kernel};
+  use crate::gpu::kernels::{
+    FastRowM8, FastRowM16, FastW64Axis, GemmCpuKernel, GemmF16F16Kernel, GemmF16F32Kernel,
+    GemmF16Q8Kernel, GemmFastM8F16Kernel, GemmFastM8PackedKernel, GemmFastM16W32F16Kernel,
+    GemmFastM16W32PackedKernel, GemmFastM16W64F16Kernel, GemmFastM16W64PackedKernel, GemmKernel,
+    GemmTile, GemmWideKernel,
+  };
+
   let portable_caps = Caps::IMMEDIATES | Caps::SHADER_FLOAT16_IN_FLOAT32;
   let subgroup_caps = portable_caps | Caps::SUBGROUP;
-  let f16_caps = portable_caps | Caps::SHADER_FLOAT16;
-  let f32_coop_caps = subgroup_caps | Caps::SUBGROUP_BARRIER | Caps::COOPERATIVE_MATRIX;
-  let coop_caps = f16_caps | Caps::SUBGROUP | Caps::SUBGROUP_BARRIER | Caps::COOPERATIVE_MATRIX;
+  let f16_naga_caps = portable_caps | Caps::SHADER_FLOAT16;
+  let coop_caps =
+    f16_naga_caps | Caps::SUBGROUP | Caps::SUBGROUP_BARRIER | Caps::COOPERATIVE_MATRIX;
   let caps_for = |red: Reduction| match red {
     Reduction::Portable => portable_caps,
     Reduction::Subgroup => subgroup_caps,
   };
 
-  for st in [WtStaging::F16, WtStaging::F32] {
-    for red in [Reduction::Portable, Reduction::Subgroup] {
-      for cpu in [false, true] {
-        let label = format!("gemm({st:?},{red:?},{cpu})");
-        let src = gemm_source(st, red, cpu);
-        assert_valid_module(&label, &src);
-        let (module, info) = assert_naga_valid(&label, &src, caps_for(red));
-        for w in GemmWeight::ALL {
-          let w_label = format!("{label}[{w:?}]");
-          translate_all_backends(&w_label, &module, &info, caps_for(red), &[("WTYPE", w.wtype())]);
-        }
-        // Compact wide tile (64x32) used on < 24 KiB LDS devices.
-        translate_all_backends(
-          &format!("{label}[64x32]"),
-          &module,
-          &info,
-          caps_for(red),
-          &[
-            ("WTYPE", GemmWeight::F32.wtype()),
-            ("ROWS", 32.0),
-            ("COLS", 64.0),
-            ("AT", 288.0),
-            ("WT", 512.0),
-          ],
-        );
+  // Validate all GEMM weight types and 64×32 compact wide tile across F16/F32 staging & CPU.
+  for def in [GemmKernel::DEF, GemmWideKernel::DEF] {
+    let src = def.wgsl();
+    assert_valid_module(def.name, &src);
+    let (module, info) = assert_naga_valid(def.name, &src, portable_caps);
+    for w in GemmWeight::ALL {
+      let mut ov = Vec::new();
+      GemmWeight::constants(w.index(), &mut ov);
+      GemmTile::constants(GemmTile::Cols128Rows64.index(), &mut ov);
+      translate_all_backends(&format!("{}[{w:?}]", def.name), &module, &info, portable_caps, &ov);
+    }
+    let mut ov64x32 = Vec::new();
+    GemmWeight::constants(GemmWeight::F32.index(), &mut ov64x32);
+    GemmTile::constants(GemmTile::Cols64Rows32.index(), &mut ov64x32);
+    translate_all_backends(
+      &format!("{}[64x32]", def.name),
+      &module,
+      &info,
+      portable_caps,
+      &ov64x32,
+    );
+  }
+  {
+    let def = GemmCpuKernel::DEF;
+    let src = def.wgsl();
+    assert_valid_module(def.name, &src);
+    let (module, info) = assert_naga_valid(def.name, &src, portable_caps);
+    for w in GemmWeight::ALL {
+      let mut ov = Vec::new();
+      GemmWeight::constants(w.index(), &mut ov);
+      translate_all_backends(&format!("{}[{w:?}]", def.name), &module, &info, portable_caps, &ov);
+    }
+  }
+
+  // Validate cooperative-matrix gemm_fast across Matrix8/Matrix16 Wave32/Wave64 Single/Paired.
+  for (def, w, rows) in [
+    (GemmFastM8PackedKernel::DEF, GemmWeight::Q8_0, FastRowM8::Short as usize),
+    (GemmFastM8PackedKernel::DEF, GemmWeight::Q8_0, FastRowM8::Tall as usize),
+    (GemmFastM8F16Kernel::DEF, GemmWeight::F16, FastRowM8::Short as usize),
+    (GemmFastM8F16Kernel::DEF, GemmWeight::F16, FastRowM8::Tall as usize),
+    (GemmFastM16W32PackedKernel::DEF, GemmWeight::Q8_0, FastRowM16::Short as usize),
+    (GemmFastM16W32PackedKernel::DEF, GemmWeight::Q8_0, FastRowM16::Tall as usize),
+    (GemmFastM16W32F16Kernel::DEF, GemmWeight::F16, FastRowM16::Short as usize),
+    (GemmFastM16W32F16Kernel::DEF, GemmWeight::F16, FastRowM16::Tall as usize),
+  ] {
+    let mut ov = Vec::new();
+    GemmWeight::constants(w.index(), &mut ov);
+    if def.name.contains("m8") {
+      FastRowM8::constants(rows, &mut ov);
+    } else {
+      FastRowM16::constants(rows, &mut ov);
+    }
+    let src = def.wgsl();
+    let want = if w == GemmWeight::F16 {
+      "stage_wf16_tile(n0, k0, lane);"
+    } else {
+      "stage_w_tile(n0, k0, lane);"
+    };
+    assert!(src.contains(want), "{}: missing {want}", def.name);
+    check_shader(&format!("{}[{w:?},r={rows}]", def.name), &src, coop_caps, &ov);
+  }
+  for (def, w) in [
+    (GemmFastM16W64PackedKernel::DEF, GemmWeight::Q8_0),
+    (GemmFastM16W64F16Kernel::DEF, GemmWeight::F16),
+  ] {
+    let src = def.wgsl();
+    for tiling in [RowTiling::Single, RowTiling::Paired] {
+      for tall in [false, true] {
+        let mut ov = Vec::new();
+        GemmWeight::constants(w.index(), &mut ov);
+        FastW64Axis::constants(FastW64Axis::from_tiling(tiling, tall).index(), &mut ov);
+        check_shader(&format!("{}[{w:?},{tiling:?},tall={tall}]", def.name), &src, coop_caps, &ov);
       }
     }
   }
 
-  for tier in [
-    FastTier::Matrix8,
-    FastTier::Matrix16(Matrix16::Wave32),
-    FastTier::Matrix16(Matrix16::Wave64(RowTiling::Single)),
-    FastTier::Matrix16(Matrix16::Wave64(RowTiling::Paired)),
-  ] {
-    let f = f64::from(tier.matrix_size().dim());
-    for stage in [FastStage::Packed, FastStage::F16] {
-      let label = format!("gemm_fast({tier:?},{stage:?})");
-      let src = gemm_fast_source(tier.gemm_prelude(), stage);
-      let want = match stage {
-        FastStage::Packed => "stage_w_tile(n0, k0, lane);",
-        FastStage::F16 => "stage_wf16_tile(n0, k0, lane);",
-      };
-      assert!(src.contains(want), "missing {want}");
-      let mut overrides =
-        vec![("WTYPE", if stage == FastStage::F16 { 1.0 } else { 2.0 }), ("ROWS", 4.0 * f)];
-      overrides.extend_from_slice(tier.gemm_overrides());
-      check_shader(&label, &src, coop_caps, &overrides);
-    }
+  // Validate gemm_f16 at ROWS=32 as well as default ROWS=64.
+  for def in [GemmF16Q8Kernel::DEF, GemmF16F16Kernel::DEF, GemmF16F32Kernel::DEF] {
+    let src = def.wgsl();
+    check_shader(&format!("{}[ROWS=32]", def.name), &src, f16_naga_caps, &[("ROWS", 32.0)]);
   }
 
   for (label, src, caps) in [
-    ("gemm_f16", gemm_f16_source(), f16_caps),
-    ("gemm_f16_compact", gemm_f16_compact_source(), f16_caps),
-    ("gemm_f16_compact_exact", gemm_f16_compact_exact_source(), portable_caps),
-    ("compact_reset", compact_reset_source().to_string(), portable_caps),
     ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
     ("ops_fast", ops_fast_source(), subgroup_caps),
     ("gemma3", gemma3_source(), portable_caps),
     ("tiger", tiger_source(), portable_caps),
   ] {
-    let module = check_shader(label, &src, caps, &[]);
-    if label == "gemm_f16" {
-      check_shader("gemm_f16[ROWS=32]", &src, caps, &[("ROWS", 32.0)]);
-    } else if label == "gemm_f16_compact" {
-      assert_eq!(workgroup_bytes(&module), 2052, "gemm_f16_compact LDS changed");
-    } else if label == "gemm_f16_compact_exact" {
-      assert_eq!(workgroup_bytes(&module), 4, "gemm_f16_compact_exact LDS changed");
-    }
+    check_shader(label, &src, caps, &[]);
   }
 
   for red in [Reduction::Portable, Reduction::Subgroup] {
@@ -258,9 +286,12 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     }
   }
 
-  let _ = (f32_coop_caps, coop_caps);
   for def in crate::gpu::kernels::ALL {
-    let module = check_shader(def.name, &def.wgsl(), def.needs.to_naga(), &[]);
+    let mut ov = Vec::new();
+    if def.variants > 1 {
+      (def.constants)(0, &mut ov);
+    }
+    let module = check_shader(def.name, &def.wgsl(), def.needs.to_naga(), &ov);
     let expected_lds = match def.name {
       "flash_portable" => Some(crate::gpu::kernels::FLASH_LDS),
       "relative_portable" => Some(crate::gpu::kernels::RELATIVE_LDS),
@@ -270,6 +301,8 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
       "flash_coop8" => Some(crate::gpu::kernels::FLASH_COOP8_LDS),
       "flash_f16_w32" | "flash_f16_w64" => Some(crate::gpu::kernels::FLASH_F16_LDS),
       "attention_fast" => Some(crate::gpu::kernels::ATTENTION_FAST_LDS),
+      "gemm_f16_16k_q8" | "gemm_f16_16k_f16" | "gemm_f16_16k_f32" => Some(2052),
+      "gemm_f16_16k_exact_q8" | "gemm_f16_16k_exact_f16" | "gemm_f16_16k_exact_f32" => Some(4),
       _ => None,
     };
     if let Some(want) = expected_lds {
@@ -605,8 +638,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         if f16_gemm {
           let f16 = Portable::compile_f16_gemm(&gpu.device)
             .unwrap_or_else(|e| panic!("{}: compile_f16_gemm failed: {e}", profile.name));
-          let is_compact = matches!(f16, PortableGemm::F16 { exact: Some(_), .. });
-          assert_eq!(is_compact, profile.compact_lds, "{}: compact mismatch", profile.name);
+          assert_eq!(f16.is_compact(), profile.compact_lds, "{}: compact mismatch", profile.name);
         }
         if profile.compact_lds {
           assert!(gpu.compact_ovf.is_some(), "{}: missing compact overflow guard", profile.name);
@@ -615,7 +647,10 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           let (cols, rows) =
             wide_tile(PortableTile::Rows64, gpu.device.limits().max_compute_workgroup_storage_size);
           assert_eq!((cols, rows), (64, 32), "{}: expected compact wide tile", profile.name);
-          let _ = module(&gpu.device, &gemm_source(WtStaging::F32, Reduction::Portable, false));
+          let _ = module(
+            &gpu.device,
+            &<crate::gpu::kernels::GemmWideKernel as crate::gpu::kernel::Kernel>::DEF.wgsl(),
+          );
         }
         if subgroup_attention {
           crate::gpu::kernel::compile_kernel::<crate::gpu::kernels::RelativeF16Kernel>(&gpu.device)
@@ -730,15 +765,20 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
 }
 
 pub(crate) fn gemm_and_gemm_fast_bodies_share_no_duplicate_helpers() {
-  let a: BTreeSet<&str> = top_level_fns(GEMM_BODY).into_iter().collect();
-  let b: BTreeSet<&str> = top_level_fns(GEMM_FAST_BODY).into_iter().collect();
+  use crate::gpu::kernel::Kernel;
+  use crate::gpu::kernels::{GemmFastM8PackedKernel, GemmKernel};
+  let a: BTreeSet<&str> = top_level_fns(GemmKernel::DEF.body).into_iter().collect();
+  let b: BTreeSet<&str> = top_level_fns(GemmFastM8PackedKernel::DEF.body).into_iter().collect();
   let overlap: Vec<&str> = a.intersection(&b).copied().collect();
-  assert_eq!(overlap, vec!["gemm"], "unexpected duplicated helpers: {overlap:?}");
+  assert_eq!(overlap, vec!["main"], "unexpected duplicated helpers: {overlap:?}");
 }
 
 pub(crate) fn metal_sources_share_helpers_without_duplicates() {
+  use crate::gpu::kernel::{Interface, msl_params};
+  use crate::gpu::kernels::Gemm;
   let tensor = gemm_tensor_source(&GemmWeight::ALL);
   let simd = gemm_simd_source();
+  let want_params = msl_params(Gemm::PARAMS);
   for (label, src) in [("gemm_tensor", &tensor), ("gemm_simd", &simd)] {
     for sig in [
       "static float gelu(",
@@ -746,15 +786,50 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
       "static float swish_l(",
       "static inline half4 load_dense_w4(",
       "static inline void epilogue(",
+      "struct Params {",
     ] {
       assert_eq!(src.matches(sig).count(), 1, "{label}: expected 1 `{sig}`");
     }
     assert!(src.contains("#include <metal_stdlib>"), "{label}: missing metal_stdlib include");
-    assert!(src.contains("struct Params {"), "{label}: missing Params struct");
+    assert!(
+      src.contains(&want_params),
+      "{label}: Params struct drifted from kernel::msl_params(Gemm::PARAMS)"
+    );
   }
   for w in GemmWeight::ALL {
     let tag = format!("host_name(\"{}\")", w.tensor_entry());
     assert_eq!(tensor.matches(&tag).count(), 1, "gemm_tensor missing {tag}");
+  }
+  // Verify Metal WTYPE discriminants and epilogue mode cases match Rust/WGSL.
+  for (w, id) in [
+    (GemmWeight::F32, 0),
+    (GemmWeight::F16, 1),
+    (GemmWeight::Q8_0, 2),
+    (GemmWeight::Q5_0, 3),
+    (GemmWeight::Q4_0, 4),
+    (GemmWeight::Q4_1, 5),
+    (GemmWeight::Q5_1, 6),
+    (GemmWeight::Q4_K, 7),
+    (GemmWeight::Q6_K, 8),
+    (GemmWeight::Q5_K, 9),
+  ] {
+    assert_eq!(w as u8, id, "GemmWeight::{w:?} discriminant drifted");
+    if id >= 3 {
+      let pat = format!("if (WTYPE == {id})");
+      if id != 9 {
+        assert!(tensor.contains(&pat), "gemm_tensor missing `{pat}` for {w:?}");
+      }
+    }
+  }
+  for mode in 1..=8u32 {
+    assert!(
+      simd.contains(&format!("case {mode}:")) && tensor.contains(&format!("case {mode}:")),
+      "Metal epilogue missing case {mode}"
+    );
+    assert!(
+      GEMM_EPILOGUE.contains(&format!("case {mode}u:")),
+      "WGSL epilogue missing case {mode}u"
+    );
   }
 }
 
@@ -778,6 +853,7 @@ pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
 }
 
 pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
+  use crate::gpu::kernel::Kernel;
   let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor(", "subgroupShuffle("];
   let has_tanh_call = |src: &str| {
     src.lines().any(|line| {
@@ -791,9 +867,6 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     })
   };
   for (name, src) in [
-    ("gemm", gemm_source(WtStaging::F16, Reduction::Portable, false)),
-    ("gemm_f32_wt", gemm_source(WtStaging::F32, Reduction::Portable, false)),
-    ("gemm_cpu", gemm_source(WtStaging::F16, Reduction::Portable, true)),
     ("decode", decode_source(Reduction::Portable)),
     ("ops_test", ops_test_source(Reduction::Portable)),
     ("zap", zap_source(Reduction::Portable)),
@@ -803,8 +876,6 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     ("qwen35", qwen35_source(Reduction::Portable)),
     ("gemma4", gemma4_source(Reduction::Portable)),
     ("qwen3_batch", qwen3_batch_source(Reduction::Portable)),
-    ("gemm_f16_compact_exact", gemm_f16_compact_exact_source()),
-    ("compact_reset", compact_reset_source().to_string()),
   ] {
     for op in subgroup_ops {
       assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
@@ -812,11 +883,17 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
     assert!(!has_tanh_call(&src), "portable {name} contains FXC-unsafe `tanh(`");
   }
-  for (name, src) in
-    [("gemm_f16", gemm_f16_source()), ("gemm_f16_compact", gemm_f16_compact_source())]
-  {
+  for def in [
+    crate::gpu::kernels::GemmF16Q8Kernel::DEF,
+    crate::gpu::kernels::GemmF16F16Kernel::DEF,
+    crate::gpu::kernels::GemmF16F32Kernel::DEF,
+    crate::gpu::kernels::GemmF16CompactQ8Kernel::DEF,
+    crate::gpu::kernels::GemmF16CompactF16Kernel::DEF,
+    crate::gpu::kernels::GemmF16CompactF32Kernel::DEF,
+  ] {
+    let src = def.wgsl();
     for op in subgroup_ops {
-      assert!(!src.contains(op), "{name} contains subgroup op `{op}`");
+      assert!(!src.contains(op), "{} contains subgroup op `{op}`", def.name);
     }
   }
   for def in crate::gpu::kernels::ALL {
@@ -976,11 +1053,16 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     "struct Params {\n  uint rows;\n  uint pos;\n  uint cols;\n  uint stride;\n  uint shape;\n  float scale;\n  uint kv_off;\n};\n"
   );
 
-  // Attention ProbeSpecs derive bindings, output index, and immediate counts from `Interface`.
+  // Attention and GEMM ProbeSpecs derive bindings, output index, and immediate counts from
+  // `Interface`.
+  use crate::gpu::kernels::{Gemm, GemmCompactParams, GemmParams};
   use crate::gpu::tiers::ProbeSpec;
   let check_probe = |spec: ProbeSpec<'_>, bindings: usize, output: usize, params: usize| {
     assert_eq!((spec.bindings, spec.output, spec.params), (bindings, output, params));
   };
+  check_probe(ProbeSpec::of_interface::<Gemm>(None), 5, 2, 8);
+  assert_eq!(std::mem::size_of::<GemmParams>(), 32);
+  assert_eq!(std::mem::size_of::<GemmCompactParams>(), 24);
   check_probe(ProbeSpec::of_interface::<FlashVec4>(None), 3, 2, 7);
   check_probe(ProbeSpec::of_interface::<FlashF16>(None), 3, 2, 7);
   check_probe(ProbeSpec::of_interface::<FlashCoop8>(None), 3, 2, 7);
@@ -1010,6 +1092,46 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     norm(&want_reduce_sg),
     "reduce256_sg.wgsl drifted from emit_reduce"
   );
+
+  // GEMM reduction & gemv_b8* split fragments stay in sync with `shader::emit` / `gemv_b8`.
+  use crate::gpu::kernels::{
+    GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG, GemvB8Kernel, GemvB8RmsKernel,
+    GemvB8RmsSwiGluKernel,
+  };
+  for (label, frag, want) in [
+    (
+      "gemm_group_sum",
+      GEMM_GROUP_SUM.src,
+      emit::emit_group_sum(PortableGroupSum::PerGroup, Reduction::Portable),
+    ),
+    (
+      "gemm_group_sum_sg",
+      GEMM_GROUP_SUM_SG.src,
+      emit::emit_group_sum(PortableGroupSum::PerGroup, Reduction::Subgroup),
+    ),
+    (
+      "gemm_sum64",
+      GEMM_SUM64.src,
+      emit::emit_reduce("sum64", 64, "red", ReduceOp::Sum, Reduction::Portable),
+    ),
+    (
+      "gemm_sum64_sg",
+      GEMM_SUM64_SG.src,
+      emit::emit_reduce("sum64", 64, "red", ReduceOp::Sum, Reduction::Subgroup),
+    ),
+  ] {
+    assert_eq!(norm(frag), norm(&want), "{label}.wgsl drifted from emitter");
+  }
+  for (kind, entry, body) in [
+    (gemv_b8::B8Kind::Plain, "fn gemv_b8(", GemvB8Kernel::DEF.body),
+    (gemv_b8::B8Kind::Rms, "fn gemv_b8_rms(", GemvB8RmsKernel::DEF.body),
+    (gemv_b8::B8Kind::RmsSwiGlu, "fn gemv_b8_rms_swiglu(", GemvB8RmsSwiGluKernel::DEF.body),
+  ] {
+    let want = gemv_b8::emit_gemv_b8(kind)
+      .replace("@workgroup_size(128)", "@workgroup_size(WG)")
+      .replace(entry, "fn main(");
+    assert_eq!(norm(body), norm(&want), "{entry} drifted from emit_gemv_b8");
+  }
 
   // `ops` / `spatial` shared helper dedup and subgroup capability gates.
   for def in [LayerNormKernel::DEF, LayerNormSgKernel::DEF] {
@@ -1108,6 +1230,42 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
       "{} unexpectedly validated as PORTABLE",
       def.name
     );
+  }
+
+  // F32-staged gemm_wide keeps zero `pack2x16float` calls; F16-staged gemm keeps overflow guard.
+  let wide_src = crate::gpu::kernels::GemmWideKernel::DEF.wgsl();
+  let wide_code: String = wide_src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+  assert!(wide_code.contains("var<workgroup> at: array<vec4<f32>, AT>;"));
+  assert!(wide_code.contains("var<workgroup> wt: array<vec4<f32>, WT>;"));
+  assert!(!wide_code.contains("at16") && !wide_code.contains("wt16"));
+  assert!(!wide_code.contains("(pack2x16float("));
+  let gemm_src = crate::gpu::kernels::GemmKernel::DEF.wgsl();
+  let gemm_code: String = gemm_src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+  assert!(gemm_code.contains("var<workgroup> at16: array<vec2<u32>, AT>;"));
+  assert!(gemm_code.contains("var<workgroup> wt16: array<vec2<u32>, WT>;"));
+  assert!(gemm_code.contains(">= vec4(0x477ff000u)"));
+  assert!(gemm_code.contains("fn exact_dot("));
+
+  // GEMM/GEMV Frag DAG dedup: shared helpers appear at most once per module.
+  for def in crate::gpu::kernels::ALL {
+    if def.name.starts_with("gemm") || def.name.starts_with("gemv") || def.name == "embed" {
+      let src = def.wgsl();
+      for helper in [
+        "fn w_words(",
+        "fn w_floats(",
+        "fn dot8(",
+        "fn load_w8(",
+        "fn group_sum(",
+        "fn sum64(",
+        "fn epilogue(",
+        "fn to_half(",
+        "fn pack4(",
+        "fn unpack4(",
+        "fn store_row_strided(",
+      ] {
+        assert!(src.matches(helper).count() <= 1, "{}: duplicated `{helper}`", def.name);
+      }
+    }
   }
 }
 
@@ -1439,6 +1597,23 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     &o,
     crate::gpu::pass::AttentionArgs { t: 8, heads: 1, head_dim: 96 },
   );
+
+  // Lazy GemvKernels `Slots` caching on noop: starts empty, compiles once per (op, weight, cap).
+  let dec = gpu.decoder();
+  assert_eq!(gpu.decoder_pipeline_count(), 0, "GemvKernels must start empty");
+  let p1 = dec.gemvs.plain(&gpu.device, GemmWeight::Q8_0) as *const crate::gpu::Pipeline;
+  assert_eq!(gpu.decoder_pipeline_count(), 1);
+  let p2 = dec.gemvs.plain(&gpu.device, GemmWeight::Q8_0) as *const crate::gpu::Pipeline;
+  assert_eq!(p1, p2);
+  assert_eq!(gpu.decoder_pipeline_count(), 1);
+  let _ = dec.gemvs.b8(&gpu.device, GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2);
+  assert_eq!(gpu.decoder_pipeline_count(), 2);
+  let _ = dec.gemvs.b8(&gpu.device, GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2);
+  assert_eq!(gpu.decoder_pipeline_count(), 2);
+  let _ = dec.gemvs.b8(&gpu.device, GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M4);
+  assert_eq!(gpu.decoder_pipeline_count(), 3);
+  let _ = dec.gemvs.embed(&gpu.device, GemmWeight::Q8_0);
+  assert_eq!(gpu.decoder_pipeline_count(), 4);
 
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);

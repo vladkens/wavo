@@ -9,6 +9,7 @@ mod attention;
 mod combine;
 mod emit;
 mod gemm;
+#[cfg(test)]
 mod gemv_b8;
 mod models;
 #[cfg(test)]
@@ -21,12 +22,7 @@ pub(super) use attention::{ops_test_source, rel_attn_stream_sg_source};
 pub(in crate::gpu) use emit::{PV_OUT_STRUCT, STORE_FP};
 #[cfg(test)]
 use emit::{PortableGroupSum, ReduceOp, emit_group_sum, emit_reduce, emit_reduce256_pair};
-#[cfg(test)]
-use gemm::{GEMM_BODY, GEMM_FAST_BODY};
-pub(super) use gemm::{
-  compact_reset_source, gemm_f16_compact_exact_source, gemm_f16_compact_source, gemm_f16_source,
-  gemm_fast_source, gemm_simd_source, gemm_source, gemm_tensor_source,
-};
+pub(super) use gemm::{gemm_simd_source, gemm_tensor_source};
 pub(super) use models::{
   cohere_source, decode_source, gemma3_source, gemma4_source, qwen3_batch_source, qwen35_source,
   zap_source,
@@ -40,25 +36,6 @@ pub(super) enum Reduction {
   Subgroup,
 }
 
-/// Workgroup `W` tile staging precision for `gemm.wgsl`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WtStaging {
-  /// Two binary16 pairs per `vec4` (saves LDS, matches ggml-metal rounding).
-  F16,
-  /// Full `vec4<f32>` staging for weights outside binary16's finite range.
-  F32,
-}
-
-/// Weight-staging entry point for `gemm_fast.wgsl`.
-///
-/// Naga forbids one entry point from statically referencing both `@binding(3)` views (`w` and
-/// `wf16`), so each module selects one tiny shim calling `stage_w_tile` or `stage_wf16_tile`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FastStage {
-  Packed,
-  F16,
-}
-
 pub(super) const WEIGHTS: &str = include_str!("../wgsl/weights.wgsl");
 pub(in crate::gpu) const ACTIVATIONS: &str = include_str!("../wgsl/activations.wgsl");
 pub(in crate::gpu) const ARGMAX: &str = include_str!("../wgsl/argmax.wgsl");
@@ -69,7 +46,6 @@ pub(super) const PARAMS: &str = include_str!("../wgsl/params.wgsl");
 pub(in crate::gpu) const ROPE: &str = include_str!("../wgsl/rope.wgsl");
 pub(in crate::gpu) const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
 pub(in crate::gpu) const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");
-pub(super) const F16_GEMM_COMMON: &str = include_str!("../wgsl/f16_gemm_common.wgsl");
 pub(super) const GEMM_EPILOGUE: &str = include_str!("../wgsl/gemm_epilogue.wgsl");
 #[cfg(test)]
 pub(super) const OPS_COMMON: &str = include_str!("../wgsl/ops_common.wgsl");

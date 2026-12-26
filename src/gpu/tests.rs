@@ -55,8 +55,7 @@ fn gpus() -> &'static [Gpu; 2] {
         assert!(f.metal_gemm.is_none());
       }
       KernelPlan::NonCoop { f16_gemm, subgroup_attention } => {
-        assert_eq!(matches!(fast.kernels.gemm, PortableGemm::F16 { .. }), f16_gemm);
-        assert_eq!(fast.kernels.gemm_module.is_none(), f16_gemm);
+        assert_eq!(fast.kernels.gemm.is_f16(), f16_gemm);
         if subgroup_attention {
           assert!(f.relative.is_some(), "relative_f16 failed its subgroup probe");
           assert!(f.attention.is_some(), "flash_sg failed its subgroup probe");
@@ -329,14 +328,10 @@ fn failed_gemm_probe() {
   let shader = fg.module_for(&gpu.device, GemmWeight::F32, |l, e| panic!("{l}: {e}")).unwrap();
   let mut bad = fg.compile_pair(&gpu.device, shader, GemmWeight::F32).unwrap();
   // The portable GEMM writes nothing for m = 0.
-  let PortableGemm::F32 { module, pipes, tile } = &gpu.kernels.gemm else {
+  let PortableGemm::F32(g) = &gpu.kernels.gemm else {
     panic!("cooperative adapter should use F32 fallback GEMM");
   };
-  bad.short = pipes
-    .get_or_init(GemmWeight::F32, || {
-      Portable::compile_f32_pipe(&gpu.device, module, *tile, GemmWeight::F32)
-    })
-    .clone();
+  bad.short = Portable::get_f32_pipe(&gpu.device, g, GemmWeight::F32).clone();
   let mut rejected = Vec::new();
   assert!(gpu.probe_gemm_pair(tier, bad, &mut rejected).is_none());
   assert!(
@@ -388,7 +383,7 @@ fn f16_range_checks() {
   assert!(!q8_fits(f16::NEG_INFINITY));
   assert!(!q8_fits(f16::NAN));
 
-  let src = shader::gemm_source(WtStaging::F32, Reduction::Portable, false);
+  let src = <kernels::GemmWideKernel as kernel::Kernel>::DEF.wgsl();
   let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
   assert!(code.contains("override AT: u32 = 576u;"));
   assert!(code.contains("var<workgroup> at: array<vec4<f32>, AT>;"));
@@ -400,7 +395,7 @@ fn f16_range_checks() {
   assert!(!code.contains("at16") && !code.contains("wt16"));
   assert!(!code.contains("(pack2x16float("));
 
-  let src16 = shader::gemm_source(WtStaging::F16, Reduction::Portable, false);
+  let src16 = <kernels::GemmKernel as kernel::Kernel>::DEF.wgsl();
   let code16: String = src16.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
   assert!(code16.contains("var<workgroup> at16: array<vec2<u32>, AT>;"));
   assert!(code16.contains("var<workgroup> wt16: array<vec2<u32>, WT>;"));
@@ -547,7 +542,7 @@ fn check_gemm_exponent(gpu: &Gpu) {
   // 4. ROWS=64 activation overflow in a0 (row 0 = +65520, row 16 = -65520 on the same thread so
   // `c0 + c1` sums `+inf + -inf = NaN`) and a1 (row 63 = +65536, row 1 = 65519 in-range -> 65504)
   // on gemm_f16.wgsl. For m=64, n=4096: m8*cols=64 and m4*32==m8*64, so F16 picks ROWS=64.
-  if matches!(gpu.kernels.gemm, PortableGemm::F16 { .. }) {
+  if gpu.kernels.gemm.is_f16() {
     let (m, n, k) = (64, 4096, 32);
     let mut wf = vec![0.0f32; n * k];
     wf[0] = 1.0;
@@ -621,12 +616,12 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
   let a = random(m * k, 1);
   let ab = up(gpu, &a);
   let bias = random(n, 2);
-  let src = shader::gemm_source(WtStaging::F32, Reduction::Portable, false);
+  let src = <kernels::GemmWideKernel as kernel::Kernel>::DEF.wgsl();
   let mod_f32 = module(&gpu.device, &src);
   let run_compact = |l: &Linear, ty: GemmWeight| {
     let constants =
       [("WTYPE", ty.wtype()), ("ROWS", 32.0), ("COLS", 64.0), ("AT", 288.0), ("WT", 512.0)];
-    let pipe = pipeline(&gpu.device, &mod_f32, "gemm", &constants);
+    let pipe = pipeline(&gpu.device, &mod_f32, "main", &constants);
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
     let params = [m as u32, l.cols as u32, l.k as u32, 0, 0, 0, 0, 0];

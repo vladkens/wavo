@@ -4,16 +4,8 @@
 // rounded to f16 in threadgroup memory, W dequantized first) with f32 accumulators. 128 threads
 // compute 32 rows of c × 64 columns, K step 32 (one Q8_0 block); the epilogue reads the tile back
 // from threadgroup memory. Buffers sit in wgpu-hal's Metal slots for a passthrough module: the
-// immediates at buffer(0), then group 0's bindings in order.
-
-struct Params {
-  uint m;
-  uint n;
-  uint k;
-  uint mode;
-  float alpha;
-  uint dual;
-};
+// immediates at buffer(0), then group 0's bindings in order. `struct Params` is prepended from
+// `kernels::Gemm::PARAMS` by `kernel::msl_params`.
 
 // Rows of W (columns of c) and of a per tile, and the K step.
 constant constexpr int NR0 = 64;

@@ -1,7 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Appended to gemm.wgsl on CPU adapters: its GEMM before the 128-wide tiles, which crashed WARP on
-// an ARM64 VM. A workgroup computes a 64×64 tile of c, each thread 4×4 outputs strided by 16,
-// summed over k in the same order.
+// CPU-adapter 64×64 GEMM (used on WARP/llvmpipe instead of the 128-wide tiles). A workgroup
+// computes a 64×64 tile of c, each thread 4×4 outputs strided by 16, summed over k in order.
 
 // [64][32] tiles of a and W; the padded row stride avoids shared-memory bank conflicts.
 const S: u32 = 33u;
@@ -18,8 +17,8 @@ fn store16(m: u32, n0: u32, acc: vec4<f32>) {
   }
 }
 
-@compute @workgroup_size(256)
-fn gemm64(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let n0 = wg.x * 64u;
   let m0 = wg.y * 64u;
   let tx = lid % 16u;
