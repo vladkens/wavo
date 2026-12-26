@@ -660,6 +660,7 @@ impl GpuModel {
       let embed = gpu.linear(&[g.tensor("token_embd.weight", &[d, cfg.vocab_size])?], &[]);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
     })?;
+    gpu.prepare_gemms();
     let norm = channels("output_norm.weight")?;
     Ok(Self { cfg, layers, norm, embed, scale_d: (d as f32).sqrt() })
   }

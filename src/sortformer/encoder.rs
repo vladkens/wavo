@@ -72,6 +72,7 @@ impl Encoder {
     let conv = g.tensor(&m("subpixel_upsample.weight"), &[3, width, STACK * width])?;
 
     let head = linear(&m("single_hidden_to_spks"), &[width, speakers], true)?;
+    gpu.prepare_gemms();
     let bufs = Buffers {
       x: gpu.buffer(frames * d),
       y: gpu.buffer(frames * d),

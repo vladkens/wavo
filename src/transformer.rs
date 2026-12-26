@@ -235,6 +235,7 @@ impl Encoder {
         fc2: linear("ffn.fc2", &[f, d], true)?,
       })
     })?;
+    gpu.prepare_gemms();
     Ok(Self { blocks, norm: norm(gpu, g, last, d, bias)?, cfg })
   }
 

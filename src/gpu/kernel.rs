@@ -326,6 +326,7 @@ impl<K: Kernel> Slots<K> {
 
   /// Synchronously compiles `variants` into the cache without spawning threads.
   /// Returns the count of newly compiled variants or the first compilation error.
+  #[cfg(test)]
   pub fn prewarm(
     &self,
     device: &wgpu::Device,
@@ -533,6 +534,15 @@ impl<I: Interface> Op<I> {
     }
   }
 
+  /// Whether any candidate fits `facts` and accepts `params`, without creating a layout or
+  /// compiling any shader.
+  pub fn supports_on(&self, facts: &Facts, params: &I::Params) -> bool {
+    self
+      .0
+      .iter()
+      .any(|c| facts.caps.has(c.def.needs) && (c.fits)(facts).is_ok() && (c.takes)(params))
+  }
+
   /// Compiles every candidate allowed by `facts`, pushing each skipped or failed candidate and
   /// its typed [`Rejection`] into `rejected`. Returns `None` without allocating a layout when no
   /// candidate compiles.
@@ -574,6 +584,58 @@ impl<I: Interface> Op<I> {
       abi: abi.expect("non-empty tiers initializes abi"),
       tiers: tiers.into_boxed_slice(),
     })
+  }
+}
+
+/// Lazy per-candidate pipeline cache for one [`Op`]: checks capabilities and `fits` without
+/// creating a layout or compiling any shader until the first matching dispatch.
+pub(super) struct LazyOp<I: Interface> {
+  op: &'static Op<I>,
+  abi: OnceLock<Abi<I>>,
+  pipes: Box<[OnceLock<CompileResult<Pipeline>>]>,
+}
+
+impl<I: Interface> LazyOp<I> {
+  pub fn new(op: &'static Op<I>) -> Self {
+    Self { op, abi: OnceLock::new(), pipes: (0..op.0.len()).map(|_| OnceLock::new()).collect() }
+  }
+
+  /// Whether any candidate fits `facts` and accepts `params`, without compiling any pipeline.
+  pub fn supports(&self, facts: &Facts, params: &I::Params) -> bool {
+    self.op.supports_on(facts, params)
+  }
+
+  /// First candidate that fits `facts`, accepts `params`, and compiles cleanly, with its shared
+  /// bind-group layout and dispatch grid. Calls `on_reject` at most once per failing candidate.
+  pub fn pick(
+    &self,
+    device: &wgpu::Device,
+    facts: &Facts,
+    cache: Option<&wgpu::PipelineCache>,
+    params: &I::Params,
+    mut on_reject: impl FnMut(KernelRejection),
+  ) -> Option<(&Pipeline, &wgpu::BindGroupLayout, [u32; 3])> {
+    for (i, c) in self.op.0.iter().enumerate() {
+      if !facts.caps.has(c.def.needs) || (c.fits)(facts).is_err() || !(c.takes)(params) {
+        continue;
+      }
+      let abi = self.abi.get_or_init(|| Abi::<I>::new(device));
+      let mut freshly = false;
+      let res = self.pipes[i].get_or_init(|| {
+        freshly = true;
+        compile_def_cached(device, &abi.layout, c.def, &OnceLock::new(), 0, cache)
+      });
+      match res {
+        Ok(pipeline) => return Some((pipeline, &abi.bgl, (c.grid)(params))),
+        Err(reason) if freshly => {
+          if let Some(id) = c.id {
+            on_reject(KernelRejection::new(id, reason.clone()));
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    None
   }
 }
 

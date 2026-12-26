@@ -228,6 +228,7 @@ impl GpuModel {
       let lm_head = lm_head.transpose()?;
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?, lm_head))
     })?;
+    gpu.prepare_gemms();
     let norm = channels("output_norm.weight")?;
 
     let mut qkvz_stride = cfg.qkvz_dim() + 2 * cfg.num_v_heads;

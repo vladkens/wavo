@@ -8,16 +8,25 @@ use crate::gpu::formats::GemmWeight;
 use crate::gpu::kernel::{Abi, Axis, Frag, Interface, Slots, interface, msl_params};
 use crate::gpu::tiers::{FastTier, Matrix16, PortableTile, RowTiling};
 
-// Shared GEMM/GEMV fragments (pointer identity deduplicates across the DAG).
-pub(super) static WEIGHTS: Frag = Frag { src: include_str!("../wgsl/weights.wgsl"), uses: &[] };
+// Shared GEMM/GEMV weight-decoder fragments split by family (`dense`, `block32`, `kquant`).
+pub(super) static WEIGHTS_DENSE: Frag =
+  Frag { src: include_str!("../wgsl/weights_dense.wgsl"), uses: &[] };
+pub(super) static WEIGHTS_BLOCK32: Frag =
+  Frag { src: include_str!("../wgsl/weights_block32.wgsl"), uses: &[&WEIGHTS_DENSE] };
+pub(super) static WEIGHTS_KQUANT: Frag =
+  Frag { src: include_str!("../wgsl/weights_kquant.wgsl"), uses: &[] };
+pub(super) static WEIGHTS: Frag =
+  Frag { src: include_str!("../wgsl/weights.wgsl"), uses: &[&WEIGHTS_BLOCK32, &WEIGHTS_KQUANT] };
 pub(in crate::gpu) static GEMM_EPILOGUE: Frag =
   Frag { src: include_str!("../wgsl/gemm_epilogue.wgsl"), uses: &[&ACTIVATIONS] };
 pub(super) static STAGING_F16: Frag =
   Frag { src: include_str!("../wgsl/staging_f16.wgsl"), uses: &[&HALF_PACK4] };
 pub(super) static STAGING_F32: Frag =
   Frag { src: include_str!("../wgsl/staging_f32.wgsl"), uses: &[] };
-pub(super) static FAST_STAGE_PACKED: Frag =
-  Frag { src: include_str!("../wgsl/fast_stage_packed.wgsl"), uses: &[] };
+pub(super) static FAST_STAGE_PACKED: Frag = Frag {
+  src: include_str!("../wgsl/fast_stage_packed.wgsl"),
+  uses: &[&GEMM_WTYPE, &GEMM_BIND_W, &WEIGHTS],
+};
 pub(super) static FAST_STAGE_F16: Frag =
   Frag { src: include_str!("../wgsl/fast_stage_f16.wgsl"), uses: &[] };
 
@@ -102,6 +111,7 @@ pub(super) static GEMM_BIND_W: Frag =
   Frag { src: "@group(0) @binding(3) var<storage, read> w: array<u32>;", uses: &[] };
 pub(super) static GEMM_RED256: Frag =
   Frag { src: "var<workgroup> red: array<f32, 256>;", uses: &[] };
+pub(super) static RED8: Frag = Frag { src: "var<workgroup> red8: array<f32, 8>;", uses: &[] };
 pub(super) static GEMM_DOT_K: Frag = Frag { src: include_str!("gemm_dot_k.wgsl"), uses: &[] };
 pub(super) static GEMM_DOT8: Frag = Frag {
   src: include_str!("gemm_dot8.wgsl"),
@@ -116,11 +126,11 @@ pub(super) static GEMM_LOAD_W8: Frag =
 pub(in crate::gpu) static GEMM_GROUP_SUM: Frag =
   Frag { src: include_str!("gemm_group_sum.wgsl"), uses: &[&GEMM_RED256] };
 pub(in crate::gpu) static GEMM_GROUP_SUM_SG: Frag =
-  Frag { src: include_str!("gemm_group_sum_sg.wgsl"), uses: &[&GEMM_RED256] };
+  Frag { src: include_str!("gemm_group_sum_sg.wgsl"), uses: &[] };
 pub(in crate::gpu) static GEMM_SUM64: Frag =
   Frag { src: include_str!("gemm_sum64.wgsl"), uses: &[&GEMM_RED256] };
 pub(in crate::gpu) static GEMM_SUM64_SG: Frag =
-  Frag { src: include_str!("gemm_sum64_sg.wgsl"), uses: &[&GEMM_RED256] };
+  Frag { src: include_str!("gemm_sum64_sg.wgsl"), uses: &[&RED8] };
 pub(super) static GEMV_B8_LDS: Frag = Frag {
   src: concat!(
     "override M_MAX: u32 = 8u;\n",
@@ -172,6 +182,44 @@ impl Axis for GemmWeight {
 
   fn constants(index: usize, out: &mut Vec<(&'static str, f64)>) {
     out.push(("WTYPE", index as f64));
+  }
+}
+
+/// Tight 3-slot specialization axis for K-quant-only kernels (`gemv_k`, `gemv_k_sg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(in crate::gpu) enum KQuant {
+  Q4K = 0,
+  Q6K = 1,
+  Q5K = 2,
+}
+
+impl KQuant {
+  pub(in crate::gpu) const fn from_weight(w: GemmWeight) -> Self {
+    match w {
+      GemmWeight::Q4_K => Self::Q4K,
+      GemmWeight::Q6_K => Self::Q6K,
+      GemmWeight::Q5_K => Self::Q5K,
+      _ => panic!("not a K-quant weight"),
+    }
+  }
+}
+
+impl Axis for KQuant {
+  const COUNT: usize = 3;
+
+  fn index(self) -> usize {
+    self as usize
+  }
+
+  fn constants(index: usize, out: &mut Vec<(&'static str, f64)>) {
+    let wtype = match index {
+      0 => GemmWeight::Q4_K as u8,
+      1 => GemmWeight::Q6_K as u8,
+      2 => GemmWeight::Q5_K as u8,
+      _ => unreachable!("KQuant index out of bounds"),
+    };
+    out.push(("WTYPE", f64::from(wtype)));
   }
 }
 
@@ -554,7 +602,9 @@ pub(in crate::gpu) fn fast_gemm_constants(
   tall: bool,
 ) -> Vec<(&'static str, f64)> {
   let mut out = Vec::with_capacity(4);
-  GemmWeight::constants(ty.index(), &mut out);
+  if ty != GemmWeight::F16 {
+    GemmWeight::constants(ty.index(), &mut out);
+  }
   match tier {
     FastTier::Matrix8 => {
       let row = if tall { FastRowM8::Tall } else { FastRowM8::Short };
@@ -683,10 +733,11 @@ impl GemvKernels {
     device: &wgpu::Device,
     w: GemmWeight,
   ) -> &crate::gpu::Pipeline {
+    let kq = KQuant::from_weight(w);
     if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.kquant_sg, w)
+      self.get_slot(device, &self.abi.layout, &self.kquant_sg, kq)
     } else {
-      self.get_slot(device, &self.abi.layout, &self.kquant, w)
+      self.get_slot(device, &self.abi.layout, &self.kquant, kq)
     }
   }
 

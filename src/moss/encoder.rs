@@ -64,6 +64,7 @@ impl AudioEncoder {
         fc2: gpu.linear(&[w("ffn_2", &[f, d])?], &b("ffn_2", d)?)?,
       })
     })?;
+    gpu.prepare_gemms();
     Ok(Self {
       conv1: conv("enc.conv1", mels)?,
       conv2: conv("enc.conv2", d)?,
