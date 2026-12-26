@@ -1,7 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{ATTEND_KEYS, Buffer, Gpu, Pipeline, module, pipeline, shader};
+use super::super::{ATTEND_KEYS, Buffer, Gpu, kernels, shader};
 use super::{HeadNormMode, Pass};
+
+fn qwen3_batch(gpu: &Gpu) -> &kernels::Qwen3Batch {
+  gpu.kernels.qwen3_batch.get_or_init(|| {
+    kernels::Qwen3Batch::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup)
+  })
+}
 
 /// Most parts `attend_b`/`attend_b_q8` split a lane's keys into once the grid already fills a
 /// 40-CU GPU: beyond three, the extra `combine_b` work outweighs the parallelism.
@@ -41,35 +47,6 @@ pub(crate) enum KvCacheRef<'a> {
   F16(&'a Buffer),
   /// Per-32-element Q8_0 KV codes paired with F16 block scales.
   Q8 { data: &'a Buffer, scales: &'a Buffer },
-}
-
-/// `qwen3_batch.wgsl`.
-pub(in crate::gpu) struct Qwen3Batch {
-  pub(super) qkv_norm_pack_b: Pipeline,
-  pub(super) attend_b: Pipeline,
-  pub(super) combine_b: Pipeline,
-  pub(super) pack_q8_at: Pipeline,
-  pub(super) qkv_norm_pack_b_q8: Pipeline,
-  pub(super) attend_b_q8: Pipeline,
-}
-
-impl Qwen3Batch {
-  pub(super) fn compile(gpu: &Gpu) -> Self {
-    let m = module(&gpu.device, &shader::qwen3_batch_source(gpu.reduction(0)));
-    let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
-    Qwen3Batch {
-      qkv_norm_pack_b: k("qkv_norm_pack_b"),
-      attend_b: k("attend_b"),
-      combine_b: k("combine_b"),
-      pack_q8_at: k("pack_q8_at"),
-      qkv_norm_pack_b_q8: k("qkv_norm_pack_b_q8"),
-      attend_b_q8: k("attend_b_q8"),
-    }
-  }
-
-  fn get(gpu: &Gpu) -> &Self {
-    gpu.kernels.qwen3_batch.get_or_init(|| Self::compile(gpu))
-  }
 }
 
 /// Parameters for [`Pass::q3b_qkv_norm_pack`].
@@ -126,29 +103,62 @@ impl Pass<'_> {
     let [heads, kv_heads, hd, rope_dim] = args.dims;
     let [cols, stride] = args.cache;
     let mode = HeadNormMode::from_q3b(args.eps, args.rope_first, args.no_norm);
-    let rope_param = (rope_dim as u32 & 0x3fffffff) | mode.q3b_flags();
-    let params = [
-      heads as u32,
-      kv_heads as u32,
-      hd as u32,
-      mode.eps_bits(),
-      cols as u32,
-      stride as u32,
-      args.lane_map,
-      rope_param,
-    ];
-    let k = Qwen3Batch::get(self.gpu);
+    let (no_norm, rope_first) = match mode {
+      HeadNormMode::RopeOnly => (1, 0),
+      HeadNormMode::RopeThenNorm { .. } => (0, 1),
+      HeadNormMode::NormOnly { .. } | HeadNormMode::NormThenRope { .. } => (0, 0),
+    };
+    let rope_spec = kernels::Q3bRopeSpec::new(rope_dim, no_norm, rope_first)
+      .expect("q3b_qkv_norm_pack rope spec overflow");
+    let params = kernels::Q3bQkvParams {
+      heads: heads as u32,
+      kv_heads: kv_heads as u32,
+      hd: hd as u32,
+      eps: f32::from_bits(mode.eps_bits()),
+      cols: cols as u32,
+      stride: stride as u32,
+      lane_map: args.lane_map,
+      rope: rope_spec,
+    };
+    let k = qwen3_batch(self.gpu);
     let grid = [heads + 2 * kv_heads, args.batch, 1];
     match kv {
       KvCacheRef::F16(data) => {
-        self.run(&k.qkv_norm_pack_b, &[qkv, w, rope, data, pos_buf], &params, grid);
+        self.run_sg_or_portable(
+          &k.qkv_abi,
+          k.sg.then_some(&k.qkv_norm_pack_sg),
+          &k.qkv_norm_pack,
+          &kernels::Q3bQkvBind {
+            qnp_x: qkv,
+            qnp_w: w,
+            qnp_rope: rope,
+            qnp_kv: data,
+            qnp_pos: pos_buf,
+          },
+          &params,
+          grid,
+        );
       }
       KvCacheRef::Q8 { data, scales } => {
         assert!(
           hd.is_multiple_of(32) && hd <= 128,
           "q3b_qkv_norm_pack with Q8_0 requires hd in {{32, 64, 96, 128}}"
         );
-        self.run(&k.qkv_norm_pack_b_q8, &[qkv, w, rope, data, pos_buf, scales], &params, grid);
+        self.run_sg_or_portable(
+          &k.qkv_q8_abi,
+          k.sg.then_some(&k.qkv_norm_pack_q8_sg),
+          &k.qkv_norm_pack_q8,
+          &kernels::Q3bQkvQ8Bind {
+            qnp_x: qkv,
+            qnp_w: w,
+            qnp_rope: rope,
+            qnp_kv: data,
+            qnp_pos: pos_buf,
+            qnp_sc: scales,
+          },
+          &params,
+          grid,
+        );
       }
     }
   }
@@ -174,32 +184,60 @@ impl Pass<'_> {
       );
     }
     let group = heads / kv_heads;
-    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let tpw = attend_tpw(max_n, args.batch * kv_heads);
     let part_keys = tpw * ATTEND_KEYS;
-    let params = [
-      max_n as u32,
-      hd as u32,
-      scale,
-      cols as u32,
-      group as u32,
-      stride as u32,
-      args.lane_map,
-      (heads as u32) | ((tpw as u32) << 16),
-    ];
-    let k = Qwen3Batch::get(self.gpu);
+    let heads_tpw = kernels::Q3bHeadsTpw::new(heads, tpw).expect("q3b_attend heads/tpw overflow");
+    let params = kernels::Q3bAttendParams {
+      max_n: max_n as u32,
+      hd: hd as u32,
+      scale: 1.0 / (hd as f32).sqrt(),
+      cols: cols as u32,
+      group: group as u32,
+      stride: stride as u32,
+      lane_map: args.lane_map,
+      heads_tpw,
+    };
+    let k = qwen3_batch(self.gpu);
     let grid = [max_n.div_ceil(part_keys), kv_heads, args.batch];
     match kv {
       KvCacheRef::F16(data) => {
-        self.run(&k.attend_b, &[q, data, part, o, pos_buf], &params, grid);
+        self.run_sg_or_portable(
+          &k.attend_abi,
+          k.sg.then_some(&k.attend_sg),
+          &k.attend,
+          &kernels::Q3bAttendBind { at_q: q, at_kv: data, at_part: part, at_o: o, at_pos: pos_buf },
+          &params,
+          grid,
+        );
       }
       KvCacheRef::Q8 { data, scales } => {
-        self.run(&k.attend_b_q8, &[q, data, part, o, pos_buf, scales], &params, grid);
+        self.run_sg_or_portable(
+          &k.attend_q8_abi,
+          k.sg.then_some(&k.attend_q8_sg),
+          &k.attend_q8,
+          &kernels::Q3bAttendQ8Bind {
+            at_q: q,
+            at_kv: data,
+            at_part: part,
+            at_o: o,
+            at_pos: pos_buf,
+            at_sc: scales,
+          },
+          &params,
+          grid,
+        );
       }
     }
     if max_n > part_keys {
       assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
-      self.run(&k.combine_b, &[part, o], &params, [heads, args.batch, 1]);
+      self.run_sg_or_portable(
+        &k.combine_abi,
+        k.sg.then_some(&k.combine_sg),
+        &k.combine,
+        &kernels::Q3bCombineBind { cb_part: part, cb_o: o },
+        &params,
+        [heads, args.batch, 1],
+      );
     }
   }
 
@@ -216,22 +254,23 @@ impl Pass<'_> {
     let [cols, pos] = args.cache;
     let [kv_heads, hd] = args.dims;
     assert!(hd.is_multiple_of(32) && hd <= 128, "q3b_pack_q8 requires hd in {{32, 64, 96, 128}}");
-    let sc_pairs = (hd / 32).div_ceil(2);
-    let params = [
-      args.rows as u32,
-      kv_heads as u32,
-      hd as u32,
-      cols as u32,
-      pos as u32,
-      src as u32,
-      stride as u32,
-      args.lane as u32,
-    ];
-    self.run(
-      &Qwen3Batch::get(self.gpu).pack_q8_at,
-      &[qkv, kv, scales],
-      &params,
-      [args.rows, 2 * kv_heads * sc_pairs, 1],
+    let k = qwen3_batch(self.gpu);
+    self.run_sg_or_portable(
+      &k.pack_q8_abi,
+      k.sg.then_some(&k.pack_q8_at_sg),
+      &k.pack_q8_at,
+      &kernels::Q3bPackQ8Bind { pq8_x: qkv, pq8_kv: kv, pq8_sc: scales },
+      &kernels::Q3bPackQ8Params {
+        rows: args.rows as u32,
+        kv_heads: kv_heads as u32,
+        hd: hd as u32,
+        cols: cols as u32,
+        pos: pos as u32,
+        src_off: src as u32,
+        stride: stride as u32,
+        lane: args.lane as u32,
+      },
+      [args.rows, 2 * kv_heads * (hd / 32).div_ceil(2), 1],
     );
   }
 }

@@ -22,9 +22,7 @@ mod zap;
 pub(crate) use cohere::{QkNormArgs, QkvNormPackArgs};
 pub(crate) use gemma3::{G3AttendArgs, G3KvPackArgs, G3RmsAddArgs};
 pub(crate) use gemma4::{G4AttendArgs, G4HeadNormArgs, G4RmsAddArgs};
-pub(super) use qwen3_batch::Qwen3Batch;
 pub(crate) use qwen3_batch::{KvCacheRef, Q3bAttendArgs, Q3bPackQ8Args, Q3bQkvArgs};
-pub(super) use qwen35::Qwen35;
 pub(crate) use qwen35::{
   Q35ArgmaxArgs, Q35AttendArgs, Q35AttnPrepArgs, Q35AttnPrepAt, Q35BatchLanes, Q35ConvArgs,
   Q35ConvAt, Q35GdnArgs, Q35GdnAt, Q35LaneMask, Q35LaneSlice,
@@ -63,15 +61,6 @@ impl HeadNormMode {
       Self::NormThenRope { .. } => 1,
       Self::RopeThenNorm { .. } => 2,
       Self::RopeOnly => 3,
-    }
-  }
-
-  /// `qwen3_batch.wgsl::qkv_norm_pack_b*` mode flags (bit 31: `rope_first`, bit 30: `no_norm`).
-  const fn q3b_flags(self) -> u32 {
-    match self {
-      Self::NormOnly { .. } | Self::NormThenRope { .. } => 0,
-      Self::RopeThenNorm { .. } => 1 << 31,
-      Self::RopeOnly => 1 << 30,
     }
   }
 

@@ -94,21 +94,23 @@ pub(super) fn emit_pv_acc(
 pub(super) enum ReduceOp {
   Sum,
   Max,
+  #[cfg(test)]
   Dynamic,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortableGroupSum {
   /// Independent 32-lane groups inside a wider workgroup (`gemm_group_sum*.wgsl` parity check).
-  #[cfg(test)]
   PerGroup,
-  /// Single 32-thread workgroup (`qwen35.wgsl`).
+  /// Single 32-thread workgroup (`qwen35`).
   WholeGroup,
 }
 
 pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Reduction) -> String {
   use std::fmt::Write as _;
   let sig = match op {
+    #[cfg(test)]
     ReduceOp::Dynamic => format!("fn {name}(v: f32, lid: u32, is_max: bool) -> f32"),
     ReduceOp::Sum | ReduceOp::Max => format!("fn {name}(v: f32, lid: u32) -> f32"),
   };
@@ -126,6 +128,7 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
         ReduceOp::Max => {
           let _ = writeln!(out, "      {buf}[lid] = max({buf}[lid], {buf}[lid + s]);");
         }
+        #[cfg(test)]
         ReduceOp::Dynamic => {
           let _ = writeln!(
             out,
@@ -145,6 +148,7 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
         ReduceOp::Max => {
           let _ = writeln!(out, "  let r = subgroupMax(v);");
         }
+        #[cfg(test)]
         ReduceOp::Dynamic => {
           let _ = writeln!(out, "  let r = select(subgroupAdd(v), subgroupMax(v), is_max);");
         }
@@ -170,6 +174,7 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
               "  var t: f32;\n  if (count <= width) {{\n    t = subgroupMax(select(-3.0e38, {buf}[select(0u, sl, sl < count)], sl < count));\n  }} else {{\n    t = {buf}[0];\n    for (var i = 1u; i < count; i++) {{ t = max(t, {buf}[i]); }}\n  }}"
             );
           }
+          #[cfg(test)]
           ReduceOp::Dynamic => {
             let _ = writeln!(
               out,
@@ -195,6 +200,7 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
               "  var t = {buf}[0];\n  for (var i = 1u; i < count; i++) {{ t = max(t, {buf}[i]); }}"
             );
           }
+          #[cfg(test)]
           ReduceOp::Dynamic => {
             let _ = writeln!(
               out,
@@ -210,9 +216,9 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
 }
 
 /// The 32-lane `red[]` reduction of `group_sum`, for portable adapters and narrow subgroups.
+#[cfg(test)]
 fn group_sum_portable(mode: PortableGroupSum) -> &'static str {
   match mode {
-    #[cfg(test)]
     PortableGroupSum::PerGroup => {
       "  let lane = lid % 32u;
   red[lid] = s;
@@ -239,6 +245,7 @@ fn group_sum_portable(mode: PortableGroupSum) -> &'static str {
   }
 }
 
+#[cfg(test)]
 pub(super) fn emit_group_sum(mode: PortableGroupSum, red: Reduction) -> String {
   match red {
     Reduction::Subgroup => format!(
@@ -262,6 +269,7 @@ pub(super) fn emit_group_sum(mode: PortableGroupSum, red: Reduction) -> String {
   }
 }
 
+#[cfg(test)]
 pub(super) fn emit_max32(red: Reduction) -> String {
   let portable = "  red[lid] = v;
   workgroupBarrier();
@@ -295,6 +303,7 @@ pub(super) fn emit_max32(red: Reduction) -> String {
   }
 }
 
+#[cfg(test)]
 pub(super) fn emit_reduce256_pair(red: Reduction) -> String {
   match red {
     Reduction::Portable => "fn reduce256_pair(v0: f32, v1: f32, lid: u32, is_max: bool) -> vec2<f32> {

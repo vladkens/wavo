@@ -10,6 +10,8 @@ mod decode;
 mod gemm;
 mod gemma3;
 mod gemma4;
+mod qwen35;
+mod qwen3_batch;
 mod zap;
 #[cfg(test)]
 pub(super) use attention::{
@@ -65,6 +67,30 @@ pub(super) use gemma4::{
   G4PackParams, G4PackRows, G4PackRowsBind, G4Ple, G4PleBind, G4PleParams, G4RmsAddScale,
   G4RmsAddScaleBind, G4RmsAddScaleParams, Gemma4,
 };
+use qwen3_batch::{
+  Q3B_HEADS_TPW, Q3B_KV_DOT_K_PAIR, Q3B_KV_V_ACC_PAIR, Q3B_MAX32, Q3B_MAX32_SG, Q3B_NORM_ROPE,
+  Q3B_Q8_PACK, Q3B_REDUCE256_PAIR, Q3B_REDUCE256_PAIR_SG, Q3B_ROPE_SPEC, Q3B_SCORES,
+};
+pub(super) use qwen3_batch::{
+  Q3bAttend, Q3bAttendBind, Q3bAttendParams, Q3bAttendQ8, Q3bAttendQ8Bind, Q3bCombine,
+  Q3bCombineBind, Q3bHeadsTpw, Q3bPackQ8, Q3bPackQ8Bind, Q3bPackQ8Params, Q3bQkv, Q3bQkvBind,
+  Q3bQkvParams, Q3bQkvQ8, Q3bQkvQ8Bind, Q3bRopeSpec, Qwen3Batch,
+};
+use qwen35::{
+  Q35_ATTEND_IMPL, Q35_ATTN_PREP_IMPL, Q35_BA_LAYOUT, Q35_COMBINE_GATED_ROW, Q35_GDN_STEP,
+  Q35_HEAD_COUNTS, Q35_HEAD_LANE, Q35_HEAD_ROPE, Q35_ROWS_RESET,
+};
+pub(super) use qwen35::{
+  Q35ArgmaxBMerge, Q35ArgmaxBMergeBind, Q35ArgmaxBMergeParams, Q35ArgmaxBPart, Q35ArgmaxBPartBind,
+  Q35ArgmaxBPartParams, Q35Attend, Q35AttendB, Q35AttendBBind, Q35AttendBParams, Q35AttendBind,
+  Q35AttendParams, Q35AttnPrep, Q35AttnPrepB, Q35AttnPrepBBind, Q35AttnPrepBParams,
+  Q35AttnPrepBind, Q35AttnPrepParams, Q35BaLayout, Q35Combine, Q35CombineB, Q35CombineBBind,
+  Q35CombineBind, Q35Conv, Q35ConvB, Q35ConvBBind, Q35ConvBParams, Q35ConvBind, Q35ConvParams,
+  Q35CopyU32, Q35CopyU32Bind, Q35CopyU32Params, Q35GdnPrep, Q35GdnPrepBind, Q35GdnPrepParams,
+  Q35GdnRecur, Q35GdnRecurB, Q35GdnRecurBBind, Q35GdnRecurBParams, Q35GdnRecurBind,
+  Q35GdnRecurParams, Q35HeadCounts, Q35HeadLane, Q35HeadRope, Q35IncPos, Q35IncPosBind,
+  Q35IncPosParams, Q35NormGated, Q35NormGatedBind, Q35NormGatedParams, Q35RowsReset, Qwen35,
+};
 pub(super) use zap::{
   IM2COL2D_FLAGS, Im2col2dFlags, Zap, ZapColMean, ZapColMeanBind, ZapColMeanParams, ZapConv,
   ZapConvBind, ZapConvParams, ZapDw2d, ZapDw2dBind, ZapDw2dParams, ZapGate, ZapGateBind,
@@ -95,6 +121,7 @@ pub(super) static ATTEND_KEYS_CONST: Frag = Frag { src: "const KEYS: u32 = 256u;
 pub(super) static KV_DOT_K: Frag = Frag { src: include_str!("kv_dot_k.wgsl"), uses: &[] };
 pub(super) static KV_DOT_K_T: Frag = Frag { src: include_str!("kv_dot_k_t.wgsl"), uses: &[] };
 pub(super) static KV_V_ACC: Frag = Frag { src: include_str!("kv_v_acc.wgsl"), uses: &[] };
+pub(super) static LANE_PHYS: Frag = Frag { src: include_str!("lane_phys.wgsl"), uses: &[] };
 pub(super) static ROW1024: Frag = Frag { src: shader::ROW1024, uses: &[] };
 pub(super) static ACTIVATIONS: Frag = Frag { src: shader::ACTIVATIONS, uses: &[] };
 pub(super) static ROPE: Frag = Frag { src: shader::ROPE, uses: &[] };
@@ -1329,6 +1356,373 @@ kernels! {
         [p.rows.div_ceil(16), p.dim.div_ceil(16), 1]
       }
     },
+  }
+  /// Portable Qwen3.5 causal depthwise conv1d + SiLU (`q35_conv_silu.wgsl`).
+  Q35ConvSiluKernel = "q35_conv_silu": Q35Conv {
+    body: "q35_conv_silu.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.conv_dim.div_ceil(256), 1, 1],
+  }
+  /// Portable Qwen3.5 GDN Q/K L2 norm + decay/beta prep (`q35_gdn_prep.wgsl`).
+  Q35GdnPrepKernel = "q35_gdn_prep": Q35GdnPrep {
+    body: "q35_gdn_prep.wgsl",
+    uses: [GEMM_SUM64, ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [2 * p.num_k_heads + 1, 1, 1],
+  }
+  /// Subgroup Qwen3.5 GDN Q/K L2 norm + decay/beta prep (`q35_gdn_prep.wgsl`).
+  Q35GdnPrepSgKernel = "q35_gdn_prep_sg": Q35GdnPrep {
+    body: "q35_gdn_prep.wgsl",
+    uses: [GEMM_SUM64_SG, ACTIVATIONS],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [2 * p.num_k_heads + 1, 1, 1],
+  }
+  /// Portable Qwen3.5 Gated DeltaNet recurrence (`q35_gdn_recur.wgsl`).
+  Q35GdnRecurKernel = "q35_gdn_recur": Q35GdnRecur {
+    body: "q35_gdn_recur.wgsl",
+    uses: [Q35_ROWS_RESET, Q35_HEAD_LANE, Q35_BA_LAYOUT, GEMM_GROUP_SUM, Q35_GDN_STEP],
+    needs: Caps::PORTABLE,
+    wg: 32,
+    axis: (),
+    grid: |p| [p.hd, p.head_lane.num_v_heads(), 1],
+  }
+  /// Subgroup Qwen3.5 Gated DeltaNet recurrence (`q35_gdn_recur.wgsl`).
+  Q35GdnRecurSgKernel = "q35_gdn_recur_sg": Q35GdnRecur {
+    body: "q35_gdn_recur.wgsl",
+    uses: [Q35_ROWS_RESET, Q35_HEAD_LANE, Q35_BA_LAYOUT, GEMM_GROUP_SUM_SG, Q35_GDN_STEP],
+    needs: Caps::SUBGROUP,
+    wg: 32,
+    axis: (),
+    grid: |p| [p.hd, p.head_lane.num_v_heads(), 1],
+  }
+  /// Portable Qwen3.5 per-head gated RMSNorm (`q35_norm_gated.wgsl`).
+  Q35NormGatedKernel = "q35_norm_gated": Q35NormGated {
+    body: "q35_norm_gated.wgsl",
+    uses: [GEMM_SUM64, ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.num_v_heads, 1, 1],
+  }
+  /// Subgroup Qwen3.5 per-head gated RMSNorm (`q35_norm_gated.wgsl`).
+  Q35NormGatedSgKernel = "q35_norm_gated_sg": Q35NormGated {
+    body: "q35_norm_gated.wgsl",
+    uses: [GEMM_SUM64_SG, ACTIVATIONS],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.num_v_heads, 1, 1],
+  }
+  /// Portable Qwen3.5 full-attention prep (`q35_attn_prep.wgsl`).
+  Q35AttnPrepKernel = "q35_attn_prep": Q35AttnPrep {
+    body: "q35_attn_prep.wgsl",
+    uses: [Q35_HEAD_COUNTS, Q35_HEAD_ROPE, GEMM_SUM64, Q35_ATTN_PREP_IMPL],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.counts.heads() + 2 * p.counts.kv_heads(), 1, 1],
+  }
+  /// Subgroup Qwen3.5 full-attention prep (`q35_attn_prep.wgsl`).
+  Q35AttnPrepSgKernel = "q35_attn_prep_sg": Q35AttnPrep {
+    body: "q35_attn_prep.wgsl",
+    uses: [Q35_HEAD_COUNTS, Q35_HEAD_ROPE, GEMM_SUM64_SG, Q35_ATTN_PREP_IMPL],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.counts.heads() + 2 * p.counts.kv_heads(), 1, 1],
+  }
+  /// Portable Qwen3.5 gated GQA attention (`q35_attend_gated.wgsl`).
+  Q35AttendGatedKernel = "q35_attend_gated": Q35Attend {
+    body: "q35_attend_gated.wgsl",
+    uses: [REDUCE256, Q35_ATTEND_IMPL],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.keys.div_ceil(256), 1, 1],
+  }
+  /// Subgroup Qwen3.5 gated GQA attention (`q35_attend_gated.wgsl`).
+  Q35AttendGatedSgKernel = "q35_attend_gated_sg": Q35Attend {
+    body: "q35_attend_gated.wgsl",
+    uses: [REDUCE256_SG, Q35_ATTEND_IMPL],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.keys.div_ceil(256), 1, 1],
+  }
+  /// Portable Qwen3.5 gated split-attention combine (`q35_combine_gated.wgsl`).
+  Q35CombineGatedKernel = "q35_combine_gated": Q35Combine {
+    body: "q35_combine_gated.wgsl",
+    uses: [REDUCE256, Q35_COMBINE_GATED_ROW],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Qwen3.5 gated split-attention combine (`q35_combine_gated.wgsl`).
+  Q35CombineGatedSgKernel = "q35_combine_gated_sg": Q35Combine {
+    body: "q35_combine_gated.wgsl",
+    uses: [REDUCE256_SG, Q35_COMBINE_GATED_ROW],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Qwen3.5 `u32` range copy (`q35_copy_u32.wgsl`).
+  Q35CopyU32Kernel = "q35_copy_u32": Q35CopyU32 {
+    body: "q35_copy_u32.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let groups = p.count.div_ceil(256);
+      [groups.min(65535), groups.div_ceil(65535), 1]
+    },
+  }
+  /// Portable batched Qwen3.5 causal depthwise conv1d + SiLU (`q35_conv_silu_b.wgsl`).
+  Q35ConvSiluBKernel = "q35_conv_silu_b": Q35ConvB {
+    body: "q35_conv_silu_b.wgsl",
+    uses: [LANE_PHYS, ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.conv_dim.div_ceil(256), 1, 1],
+  }
+  /// Portable batched Qwen3.5 Gated DeltaNet recurrence (`q35_gdn_recur_b.wgsl`).
+  Q35GdnRecurBKernel = "q35_gdn_recur_b": Q35GdnRecurB {
+    body: "q35_gdn_recur_b.wgsl",
+    uses: [LANE_PHYS, Q35_BA_LAYOUT, GEMM_GROUP_SUM, Q35_GDN_STEP],
+    needs: Caps::PORTABLE,
+    wg: 32,
+    axis: (),
+    grid: |p| [p.hd, p.num_v_heads, 1],
+  }
+  /// Subgroup batched Qwen3.5 Gated DeltaNet recurrence (`q35_gdn_recur_b.wgsl`).
+  Q35GdnRecurBSgKernel = "q35_gdn_recur_b_sg": Q35GdnRecurB {
+    body: "q35_gdn_recur_b.wgsl",
+    uses: [LANE_PHYS, Q35_BA_LAYOUT, GEMM_GROUP_SUM_SG, Q35_GDN_STEP],
+    needs: Caps::SUBGROUP,
+    wg: 32,
+    axis: (),
+    grid: |p| [p.hd, p.num_v_heads, 1],
+  }
+  /// Portable batched Qwen3.5 full-attention prep (`q35_attn_prep_b.wgsl`).
+  Q35AttnPrepBKernel = "q35_attn_prep_b": Q35AttnPrepB {
+    body: "q35_attn_prep_b.wgsl",
+    uses: [LANE_PHYS, Q35_HEAD_COUNTS, Q35_HEAD_ROPE, GEMM_SUM64, Q35_ATTN_PREP_IMPL],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.counts.heads() + 2 * p.counts.kv_heads(), 1, 1],
+  }
+  /// Subgroup batched Qwen3.5 full-attention prep (`q35_attn_prep_b.wgsl`).
+  Q35AttnPrepBSgKernel = "q35_attn_prep_b_sg": Q35AttnPrepB {
+    body: "q35_attn_prep_b.wgsl",
+    uses: [LANE_PHYS, Q35_HEAD_COUNTS, Q35_HEAD_ROPE, GEMM_SUM64_SG, Q35_ATTN_PREP_IMPL],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.counts.heads() + 2 * p.counts.kv_heads(), 1, 1],
+  }
+  /// Portable batched Qwen3.5 gated GQA attention (`q35_attend_gated_b.wgsl`).
+  Q35AttendGatedBKernel = "q35_attend_gated_b": Q35AttendB {
+    body: "q35_attend_gated_b.wgsl",
+    uses: [LANE_PHYS, REDUCE256, Q35_ATTEND_IMPL],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(256), 1, 1],
+  }
+  /// Subgroup batched Qwen3.5 gated GQA attention (`q35_attend_gated_b.wgsl`).
+  Q35AttendGatedBSgKernel = "q35_attend_gated_b_sg": Q35AttendB {
+    body: "q35_attend_gated_b.wgsl",
+    uses: [LANE_PHYS, REDUCE256_SG, Q35_ATTEND_IMPL],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(256), 1, 1],
+  }
+  /// Portable batched Qwen3.5 gated split-attention combine (`q35_combine_gated_b.wgsl`).
+  Q35CombineGatedBKernel = "q35_combine_gated_b": Q35CombineB {
+    body: "q35_combine_gated_b.wgsl",
+    uses: [REDUCE256, Q35_COMBINE_GATED_ROW],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup batched Qwen3.5 gated split-attention combine (`q35_combine_gated_b.wgsl`).
+  Q35CombineGatedBSgKernel = "q35_combine_gated_b_sg": Q35CombineB {
+    body: "q35_combine_gated_b.wgsl",
+    uses: [REDUCE256_SG, Q35_COMBINE_GATED_ROW],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable stage-1 batched Qwen3.5 argmax (`q35_argmax_b_part.wgsl`).
+  Q35ArgmaxBPartKernel = "q35_argmax_b_part": Q35ArgmaxBPart {
+    body: "q35_argmax_b_part.wgsl",
+    uses: [ARGMAX],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.parts, 1, 1],
+  }
+  /// Portable stage-2 batched Qwen3.5 argmax merge (`q35_argmax_b_merge.wgsl`).
+  Q35ArgmaxBMergeKernel = "q35_argmax_b_merge": Q35ArgmaxBMerge {
+    body: "q35_argmax_b_merge.wgsl",
+    uses: [ARGMAX],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Qwen3.5 per-lane position increment (`q35_inc_pos.wgsl`).
+  Q35IncPosKernel = "q35_inc_pos": Q35IncPos {
+    body: "q35_inc_pos.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 32,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable batched Qwen3/MOSS Q/K norm, RoPE, and F16 KV pack (`q3b_qkv_norm_pack.wgsl`).
+  Q3bQkvNormPackKernel = "q3b_qkv_norm_pack": Q3bQkv {
+    body: "q3b_qkv_norm_pack.wgsl",
+    uses: [LANE_PHYS, Q3B_ROPE_SPEC, HALF, GEMM_SUM64, Q3B_NORM_ROPE],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Subgroup batched Qwen3/MOSS Q/K norm, RoPE, and F16 KV pack (`q3b_qkv_norm_pack.wgsl`).
+  Q3bQkvNormPackSgKernel = "q3b_qkv_norm_pack_sg": Q3bQkv {
+    body: "q3b_qkv_norm_pack.wgsl",
+    uses: [LANE_PHYS, Q3B_ROPE_SPEC, HALF, GEMM_SUM64_SG, Q3B_NORM_ROPE],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Portable batched Qwen3/MOSS Q/K norm, RoPE, and Q8_0 KV pack (`q3b_qkv_norm_pack_q8.wgsl`).
+  Q3bQkvNormPackQ8Kernel = "q3b_qkv_norm_pack_q8": Q3bQkvQ8 {
+    body: "q3b_qkv_norm_pack_q8.wgsl",
+    uses: [LANE_PHYS, Q3B_ROPE_SPEC, GEMM_SUM64, Q3B_MAX32, Q3B_NORM_ROPE, Q3B_Q8_PACK],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Subgroup batched Qwen3/MOSS Q/K norm, RoPE, and Q8_0 KV pack (`q3b_qkv_norm_pack_q8.wgsl`).
+  Q3bQkvNormPackQ8SgKernel = "q3b_qkv_norm_pack_q8_sg": Q3bQkvQ8 {
+    body: "q3b_qkv_norm_pack_q8.wgsl",
+    uses: [LANE_PHYS, Q3B_ROPE_SPEC, GEMM_SUM64_SG, Q3B_MAX32_SG, Q3B_NORM_ROPE, Q3B_Q8_PACK],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Portable batched Qwen3/MOSS F16 GQA-paired attention (`q3b_attend.wgsl`).
+  Q3bAttendKernel = "q3b_attend": Q3bAttend {
+    body: "q3b_attend.wgsl",
+    uses: [
+      LANE_PHYS,
+      Q3B_HEADS_TPW,
+      ATTEND_KEYS_CONST,
+      HALF,
+      Q3B_SCORES,
+      Q3B_REDUCE256_PAIR,
+      KV_DOT_K_T,
+      Q3B_KV_DOT_K_PAIR,
+      KV_V_ACC,
+      Q3B_KV_V_ACC_PAIR,
+    ],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(p.heads_tpw.tpw().max(1) * 256), 1, 1],
+  }
+  /// Subgroup batched Qwen3/MOSS F16 GQA-paired attention (`q3b_attend.wgsl`).
+  Q3bAttendSgKernel = "q3b_attend_sg": Q3bAttend {
+    body: "q3b_attend.wgsl",
+    uses: [
+      LANE_PHYS,
+      Q3B_HEADS_TPW,
+      ATTEND_KEYS_CONST,
+      HALF,
+      Q3B_SCORES,
+      Q3B_REDUCE256_PAIR_SG,
+      KV_DOT_K_T,
+      Q3B_KV_DOT_K_PAIR,
+      KV_V_ACC,
+      Q3B_KV_V_ACC_PAIR,
+    ],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(p.heads_tpw.tpw().max(1) * 256), 1, 1],
+  }
+  /// Portable batched Qwen3/MOSS Q8_0 GQA-paired attention (`q3b_attend_q8.wgsl`).
+  Q3bAttendQ8Kernel = "q3b_attend_q8": Q3bAttendQ8 {
+    body: "q3b_attend_q8.wgsl",
+    uses: [LANE_PHYS, Q3B_HEADS_TPW, ATTEND_KEYS_CONST, HALF, Q3B_SCORES, Q3B_REDUCE256_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(p.heads_tpw.tpw().max(1) * 256), 1, 1],
+  }
+  /// Subgroup batched Qwen3/MOSS Q8_0 GQA-paired attention (`q3b_attend_q8.wgsl`).
+  Q3bAttendQ8SgKernel = "q3b_attend_q8_sg": Q3bAttendQ8 {
+    body: "q3b_attend_q8.wgsl",
+    uses: [LANE_PHYS, Q3B_HEADS_TPW, ATTEND_KEYS_CONST, HALF, Q3B_SCORES, Q3B_REDUCE256_PAIR_SG],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(p.heads_tpw.tpw().max(1) * 256), 1, 1],
+  }
+  /// Portable batched Qwen3/MOSS split-attention combine (`q3b_combine.wgsl`).
+  Q3bCombineKernel = "q3b_combine": Q3bCombine {
+    body: "q3b_combine.wgsl",
+    uses: [Q3B_HEADS_TPW, ATTEND_KEYS_CONST, RED128, REDUCE128],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup batched Qwen3/MOSS split-attention combine (`q3b_combine.wgsl`).
+  Q3bCombineSgKernel = "q3b_combine_sg": Q3bCombine {
+    body: "q3b_combine.wgsl",
+    uses: [Q3B_HEADS_TPW, ATTEND_KEYS_CONST, RED128, REDUCE128_SG],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Qwen3/MOSS Q8_0 KV row packer (`q3b_pack_q8_at.wgsl`).
+  Q3bPackQ8AtKernel = "q3b_pack_q8_at": Q3bPackQ8 {
+    body: "q3b_pack_q8_at.wgsl",
+    uses: [GEMM_RED256, Q3B_MAX32, Q3B_Q8_PACK],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.rows, 2 * p.kv_heads * (p.hd / 32).div_ceil(2), 1],
+  }
+  /// Subgroup Qwen3/MOSS Q8_0 KV row packer (`q3b_pack_q8_at.wgsl`).
+  Q3bPackQ8AtSgKernel = "q3b_pack_q8_at_sg": Q3bPackQ8 {
+    body: "q3b_pack_q8_at.wgsl",
+    uses: [GEMM_RED256, Q3B_MAX32_SG, Q3B_Q8_PACK],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.rows, 2 * p.kv_heads * (p.hd / 32).div_ceil(2), 1],
   }
 }
 

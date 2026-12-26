@@ -1,57 +1,12 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{
-  ATTEND_KEYS, Buffer, Gpu, Pipeline, Q35_ARGMAX_PARTS, attend_len, module, pipeline, shader,
-};
+use super::super::{ATTEND_KEYS, Buffer, Gpu, Q35_ARGMAX_PARTS, attend_len, kernels, shader};
 use super::Pass;
 
-/// `qwen35.wgsl`.
-pub(in crate::gpu) struct Qwen35 {
-  pub(super) conv_silu: Pipeline,
-  pub(super) gdn_prep: Pipeline,
-  pub(super) gdn_recur: Pipeline,
-  pub(super) norm_gated: Pipeline,
-  pub(super) attn_prep: Pipeline,
-  pub(super) attend_gated: Pipeline,
-  pub(super) combine_gated: Pipeline,
-  pub(super) copy_u32: Pipeline,
-  pub(super) conv_silu_b: Pipeline,
-  pub(super) gdn_recur_b: Pipeline,
-  pub(super) attn_prep_b: Pipeline,
-  pub(super) attend_gated_b: Pipeline,
-  pub(super) combine_gated_b: Pipeline,
-  pub(super) argmax_b_part: Pipeline,
-  pub(super) argmax_b_merge: Pipeline,
-  pub(super) inc_pos: Pipeline,
-}
-
-impl Qwen35 {
-  pub(super) fn compile(gpu: &Gpu) -> Self {
-    let m = module(&gpu.device, &shader::qwen35_source(gpu.reduction(32)));
-    let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
-    Qwen35 {
-      conv_silu: k("conv_silu"),
-      gdn_prep: k("gdn_prep"),
-      gdn_recur: k("gdn_recur"),
-      norm_gated: k("norm_gated"),
-      attn_prep: k("attn_prep"),
-      attend_gated: k("attend_gated"),
-      combine_gated: k("combine_gated"),
-      copy_u32: k("copy_u32"),
-      conv_silu_b: k("conv_silu_b"),
-      gdn_recur_b: k("gdn_recur_b"),
-      attn_prep_b: k("attn_prep_b"),
-      attend_gated_b: k("attend_gated_b"),
-      combine_gated_b: k("combine_gated_b"),
-      argmax_b_part: k("argmax_b_part"),
-      argmax_b_merge: k("argmax_b_merge"),
-      inc_pos: k("inc_pos"),
-    }
-  }
-
-  fn get(gpu: &Gpu) -> &Self {
-    gpu.kernels.qwen35.get_or_init(|| Self::compile(gpu))
-  }
+fn qwen35(gpu: &Gpu) -> &kernels::Qwen35 {
+  gpu.kernels.qwen35.get_or_init(|| {
+    kernels::Qwen35::new(&gpu.device, gpu.reduction(32) == shader::Reduction::Subgroup)
+  })
 }
 
 /// Parameters for [`Pass::q35_conv_silu`], [`Pass::q35_conv_silu_at`], and
@@ -186,21 +141,21 @@ impl Pass<'_> {
     args: Q35ConvArgs,
     at: Q35ConvAt,
   ) {
-    let params = [
-      args.rows as u32,
-      args.conv_dim as u32,
-      args.conv_k as u32,
-      args.in_stride as u32,
-      at.start_row as u32,
-      at.state_off as u32,
-      at.reset as u32,
-      0,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).conv_silu,
-      &[input, weight, state, out],
-      &params,
-      [args.conv_dim.div_ceil(256), 1, 1],
+    let q = qwen35(self.gpu);
+    self.run_portable(
+      kernels::Q35ConvSiluKernel,
+      &q.conv_abi,
+      &q.conv_silu,
+      &kernels::Q35ConvBind { cs_in: input, cs_w: weight, cs_state: state, cs_out: out },
+      &kernels::Q35ConvParams {
+        rows: args.rows as u32,
+        conv_dim: args.conv_dim as u32,
+        conv_k: args.conv_k as u32,
+        in_stride: args.in_stride as u32,
+        start_row: at.start_row as u32,
+        state_off: at.state_off as u32,
+        reset: at.reset as u32,
+      },
     );
   }
 
@@ -237,20 +192,21 @@ impl Pass<'_> {
     [conv_dim, num_k_heads, head_k_dim, num_v_heads, ba_stride, ba_off]: [usize; 6],
     eps: f32,
   ) {
-    let params = [
-      conv_dim as u32,
-      num_k_heads as u32,
-      head_k_dim as u32,
-      num_v_heads as u32,
-      ba_stride as u32,
-      eps.to_bits(),
-      ba_off as u32,
-      0,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).gdn_prep,
-      &[qkv, ba, dt_a],
-      &params,
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.gdn_prep_abi,
+      q.sg.then_some(&q.gdn_prep_sg),
+      &q.gdn_prep,
+      &kernels::Q35GdnPrepBind { gp_qkv: qkv, gp_ba: ba, gp_dt_a: dt_a },
+      &kernels::Q35GdnPrepParams {
+        conv_dim: conv_dim as u32,
+        num_k_heads: num_k_heads as u32,
+        head_k_dim: head_k_dim as u32,
+        num_v_heads: num_v_heads as u32,
+        ba_stride: ba_stride as u32,
+        eps,
+        ba_off: ba_off as u32,
+      },
       [2 * num_k_heads + 1, rows, 1],
     );
   }
@@ -290,21 +246,28 @@ impl Pass<'_> {
     at: Q35GdnAt,
   ) {
     let [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, ba_off] = args.dims;
-    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
-    let params = [
-      (args.rows as u32 & 0x7fffffff) | if at.reset { 1 << 31 } else { 0 },
-      conv_dim as u32,
-      num_k_heads as u32,
-      head_dim as u32,
-      (num_v_heads as u32) | ((at.lane as u32) << 16),
-      (ba_stride as u32) | ((ba_off as u32) << 16),
-      scale,
-      at.start_row as u32,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).gdn_recur,
-      &[qkv, ba, state, out],
-      &params,
+    let rows_reset = kernels::Q35RowsReset::new(args.rows, usize::from(at.reset))
+      .expect("q35_gdn_recur rows_reset overflow");
+    let head_lane =
+      kernels::Q35HeadLane::new(num_v_heads, at.lane).expect("q35_gdn_recur head_lane overflow");
+    let ba_layout =
+      kernels::Q35BaLayout::new(ba_stride, ba_off).expect("q35_gdn_recur ba_layout overflow");
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.gdn_recur_abi,
+      q.sg.then_some(&q.gdn_recur_sg),
+      &q.gdn_recur,
+      &kernels::Q35GdnRecurBind { gr_qkv: qkv, gr_ba: ba, gr_state: state, gr_out: out },
+      &kernels::Q35GdnRecurParams {
+        rows_reset,
+        conv_dim: conv_dim as u32,
+        num_k_heads: num_k_heads as u32,
+        hd: head_dim as u32,
+        head_lane,
+        ba: ba_layout,
+        scale: 1.0 / (head_dim as f32).sqrt(),
+        start_row: at.start_row as u32,
+      },
       [head_dim, num_v_heads, 1],
     );
   }
@@ -320,20 +283,19 @@ impl Pass<'_> {
     [num_v_heads, head_v_dim, qkvz_stride, conv_dim]: [usize; 4],
     eps: f32,
   ) {
-    let params = [
-      num_v_heads as u32,
-      head_v_dim as u32,
-      qkvz_stride as u32,
-      conv_dim as u32,
-      eps.to_bits(),
-      0,
-      0,
-      0,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).norm_gated,
-      &[x, qkvz, weight],
-      &params,
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.norm_gated_abi,
+      q.sg.then_some(&q.norm_gated_sg),
+      &q.norm_gated,
+      &kernels::Q35NormGatedBind { ng_x: x, ng_z: qkvz, ng_w: weight },
+      &kernels::Q35NormGatedParams {
+        num_v_heads: num_v_heads as u32,
+        hd: head_v_dim as u32,
+        qkvz_stride: qkvz_stride as u32,
+        conv_dim: conv_dim as u32,
+        eps,
+      },
       [num_v_heads, rows, 1],
     );
   }
@@ -370,20 +332,25 @@ impl Pass<'_> {
     args: Q35AttnPrepArgs,
   ) {
     let [heads, kv_heads, hd, rope_dim, cols, stride] = args.dims;
-    let params = [
-      (heads as u32) | ((kv_heads as u32) << 16),
-      at.start_row as u32,
-      (hd as u32) | ((rope_dim as u32) << 16),
-      at.lane as u32,
-      args.eps.to_bits(),
-      cols as u32,
-      at.pos as u32,
-      stride as u32,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).attn_prep,
-      &[qkv, head_norms, rope, cache],
-      &params,
+    let counts =
+      kernels::Q35HeadCounts::new(heads, kv_heads).expect("q35_attn_prep head counts overflow");
+    let dims = kernels::Q35HeadRope::new(hd, rope_dim).expect("q35_attn_prep head/rope overflow");
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.attn_prep_abi,
+      q.sg.then_some(&q.attn_prep_sg),
+      &q.attn_prep,
+      &kernels::Q35AttnPrepBind { ap_qkv: qkv, ap_w: head_norms, ap_rope: rope, ap_kv: cache },
+      &kernels::Q35AttnPrepParams {
+        counts,
+        start_row: at.start_row as u32,
+        dims,
+        lane: at.lane as u32,
+        eps: args.eps,
+        cols: cols as u32,
+        pos: at.pos as u32,
+        stride: stride as u32,
+      },
       [heads + 2 * kv_heads, args.rows, 1],
     );
   }
@@ -404,7 +371,7 @@ impl Pass<'_> {
   /// `at.start_row..at.start_row + args.rows` reading flat batch KV `kv` slot `at.lane`.
   pub(crate) fn q35_attend_gated_at(
     &mut self,
-    q: &Buffer,
+    q_buf: &Buffer,
     kv: &Buffer,
     (part, len): (&Buffer, usize),
     o: &Buffer,
@@ -414,25 +381,39 @@ impl Pass<'_> {
     let [n, cols, stride] = args.cache;
     let [heads, hd, group] = args.heads;
     let rows = args.rows;
-    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let scale = 1.0 / (hd as f32).sqrt();
     let per = (len / attend_len(n, heads, hd)).max(1);
+    let q = qwen35(self.gpu);
     for first in (0..rows).step_by(per) {
       let r = per.min(rows - first);
       let keys = n + first + r - rows;
-      let params = [
-        keys as u32,
-        hd as u32,
+      let params = kernels::Q35AttendParams {
+        keys: keys as u32,
+        hd: hd as u32,
         scale,
-        cols as u32,
-        group as u32,
-        (at.start_row + first) as u32,
-        stride as u32,
-        at.lane as u32,
-      ];
-      let k = Qwen35::get(self.gpu);
-      self.run(&k.attend_gated, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+        cols: cols as u32,
+        group: group as u32,
+        start_row: (at.start_row + first) as u32,
+        stride: stride as u32,
+        lane: at.lane as u32,
+      };
+      self.run_sg_or_portable(
+        &q.attend_abi,
+        q.sg.then_some(&q.attend_gated_sg),
+        &q.attend_gated,
+        &kernels::Q35AttendBind { at_q: q_buf, at_kv: kv, at_part: part, at_o: o },
+        &params,
+        [keys.div_ceil(ATTEND_KEYS), heads, r],
+      );
       if keys > ATTEND_KEYS {
-        self.run(&k.combine_gated, &[part, q, o], &params, [heads, r, 1]);
+        self.run_sg_or_portable(
+          &q.combine_abi,
+          q.sg.then_some(&q.combine_gated_sg),
+          &q.combine_gated,
+          &kernels::Q35CombineBind { cb_part: part, cb_q: q_buf, cb_o: o },
+          &params,
+          [heads, r, 1],
+        );
       }
     }
   }
@@ -449,13 +430,17 @@ impl Pass<'_> {
     if count == 0 {
       return;
     }
-    let params = [count as u32, src_off as u32, dst_off as u32, 0, 0, 0, 0, 0];
-    let groups = count.div_ceil(256);
-    self.run(
-      &Qwen35::get(self.gpu).copy_u32,
-      &[src, dst],
-      &params,
-      [groups.min(65535), groups.div_ceil(65535), 1],
+    let q = qwen35(self.gpu);
+    self.run_portable(
+      kernels::Q35CopyU32Kernel,
+      &q.copy_u32_abi,
+      &q.copy_u32,
+      &kernels::Q35CopyU32Bind { cp_src: src, cp_dst: dst },
+      &kernels::Q35CopyU32Params {
+        count: count as u32,
+        src_off: src_off as u32,
+        dst_off: dst_off as u32,
+      },
     );
   }
 
@@ -470,20 +455,19 @@ impl Pass<'_> {
     args: Q35ConvArgs,
     mask: Q35LaneMask,
   ) {
-    let params = [
-      args.conv_dim as u32,
-      args.conv_k as u32,
-      args.in_stride as u32,
-      mask.active_mask,
-      mask.lane_map,
-      0,
-      0,
-      0,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).conv_silu_b,
-      &[input, weight, state, out],
-      &params,
+    let q = qwen35(self.gpu);
+    self.run_portable_grid(
+      kernels::Q35ConvSiluBKernel,
+      &q.conv_b_abi,
+      &q.conv_silu_b,
+      &kernels::Q35ConvBBind { cs_in: input, cs_w: weight, cs_state: state, cs_out: out },
+      &kernels::Q35ConvBParams {
+        conv_dim: args.conv_dim as u32,
+        conv_k: args.conv_k as u32,
+        in_stride: args.in_stride as u32,
+        active_mask: mask.active_mask,
+        lane_map: mask.lane_map,
+      },
       [args.conv_dim.div_ceil(256), args.rows, 1],
     );
   }
@@ -500,21 +484,24 @@ impl Pass<'_> {
     mask: Q35LaneMask,
   ) {
     let [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, ba_off] = args.dims;
-    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
-    let params = [
-      conv_dim as u32,
-      num_k_heads as u32,
-      head_dim as u32,
-      num_v_heads as u32,
-      (ba_stride as u32) | ((ba_off as u32) << 16),
-      scale,
-      mask.active_mask,
-      mask.lane_map,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).gdn_recur_b,
-      &[qkv, ba, state, out],
-      &params,
+    let ba_layout =
+      kernels::Q35BaLayout::new(ba_stride, ba_off).expect("q35_gdn_recur_b ba_layout overflow");
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.gdn_recur_b_abi,
+      q.sg.then_some(&q.gdn_recur_b_sg),
+      &q.gdn_recur_b,
+      &kernels::Q35GdnRecurBBind { gr_qkv: qkv, gr_ba: ba, gr_state: state, gr_out: out },
+      &kernels::Q35GdnRecurBParams {
+        conv_dim: conv_dim as u32,
+        num_k_heads: num_k_heads as u32,
+        hd: head_dim as u32,
+        num_v_heads: num_v_heads as u32,
+        ba: ba_layout,
+        scale: 1.0 / (head_dim as f32).sqrt(),
+        active_mask: mask.active_mask,
+        lane_map: mask.lane_map,
+      },
       [head_dim, num_v_heads, args.rows],
     );
   }
@@ -531,20 +518,30 @@ impl Pass<'_> {
     args: Q35AttnPrepArgs,
   ) {
     let [heads, kv_heads, hd, rope_dim, cols, stride] = args.dims;
-    let params = [
-      (heads as u32) | ((kv_heads as u32) << 16),
-      lanes.lane_map,
-      (hd as u32) | ((rope_dim as u32) << 16),
-      0,
-      args.eps.to_bits(),
-      cols as u32,
-      stride as u32,
-      lanes.active_mask,
-    ];
-    self.run(
-      &Qwen35::get(self.gpu).attn_prep_b,
-      &[qkv, head_norms, rope, cache, lanes.pos_buf],
-      &params,
+    let counts =
+      kernels::Q35HeadCounts::new(heads, kv_heads).expect("q35_attn_prep_b head counts overflow");
+    let dims = kernels::Q35HeadRope::new(hd, rope_dim).expect("q35_attn_prep_b head/rope overflow");
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.attn_prep_b_abi,
+      q.sg.then_some(&q.attn_prep_b_sg),
+      &q.attn_prep_b,
+      &kernels::Q35AttnPrepBBind {
+        ap_qkv: qkv,
+        ap_w: head_norms,
+        ap_rope: rope,
+        ap_kv: cache,
+        ab_pos: lanes.pos_buf,
+      },
+      &kernels::Q35AttnPrepBParams {
+        counts,
+        lane_map: lanes.lane_map,
+        dims,
+        eps: args.eps,
+        cols: cols as u32,
+        stride: stride as u32,
+        active_mask: lanes.active_mask,
+      },
       [heads + 2 * kv_heads, args.rows, 1],
     );
   }
@@ -553,7 +550,7 @@ impl Pass<'_> {
   /// compact row `lane` to the `lane`-th set bit of `lanes.lane_map`.
   pub(crate) fn q35_attend_gated_b(
     &mut self,
-    q: &Buffer,
+    q_buf: &Buffer,
     kv: &Buffer,
     part: &Buffer,
     o: &Buffer,
@@ -562,27 +559,41 @@ impl Pass<'_> {
   ) {
     let [max_n, cols, stride] = args.cache;
     let [heads, hd, group] = args.heads;
-    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let params = [
-      max_n as u32,
-      hd as u32,
-      scale,
-      cols as u32,
-      group as u32,
-      stride as u32,
-      lanes.active_mask,
-      lanes.lane_map,
-    ];
-    let k = Qwen35::get(self.gpu);
-    self.run(
-      &k.attend_gated_b,
-      &[q, kv, part, o, lanes.pos_buf],
+    let params = kernels::Q35AttendBParams {
+      max_n: max_n as u32,
+      hd: hd as u32,
+      scale: 1.0 / (hd as f32).sqrt(),
+      cols: cols as u32,
+      group: group as u32,
+      stride: stride as u32,
+      active_mask: lanes.active_mask,
+      lane_map: lanes.lane_map,
+    };
+    let q = qwen35(self.gpu);
+    self.run_sg_or_portable(
+      &q.attend_b_abi,
+      q.sg.then_some(&q.attend_gated_b_sg),
+      &q.attend_gated_b,
+      &kernels::Q35AttendBBind {
+        at_q: q_buf,
+        at_kv: kv,
+        at_part: part,
+        at_o: o,
+        ab_pos: lanes.pos_buf,
+      },
       &params,
       [max_n.div_ceil(ATTEND_KEYS), heads, args.rows],
     );
     if max_n > ATTEND_KEYS {
       assert!(max_n <= ATTEND_KEYS * 256, "q35 combine_gated_b supports at most 256 parts");
-      self.run(&k.combine_gated_b, &[part, q, o], &params, [heads, args.rows, 1]);
+      self.run_sg_or_portable(
+        &q.combine_b_abi,
+        q.sg.then_some(&q.combine_gated_b_sg),
+        &q.combine_gated_b,
+        &kernels::Q35CombineBBind { cb_part: part, cb_q: q_buf, cb_o: o },
+        &params,
+        [heads, args.rows, 1],
+      );
     }
   }
 
@@ -596,16 +607,43 @@ impl Pass<'_> {
     args: Q35ArgmaxArgs,
   ) {
     let parts = Q35_ARGMAX_PARTS;
-    let k = Qwen35::get(self.gpu);
-    let p_part = [args.n as u32, args.stride as u32, args.active_mask, parts as u32, 0, 0, 0, 0];
-    self.run(&k.argmax_b_part, &[x, scratch], &p_part, [parts, args.batch, 1]);
-    let p_merge = [args.out_off as u32, args.active_mask, parts as u32, 0, 0, 0, 0, 0];
-    self.run(&k.argmax_b_merge, &[scratch, out], &p_merge, [args.batch, 1, 1]);
+    let q = qwen35(self.gpu);
+    self.run_portable_grid(
+      kernels::Q35ArgmaxBPartKernel,
+      &q.argmax_b_part_abi,
+      &q.argmax_b_part,
+      &kernels::Q35ArgmaxBPartBind { ambp_x: x, ambp_out: scratch },
+      &kernels::Q35ArgmaxBPartParams {
+        n: args.n as u32,
+        stride: args.stride as u32,
+        active_mask: args.active_mask,
+        parts: parts as u32,
+      },
+      [parts, args.batch, 1],
+    );
+    self.run_portable_grid(
+      kernels::Q35ArgmaxBMergeKernel,
+      &q.argmax_b_merge_abi,
+      &q.argmax_b_merge,
+      &kernels::Q35ArgmaxBMergeBind { ambm_in: scratch, ambm_out: out },
+      &kernels::Q35ArgmaxBMergeParams {
+        out_off: args.out_off as u32,
+        active_mask: args.active_mask,
+        parts: parts as u32,
+      },
+      [args.batch, 1, 1],
+    );
   }
 
   /// Increments `pos_buf[lane]` by 1 for every active lane (`active_mask` bit `lane`).
   pub(crate) fn q35_inc_pos(&mut self, pos_buf: &Buffer, batch: usize, active_mask: u32) {
-    let params = [batch as u32, active_mask, 0, 0, 0, 0, 0, 0];
-    self.run(&Qwen35::get(self.gpu).inc_pos, &[pos_buf], &params, [1, 1, 1]);
+    let q = qwen35(self.gpu);
+    self.run_portable(
+      kernels::Q35IncPosKernel,
+      &q.inc_pos_abi,
+      &q.inc_pos,
+      &kernels::Q35IncPosBind { ip_pos: pos_buf },
+      &kernels::Q35IncPosParams { batch: batch as u32, active_mask },
+    );
   }
 }

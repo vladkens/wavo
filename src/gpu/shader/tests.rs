@@ -271,14 +271,8 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
 
   for red in [Reduction::Portable, Reduction::Subgroup] {
     let caps = caps_for(red);
-    for (name, src) in [
-      ("ops_test", ops_test_source(red)),
-      ("qwen35", qwen35_source(red)),
-      ("qwen3_batch", qwen3_batch_source(red)),
-    ] {
-      let label = format!("{name}({red:?})");
-      check_shader(&label, &src, caps, &[]);
-    }
+    let label = format!("ops_test({red:?})");
+    check_shader(&label, &ops_test_source(red), caps, &[]);
   }
 
   for def in crate::gpu::kernels::ALL {
@@ -861,12 +855,8 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
       })
     })
   };
-  for (name, src) in [
-    ("ops_test", ops_test_source(Reduction::Portable)),
-    ("tiger", tiger_source()),
-    ("qwen35", qwen35_source(Reduction::Portable)),
-    ("qwen3_batch", qwen3_batch_source(Reduction::Portable)),
-  ] {
+  for (name, src) in [("ops_test", ops_test_source(Reduction::Portable)), ("tiger", tiger_source())]
+  {
     for op in subgroup_ops {
       assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
     }
@@ -900,16 +890,21 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
 
 pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   use crate::gpu::kernel::Kernel;
-  use crate::gpu::kernels::{ArgmaxMergeKernel, ArgmaxPartKernel, LayerNormKernel, RotaryKernel};
+  use crate::gpu::kernels::{
+    ArgmaxMergeKernel, ArgmaxPartKernel, LayerNormKernel, Q3bAttendKernel, Q3bAttendQ8Kernel,
+    Q35ArgmaxBMergeKernel, Q35ArgmaxBPartKernel, RotaryKernel,
+  };
   let argmax_part = ArgmaxPartKernel::DEF.wgsl();
   let argmax_merge = ArgmaxMergeKernel::DEF.wgsl();
+  let q35_argmax_part = Q35ArgmaxBPartKernel::DEF.wgsl();
+  let q35_argmax_merge = Q35ArgmaxBMergeKernel::DEF.wgsl();
   let ops_test = ops_test_source(Reduction::Portable);
-  let q35 = qwen35_source(Reduction::Portable);
   for (label, src) in [
     ("argmax_part", &argmax_part),
     ("argmax_merge", &argmax_merge),
+    ("q35_argmax_b_part", &q35_argmax_part),
+    ("q35_argmax_b_merge", &q35_argmax_merge),
     ("ops_test", &ops_test),
-    ("qwen35", &q35),
   ] {
     assert_eq!(src.matches("fn argmax_step(").count(), 1, "{label}: argmax_step");
     assert_eq!(src.matches("fn argmax_reduce256(").count(), 1, "{label}: argmax_reduce256");
@@ -919,16 +914,13 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   assert!(LayerNormKernel::DEF.wgsl().contains("rope_rot("), "layer_norm should reuse rope_rot");
   assert!(RotaryKernel::DEF.wgsl().contains("rope_rot("), "rotary should reuse rope_rot");
 
-  let q3b = qwen3_batch_source(Reduction::Portable);
-  for sig in [
-    "fn kv_dot_k_pair(",
-    "fn kv_v_acc_pair(",
-    "fn q8_dot8_pair(",
-    "fn q8_dot8_single(",
-    "fn load_q4(",
-    "fn load_vsc(",
-  ] {
-    assert_eq!(q3b.matches(sig).count(), 1, "qwen3_batch: expected 1 `{sig}`");
+  let q3b_attend = Q3bAttendKernel::DEF.wgsl();
+  for sig in ["fn kv_dot_k_pair(", "fn kv_v_acc_pair(", "fn kv_dot_k(", "fn kv_v_acc("] {
+    assert_eq!(q3b_attend.matches(sig).count(), 1, "q3b_attend: expected 1 `{sig}`");
+  }
+  let q3b_attend_q8 = Q3bAttendQ8Kernel::DEF.wgsl();
+  for sig in ["fn q8_dot8_pair(", "fn q8_dot8_single(", "fn load_q4(", "fn load_vsc("] {
+    assert_eq!(q3b_attend_q8.matches(sig).count(), 1, "q3b_attend_q8: expected 1 `{sig}`");
   }
   for def in [crate::gpu::kernels::FlashSgKernel::DEF, crate::gpu::kernels::RelativeF16Kernel::DEF]
   {
@@ -1266,12 +1258,42 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     DecodeAttendSgKernel, DecodeCombineSgKernel, DecodePackParams, G3AttendParams, G3GegluParams,
     G3KvPackParams, G3RmsAddParams, G3ScaleParams, G4AttendParams, G4AttendRowsPosSgKernel,
     G4AttendRowsSgKernel, G4GeluMulParams, G4HeadNormRowsParams, G4HeadNormRowsSgKernel,
-    G4PackParams, G4PleParams, G4RmsAddScaleParams, G4RmsAddScaleSgKernel, Im2col2dFlags, KV_DOT_K,
-    KV_DOT_K_T, KV_V_ACC, MAX64, MAX64_SG, REDUCE128, REDUCE128_SG, ZapColMeanParams,
-    ZapConvParams, ZapDw2dParams, ZapGateParams, ZapIm2col2dParams, ZapMixNormParams,
-    ZapMixNormSgKernel, ZapRmsNormParams, ZapRmsNormRowSgKernel, ZapRmsNormSgKernel,
-    ZapRopePairsParams, ZapScale2Params, ZapZeroParams,
+    G4PackParams, G4PleParams, G4RmsAddScaleParams, G4RmsAddScaleSgKernel, Im2col2dFlags, MAX64,
+    MAX64_SG, Q3bAttendParams, Q3bAttendQ8SgKernel, Q3bAttendSgKernel, Q3bCombineSgKernel,
+    Q3bHeadsTpw, Q3bPackQ8AtSgKernel, Q3bPackQ8Params, Q3bQkvNormPackQ8SgKernel,
+    Q3bQkvNormPackSgKernel, Q3bQkvParams, Q3bRopeSpec, Q35ArgmaxBMergeParams, Q35ArgmaxBPartParams,
+    Q35AttendBParams, Q35AttendGatedBSgKernel, Q35AttendGatedSgKernel, Q35AttendParams,
+    Q35AttnPrepBParams, Q35AttnPrepBSgKernel, Q35AttnPrepParams, Q35AttnPrepSgKernel, Q35BaLayout,
+    Q35CombineGatedBSgKernel, Q35CombineGatedSgKernel, Q35ConvBParams, Q35ConvParams,
+    Q35CopyU32Params, Q35GdnPrepParams, Q35GdnPrepSgKernel, Q35GdnRecurBParams,
+    Q35GdnRecurBSgKernel, Q35GdnRecurParams, Q35GdnRecurSgKernel, Q35HeadCounts, Q35HeadLane,
+    Q35HeadRope, Q35IncPosParams, Q35NormGatedParams, Q35NormGatedSgKernel, Q35RowsReset,
+    REDUCE128, REDUCE128_SG, ZapColMeanParams, ZapConvParams, ZapDw2dParams, ZapGateParams,
+    ZapIm2col2dParams, ZapMixNormParams, ZapMixNormSgKernel, ZapRmsNormParams,
+    ZapRmsNormRowSgKernel, ZapRmsNormSgKernel, ZapRopePairsParams, ZapScale2Params, ZapZeroParams,
   };
+  let rr = Q35RowsReset::new(1234, 1).expect("valid rows_reset");
+  assert_eq!((rr.rows(), rr.reset()), (1234, 1));
+  assert!(Q35RowsReset::new(1 << 31, 0).is_none());
+  assert!(Q35RowsReset::new(0, 2).is_none());
+  let hl = Q35HeadLane::new(32, 7).expect("valid head_lane");
+  assert_eq!((hl.num_v_heads(), hl.lane()), (32, 7));
+  assert!(Q35HeadLane::new(1 << 16, 0).is_none());
+  let ba = Q35BaLayout::new(64, 48).expect("valid ba_layout");
+  assert_eq!((ba.stride(), ba.off()), (64, 48));
+  assert!(Q35BaLayout::new(0, 1 << 16).is_none());
+  let hc = Q35HeadCounts::new(16, 4).expect("valid head_counts");
+  assert_eq!((hc.heads(), hc.kv_heads()), (16, 4));
+  let hr = Q35HeadRope::new(128, 64).expect("valid head_rope");
+  assert_eq!((hr.hd(), hr.rope_dim()), (128, 64));
+  let rs = Q3bRopeSpec::new(128, 1, 0).expect("valid rope_spec");
+  assert_eq!((rs.rope_dim(), rs.no_norm(), rs.rope_first()), (128, 1, 0));
+  assert!(Q3bRopeSpec::new(1 << 30, 0, 0).is_none());
+  assert!(Q3bRopeSpec::new(64, 2, 0).is_none());
+  assert!(Q3bRopeSpec::new(64, 0, 2).is_none());
+  let ht = Q3bHeadsTpw::new(16, 4).expect("valid heads_tpw");
+  assert_eq!((ht.heads(), ht.tpw()), (16, 4));
+  assert!(Q3bHeadsTpw::new(1 << 16, 1).is_none());
   let flags = Im2col2dFlags::new(2, 1, 1, 3).expect("valid im2col2d flags");
   assert_eq!((flags.pt(), flags.pf(), flags.transposed(), flags.first()), (2, 1, 1, 3));
   let max_flags = Im2col2dFlags::new(0xff, 0x7f, 1, 0xffff).expect("max im2col2d flags");
@@ -1311,6 +1333,23 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     ("ZapRopePairsParams", std::mem::size_of::<ZapRopePairsParams>(), 12),
     ("DecodeAttendParams", std::mem::size_of::<DecodeAttendParams>(), 32),
     ("DecodePackParams", std::mem::size_of::<DecodePackParams>(), 28),
+    ("Q35ConvParams", std::mem::size_of::<Q35ConvParams>(), 28),
+    ("Q35GdnPrepParams", std::mem::size_of::<Q35GdnPrepParams>(), 28),
+    ("Q35GdnRecurParams", std::mem::size_of::<Q35GdnRecurParams>(), 32),
+    ("Q35NormGatedParams", std::mem::size_of::<Q35NormGatedParams>(), 20),
+    ("Q35AttnPrepParams", std::mem::size_of::<Q35AttnPrepParams>(), 32),
+    ("Q35AttendParams", std::mem::size_of::<Q35AttendParams>(), 32),
+    ("Q35CopyU32Params", std::mem::size_of::<Q35CopyU32Params>(), 12),
+    ("Q35ConvBParams", std::mem::size_of::<Q35ConvBParams>(), 20),
+    ("Q35GdnRecurBParams", std::mem::size_of::<Q35GdnRecurBParams>(), 32),
+    ("Q35AttnPrepBParams", std::mem::size_of::<Q35AttnPrepBParams>(), 28),
+    ("Q35AttendBParams", std::mem::size_of::<Q35AttendBParams>(), 32),
+    ("Q35ArgmaxBPartParams", std::mem::size_of::<Q35ArgmaxBPartParams>(), 16),
+    ("Q35ArgmaxBMergeParams", std::mem::size_of::<Q35ArgmaxBMergeParams>(), 12),
+    ("Q35IncPosParams", std::mem::size_of::<Q35IncPosParams>(), 8),
+    ("Q3bQkvParams", std::mem::size_of::<Q3bQkvParams>(), 32),
+    ("Q3bAttendParams", std::mem::size_of::<Q3bAttendParams>(), 32),
+    ("Q3bPackQ8Params", std::mem::size_of::<Q3bPackQ8Params>(), 32),
   ] {
     assert_eq!(size, expected, "{name} byte size drifted");
     assert!(size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name} exceeds 32 B");
@@ -1334,31 +1373,58 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
       REDUCE128_SG.src,
       emit::emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, Reduction::Subgroup),
     ),
-    ("kv_dot_k", KV_DOT_K.src, combine::emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", false)),
-    ("kv_dot_k_t", KV_DOT_K_T.src, combine::emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", true)),
-    ("kv_v_acc", KV_V_ACC.src, combine::emit_kv_v_acc("kv_v_acc", "att_s", "at_kv")),
+    ("q3b_max32", include_str!("../kernels/q3b_max32.wgsl"), emit::emit_max32(Reduction::Portable)),
+    (
+      "q3b_max32_sg",
+      include_str!("../kernels/q3b_max32_sg.wgsl"),
+      emit::emit_max32(Reduction::Subgroup),
+    ),
+    (
+      "q3b_reduce256_pair",
+      include_str!("../kernels/q3b_reduce256_pair.wgsl"),
+      emit::emit_reduce256_pair(Reduction::Portable),
+    ),
+    (
+      "q3b_reduce256_pair_sg",
+      include_str!("../kernels/q3b_reduce256_pair_sg.wgsl"),
+      emit::emit_reduce256_pair(Reduction::Subgroup),
+    ),
   ] {
     assert_eq!(norm(frag), norm(&want), "{label}.wgsl drifted from emitter");
   }
 
   for def in crate::gpu::kernels::ALL {
-    let is_small_model = ["cohere_", "g3_", "g4_", "zap_", "decode_"]
+    let is_model = ["cohere_", "g3_", "g4_", "zap_", "decode_", "q35_", "q3b_"]
       .iter()
       .any(|prefix| def.name.starts_with(prefix));
-    if is_small_model {
+    if is_model {
       let src = def.wgsl();
       for helper in [
         "var<workgroup> red:",
+        "var<workgroup> red2:",
         "fn sum64(",
         "fn max64(",
+        "fn max32(",
+        "fn group_sum(",
         "fn reduce(",
         "fn reduce128(",
+        "fn reduce256_pair(",
         "fn rope_rot(",
         "fn norm_rotate_pair(",
         "fn g4_attend_row(",
         "fn kv_dot_k(",
+        "fn kv_dot_k_pair(",
         "fn kv_v_acc(",
+        "fn kv_v_acc_pair(",
+        "fn lane_phys(",
+        "fn gdn_step_128(",
+        "fn attn_prep_impl(",
+        "fn attend_gated_impl(",
+        "fn combine_gated_row(",
+        "fn qnp_norm_rope(",
+        "fn q8_quantize_pair(",
         "fn silu(",
+        "fn sigmoid(",
         "fn gelu_tanh(",
         "fn to_half(",
         "fn pack_half2(",
@@ -1384,6 +1450,22 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     ZapMixNormSgKernel::DEF,
     DecodeAttendSgKernel::DEF,
     DecodeCombineSgKernel::DEF,
+    Q35GdnPrepSgKernel::DEF,
+    Q35GdnRecurSgKernel::DEF,
+    Q35NormGatedSgKernel::DEF,
+    Q35AttnPrepSgKernel::DEF,
+    Q35AttendGatedSgKernel::DEF,
+    Q35CombineGatedSgKernel::DEF,
+    Q35GdnRecurBSgKernel::DEF,
+    Q35AttnPrepBSgKernel::DEF,
+    Q35AttendGatedBSgKernel::DEF,
+    Q35CombineGatedBSgKernel::DEF,
+    Q3bQkvNormPackSgKernel::DEF,
+    Q3bQkvNormPackQ8SgKernel::DEF,
+    Q3bAttendSgKernel::DEF,
+    Q3bAttendQ8SgKernel::DEF,
+    Q3bCombineSgKernel::DEF,
+    Q3bPackQ8AtSgKernel::DEF,
   ] {
     let m = naga::front::wgsl::parse_str(&def.wgsl()).expect("subgroup model kernel parses");
     assert!(
@@ -1745,6 +1827,8 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert!(gpu.kernels.gemma3.get().is_none());
   assert!(gpu.kernels.gemma4.get().is_none());
   assert!(gpu.kernels.zap.get().is_none());
+  assert!(gpu.kernels.qwen35.get().is_none());
+  assert!(gpu.kernels.qwen3_batch.get().is_none());
 
   let (w_b, t_b, aux_b, kv_b, part_b, pos_b) = (
     gpu.buffer(4096),
@@ -1898,6 +1982,132 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   pass.zero(&y, 0, 64);
   pass.rope_pairs(&t_b, &y, 2, 64, 2, 16);
   assert!(gpu.kernels.zap.get().is_some());
+
+  // Qwen3.5 (`qwen35.rs`).
+  let (st_b, ba_b, sc_b) = (gpu.buffer(8192), gpu.buffer(1024), gpu.buffer(4096));
+  pass.q35_conv_silu(
+    &q,
+    &w_b,
+    &st_b,
+    &y,
+    crate::gpu::pass::Q35ConvArgs { rows: 2, conv_dim: 32, conv_k: 4, in_stride: 32 },
+  );
+  pass.q35_gdn_prep_at(&y, &ba_b, &w_b, 2, [32, 2, 8, 2, 8, 0], 1e-6);
+  pass.q35_gdn_recur_at(
+    &y,
+    &ba_b,
+    &st_b,
+    &o,
+    crate::gpu::pass::Q35GdnArgs { rows: 2, dims: [32, 2, 8, 2, 8, 0] },
+    crate::gpu::pass::Q35GdnAt { start_row: 0, lane: 0, reset: true },
+  );
+  pass.q35_norm_gated(&o, &y, &w_b, 2, [2, 8, 32, 16], 1e-6);
+  pass.q35_attn_prep(
+    &y,
+    &w_b,
+    &t_b,
+    &kv_b,
+    0,
+    crate::gpu::pass::Q35AttnPrepArgs { rows: 2, dims: [2, 1, 16, 8, 32, 96], eps: 1e-6 },
+  );
+  pass.q35_attend_gated(
+    &y,
+    &kv_b,
+    (&part_b, 8192),
+    &o,
+    crate::gpu::pass::Q35AttendArgs { cache: [300, 320, 96], heads: [2, 16, 2], rows: 2 },
+  );
+  pass.q35_copy_u32(&kv_b, 0, &part_b, 0, 64);
+  pass.q35_conv_silu_b(
+    &q,
+    &w_b,
+    &st_b,
+    &y,
+    crate::gpu::pass::Q35ConvArgs { rows: 2, conv_dim: 32, conv_k: 4, in_stride: 32 },
+    crate::gpu::pass::Q35LaneMask { active_mask: 0b11, lane_map: 0b11 },
+  );
+  pass.q35_gdn_recur_b(
+    &y,
+    &ba_b,
+    &st_b,
+    &o,
+    crate::gpu::pass::Q35GdnArgs { rows: 2, dims: [32, 2, 8, 2, 8, 0] },
+    crate::gpu::pass::Q35LaneMask { active_mask: 0b11, lane_map: 0b11 },
+  );
+  let q35_lanes =
+    crate::gpu::pass::Q35BatchLanes { pos_buf: &pos_b, active_mask: 0b11, lane_map: 0b11 };
+  pass.q35_attn_prep_b(
+    &y,
+    &w_b,
+    &t_b,
+    &kv_b,
+    q35_lanes,
+    crate::gpu::pass::Q35AttnPrepArgs { rows: 2, dims: [2, 1, 16, 8, 32, 96], eps: 1e-6 },
+  );
+  pass.q35_attend_gated_b(
+    &y,
+    &kv_b,
+    &part_b,
+    &o,
+    q35_lanes,
+    crate::gpu::pass::Q35AttendArgs { cache: [300, 320, 96], heads: [2, 16, 2], rows: 2 },
+  );
+  pass.q35_argmax_b(
+    &y,
+    &st_b,
+    &pos_b,
+    crate::gpu::pass::Q35ArgmaxArgs { batch: 2, n: 64, stride: 64, out_off: 0, active_mask: 0b11 },
+  );
+  pass.q35_inc_pos(&pos_b, 2, 0b11);
+  assert!(gpu.kernels.qwen35.get().is_some());
+
+  // Qwen3Batch (`qwen3_batch.rs`): F16 and Q8_0 KV paths, including split-part combine.
+  let q3b_qkv = crate::gpu::pass::Q3bQkvArgs {
+    batch: 2,
+    dims: [2, 1, 32, 32],
+    eps: 1e-6,
+    cache: [32, 128],
+    rope_first: false,
+    no_norm: false,
+    lane_map: 0b11,
+  };
+  pass.q3b_qkv_norm_pack(&y, &w_b, &t_b, crate::gpu::pass::KvCacheRef::F16(&kv_b), &pos_b, q3b_qkv);
+  pass.q3b_qkv_norm_pack(
+    &y,
+    &w_b,
+    &t_b,
+    crate::gpu::pass::KvCacheRef::Q8 { data: &kv_b, scales: &sc_b },
+    &pos_b,
+    q3b_qkv,
+  );
+  let q3b_att = crate::gpu::pass::Q3bAttendArgs {
+    batch: 2,
+    max_n: 300,
+    dims: [320, 2, 1, 32, 128],
+    lane_map: 0b11,
+  };
+  pass.q3b_attend(&y, crate::gpu::pass::KvCacheRef::F16(&kv_b), &part_b, &o, &pos_b, q3b_att);
+  pass.q3b_attend(
+    &y,
+    crate::gpu::pass::KvCacheRef::Q8 { data: &kv_b, scales: &sc_b },
+    &part_b,
+    &o,
+    &pos_b,
+    q3b_att,
+  );
+  pass.q3b_pack_q8(
+    &y,
+    &kv_b,
+    &sc_b,
+    crate::gpu::pass::Q3bPackQ8Args {
+      src: [0, 64],
+      lane: 0,
+      rows: 2,
+      cache: [32, 0],
+      dims: [1, 32],
+    },
+  );
+  assert!(gpu.kernels.qwen3_batch.get().is_some());
 
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
