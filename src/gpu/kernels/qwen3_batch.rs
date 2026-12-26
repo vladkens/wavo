@@ -8,7 +8,7 @@ use super::{
   Q3bQkvNormPackKernel, Q3bQkvNormPackQ8Kernel, Q3bQkvNormPackQ8SgKernel, Q3bQkvNormPackSgKernel,
   REDUCE256, REDUCE256_SG, ROPE,
 };
-use crate::gpu::kernel::{Abi, Frag, Scalar, Slots, interface};
+use crate::gpu::kernel::{Abi, Frag, Slots, interface, packed};
 
 /// Second workgroup reduction scratch buffer for paired 256-thread reductions.
 pub(super) static Q3B_RED2: Frag = Frag { src: "var<workgroup> red2: array<f32, 256>;", uses: &[] };
@@ -40,90 +40,22 @@ pub(super) static Q3B_KV_DOT_K_PAIR: Frag =
 pub(super) static Q3B_KV_V_ACC_PAIR: Frag =
   Frag { src: include_str!("q3b_kv_v_acc_pair.wgsl"), uses: &[] };
 
-/// Packed `(rope_dim: 0..30, no_norm: 30..31, rope_first: 31..32)` for `q3b_qkv_norm_pack*`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Q3bRopeSpec(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Q3bRopeSpec {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Q3bRopeSpec {
-  pub(in crate::gpu) const fn new(
-    rope_dim: usize,
-    no_norm: usize,
-    rope_first: usize,
-  ) -> Option<Self> {
-    if (rope_dim as u64) >> 30 != 0 || (no_norm as u64) >> 1 != 0 || (rope_first as u64) >> 1 != 0 {
-      return None;
-    }
-    Some(Self((rope_dim as u32) | ((no_norm as u32) << 30) | ((rope_first as u32) << 31)))
+packed!(
+  /// Packed `(rope_dim: 0..30, no_norm: 30..31, rope_first: 31..32)` for `q3b_qkv_norm_pack*`.
+  pub(in crate::gpu) Q3bRopeSpec("q3b_rs") = Q3B_ROPE_SPEC {
+    rope_dim: 0..30,
+    no_norm: 30..31,
+    rope_first: 31..32,
   }
+);
 
-  #[cfg(test)]
-  pub(in crate::gpu) const fn rope_dim(self) -> u32 {
-    self.0 & 0x3fff_ffff
+packed!(
+  /// Packed `(heads: 0..16, tpw: 16..32)` for `q3b_attend*` and `q3b_combine`.
+  pub(in crate::gpu) Q3bHeadsTpw("q3b_ht") = Q3B_HEADS_TPW {
+    heads: 0..16,
+    tpw: 16..32,
   }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn no_norm(self) -> u32 {
-    (self.0 >> 30) & 1
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn rope_first(self) -> u32 {
-    self.0 >> 31
-  }
-}
-
-pub(in crate::gpu) static Q3B_ROPE_SPEC: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn q3b_rs_rope_dim(x: u32) -> u32 { return extractBits(x, 0u, 30u); }\n",
-    "fn q3b_rs_no_norm(x: u32) -> u32 { return extractBits(x, 30u, 1u); }\n",
-    "fn q3b_rs_rope_first(x: u32) -> u32 { return extractBits(x, 31u, 1u); }\n",
-  ),
-};
-
-/// Packed `(heads: 0..16, tpw: 16..32)` for `q3b_attend*` and `q3b_combine`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Q3bHeadsTpw(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Q3bHeadsTpw {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Q3bHeadsTpw {
-  pub(in crate::gpu) const fn new(heads: usize, tpw: usize) -> Option<Self> {
-    if (heads as u64) >> 16 != 0 || (tpw as u64) >> 16 != 0 {
-      return None;
-    }
-    Some(Self((heads as u32) | ((tpw as u32) << 16)))
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn heads(self) -> u32 {
-    self.0 & 0xffff
-  }
-
-  pub(in crate::gpu) const fn tpw(self) -> u32 {
-    self.0 >> 16
-  }
-}
-
-pub(in crate::gpu) static Q3B_HEADS_TPW: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn q3b_ht_heads(x: u32) -> u32 { return extractBits(x, 0u, 16u); }\n",
-    "fn q3b_ht_tpw(x: u32) -> u32 { return extractBits(x, 16u, 16u); }\n",
-  ),
-};
+);
 
 interface! {
   /// Batched Q/K RMSNorm + RoPE + F16 KV cache pack (`q3b_qkv_norm_pack`).

@@ -9,7 +9,7 @@ use super::{
   TigerLnAddResTransposeKernel, TigerOutProjPostKernel, TigerQkvPostKernel,
   TigerQkvPostTiledKernel, TigerScatterCtxKernel, TigerSoftmaxRowsKernel,
 };
-use crate::gpu::kernel::{Abi, Frag, Scalar, Slots, interface};
+use crate::gpu::kernel::{Abi, Frag, Slots, interface, packed};
 
 /// Shared Tiger scalar/vec2 helpers (Chan merge, safe sigmoid, PReLU, F16x2 pack).
 pub(super) static TIGER_COMMON: Frag =
@@ -43,128 +43,26 @@ pub(super) static TIGER_IMS_STORE_H: Frag = Frag {
 pub(super) static TIGER_IMS_STORE_F32: Frag =
   Frag { src: "fn ims_store(idx: u32, v: vec2<f32>) { imh_out[idx] = v; }", uses: &[] };
 
-/// Packed `dw_conv_norm` / `dw_conv_norm_h` flags (`stride: 0..4`, `kernel: 4..8`,
-/// `has_bias: 8..9`, `do_sig: 9..10`, `do_relu: 10..11`, `skip_norm: 11..12`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct TigerDwConvFlags(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for TigerDwConvFlags {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl TigerDwConvFlags {
-  /// Returns `None` when any value does not fit in its bit field.
-  pub(in crate::gpu) const fn new(
-    stride: usize,
-    kernel: usize,
-    has_bias: usize,
-    do_sig: usize,
-    do_relu: usize,
-    skip_norm: usize,
-  ) -> Option<Self> {
-    if (stride as u64) >> 4 != 0
-      || (kernel as u64) >> 4 != 0
-      || (has_bias as u64) >> 1 != 0
-      || (do_sig as u64) >> 1 != 0
-      || (do_relu as u64) >> 1 != 0
-      || (skip_norm as u64) >> 1 != 0
-    {
-      return None;
-    }
-    Some(Self(
-      (stride as u32)
-        | ((kernel as u32) << 4)
-        | ((has_bias as u32) << 8)
-        | ((do_sig as u32) << 9)
-        | ((do_relu as u32) << 10)
-        | ((skip_norm as u32) << 11),
-    ))
+packed!(
+  /// Packed `dw_conv_norm` / `dw_conv_norm_h` flags (`stride: 0..4`, `kernel: 4..8`,
+  /// `has_bias: 8..9`, `do_sig: 9..10`, `do_relu: 10..11`, `skip_norm: 11..12`).
+  pub(in crate::gpu) TigerDwConvFlags("tdw") = TIGER_DW_CONV_FLAGS {
+    stride: 0..4,
+    kernel: 4..8,
+    has_bias: 8..9,
+    do_sig: 9..10,
+    do_relu: 10..11,
+    skip_norm: 11..12,
   }
+);
 
-  #[cfg(test)]
-  pub(in crate::gpu) const fn stride(self) -> u32 {
-    self.0 & 0xf
+packed!(
+  /// Packed `scatter_ctx` head offset and last-head flag (`h_off: 0..16`, `is_last: 16..17`).
+  pub(in crate::gpu) TigerScatterFlag("tsc") = TIGER_SCATTER_FLAG {
+    h_off: 0..16,
+    is_last: 16..17,
   }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn kernel(self) -> u32 {
-    (self.0 >> 4) & 0xf
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn has_bias(self) -> u32 {
-    (self.0 >> 8) & 1
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn do_sig(self) -> u32 {
-    (self.0 >> 9) & 1
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn do_relu(self) -> u32 {
-    (self.0 >> 10) & 1
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn skip_norm(self) -> u32 {
-    (self.0 >> 11) & 1
-  }
-}
-
-pub(in crate::gpu) static TIGER_DW_CONV_FLAGS: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn tdw_stride(x: u32) -> u32 { return extractBits(x, 0u, 4u); }\n",
-    "fn tdw_kernel(x: u32) -> u32 { return extractBits(x, 4u, 4u); }\n",
-    "fn tdw_has_bias(x: u32) -> u32 { return extractBits(x, 8u, 1u); }\n",
-    "fn tdw_do_sig(x: u32) -> u32 { return extractBits(x, 9u, 1u); }\n",
-    "fn tdw_do_relu(x: u32) -> u32 { return extractBits(x, 10u, 1u); }\n",
-    "fn tdw_skip_norm(x: u32) -> u32 { return extractBits(x, 11u, 1u); }\n",
-  ),
-};
-
-/// Packed `scatter_ctx` head offset and last-head flag (`h_off: 0..16`, `is_last: 16..17`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct TigerScatterFlag(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for TigerScatterFlag {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl TigerScatterFlag {
-  /// Returns `None` when any value does not fit in its bit field.
-  pub(in crate::gpu) const fn new(h_off: usize, is_last: usize) -> Option<Self> {
-    if (h_off as u64) >> 16 != 0 || (is_last as u64) >> 1 != 0 {
-      return None;
-    }
-    Some(Self((h_off as u32) | ((is_last as u32) << 16)))
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn h_off(self) -> u32 {
-    self.0 & 0xffff
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn is_last(self) -> u32 {
-    (self.0 >> 16) & 1
-  }
-}
-
-pub(in crate::gpu) static TIGER_SCATTER_FLAG: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn tsc_h_off(x: u32) -> u32 { return extractBits(x, 0u, 16u); }\n",
-    "fn tsc_is_last(x: u32) -> u32 { return extractBits(x, 16u, 1u); }\n",
-  ),
-};
+);
 
 pub(super) const fn tiger_grid_2d(groups: u32) -> [u32; 3] {
   let x = if groups == 0 {

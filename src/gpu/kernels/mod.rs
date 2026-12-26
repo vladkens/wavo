@@ -17,11 +17,11 @@ mod qwen3_batch;
 mod tiger;
 mod zap;
 pub(super) use attention::{
-  ATTENTION_FAST, AttentionFast, AttentionFastBind, FLASH_COOP8, FLASH_F16, FLASH_PORTABLE,
-  FLASH_SG, FlashCoop8, FlashCoop8Bind, FlashF16, FlashF16Bind, FlashParams, FlashVec4,
-  FlashVec4Bind, RELATIVE_F16, RELATIVE_PORTABLE, RelativeF16, RelativeF16Bind, RelativeVec4,
-  RelativeVec4Bind, Scores, ScoresBind, ScoresParams, Values, ValuesBind, ValuesParams,
-  probe_flash_params,
+  ATTENTION_FAST, AttentionFast, AttentionFastBind, FLASH_COOP8, FLASH_F16, FLASH_F16_W32,
+  FLASH_F16_W64, FLASH_PORTABLE, FLASH_SG, FlashCoop8, FlashCoop8Bind, FlashF16, FlashF16Bind,
+  FlashParams, FlashVec4, FlashVec4Bind, RELATIVE_F16, RELATIVE_PORTABLE, RelativeF16,
+  RelativeF16Bind, RelativeVec4, RelativeVec4Bind, Scores, ScoresBind, ScoresParams, Values,
+  ValuesBind, ValuesParams, probe_flash_params,
 };
 #[cfg(test)]
 pub(super) use attention::{
@@ -2082,7 +2082,8 @@ impl OpsKernels {
 }
 
 fn flash_causal_fits(f: &Facts) -> std::result::Result<(), &'static str> {
-  if f.min_subgroup < 8 || !f.min_subgroup.is_multiple_of(8) {
+  let min_sg = f.effective_min_subgroup();
+  if min_sg < 8 || !min_sg.is_multiple_of(8) {
     return Err("min subgroup size must be a positive multiple of 8");
   }
   if f.max_subgroup > 128 {

@@ -254,6 +254,12 @@ pub(super) struct Abi<I: Interface> {
   _marker: PhantomData<I>,
 }
 
+impl<I: Interface> Clone for Abi<I> {
+  fn clone(&self) -> Self {
+    Self { bgl: self.bgl.clone(), layout: self.layout.clone(), _marker: PhantomData }
+  }
+}
+
 impl<I: Interface> Abi<I> {
   pub fn new(device: &wgpu::Device) -> Self {
     let bindings: Vec<_> =
@@ -272,7 +278,7 @@ impl<I: Interface> Abi<I> {
 fn elem_bytes(elem: &str) -> Option<u64> {
   match elem {
     "f16" => Some(2),
-    "f32" | "u32" | "i32" | "vec2<f16>" => Some(4),
+    "f32" | "u32" | "i32" | "vec2<f16>" | "atomic<u32>" => Some(4),
     "vec2<f32>" | "vec2<u32>" | "vec2<i32>" | "vec4<f16>" => Some(8),
     "vec4<f32>" | "vec4<u32>" | "vec4<i32>" => Some(16),
     _ => None,
@@ -344,21 +350,6 @@ impl<K: Kernel> Slots<K> {
   }
 }
 
-/// Compiles a single [`Kernel`] against a fresh explicit [`Abi`] layout inside wgpu error scopes.
-#[cfg(test)]
-pub(super) fn compile_kernel<K: Kernel>(device: &wgpu::Device) -> CompileResult<Pipeline> {
-  compile_kernel_cached::<K>(device, None)
-}
-
-/// Like [`compile_kernel`], forwarding an optional driver [`wgpu::PipelineCache`].
-pub(super) fn compile_kernel_cached<K: Kernel>(
-  device: &wgpu::Device,
-  cache: Option<&wgpu::PipelineCache>,
-) -> CompileResult<Pipeline> {
-  let abi = Abi::<K::Abi>::new(device);
-  compile_def_cached(device, &abi.layout, K::DEF, &OnceLock::new(), 0, cache)
-}
-
 pub(super) fn compile_def_cached(
   device: &wgpu::Device,
   layout: &wgpu::PipelineLayout,
@@ -381,7 +372,7 @@ pub(super) fn compile_def_cached(
   let mut constants = Vec::new();
   (def.constants)(variant, &mut constants);
   try_compile(device, || {
-    super::pipeline_with_layout(device, shader, "main", &constants, Some(layout), cache)
+    super::pipeline_with_layout(device, shader, def.name, "main", &constants, Some(layout), cache)
   })
 }
 
@@ -393,15 +384,27 @@ pub(super) struct Facts {
   pub min_subgroup: u32,
   pub max_subgroup: u32,
   pub max_lds: u32,
+  /// Subgroup width proven by a probe dispatch, overriding conservative driver minimums such as
+  /// `wgpu-hal` Metal's hardcoded `subgroup_min_size = 4`.
+  pub probed_wave: Option<u32>,
 }
 
 impl Facts {
-  pub fn from_device(device: &wgpu::Device, subgroups: [u32; 2]) -> Self {
+  pub fn from_device(device: &wgpu::Device, subgroups: [u32; 2], probed_wave: Option<u32>) -> Self {
     Self {
       caps: Caps::from_features(device.features()),
       min_subgroup: subgroups[0],
       max_subgroup: subgroups[1],
       max_lds: device.limits().max_compute_workgroup_storage_size,
+      probed_wave,
+    }
+  }
+
+  /// Returns the probed subgroup width when available, otherwise the adapter's reported minimum.
+  pub const fn effective_min_subgroup(&self) -> u32 {
+    match self.probed_wave {
+      Some(wave) => wave,
+      None => self.min_subgroup,
     }
   }
 }
@@ -466,6 +469,11 @@ impl<I: Interface> ActiveOp<I> {
   /// Whether any compiled tier accepts `params`.
   pub fn supports(&self, params: &I::Params) -> bool {
     self.tiers.iter().any(|s| (s.candidate.takes)(params))
+  }
+
+  /// First compiled pipeline and its shared bind-group layout, for subgroup layout probes.
+  pub fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
+    (&self.tiers[0].pipeline, &self.abi.bgl)
   }
 }
 
@@ -762,9 +770,10 @@ macro_rules! kernels {
 
 /// Declares a checked bit-field `u32` newtype with WGSL accessor fragment `<prefix>_<field>`.
 macro_rules! packed {
-  ($vis:vis $t:ident($prefix:literal) = $wgsl:ident {
+  ($(#[$doc:meta])* $vis:vis $t:ident($prefix:literal) = $wgsl:ident {
     $($f:ident: $at:literal .. $end:literal),+ $(,)?
   }) => {
+    $(#[$doc])*
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(transparent)]
     $vis struct $t(u32);
@@ -797,7 +806,10 @@ macro_rules! packed {
         )+
         Some(Self(0 $(| (($f as u32) << $at))+))
       }
+    }
 
+    #[allow(dead_code)]
+    impl $t {
       $(
         $vis const fn $f(self) -> u32 {
           let width: u32 = $end - $at;

@@ -235,6 +235,14 @@ impl KernelPlan {
         f16_gemm: facts.features.contains(wgpu::Features::SHADER_F16),
         subgroup_attention: facts.supports_subgroup_attention(),
       }),
+      (Some(Forced::NonCoop | Forced::Compact), _)
+        if facts.device_type != wgpu::DeviceType::Cpu =>
+      {
+        Ok(Self::NonCoop {
+          f16_gemm: facts.features.contains(wgpu::Features::SHADER_F16),
+          subgroup_attention: facts.supports_subgroup_attention(),
+        })
+      }
       (Some(forced), _) => Err(Error::Gpu(format!("WAVO_KERNELS: {forced:?} can't run on {name}"))),
     }
   }
@@ -342,15 +350,6 @@ pub(super) enum TensorSkip {
 }
 
 impl KernelChoice {
-  #[cfg(test)]
-  pub(super) const fn fast_tier(self) -> Option<FastTier> {
-    match self {
-      Self::Tensor | Self::Matrix8(_) => Some(FastTier::Matrix8),
-      Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
-      Self::Portable(_) => None,
-    }
-  }
-
   pub(super) const fn kernels(self) -> Kernels {
     match self {
       Self::Tensor => Kernels::Tensor,
@@ -470,6 +469,7 @@ pub fn debug_tiers(adapter: &wgpu::Adapter) -> Vec<String> {
     min_subgroup: info.subgroup_min_size,
     max_subgroup: info.subgroup_max_size,
     max_lds: limits.max_compute_workgroup_storage_size,
+    probed_wave: None,
   };
   let mut out = Vec::new();
   evaluate_all_ops(&facts, &mut out);
@@ -491,6 +491,10 @@ pub(super) fn tensor_chip(name: &str) -> bool {
 pub(super) enum Forced {
   /// Only the portable kernels, with this GEMM tile (`PortableGemm::F32`).
   Portable(PortableTile),
+  /// Non-cooperative GPU path (disables cooperative matrices even if supported).
+  NonCoop,
+  /// Compact 16 KiB workgroup-storage limit on the non-cooperative GPU path.
+  Compact,
   /// The 8×8 kernels without the tensor GEMM.
   Matrix8,
   /// The 8×8 kernels with the tensor GEMM.
@@ -505,10 +509,12 @@ impl Forced {
       "portable" => Self::Portable(PortableTile::Rows64),
       "portable-32" => Self::Portable(PortableTile::Rows32),
       "portable-cpu" => Self::Portable(PortableTile::Cpu),
+      "non-coop" => Self::NonCoop,
+      "compact" => Self::Compact,
       "matrix8" => Self::Matrix8,
       "tensor" => Self::Tensor,
       value => {
-        let want = "portable, portable-32, portable-cpu, matrix8 or tensor";
+        let want = "portable, portable-32, portable-cpu, non-coop, compact, matrix8 or tensor";
         return Err(Error::Gpu(format!("WAVO_KERNELS: unknown value {value:?}, want {want}")));
       }
     }))
@@ -518,6 +524,7 @@ impl Forced {
   pub(super) fn kept(self, fast: &Fast) -> bool {
     match self {
       Self::Portable(_) => true,
+      Self::NonCoop | Self::Compact => fast.tier.is_none(),
       Self::Matrix8 | Self::Tensor => {
         fast.tier.is_some()
           && fast.layer_norm.is_some()

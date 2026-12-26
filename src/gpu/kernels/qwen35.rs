@@ -12,7 +12,7 @@ use super::{
   Q35GdnRecurKernel, Q35GdnRecurSgKernel, Q35IncPosKernel, Q35NormGatedKernel,
   Q35NormGatedSgKernel, ROPE,
 };
-use crate::gpu::kernel::{Abi, Frag, Scalar, Slots, interface, packed};
+use crate::gpu::kernel::{Abi, Frag, Slots, interface, packed};
 
 /// Shared Gated DeltaNet recurrence step helpers (calls `group_sum`).
 pub(super) static Q35_GDN_STEP: Frag = Frag { src: include_str!("q35_gdn_step.wgsl"), uses: &[] };
@@ -30,161 +30,42 @@ pub(super) static Q35_COMBINE_GATED_ROW: Frag = Frag {
   uses: &[&ATTEND_KEYS_CONST, &ACTIVATIONS],
 };
 
-/// Packed `(rows: 0..31, reset: 31..32)` for `q35_gdn_recur`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Q35RowsReset(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Q35RowsReset {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Q35RowsReset {
-  pub(in crate::gpu) const fn new(rows: usize, reset: usize) -> Option<Self> {
-    if (rows as u64) >> 31 != 0 || (reset as u64) >> 1 != 0 {
-      return None;
-    }
-    Some(Self((rows as u32) | ((reset as u32) << 31)))
+packed!(
+  /// Packed `(rows: 0..31, reset: 31..32)` for `q35_gdn_recur`.
+  pub(in crate::gpu) Q35RowsReset("q35_rr") = Q35_ROWS_RESET {
+    rows: 0..31,
+    reset: 31..32,
   }
+);
 
-  #[cfg(test)]
-  pub(in crate::gpu) const fn rows(self) -> u32 {
-    self.0 & 0x7fff_ffff
+packed!(
+  /// Packed `(num_v_heads: 0..16, lane: 16..32)` for `q35_gdn_recur`.
+  pub(in crate::gpu) Q35HeadLane("q35_hl") = Q35_HEAD_LANE {
+    num_v_heads: 0..16,
+    lane: 16..32,
   }
+);
 
-  #[cfg(test)]
-  pub(in crate::gpu) const fn reset(self) -> u32 {
-    self.0 >> 31
+packed!(
+  /// Packed `(stride: 0..16, off: 16..32)` for `q35_gdn_recur` and `q35_gdn_recur_b`.
+  pub(in crate::gpu) Q35BaLayout("q35_ba") = Q35_BA_LAYOUT {
+    stride: 0..16,
+    off: 16..32,
   }
-}
-
-pub(in crate::gpu) static Q35_ROWS_RESET: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn q35_rr_rows(x: u32) -> u32 { return extractBits(x, 0u, 31u); }\n",
-    "fn q35_rr_reset(x: u32) -> u32 { return extractBits(x, 31u, 1u); }\n",
-  ),
-};
-
-/// Packed `(num_v_heads: 0..16, lane: 16..32)` for `q35_gdn_recur`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Q35HeadLane(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Q35HeadLane {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Q35HeadLane {
-  pub(in crate::gpu) const fn new(num_v_heads: usize, lane: usize) -> Option<Self> {
-    if (num_v_heads as u64) >> 16 != 0 || (lane as u64) >> 16 != 0 {
-      return None;
-    }
-    Some(Self((num_v_heads as u32) | ((lane as u32) << 16)))
-  }
-
-  pub(in crate::gpu) const fn num_v_heads(self) -> u32 {
-    self.0 & 0xffff
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn lane(self) -> u32 {
-    self.0 >> 16
-  }
-}
-
-pub(in crate::gpu) static Q35_HEAD_LANE: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn q35_hl_num_v_heads(x: u32) -> u32 { return extractBits(x, 0u, 16u); }\n",
-    "fn q35_hl_lane(x: u32) -> u32 { return extractBits(x, 16u, 16u); }\n",
-  ),
-};
-
-/// Packed `(stride: 0..16, off: 16..32)` for `q35_gdn_recur` and `q35_gdn_recur_b`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Q35BaLayout(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Q35BaLayout {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Q35BaLayout {
-  pub(in crate::gpu) const fn new(stride: usize, off: usize) -> Option<Self> {
-    if (stride as u64) >> 16 != 0 || (off as u64) >> 16 != 0 {
-      return None;
-    }
-    Some(Self((stride as u32) | ((off as u32) << 16)))
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn stride(self) -> u32 {
-    self.0 & 0xffff
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn off(self) -> u32 {
-    self.0 >> 16
-  }
-}
-
-pub(in crate::gpu) static Q35_BA_LAYOUT: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn q35_ba_stride(x: u32) -> u32 { return extractBits(x, 0u, 16u); }\n",
-    "fn q35_ba_off(x: u32) -> u32 { return extractBits(x, 16u, 16u); }\n",
-  ),
-};
+);
 
 packed!(pub(in crate::gpu) Q35HeadCounts("q35_hc") = Q35_HEAD_COUNTS {
   heads: 0..16,
   kv_heads: 16..32,
 });
 
-/// Packed `(hd: 0..16, rope_dim: 16..32)` for `q35_attn_prep` and `q35_attn_prep_b`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Q35HeadRope(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Q35HeadRope {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Q35HeadRope {
-  pub(in crate::gpu) const fn new(hd: usize, rope_dim: usize) -> Option<Self> {
-    if (hd as u64) >> 16 != 0 || (rope_dim as u64) >> 16 != 0 {
-      return None;
-    }
-    Some(Self((hd as u32) | ((rope_dim as u32) << 16)))
+packed!(
+  /// Packed `(hd: 0..16, rope_dim: 16..32)` for `q35_attn_prep` and `q35_attn_prep_b`.
+  pub(in crate::gpu) Q35HeadRope("q35_hr") = Q35_HEAD_ROPE {
+    hd: 0..16,
+    rope_dim: 16..32,
   }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn hd(self) -> u32 {
-    self.0 & 0xffff
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn rope_dim(self) -> u32 {
-    self.0 >> 16
-  }
-}
-
-pub(in crate::gpu) static Q35_HEAD_ROPE: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn q35_hr_hd(x: u32) -> u32 { return extractBits(x, 0u, 16u); }\n",
-    "fn q35_hr_rope_dim(x: u32) -> u32 { return extractBits(x, 16u, 16u); }\n",
-  ),
-};
+);
 
 interface! {
   /// Causal depthwise conv1d + SiLU (`q35_conv_silu`).

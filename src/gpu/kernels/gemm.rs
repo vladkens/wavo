@@ -581,14 +581,8 @@ pub(in crate::gpu) struct GemmKernels {
 }
 
 impl GemmKernels {
-  pub(in crate::gpu) fn new(device: &wgpu::Device, tile: PortableTile) -> Self {
-    Self {
-      abi: Abi::new(device),
-      tile,
-      f16_staged: Slots::new(),
-      f32_staged: Slots::new(),
-      cpu: Slots::new(),
-    }
+  pub(in crate::gpu) fn new(abi: Abi<Gemm>, tile: PortableTile) -> Self {
+    Self { abi, tile, f16_staged: Slots::new(), f32_staged: Slots::new(), cpu: Slots::new() }
   }
 }
 
@@ -619,9 +613,9 @@ pub(in crate::gpu) struct GemvKernels {
 }
 
 impl GemvKernels {
-  pub(in crate::gpu) fn new(device: &wgpu::Device, subgroup: bool) -> Self {
+  pub(in crate::gpu) fn new(device: &wgpu::Device, abi: Abi<Gemm>, subgroup: bool) -> Self {
     Self {
-      abi: Abi::new(device),
+      abi,
       embed_abi: Abi::new(device),
       subgroup,
       plain: Slots::new(),

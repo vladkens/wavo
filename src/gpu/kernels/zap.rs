@@ -6,70 +6,18 @@ use super::{
   ZapMixNormKernel, ZapMixNormSgKernel, ZapRmsNormKernel, ZapRmsNormRowKernel,
   ZapRmsNormRowSgKernel, ZapRmsNormSgKernel, ZapRopePairsKernel, ZapScale2Kernel, ZapZeroKernel,
 };
-use crate::gpu::kernel::{Abi, Frag, Scalar, Slots, interface};
+use crate::gpu::kernel::{Abi, Slots, interface, packed};
 
-/// Packed `im2col2d` padding and image flags (`pt: 0..8`, `pf: 8..15`, `transposed: 15..16`,
-/// `first: 16..32`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::gpu) struct Im2col2dFlags(u32);
-
-// SAFETY: `repr(transparent)` over a single `u32`.
-unsafe impl Scalar for Im2col2dFlags {
-  const WGSL: &'static str = "u32";
-  const MSL: &'static str = "uint";
-}
-
-impl Im2col2dFlags {
-  /// Returns `None` when any value does not fit in its bit field.
-  pub(in crate::gpu) const fn new(
-    pt: usize,
-    pf: usize,
-    transposed: usize,
-    first: usize,
-  ) -> Option<Self> {
-    if (pt as u64) >> 8 != 0
-      || (pf as u64) >> 7 != 0
-      || (transposed as u64) >> 1 != 0
-      || (first as u64) >> 16 != 0
-    {
-      return None;
-    }
-    Some(Self(
-      (pt as u32) | ((pf as u32) << 8) | ((transposed as u32) << 15) | ((first as u32) << 16),
-    ))
+packed!(
+  /// Packed `im2col2d` padding and image flags (`pt: 0..8`, `pf: 8..15`, `transposed: 15..16`,
+  /// `first: 16..32`).
+  pub(in crate::gpu) Im2col2dFlags("ic") = IM2COL2D_FLAGS {
+    pt: 0..8,
+    pf: 8..15,
+    transposed: 15..16,
+    first: 16..32,
   }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn pt(self) -> u32 {
-    self.0 & 0xff
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn pf(self) -> u32 {
-    (self.0 >> 8) & 0x7f
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn transposed(self) -> u32 {
-    (self.0 >> 15) & 1
-  }
-
-  #[cfg(test)]
-  pub(in crate::gpu) const fn first(self) -> u32 {
-    (self.0 >> 16) & 0xffff
-  }
-}
-
-pub(in crate::gpu) static IM2COL2D_FLAGS: Frag = Frag {
-  uses: &[],
-  src: concat!(
-    "fn ic_pt(x: u32) -> u32 { return extractBits(x, 0u, 8u); }\n",
-    "fn ic_pf(x: u32) -> u32 { return extractBits(x, 8u, 7u); }\n",
-    "fn ic_transposed(x: u32) -> u32 { return extractBits(x, 15u, 1u); }\n",
-    "fn ic_first(x: u32) -> u32 { return extractBits(x, 16u, 16u); }\n",
-  ),
-};
+);
 
 interface! {
   /// 3×3 2D conv `im2col` over batched images (`zap_im2col2d`).

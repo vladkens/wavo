@@ -303,6 +303,8 @@ fn forced_kernels() {
   assert_eq!(parse(Some("portable")), Some(Forced::Portable(PortableTile::Rows64)));
   assert_eq!(parse(Some("portable-32")), Some(Forced::Portable(PortableTile::Rows32)));
   assert_eq!(parse(Some("portable-cpu")), Some(Forced::Portable(PortableTile::Cpu)));
+  assert_eq!(parse(Some("non-coop")), Some(Forced::NonCoop));
+  assert_eq!(parse(Some("compact")), Some(Forced::Compact));
   assert_eq!(parse(Some("matrix8")), Some(Forced::Matrix8));
   assert_eq!(parse(Some("tensor")), Some(Forced::Tensor));
 
@@ -310,9 +312,11 @@ fn forced_kernels() {
   let unknown = Forced::parse(Some("Portable"));
   assert!(matches!(unknown, Err(Error::Gpu(e)) if e.contains("\"Portable\"")));
 
-  // Nothing kept: the portable tiers need nothing, the fast ones fail.
+  // Nothing kept: portable and non-coop tiers need no cooperative matrix, the fast ones fail.
   let none = Fast::default();
   assert!(Forced::Portable(PortableTile::Rows64).kept(&none));
+  assert!(Forced::NonCoop.kept(&none));
+  assert!(Forced::Compact.kept(&none));
   assert!(!Forced::Matrix8.kept(&none) && !Forced::Tensor.kept(&none));
 }
 
@@ -321,12 +325,13 @@ fn failed_gemm_probe() {
   // A GEMM pair that fails its probe disables only that weight type and leaves the other fast
   // kernels in place.
   let gpu = &gpus()[1];
-  let Some(tier) = choose_kernels(&AdapterFacts::from(&adapter().unwrap())).fast_tier() else {
+  let Some(tier) = gpu.fast.tier else {
     return;
   };
   let fg = FastGemm::new(tier);
   let shader = fg.module_for(&gpu.device, GemmWeight::F32, |l, e| panic!("{l}: {e}")).unwrap();
-  let mut bad = fg.compile_pair(&gpu.device, shader, GemmWeight::F32, None).unwrap();
+  let mut bad =
+    fg.compile_pair(&gpu.device, &gpu.gemm_abi.layout, shader, GemmWeight::F32, None).unwrap();
   // The portable GEMM writes nothing for m = 0.
   let PortableGemm::F32(g) = &gpu.kernels.gemm else {
     panic!("cooperative adapter should use F32 fallback GEMM");
@@ -339,17 +344,19 @@ fn failed_gemm_probe() {
     "expected GemmFast probe rejection, got {rejected:?}"
   );
 
-  let compiled = compile_fast(&gpu.device, tier, None).unwrap();
-  let expected = compiled.clone();
+  let facts = kernel::Facts::from_device(&gpu.device, gpu.subgroups, gpu.probed_wave);
+  let compiled = compile_fast(&gpu.device, tier, &facts, &gpu.kernels.ops, None).unwrap();
+  let expected_ln = compiled.layer_norm.clone();
+  let expected_cg = compiled.conv_glu.clone();
+  let expected_att = compiled.attention.as_ref().map(|a| a.probe_target().0.clone());
+  let expected_rel = compiled.relative.as_ref().map(|r| r.probe_target().0.clone());
   let fast = gpu.probe(tier, compiled);
   assert_eq!(fast.tier, Some(tier));
   assert!(fast.gemm.is_some());
-  // Fast attention keeps its cooperative-matrix tier, which picks its head sizes.
-  let expected_tier = tier.matrix_size().attention_tier();
-  assert_eq!(fast.layer_norm, expected.layer_norm);
-  assert_eq!(fast.conv_glu, expected.conv_glu);
-  assert_eq!(fast.attention, expected.attention.map(|k| (expected_tier, k)));
-  assert_eq!(fast.relative, expected.relative.map(|k| (expected_tier, k)));
+  assert_eq!(fast.layer_norm, expected_ln);
+  assert_eq!(fast.conv_glu, expected_cg);
+  assert_eq!(fast.attention.as_ref().map(|a| a.probe_target().0.clone()), expected_att);
+  assert_eq!(fast.relative.as_ref().map(|r| r.probe_target().0.clone()), expected_rel);
 }
 
 #[test]
@@ -621,7 +628,15 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
   let run_compact = |l: &Linear, ty: GemmWeight| {
     let constants =
       [("WTYPE", ty.wtype()), ("ROWS", 32.0), ("COLS", 64.0), ("AT", 288.0), ("WT", 512.0)];
-    let pipe = pipeline(&gpu.device, &mod_f32, "main", &constants);
+    let pipe = pipeline_with_layout(
+      &gpu.device,
+      &mod_f32,
+      "gemm_wide_compact",
+      "main",
+      &constants,
+      Some(&gpu.gemm_abi.layout),
+      None,
+    );
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
     let params = kernels::GemmParams {
@@ -637,7 +652,7 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
     let grid = [l.n.div_ceil(64) as u32, m.div_ceil(32) as u32, 1];
     run(gpu, &vec![0.0; m * n], |p, out| {
       let bind = kernels::GemmBind { a4: &ab, norm_w4: &l.bias, c: out, w2: weight, scales };
-      p.dispatch_typed_pipe::<kernels::Gemm>(&pipe, &bind, &params, grid);
+      p.dispatch_typed_shared::<kernels::Gemm>(&pipe, &gpu.gemm_abi.bgl, &bind, &params, grid);
     })
   };
 
@@ -1593,7 +1608,7 @@ fn attention() {
           AttentionArgs { t, heads, head_dim: hd },
         )
       });
-      let wide = gpu.flash(hd, false).is_some_and(|(t, _)| t.packs_f16());
+      let wide = gpu.fast.attention.as_ref().is_some_and(|a| a.supports(hd) && a.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
     }
   }
@@ -1638,7 +1653,7 @@ fn relative_attention() {
           AttentionArgs { t, heads, head_dim: hd },
         )
       });
-      let wide = gpu.flash(hd, true).is_some_and(|(t, _)| t.packs_f16());
+      let wide = gpu.fast.relative.as_ref().is_some_and(|r| r.supports(hd) && r.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
     }
   }
@@ -2202,33 +2217,39 @@ fn kernel_plan_selection() {
 
 #[test]
 fn attention_tier_rules() {
-  assert!(!AttentionTier::Matrix8.supports(0, false));
-  assert!(!AttentionTier::Matrix8.supports(16, false));
-  assert!(AttentionTier::Matrix8.supports(32, false));
-  assert!(AttentionTier::Matrix8.supports(48, false));
-  assert!(AttentionTier::Matrix8.supports(96, false));
-  assert!(!AttentionTier::Matrix8.supports(80, false));
-  assert!(AttentionTier::Matrix8.supports(8, true));
-  assert!(!AttentionTier::Matrix8.supports(12, true));
-  assert!(AttentionTier::Matrix8.supports(128, true));
+  let probe = |hd| kernels::probe_flash_params(hd);
+  assert!(!(kernels::FLASH_COOP8.0[0].takes)(&probe(0)));
+  assert!(!(kernels::FLASH_COOP8.0[0].takes)(&probe(16)));
+  assert!((kernels::FLASH_COOP8.0[0].takes)(&probe(32)));
+  assert!((kernels::FLASH_COOP8.0[0].takes)(&probe(48)));
+  assert!((kernels::FLASH_COOP8.0[0].takes)(&probe(96)));
+  assert!(!(kernels::FLASH_COOP8.0[0].takes)(&probe(80)));
+  assert!((kernels::ATTENTION_FAST.0[0].takes)(&probe(8)));
+  assert!(!(kernels::ATTENTION_FAST.0[0].takes)(&probe(12)));
+  assert!((kernels::ATTENTION_FAST.0[0].takes)(&probe(128)));
 
-  for tier in [AttentionTier::Matrix16, AttentionTier::Subgroup] {
-    assert!(!tier.supports(0, false));
-    assert!(tier.supports(4, false));
-    assert!(tier.supports(64, false));
-    assert!(!tier.supports(80, false));
-    assert!(!tier.supports(0, true));
-    assert!(tier.supports(4, true));
-    assert!(tier.supports(128, true));
-    assert!(!tier.supports(132, true));
+  for c in [&kernels::FLASH_F16_W32.0[0], &kernels::FLASH_F16_W64.0[0]] {
+    assert!(!(c.takes)(&probe(0)));
+    assert!((c.takes)(&probe(4)));
+    assert!((c.takes)(&probe(64)));
+    assert!(!(c.takes)(&probe(80)));
   }
+  assert!(!(kernels::FLASH_SG.0[0].takes)(&probe(0)));
+  assert!((kernels::FLASH_SG.0[0].takes)(&probe(4)));
+  assert!((kernels::FLASH_SG.0[0].takes)(&probe(64)));
+  assert!(!(kernels::FLASH_SG.0[0].takes)(&probe(80)));
+  assert!(!(kernels::RELATIVE_F16.0[0].takes)(&probe(0)));
+  assert!((kernels::RELATIVE_F16.0[0].takes)(&probe(4)));
+  assert!((kernels::RELATIVE_F16.0[0].takes)(&probe(128)));
+  assert!(!(kernels::RELATIVE_F16.0[0].takes)(&probe(132)));
 
-  assert_eq!(AttentionTier::Matrix8.queries(false), 64);
-  assert_eq!(AttentionTier::Matrix8.queries(true), 16);
-  assert_eq!(AttentionTier::Matrix16.queries(false), 64);
-  assert_eq!(AttentionTier::Matrix16.queries(true), 32);
-  assert_eq!(AttentionTier::Subgroup.queries(false), 32);
-  assert_eq!(AttentionTier::Subgroup.queries(true), 32);
+  let mut p65 = probe(64);
+  p65.t = 65;
+  assert_eq!((kernels::FLASH_COOP8.0[0].grid)(&p65)[0], 2);
+  assert_eq!((kernels::ATTENTION_FAST.0[0].grid)(&p65)[0], 5);
+  assert_eq!((kernels::FLASH_F16_W32.0[0].grid)(&p65)[0], 2);
+  assert_eq!((kernels::RELATIVE_F16.0[0].grid)(&p65)[0], 3);
+  assert_eq!((kernels::FLASH_SG.0[0].grid)(&p65)[0], 3);
 
   for ok in [[8.0, 16.0], [16.0, 8.0], [32.0, 4.0], [64.0, 2.0], [128.0, 1.0]] {
     assert!(Gpu::subgroup_aligned(SubgroupLayout::from(ok)));
