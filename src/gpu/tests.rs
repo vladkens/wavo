@@ -326,7 +326,7 @@ fn failed_gemm_probe() {
   };
   let fg = FastGemm::new(tier);
   let shader = fg.module_for(&gpu.device, GemmWeight::F32, |l, e| panic!("{l}: {e}")).unwrap();
-  let mut bad = fg.compile_pair(&gpu.device, shader, GemmWeight::F32).unwrap();
+  let mut bad = fg.compile_pair(&gpu.device, shader, GemmWeight::F32, None).unwrap();
   // The portable GEMM writes nothing for m = 0.
   let PortableGemm::F32(g) = &gpu.kernels.gemm else {
     panic!("cooperative adapter should use F32 fallback GEMM");
@@ -339,7 +339,7 @@ fn failed_gemm_probe() {
     "expected GemmFast probe rejection, got {rejected:?}"
   );
 
-  let compiled = compile_fast(&gpu.device, tier).unwrap();
+  let compiled = compile_fast(&gpu.device, tier, None).unwrap();
   let expected = compiled.clone();
   let fast = gpu.probe(tier, compiled);
   assert_eq!(fast.tier, Some(tier));
@@ -624,10 +624,20 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
     let pipe = pipeline(&gpu.device, &mod_f32, "main", &constants);
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
-    let params = [m as u32, l.cols as u32, l.k as u32, 0, 0, 0, 0, 0];
-    let grid = [l.n.div_ceil(64), m.div_ceil(32), 1];
+    let params = kernels::GemmParams {
+      m: m as u32,
+      n: l.cols as u32,
+      k: l.k as u32,
+      mode: 0,
+      alpha: 0.0,
+      dual: 0,
+      offset: 0,
+      src_k: 0,
+    };
+    let grid = [l.n.div_ceil(64) as u32, m.div_ceil(32) as u32, 1];
     run(gpu, &vec![0.0; m * n], |p, out| {
-      p.run(&pipe, &[&ab, &l.bias, out, weight, scales], &params, grid);
+      let bind = kernels::GemmBind { a4: &ab, norm_w4: &l.bias, c: out, w2: weight, scales };
+      p.dispatch_typed_pipe::<kernels::Gemm>(&pipe, &bind, &params, grid);
     })
   };
 

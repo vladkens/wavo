@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Shared activations, dense weight load, and epilogue for gemm_tensor.metal and gemm_simd.metal.
-// `struct Params` is prepended from `kernels::Gemm::PARAMS` by `kernel::msl_params`.
+// `struct Params`, `WTYPE_*`, and `EPI_*` are prepended from Rust by `src/gpu/kernels/gemm.rs`.
 
 // GELU as gemm.wgsl's.
 static float gelu(float x) {
@@ -25,9 +25,9 @@ static float swish_l(float v) {
 template <int WTYPE>
 static inline half4 load_dense_w4(device const char *w, device const half *scales, int x,
                                   short j) {
-  if (WTYPE == 0) {
+  if (WTYPE == WTYPE_F32) {
     return half4(((device const float4 *)w)[x / 4 + j]);
-  } else if (WTYPE == 1) {
+  } else if (WTYPE == WTYPE_F16) {
     return ((device const half4 *)w)[x / 4 + j];
   } else {
     return half4(float4(((device const char4 *)(w + x))[j]) * float(scales[x / 32]));
@@ -39,14 +39,14 @@ static inline void epilogue(device const float *bias, device float *c, uint m, u
   const float v = acc + bias[n];
   device float &o = c[m * (width + dual) + n];
   switch (mode) {
-    case 1: o = v / (1.0f + exp(-v)); break;
-    case 2: o = max(v, 0.0f); break;
-    case 3: o += alpha * v; break;
-    case 4: o = gelu(v); break;
-    case 5: o += gelu(v); break;
-    case 6: o = tanh(clamp(v, -10.0f, 10.0f)); break;
-    case 7: o = swish_r(v); break;
-    case 8: o = swish_l(v); break;
+    case EPI_SILU: o = v / (1.0f + exp(-v)); break;
+    case EPI_RELU: o = max(v, 0.0f); break;
+    case EPI_RESIDUAL: o += alpha * v; break;
+    case EPI_GELU: o = gelu(v); break;
+    case EPI_GELU_RESIDUAL: o += gelu(v); break;
+    case EPI_TANH: o = tanh(clamp(v, -10.0f, 10.0f)); break;
+    case EPI_SWISH_R: o = swish_r(v); break;
+    case EPI_SWISH_L: o = swish_l(v); break;
     default: o = v;
   }
   if (n < dual) {

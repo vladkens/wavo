@@ -444,6 +444,38 @@ pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
   choose_kernels(&AdapterFacts::from(adapter)).describe()
 }
 
+/// Evaluates every declarative [`super::kernel::Op`] candidate against `facts` without creating a
+/// device or compiling any shaders.
+pub(super) fn evaluate_all_ops(
+  facts: &super::kernel::Facts,
+  out: &mut Vec<super::kernel::TierEntry>,
+) {
+  super::kernels::FLASH_PORTABLE.evaluate("flash", facts, out);
+  super::kernels::RELATIVE_PORTABLE.evaluate("relative", facts, out);
+  super::kernels::FLASH_SG.evaluate("flash_sg", facts, out);
+  super::kernels::RELATIVE_F16.evaluate("relative_f16", facts, out);
+  super::kernels::FLASH_COOP8.evaluate("flash_coop8", facts, out);
+  super::kernels::FLASH_F16.evaluate("flash_f16", facts, out);
+  super::kernels::ATTENTION_FAST.evaluate("attention_fast", facts, out);
+  super::kernels::FLASH_CAUSAL.evaluate("flash_causal", facts, out);
+}
+
+/// Evaluates every declarative [`super::kernel::Op`] candidate against `adapter`'s capabilities
+/// and limits without creating a device or compiling any shaders.
+pub fn debug_tiers(adapter: &wgpu::Adapter) -> Vec<String> {
+  let info = adapter.get_info();
+  let limits = adapter.limits();
+  let facts = super::kernel::Facts {
+    caps: super::kernel::Caps::from_features(adapter.features()),
+    min_subgroup: info.subgroup_min_size,
+    max_subgroup: info.subgroup_max_size,
+    max_lds: limits.max_compute_workgroup_storage_size,
+  };
+  let mut out = Vec::new();
+  evaluate_all_ops(&facts, &mut out);
+  out.into_iter().map(|e| e.to_string()).collect()
+}
+
 /// Whether an adapter name's first `M<n>` or `A<n>` word ("Apple M5 Pro") is M5 / A19 or newer.
 pub(super) fn tensor_chip(name: &str) -> bool {
   let chip = name.split_whitespace().find_map(|w| {

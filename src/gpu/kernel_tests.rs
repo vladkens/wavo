@@ -355,7 +355,7 @@ fn check_lazy_gemm(device: &wgpu::Device, tier: FastTier, name: &str) {
       let shader =
         fg.module_for(device, ty, |label, err| panic!("{name}: {label} failed: {err}")).unwrap();
       Some(
-        fg.compile_pair(device, shader, ty)
+        fg.compile_pair(device, shader, ty, None)
           .unwrap_or_else(|e| panic!("{name}: gemm_fast({ty:?}) failed: {e}")),
       )
     };
@@ -606,7 +606,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     match plan {
       KernelPlan::NonCoop { f16_gemm, subgroup_attention } => {
         if f16_gemm {
-          let f16 = Portable::compile_f16_gemm(&gpu.device)
+          let f16 = Portable::compile_f16_gemm(&gpu.device, None)
             .unwrap_or_else(|e| panic!("{}: compile_f16_gemm failed: {e}", profile.name));
           assert_eq!(f16.is_compact(), profile.compact_lds, "{}: compact mismatch", profile.name);
         }
@@ -634,7 +634,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         }
       }
       KernelPlan::Matrix8(gemm) => {
-        compile_fast(&gpu.device, FastTier::Matrix8)
+        compile_fast(&gpu.device, FastTier::Matrix8, None)
           .unwrap_or_else(|e| panic!("{}: Matrix8 compile_fast failed: {e}", profile.name));
         check_lazy_gemm(&gpu.device, FastTier::Matrix8, profile.name);
         match gemm {
@@ -643,7 +643,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           // `NotCompiledForBackend`; `compile_simd`/`compile_tensor` must fail cleanly with error
           // text recorded on `Device::rejected` without panicking or leaking an uncaptured error.
           Metal8Gemm::Simd => {
-            let err = compile_simd(&gpu.device)
+            let err = compile_simd(&gpu.device, None)
               .err()
               .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
             assert!(
@@ -662,7 +662,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
             );
           }
           Metal8Gemm::Tensor => {
-            let err = compile_tensor(&gpu.device)
+            let err = compile_tensor(&gpu.device, None)
               .err()
               .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
             assert!(
@@ -683,7 +683,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         }
       }
       KernelPlan::Matrix16(m16) => {
-        let fast = compile_fast(&gpu.device, FastTier::Matrix16(m16))
+        let fast = compile_fast(&gpu.device, FastTier::Matrix16(m16), None)
           .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
         assert!(
           fast.relative_error.is_none(),
@@ -747,7 +747,7 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
   use crate::gpu::kernel::{Interface, msl_params};
   use crate::gpu::kernels::Gemm;
   let tensor = gemm_tensor_source(&GemmWeight::ALL);
-  let simd = gemm_simd_source();
+  let simd = gemm_simd_source(&crate::gpu::SIMD_WEIGHTS);
   let want_params = msl_params(Gemm::PARAMS);
   for (label, src) in [("gemm_tensor", &tensor), ("gemm_simd", &simd)] {
     for sig in [
@@ -769,6 +769,9 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
   for w in GemmWeight::ALL {
     let tag = format!("host_name(\"{}\")", w.tensor_entry());
     assert_eq!(tensor.matches(&tag).count(), 1, "gemm_tensor missing {tag}");
+    let decl = format!("constant constexpr int {} = {};", w.msl_const(), w as u8);
+    assert_eq!(tensor.matches(&decl).count(), 1, "gemm_tensor missing `{decl}`");
+    assert_eq!(simd.matches(&decl).count(), 1, "gemm_simd missing `{decl}`");
   }
   // Verify Metal WTYPE discriminants and epilogue mode cases match Rust/WGSL.
   for (w, id) in [
@@ -785,21 +788,26 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
   ] {
     assert_eq!(w as u8, id, "GemmWeight::{w:?} discriminant drifted");
     if id >= 3 {
-      let pat = format!("if (WTYPE == {id})");
+      let pat = format!("if (WTYPE == {})", w.msl_const());
       if id != 9 {
         assert!(tensor.contains(&pat), "gemm_tensor missing `{pat}` for {w:?}");
       }
     }
   }
-  for mode in 1..=8u32 {
-    assert!(
-      simd.contains(&format!("case {mode}:")) && tensor.contains(&format!("case {mode}:")),
-      "Metal epilogue missing case {mode}"
-    );
-    assert!(
-      crate::gpu::kernels::GEMM_EPILOGUE.src.contains(&format!("case {mode}u:")),
-      "WGSL epilogue missing case {mode}u"
-    );
+  for &(name, mode) in &crate::gpu::Epilogue::MSL_MODES {
+    let decl = format!("constant constexpr uint {name} = {mode}u;");
+    assert_eq!(tensor.matches(&decl).count(), 1, "gemm_tensor missing `{decl}`");
+    assert_eq!(simd.matches(&decl).count(), 1, "gemm_simd missing `{decl}`");
+    if mode != 0 {
+      assert!(
+        simd.contains(&format!("case {name}:")) && tensor.contains(&format!("case {name}:")),
+        "Metal epilogue missing case {name}"
+      );
+      assert!(
+        crate::gpu::kernels::GEMM_EPILOGUE.src.contains(&format!("case {mode}u:")),
+        "WGSL epilogue missing case {mode}u"
+      );
+    }
   }
 }
 
@@ -1579,13 +1587,22 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert!(matches!(skipped_port.as_slice(), [(_, Rejection::MissingCaps(Caps::SUBGROUP))]));
   assert!(skipped_port[0].1.kernel_rejection().is_none());
 
-  // Lazy `Slots<K>` caches failures without leaking uncaptured errors.
+  // Lazy `Slots<K>` caches failures without leaking uncaptured errors; `prewarm` returns the
+  // newly compiled count on success and caches idempotently.
   let broken_abi = Abi::<Softmax>::new(&gpu.device);
   let broken_slots = Slots::<BrokenKernel>::new();
   let err1 = broken_slots.get(&gpu.device, &broken_abi.layout, ()).expect_err("broken fails");
   let err2 = broken_slots.get(&gpu.device, &broken_abi.layout, ()).expect_err("cached failure");
   assert_eq!(err1, err2);
   assert!(matches!(err1, RejectionReason::Compile(msg) if !msg.is_empty()));
+  assert!(broken_slots.prewarm(&gpu.device, &broken_abi.layout, None, [()]).is_err());
+  let fresh_softmax = Slots::<SoftmaxKernel>::new();
+  assert_eq!(fresh_softmax.prewarm(&gpu.device, &broken_abi.layout, None, [()]), Ok(1));
+  assert_eq!(fresh_softmax.prewarm(&gpu.device, &broken_abi.layout, None, [()]), Ok(0));
+  let report = gpu.tier_report();
+  assert!(report.iter().any(
+    |e| e.kernel == "flash_portable" && e.outcome == crate::gpu::kernel::TierOutcome::Selected
+  ));
 
   // Typed `Pass::run_op` and `Pass::run_typed` execute cleanly on noop.
   let (q, kv, o, s) = (gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096));
@@ -2188,4 +2205,361 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
 
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
+}
+
+fn wgsl_scalar_name(scalar: naga::Scalar) -> String {
+  match (scalar.kind, scalar.width) {
+    (naga::ScalarKind::Float, 2) => "f16".into(),
+    (naga::ScalarKind::Float, 4) => "f32".into(),
+    (naga::ScalarKind::Uint, 4) => "u32".into(),
+    (naga::ScalarKind::Sint, 4) => "i32".into(),
+    (k, w) => format!("{k:?}{}", w * 8),
+  }
+}
+
+fn wgsl_type_name(module: &naga::Module, ty: naga::Handle<naga::Type>) -> String {
+  match module.types[ty].inner {
+    naga::TypeInner::Scalar(s) => wgsl_scalar_name(s),
+    naga::TypeInner::Vector { size, scalar } => {
+      format!("vec{}<{}>", size as u8, wgsl_scalar_name(scalar))
+    }
+    naga::TypeInner::Atomic(s) => format!("atomic<{}>", wgsl_scalar_name(s)),
+    ref other => format!("{other:?}"),
+  }
+}
+
+fn access_matches(access: naga::StorageAccess, declared: &str) -> bool {
+  match declared {
+    "read" => !access.contains(naga::StorageAccess::STORE),
+    "read_write" => access.contains(naga::StorageAccess::STORE),
+    _ => false,
+  }
+}
+
+fn collect_used_param_fields(
+  module: &naga::Module,
+  imm_handle: naga::Handle<naga::GlobalVariable>,
+  field_count: usize,
+) -> (Vec<bool>, bool) {
+  let mut used = vec![false; field_count];
+  let mut dynamic = false;
+  let mut scan = |func: &naga::Function| {
+    for (_, expr) in func.expressions.iter() {
+      match *expr {
+        naga::Expression::AccessIndex { base, index } => {
+          if matches!(func.expressions[base], naga::Expression::GlobalVariable(h) if h == imm_handle)
+            && let Some(slot) = used.get_mut(index as usize)
+          {
+            *slot = true;
+          }
+        }
+        naga::Expression::Access { base, .. } => {
+          if matches!(func.expressions[base], naga::Expression::GlobalVariable(h) if h == imm_handle)
+          {
+            dynamic = true;
+          }
+        }
+        _ => {}
+      }
+    }
+    // Check if the whole Params struct is loaded/passed by value.
+    for (_, expr) in func.expressions.iter() {
+      if let naga::Expression::Load { pointer } = *expr
+        && matches!(func.expressions[pointer], naga::Expression::GlobalVariable(h) if h == imm_handle)
+      {
+        dynamic = true;
+      }
+    }
+  };
+  for (_, f) in module.functions.iter() {
+    scan(f);
+  }
+  for ep in &module.entry_points {
+    scan(&ep.function);
+  }
+  (used, dynamic)
+}
+
+fn compile_spv_stats(
+  label: &str,
+  module: &naga::Module,
+  info: &ModuleInfo,
+  overrides: &[(&str, f64)],
+) -> Option<(usize, usize)> {
+  let constants: naga::back::PipelineConstants =
+    overrides.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+  let (module, info) = pipeline_constants::process_overrides(module, info, None, &constants)
+    .unwrap_or_else(|e| panic!("{label}: override processing failed: {e}"));
+  let spv_opts = spv::Options { lang_version: (1, 3), ..spv::Options::default() };
+  if label == "attention_fast" {
+    return None;
+  }
+  let words = spv::write_vec(&module, &info, &spv_opts, None)
+    .unwrap_or_else(|e| panic!("{label}: SPIR-V translation failed: {e}"));
+  // Count OpFunction (opcode 54) instructions by walking SPIR-V instruction word lengths.
+  let mut idx = 5usize; // skip 5-word SPIR-V header
+  let mut fns = 0usize;
+  while idx < words.len() {
+    let hdr = words[idx];
+    let op = hdr & 0xffff;
+    let wc = (hdr >> 16) as usize;
+    assert!(wc >= 1 && idx + wc <= words.len(), "{label}: malformed SPIR-V word stream");
+    if op == 54 {
+      fns += 1;
+    }
+    idx += wc;
+  }
+  Some((words.len(), fns))
+}
+
+/// Intentional binding-slot aliases shared by GEMM/GEMV/embed modules: WGSL permits duplicate
+/// `@binding(N)` declarations as long as only one is statically referenced per entry point.
+fn is_allowed_binding_alias(kernel: &str, slot: u32, declared: &str, reflected: &str) -> bool {
+  let is_gemm_family =
+    kernel.starts_with("gemm") || kernel.starts_with("gemv") || kernel == "embed";
+  if !is_gemm_family {
+    return false;
+  }
+  match (slot, declared, reflected) {
+    // Scalar `a: f32` over `a4: vec4<f32>` in `gemm64` and `embed`.
+    (0, "vec4<f32>", "f32") => matches!(kernel, "gemm64" | "embed"),
+    // Scalar `bias: f32` over `norm_w4: vec4<f32>` in shared `Gemm`/`Embed` ABI.
+    (1, "vec4<f32>", "f32") => true,
+    // Scalar `w: u32`, native `wf16: vec4<f16>`, or `wf32: vec4<f32>` over `w2: vec2<u32>`.
+    // `gemv_b8*` keeps `w2` live while `GEMM_LOAD_W8` transitively declares unused `w: u32`.
+    (3, "vec2<u32>", "vec2<u32>" | "u32" | "vec4<f16>" | "vec4<f32>") => true,
+    _ => false,
+  }
+}
+
+/// Intentional unused `Params` fields: either consumed only on the CPU by `Kernel::grid(p)`,
+/// fixed in a specialized variant, or shared across paired kernels via `params: Base`.
+fn is_allowed_unused_param(kernel: &str, field: &str) -> bool {
+  // Grid-only dimensions read by `Kernel::grid(p)` on the CPU.
+  if matches!(
+    (kernel, field),
+    ("softmax", "heads")
+      | ("layer_norm" | "layer_norm_sg", "t")
+      | ("rotary", "rows")
+      | ("depthwise" | "first_depthwise", "rows")
+      | ("flatten", "t")
+      | ("zap_dw2d", "t")
+      | ("q3b_pack_q8_at" | "q3b_pack_q8_at_sg", "rows")
+      | ("tiger_avg_pool5_h" | "tiger_avg_pool_add_h", "other_len")
+      | ("tiger_scatter_ctx", "other_len")
+  ) {
+    return true;
+  }
+  // Shared `Gemm` ABI across `gemm*`, `gemv*`, and `embed`.
+  if (kernel.starts_with("gemm") || kernel.starts_with("gemv") || kernel == "embed")
+    && matches!(field, "m" | "n" | "mode" | "alpha" | "dual" | "offset")
+  {
+    return (kernel.starts_with("gemm") && field == "offset")
+      || (kernel.starts_with("gemv") && matches!(field, "m" | "n" | "mode" | "dual"))
+      || (kernel == "embed" && matches!(field, "mode" | "alpha" | "dual"));
+  }
+  // Shared attention/combine/variant ABIs.
+  matches!(
+    (kernel, field),
+    ("argmax_part", "out_idx")
+      | ("relative_portable" | "relative_16k", "v_stride" | "v_offset")
+      | ("g3_combine", "scale" | "cols" | "group" | "stride" | "window")
+      | ("g4_attend_rows_pos" | "g4_attend_rows_pos_sg", "pos")
+      | ("zap_rms_norm_row" | "zap_rms_norm_row_sg", "copy")
+      | ("decode_combine" | "decode_combine_sg", "scale" | "cols" | "group" | "stride" | "kv_off")
+      | ("q35_combine_gated" | "q35_combine_gated_sg", "scale" | "cols" | "group" | "lane")
+      | ("q35_combine_gated_b" | "q35_combine_gated_b_sg", "scale" | "cols" | "group" | "lane_map")
+      | ("q3b_combine" | "q3b_combine_sg", "scale" | "cols" | "group" | "stride" | "lane_map")
+      | ("causal_conv_glu_p1", "scale")
+      | ("causal_conv_glu_p2", "t" | "kernel")
+      | ("rel_attn_stream_sg", "head_dim")
+  )
+}
+
+pub(crate) fn naga_reflection_matches_interfaces() {
+  use std::collections::BTreeMap;
+
+  let mut issues = Vec::new();
+  for def in crate::gpu::kernels::ALL {
+    let src = def.wgsl();
+    let (module, info) = assert_naga_valid(def.name, &src, def.needs.to_naga());
+    let ep_info = info.get_entry_point(0);
+
+    // 1. Storage bindings: group 0, indices 0..def.binds.len(), access, element type, usage.
+    let mut storage: BTreeMap<u32, Vec<_>> = BTreeMap::new();
+    let mut imm = None;
+    for (handle, g) in module.global_variables.iter() {
+      match g.space {
+        naga::AddressSpace::Storage { access } => {
+          let rb = g.binding.unwrap_or_else(|| panic!("{}: storage var missing binding", def.name));
+          assert_eq!(rb.group, 0, "{}: expected @group(0), got {}", def.name, rb.group);
+          storage.entry(rb.binding).or_default().push((handle, g, access));
+        }
+        naga::AddressSpace::Immediate => {
+          assert!(imm.replace((handle, g)).is_none(), "{}: multiple immediate globals", def.name);
+        }
+        _ => {}
+      }
+    }
+
+    if storage.len() != def.binds.len() {
+      issues.push(format!(
+        "{}: binding slot count mismatch: reflected={} declared={}",
+        def.name,
+        storage.len(),
+        def.binds.len()
+      ));
+    }
+    for (i, b) in def.binds.iter().enumerate() {
+      let Some(entries) = storage.get(&(i as u32)) else {
+        issues.push(format!("{}: missing @binding({i}) (`{}`)", def.name, b.name));
+        continue;
+      };
+      let used: Vec<_> = entries.iter().filter(|(h, _, _)| !ep_info[*h].is_empty()).collect();
+      if used.len() > 1 {
+        let names: Vec<_> = used.iter().map(|(_, g, _)| g.name.as_deref().unwrap_or("?")).collect();
+        issues.push(format!("{}: multiple live vars at @binding({i}): {names:?}", def.name));
+      }
+      let &(handle, g, access) = used.first().copied().unwrap_or(&entries[0]);
+      if !access_matches(access, b.access) {
+        issues.push(format!(
+          "{}: @binding({i}) `{}` access mismatch: reflected={access:?} declared={}",
+          def.name, b.name, b.access
+        ));
+      }
+      let elem = match module.types[g.ty].inner {
+        naga::TypeInner::Array { base, .. } => wgsl_type_name(&module, base),
+        ref other => format!("{other:?}"),
+      };
+      if elem != b.elem && !is_allowed_binding_alias(def.name, i as u32, b.elem, &elem) {
+        issues.push(format!(
+          "{}: @binding({i}) `{}` elem mismatch: reflected={elem} declared={}",
+          def.name, b.name, b.elem
+        ));
+      }
+      if entries.len() > 1 && !is_allowed_binding_alias(def.name, i as u32, b.elem, &elem) {
+        let names: Vec<_> =
+          entries.iter().map(|(_, g, _)| g.name.as_deref().unwrap_or("?")).collect();
+        issues.push(format!("{}: unexpected aliased @binding({i}): {names:?}", def.name));
+      }
+      if ep_info[handle].is_empty() {
+        issues.push(format!("{}: unused @binding({i}) `{}`", def.name, b.name));
+      }
+    }
+
+    // 2. Immediate `Params`: field count, names, byte offsets, types, and usage.
+    if def.params.is_empty() {
+      if imm.is_some() {
+        issues.push(format!("{}: unexpected immediate global for no_params", def.name));
+      }
+    } else if let Some((imm_handle, g)) = imm {
+      let gctx = module.to_ctx();
+      let size = module.types[g.ty].inner.size(gctx);
+      let want_size = (def.params.len() * 4) as u32;
+      if size != want_size {
+        issues.push(format!(
+          "{}: Params size mismatch: reflected={size} declared={want_size}",
+          def.name
+        ));
+      }
+      let naga::TypeInner::Struct { ref members, .. } = module.types[g.ty].inner else {
+        issues.push(format!("{}: immediate global is not a struct", def.name));
+        continue;
+      };
+      if members.len() != def.params.len() {
+        issues.push(format!(
+          "{}: Params field count mismatch: reflected={} declared={}",
+          def.name,
+          members.len(),
+          def.params.len()
+        ));
+      }
+      let (used, dynamic) = collect_used_param_fields(&module, imm_handle, def.params.len());
+      for (i, f) in def.params.iter().enumerate() {
+        let Some(m) = members.get(i) else { continue };
+        if m.name.as_deref() != Some(f.name) {
+          issues.push(format!(
+            "{}: Params[{i}] name mismatch: reflected={:?} declared={}",
+            def.name, m.name, f.name
+          ));
+        }
+        let want_off = (i * 4) as u32;
+        if m.offset != want_off {
+          issues.push(format!(
+            "{}: Params[{i}] `{}` offset mismatch: reflected={} expected={want_off}",
+            def.name, f.name, m.offset
+          ));
+        }
+        let ty = wgsl_type_name(&module, m.ty);
+        if ty != f.wgsl {
+          issues.push(format!(
+            "{}: Params[{i}] `{}` type mismatch: reflected={ty} declared={}",
+            def.name, f.name, f.wgsl
+          ));
+        }
+        if !dynamic && !used[i] && !is_allowed_unused_param(def.name, f.name) {
+          issues.push(format!("{}: unused Params[{i}] `{}`", def.name, f.name));
+        }
+      }
+    } else {
+      issues.push(format!(
+        "{}: missing immediate global for {} params",
+        def.name,
+        def.params.len()
+      ));
+    }
+  }
+
+  if !issues.is_empty() {
+    panic!("naga reflection audit found {} issues:\n  {}", issues.len(), issues.join("\n  "));
+  }
+}
+
+pub(crate) fn spirv_stats_within_bounds() {
+  for def in crate::gpu::kernels::ALL {
+    let mut ov = Vec::new();
+    if def.variants > 1 {
+      (def.constants)(0, &mut ov);
+    }
+    let (module, info) = assert_naga_valid(def.name, &def.wgsl(), def.needs.to_naga());
+    let lds = workgroup_bytes(&module);
+    assert!(
+      def.wg > 0 && def.wg <= 1024 && def.wg.is_power_of_two(),
+      "{}: unexpected workgroup size {}",
+      def.name,
+      def.wg
+    );
+    assert!(lds <= 32768, "{}: workgroup storage {lds} B exceeds 32 KiB bound", def.name);
+    if let Some((words, fns)) = compile_spv_stats(def.name, &module, &info, &ov) {
+      assert!(words > 0 && words <= 16384, "{}: SPIR-V words {words} out of bound", def.name);
+      assert!(fns > 0, "{}: SPIR-V has no OpFunction entries", def.name);
+    }
+  }
+}
+
+pub(crate) fn dump_kernel_stats() {
+  let mut rows = Vec::new();
+  for def in crate::gpu::kernels::ALL {
+    let mut ov = Vec::new();
+    if def.variants > 1 {
+      (def.constants)(0, &mut ov);
+    }
+    let (module, info) = assert_naga_valid(def.name, &def.wgsl(), def.needs.to_naga());
+    let lds = workgroup_bytes(&module);
+    let spv = compile_spv_stats(def.name, &module, &info, &ov);
+    rows.push((def.name, format!("{:?}", def.needs), def.wg, lds, spv));
+  }
+  rows.sort_by_key(|r| std::cmp::Reverse(r.4.map_or(0, |(w, _)| w)));
+  println!(
+    "{:<30} {:<10} {:>4} {:>9} {:>9} {:>7}",
+    "name", "caps", "wg", "lds_bytes", "spv_words", "spv_fns"
+  );
+  for (name, caps, wg, lds, spv) in rows {
+    match spv {
+      Some((words, fns)) => {
+        println!("{name:<30} {caps:<10} {wg:>4} {lds:>9} {words:>9} {fns:>7}");
+      }
+      None => println!("{name:<30} {caps:<10} {wg:>4} {lds:>9} {:>9} {:>7}", "n/a", "n/a"),
+    }
+  }
 }

@@ -48,24 +48,49 @@ fn assemble_msl(prelude: &str, parts: &[&str]) -> String {
   out
 }
 
+fn msl_gemm_constants() -> String {
+  use std::fmt::Write as _;
+  let mut out = String::new();
+  for &w in &GemmWeight::ALL {
+    let _ = writeln!(out, "constant constexpr int {} = {};", w.msl_const(), w as u8);
+  }
+  out.push('\n');
+  for &(name, mode) in &crate::gpu::Epilogue::MSL_MODES {
+    let _ = writeln!(out, "constant constexpr uint {name} = {mode}u;");
+  }
+  out
+}
+
 pub(in crate::gpu) fn gemm_tensor_source(weights: &[GemmWeight]) -> String {
   use std::fmt::Write as _;
   let params = msl_params(Gemm::PARAMS);
+  let consts = msl_gemm_constants();
   let mut inst = String::new();
   for &w in weights {
     let _ = writeln!(
       inst,
       "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);",
       w.tensor_entry(),
-      w as u8,
+      w.msl_const(),
     );
   }
-  assemble_msl(METAL_TENSOR_PRELUDE, &[&params, METAL_COMMON, GEMM_TENSOR_BODY, &inst])
+  assemble_msl(METAL_TENSOR_PRELUDE, &[&params, &consts, METAL_COMMON, GEMM_TENSOR_BODY, &inst])
 }
 
-pub(in crate::gpu) fn gemm_simd_source() -> String {
+pub(in crate::gpu) fn gemm_simd_source(weights: &[GemmWeight]) -> String {
+  use std::fmt::Write as _;
   let params = msl_params(Gemm::PARAMS);
-  assemble_msl(METAL_SIMD_PRELUDE, &[&params, METAL_COMMON, GEMM_SIMD_BODY])
+  let consts = msl_gemm_constants();
+  let mut inst = String::new();
+  for &w in weights {
+    let _ = writeln!(
+      inst,
+      "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device const float *, device const float *, device float *, device const char *, device const half *, uint3, ushort, ushort);",
+      w.tensor_entry(),
+      w.msl_const(),
+    );
+  }
+  assemble_msl(METAL_SIMD_PRELUDE, &[&params, &consts, METAL_COMMON, GEMM_SIMD_BODY, &inst])
 }
 
 pub(super) static GEMM_WTYPE: Frag = Frag { src: "override WTYPE: u32;", uses: &[] };
@@ -360,6 +385,18 @@ impl Axis for FastW64Axis {
 }
 
 // Interfaces.
+
+interface! {
+  /// Metal 4 tensor GEMM `f32` -> `f16` input cast (`gemm_tensor.metal::cast`).
+  pub(in crate::gpu) Cast,
+  CastParams {
+    n4: u32,
+  },
+  CastBind {
+    a: read vec4<f32>,
+    h: read_write vec2<u32>,
+  },
+}
 
 interface! {
   /// Shared 8-word, 5-binding interface for `gemm`, `gemm_wide`, `gemm_cpu`, `gemm_fast`, Metal

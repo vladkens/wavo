@@ -3,7 +3,9 @@
 use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
-use super::kernel::{Abi, ActiveOp, Binding, Facts, Interface, Kernel, Slots, compile_kernel};
+use super::kernel::{
+  Abi, ActiveOp, Binding, Facts, Interface, Kernel, Slots, compile_kernel_cached,
+};
 #[cfg(test)]
 use super::kernels::OpsTest;
 use super::kernels::{
@@ -135,7 +137,7 @@ impl OverflowGuard {
   pub(super) const WORDS: usize = 4096;
   pub(super) const MAX_WGS: usize = Self::WORDS * 32;
 
-  pub(super) fn new(device: &wgpu::Device) -> Self {
+  pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
     let make = |size, usage| {
       let b = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -152,12 +154,13 @@ impl OverflowGuard {
       b
     };
     let reset_abi = Abi::<CompactReset>::new(device);
-    let reset = super::kernel::compile_def(
+    let reset = super::kernel::compile_def_cached(
       device,
       &reset_abi.layout,
       CompactResetKernel::DEF,
       &OnceLock::new(),
       0,
+      cache,
     )
     .expect("compact_reset failed to compile");
     Self {
@@ -339,17 +342,20 @@ pub(super) const fn wide_tile(tile: PortableTile, max_lds: u32) -> (u16, u16) {
 }
 
 impl Portable {
-  pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> CompileResult<PortableGemm> {
+  pub(super) fn compile_f16_gemm(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+  ) -> CompileResult<PortableGemm> {
     let compact = device.limits().max_compute_workgroup_storage_size < F16_COMPACT_LDS;
     if compact {
       let g = F16CompactGemm::new(device);
       // Compile only the probe pipelines; the others compile on first use.
-      g.f16.get(device, &g.ovf_abi.layout, ()).map_err(Clone::clone)?;
-      g.exact.f16.get(device, &g.exact.abi.layout, ()).map_err(Clone::clone)?;
+      g.f16.get_cached(device, &g.ovf_abi.layout, (), cache).map_err(Clone::clone)?;
+      g.exact.f16.get_cached(device, &g.exact.abi.layout, (), cache).map_err(Clone::clone)?;
       Ok(PortableGemm::F16Compact(g))
     } else {
       let g = F16Gemm::new(device);
-      g.f16.get(device, &g.f16_abi.layout, F16Rows::Rows32).map_err(Clone::clone)?;
+      g.f16.get_cached(device, &g.f16_abi.layout, F16Rows::Rows32, cache).map_err(Clone::clone)?;
       Ok(PortableGemm::F16(g))
     }
   }
@@ -414,12 +420,13 @@ impl Portable {
   pub(super) fn new(
     device: &wgpu::Device,
     gemm_mode: PortableGemmMode,
+    cache: Option<&wgpu::PipelineCache>,
   ) -> Result<(Self, Vec<KernelRejection>)> {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = OpsKernels::new(device);
     let mut rejected = Vec::new();
     let gemm = match gemm_mode {
-      PortableGemmMode::F16 => match Self::compile_f16_gemm(device) {
+      PortableGemmMode::F16 => match Self::compile_f16_gemm(device, cache) {
         Ok(gemm) => gemm,
         Err(reason) => {
           let kernel =
@@ -432,7 +439,7 @@ impl Portable {
     };
     let facts = Facts::from_device(device, [0, 0]);
     let mut flash_skipped = Vec::new();
-    let flash = kernels::FLASH_PORTABLE.choose(device, &facts, &mut flash_skipped);
+    let flash = kernels::FLASH_PORTABLE.choose_cached(device, &facts, cache, &mut flash_skipped);
     for (_, reason) in flash_skipped {
       if let Some(rejection) = reason.kernel_rejection() {
         rejected.push(rejection);
@@ -442,7 +449,7 @@ impl Portable {
       None
     } else {
       let mut rel_skipped = Vec::new();
-      let rel = kernels::RELATIVE_PORTABLE.choose(device, &facts, &mut rel_skipped);
+      let rel = kernels::RELATIVE_PORTABLE.choose_cached(device, &facts, cache, &mut rel_skipped);
       for (_, reason) in rel_skipped {
         if let Some(rejection) = reason.kernel_rejection() {
           rejected.push(rejection);
@@ -452,19 +459,19 @@ impl Portable {
     };
     let scores_abi = Abi::<Scores>::new(device);
     let scores = Slots::<ScoresKernel>::new();
-    if let Err(err) = scores.get(device, &scores_abi.layout, ()) {
-      return Err(Error::Gpu(format!("portable scores failed: {err}")));
-    }
+    scores
+      .prewarm(device, &scores_abi.layout, cache, [()])
+      .map_err(|err| Error::Gpu(format!("portable scores failed: {err}")))?;
     let softmax_abi = Abi::<Softmax>::new(device);
     let softmax = Slots::<SoftmaxKernel>::new();
-    if let Err(err) = softmax.get(device, &softmax_abi.layout, ()) {
-      return Err(Error::Gpu(format!("portable softmax failed: {err}")));
-    }
+    softmax
+      .prewarm(device, &softmax_abi.layout, cache, [()])
+      .map_err(|err| Error::Gpu(format!("portable softmax failed: {err}")))?;
     let values_abi = Abi::<Values>::new(device);
     let values = Slots::<ValuesKernel>::new();
-    if let Err(err) = values.get(device, &values_abi.layout, ()) {
-      return Err(Error::Gpu(format!("portable values failed: {err}")));
-    }
+    values
+      .prewarm(device, &values_abi.layout, cache, [()])
+      .map_err(|err| Error::Gpu(format!("portable values failed: {err}")))?;
     Ok((
       Self {
         gemm,
@@ -586,14 +593,15 @@ impl FastGemm {
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     ty: GemmWeight,
+    cache: Option<&wgpu::PipelineCache>,
   ) -> CompileResult<GemmPair> {
     let layout = &self.abi(device).layout;
     try_compile(device, || {
       let short_c = fast_gemm_constants(self.tier, ty, false);
       let tall_c = fast_gemm_constants(self.tier, ty, true);
       GemmPair {
-        short: pipeline_with_layout(device, shader, "main", &short_c, Some(layout)),
-        tall: pipeline_with_layout(device, shader, "main", &tall_c, Some(layout)),
+        short: pipeline_with_layout(device, shader, "main", &short_c, Some(layout), cache),
+        tall: pipeline_with_layout(device, shader, "main", &tall_c, Some(layout), cache),
       }
     })
   }
@@ -739,19 +747,23 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
 
 /// Compiles the non-GEMM fast kernels for `tier`; fast GEMMs compile lazily per weight type via
 /// [`FastGemm`]. Returns the error text if the core cooperative kernels fail.
-pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResult<FastPipelines> {
+pub(super) fn compile_fast(
+  device: &wgpu::Device,
+  tier: FastTier,
+  cache: Option<&wgpu::PipelineCache>,
+) -> CompileResult<FastPipelines> {
   let (layer_norm, conv_glu, attention, relative) = match tier {
     FastTier::Matrix8 => {
-      let ln = compile_kernel::<kernels::LayerNormFastKernel>(device)?;
-      let cg = compile_kernel::<kernels::ConvGluFastKernel>(device)?;
-      let flash = compile_kernel::<kernels::FlashCoop8Kernel>(device)?;
-      let relative = compile_kernel::<kernels::AttentionFastKernel>(device)?;
+      let ln = compile_kernel_cached::<kernels::LayerNormFastKernel>(device, cache)?;
+      let cg = compile_kernel_cached::<kernels::ConvGluFastKernel>(device, cache)?;
+      let flash = compile_kernel_cached::<kernels::FlashCoop8Kernel>(device, cache)?;
+      let relative = compile_kernel_cached::<kernels::AttentionFastKernel>(device, cache)?;
       (Some(ln), Some(cg), Some(flash), Some(relative))
     }
     FastTier::Matrix16(m16) => {
       let flash = match m16 {
-        Matrix16::Wave32 => compile_kernel::<kernels::FlashF16W32Kernel>(device)?,
-        Matrix16::Wave64(_) => compile_kernel::<kernels::FlashF16W64Kernel>(device)?,
+        Matrix16::Wave32 => compile_kernel_cached::<kernels::FlashF16W32Kernel>(device, cache)?,
+        Matrix16::Wave64(_) => compile_kernel_cached::<kernels::FlashF16W64Kernel>(device, cache)?,
       };
       (None, None, Some(flash), None)
     }
@@ -759,7 +771,7 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResu
   let mut fast = FastPipelines { layer_norm, conv_glu, attention, relative, relative_error: None };
   if matches!(tier, FastTier::Matrix16(_)) {
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
-    match compile_kernel::<kernels::RelativeF16Kernel>(device) {
+    match compile_kernel_cached::<kernels::RelativeF16Kernel>(device, cache) {
       Ok(pipe) => fast.relative = Some(pipe),
       Err(reason) => fast.relative_error = Some(reason),
     }

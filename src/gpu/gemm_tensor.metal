@@ -122,16 +122,15 @@ static float4 q6k_4(device const uchar *bytes, device const half *scales, int x)
   return (unpack_u8x4(lo | hi) - 32.0f) * (float(scales[block * 10]) * float(sc));
 }
 
-// Four values at index x of the packed types: WTYPE 3: Q5_0, 4: Q4_0, 5: Q4_1, 6: Q5_1,
-// 7: Q4_K, 8: Q6_K, 9: Q5_K.
+// Four values at index x of the packed types (constants generated from GemmWeight::ALL).
 template <int WTYPE>
 static inline float4 packed4(device const uchar *w, device const half *scales, int x) {
-  if (WTYPE == 3) return q5_4(w, scales, x);
-  if (WTYPE == 4) return q4_4(w, scales, x);
-  if (WTYPE == 5) return q41_4(w, scales, x);
-  if (WTYPE == 6) return q51_4(w, scales, x);
-  if (WTYPE == 7) return q4k_4(w, scales, x);
-  if (WTYPE == 8) return q6k_4(w, scales, x);
+  if (WTYPE == WTYPE_Q5_0) return q5_4(w, scales, x);
+  if (WTYPE == WTYPE_Q4_0) return q4_4(w, scales, x);
+  if (WTYPE == WTYPE_Q4_1) return q41_4(w, scales, x);
+  if (WTYPE == WTYPE_Q5_1) return q51_4(w, scales, x);
+  if (WTYPE == WTYPE_Q4_K) return q4k_4(w, scales, x);
+  if (WTYPE == WTYPE_Q6_K) return q6k_4(w, scales, x);
   return q5k_4(w, scales, x);
 }
 
@@ -165,7 +164,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
     const int x = (n0 + r) * k + k0 + kc;
     for (short j = 0; j < 4; j++) {
       const int col = k0 + kc + 4 * j;
-      if (p.src_k != 0 && WTYPE >= 3) {
+      if (p.src_k != 0 && WTYPE >= WTYPE_Q5_0) {
         float4 v = 0;
         const int base = (n0 + r) * (int)p.src_k + col;
         for (int i = 0; i < 4; i++) {
@@ -175,7 +174,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
           }
         }
         dst[j] = half4(v);
-      } else if (WTYPE < 3) {
+      } else if (WTYPE < WTYPE_Q5_0) {
         dst[j] = load_dense_w4<WTYPE>(w, scales, x, j);
       } else {
         dst[j] = half4(packed4<WTYPE>((device const uchar *)w, scales, x + 4 * j));

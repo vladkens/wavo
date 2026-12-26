@@ -49,3 +49,19 @@ fn kernel_frag_dedup_packed_and_interface() {
 fn kernel_op_tiers_and_slots_on_noop() {
   shader_checks::kernel_op_tiers_and_slots_on_noop();
 }
+
+#[test]
+fn naga_reflection_matches_interfaces() {
+  shader_checks::naga_reflection_matches_interfaces();
+}
+
+#[test]
+fn spirv_stats_within_bounds() {
+  shader_checks::spirv_stats_within_bounds();
+}
+
+#[test]
+#[ignore]
+fn dump_kernel_stats() {
+  shader_checks::dump_kernel_stats();
+}

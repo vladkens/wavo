@@ -443,6 +443,13 @@ pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
   gpu::debug_kernels(adapter)
 }
 
+/// Device-free per-op kernel tier evaluation lines for `wavo debug`; not part of the API.
+#[doc(hidden)]
+#[must_use]
+pub fn debug_tiers(adapter: &wgpu::Adapter) -> Vec<String> {
+  gpu::debug_tiers(adapter)
+}
+
 /// Mark CLI transcription work as user initiated for macOS scheduling.
 ///
 /// On Apple Silicon, QoS influences performance-core placement, but macOS controls core placement
