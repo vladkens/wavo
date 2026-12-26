@@ -737,10 +737,6 @@ impl<'a> Pass<'a> {
   ) {
     let gpu = self.gpu;
     let (table, yr, head_dim) = rope.unwrap_or((x, &gpu.spare, 0));
-    if let Some(k) = &gpu.fast.layer_norm {
-      let params = [rows as u32, cols as u32, head_dim as u32, eps.to_bits()];
-      return self.run(k, &[x, &n.w, &n.b, y, table, yr], &params, [rows.div_ceil(4), 1, 1]);
-    }
     let bind = kernels::LayerNormBind {
       norm_x: x,
       norm_g: &n.w,
@@ -755,6 +751,10 @@ impl<'a> Pass<'a> {
       head_dim: head_dim as u32,
       scale: eps,
     };
+    if let Some(k) = &gpu.fast.layer_norm {
+      let grid = kernels::LayerNormFastKernel::grid(&params);
+      return self.dispatch_typed_pipe::<kernels::LayerNorm>(k, &bind, &params, grid);
+    }
     let ops = &gpu.kernels.ops;
     if gpu.fast.layer_norm_sg {
       self
@@ -1385,10 +1385,6 @@ impl<'a> Pass<'a> {
     let ConvGluArgs { kernel, norm, t, ch } = args;
     let gpu = self.gpu;
     let layer_norm = (norm == ConvNorm::LayerNorm) as u32;
-    if let Some(k) = &gpu.fast.conv_glu {
-      let params = [t as u32, ch as u32, 0, 0, kernel as u32, layer_norm];
-      return self.run(k, &[h, &dw.w, &dw.b, &n.w, &n.b, y], &params, [t.div_ceil(4), 1, 1]);
-    }
     let bind = kernels::ConvGluBind {
       conv_h: h,
       conv_w: &dw.w,
@@ -1399,6 +1395,10 @@ impl<'a> Pass<'a> {
     };
     let params =
       kernels::ConvGluParams { t: t as u32, ch: ch as u32, kernel: kernel as u32, layer_norm };
+    if let Some(k) = &gpu.fast.conv_glu {
+      let grid = kernels::ConvGluFastKernel::grid(&params);
+      return self.dispatch_typed_pipe::<kernels::ConvGlu>(k, &bind, &params, grid);
+    }
     let ops = &gpu.kernels.ops;
     if norm == ConvNorm::LayerNorm && gpu.fast.conv_glu_ln_sg {
       self
@@ -1757,9 +1757,15 @@ impl<'a> Pass<'a> {
     if rows == 0 || n == 0 {
       return;
     }
-    let params = [n as u32, 0, 0, 0, 0, 0, stride as u32];
     let t = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(&t.argmax_rows, &[x, out], &params, [rows, 1, 1]);
+    self.run_portable_grid(
+      kernels::ArgmaxRowsKernel,
+      &t.argmax_rows_abi,
+      &t.argmax_rows,
+      &kernels::ArgmaxRowsBind { am_x: x, am_out: out },
+      &kernels::ArgmaxRowsParams { t: n as u32, stride: stride as u32 },
+      [rows, 1, 1],
+    );
   }
 
   /// Diagonal FDDT in place over `x` `[t][ch]`, using `w` `[4][ch]`, `b` `[4][ch]`, and
@@ -1778,12 +1784,24 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    let (pipe, grid) = if ch.is_multiple_of(4) {
-      (&ops_test.fddt4, [(ch / 4).div_ceil(64), t.div_ceil(2), 1])
+    let params = kernels::FddtParams { t: t as u32, ch: ch as u32 };
+    if ch.is_multiple_of(4) {
+      self.run_portable(
+        kernels::Fddt4Kernel,
+        &ops_test.fddt4_abi,
+        &ops_test.fddt4,
+        &kernels::Fddt4Bind { fddt_x4: x, fddt_w4: w, fddt_b4: b, fddt_m: mask },
+        &params,
+      );
     } else {
-      (&ops_test.fddt, [ch.div_ceil(256), t, 1])
-    };
-    self.run(pipe, &[x, w, b, mask], &[t as u32, ch as u32], grid);
+      self.run_portable(
+        kernels::FddtKernel,
+        &ops_test.fddt_abi,
+        &ops_test.fddt,
+        &kernels::FddtBind { fddt_x: x, fddt_w: w, fddt_b: b, fddt_m: mask },
+        &params,
+      );
+    }
   }
 
   /// Elementwise `dst[i] += src[i]` over `[t][ch]` rows.
@@ -1793,7 +1811,13 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(&ops_test.add_inplace, &[dst, src], &[t as u32, ch as u32], [ch.div_ceil(256), t, 1]);
+    self.run_portable(
+      kernels::AddInplaceKernel,
+      &ops_test.add_inplace_abi,
+      &ops_test.add_inplace,
+      &kernels::AddInplaceBind { add_dst: dst, add_src: src },
+      &kernels::FddtParams { t: t as u32, ch: ch as u32 },
+    );
   }
 
   /// Causal 3×3 stride-2 Conv2D (left pad 2, right pad 1) over `[in_t][in_f][ch]` (or
@@ -1812,18 +1836,22 @@ impl<'a> Pass<'a> {
     if out_t == 0 || out_f == 0 || ch == 0 {
       return;
     }
-    let params = [
-      in_t as u32,
-      ch as u32,
-      in_f as u32,
-      0,
-      is_conv0 as u32,
-      relu as u32,
-      out_t as u32,
-      out_f as u32,
-    ];
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(&ops_test.causal_conv2d, &[x, &dw.w, &dw.b, y], &params, [out_f, out_t, 1]);
+    self.run_portable(
+      kernels::CausalConv2dKernel,
+      &ops_test.causal_conv2d_abi,
+      &ops_test.causal_conv2d,
+      &kernels::CausalConv2dBind { cc2_x: x, cc2_w: &dw.w, cc2_b: &dw.b, cc2_y: y },
+      &kernels::CausalConv2dParams {
+        t: in_t as u32,
+        ch: ch as u32,
+        head_dim: in_f as u32,
+        kernel: is_conv0 as u32,
+        layer_norm: relu as u32,
+        stride: out_t as u32,
+        pad: out_f as u32,
+      },
+    );
   }
 
   /// Scales each row of `x` `[t][ch]` by `mask[t]` into `y`.
@@ -1833,7 +1861,13 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(&ops_test.scale_rows, &[x, mask, y], &[t as u32, ch as u32], [ch.div_ceil(256), t, 1]);
+    self.run_portable(
+      kernels::ScaleRowsKernel,
+      &ops_test.scale_rows_abi,
+      &ops_test.scale_rows,
+      &kernels::ScaleRowsBind { sr_x: x, sr_m: mask, sr_y: y },
+      &kernels::FddtParams { t: t as u32, ch: ch as u32 },
+    );
   }
 
   /// Streaming causal Conformer conv module (GLU -> causal depthwise 1D conv with prior cache ->
@@ -1851,15 +1885,33 @@ impl<'a> Pass<'a> {
     if t == 0 || ch == 0 {
       return;
     }
-    let params = [t as u32, ch as u32, 0, 1e-5f32.to_bits(), kernel as u32];
+    let params = kernels::CausalConvGluParams {
+      t: t as u32,
+      ch: ch as u32,
+      scale: 1e-5,
+      kernel: kernel as u32,
+    };
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(
+    self.run_portable(
+      kernels::CausalConvGluP1Kernel,
+      &ops_test.causal_conv_glu_p1_abi,
       &ops_test.causal_conv_glu_p1,
-      &[h, cache_in, dw, y, cache_out],
+      &kernels::CausalConvGluP1Bind {
+        ccg_h: h,
+        ccg_cache: cache_in,
+        ccg_w: dw,
+        ccg_y_p1: y,
+        ccg_cache_out_p1: cache_out,
+      },
       &params,
-      [ch.div_ceil(64), t, 1],
     );
-    self.run(&ops_test.causal_conv_glu_p2, &[y, &norm.w, &norm.b], &params, [t, 1, 1]);
+    self.run_portable(
+      kernels::CausalConvGluP2Kernel,
+      &ops_test.causal_conv_glu_p2_abi,
+      &ops_test.causal_conv_glu_p2,
+      &kernels::CausalConvGluP2Bind { ccg_y_p2: y, ccg_g_p2: &norm.w, ccg_beta_p2: &norm.b },
+      &params,
+    );
   }
 
   /// Streaming Transformer-XL relative-position attention over `[cache | new]` keys/values.
@@ -1877,29 +1929,41 @@ impl<'a> Pass<'a> {
       return;
     }
     let ch = heads * head_dim;
-    let scale = (head_dim as f32).sqrt().recip();
-    let params = [
-      t_q as u32,
-      ch as u32,
-      head_dim as u32,
-      scale.to_bits(),
-      0,
-      0,
-      t_cache as u32,
-      valid_cache as u32,
-    ];
+    let params = kernels::RelAttnStreamParams {
+      t: t_q as u32,
+      ch: ch as u32,
+      head_dim: head_dim as u32,
+      scale: (head_dim as f32).sqrt().recip(),
+      stride: t_cache as u32,
+      pad: valid_cache as u32,
+    };
     if head_dim == 128
       && let Some(k) = &self.gpu.fast.rel_attn_stream
     {
-      self.run(k, &[qkv, k_cache, v_cache, pos, out], &params, [t_q.div_ceil(2), heads, 1]);
+      let bind = kernels::RelAttnStreamSgBind {
+        ra_qkv: qkv,
+        ra_kc: k_cache,
+        ra_vc: v_cache,
+        ra_pos: pos,
+        ra_o: out,
+      };
+      let grid = kernels::RelAttnStreamSgKernel::grid(&params);
+      self.dispatch_typed_pipe::<kernels::RelAttnStreamSg>(k, &bind, &params, grid);
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(
+    self.run_portable(
+      kernels::RelAttnStreamKernel,
+      &ops_test.rel_attn_stream_abi,
       &ops_test.rel_attn_stream,
-      &[qkv, k_cache, v_cache, pos, out],
+      &kernels::RelAttnStreamBind {
+        ra_qkv: qkv,
+        ra_kc: k_cache,
+        ra_vc: v_cache,
+        ra_pos: pos,
+        ra_o: out,
+      },
       &params,
-      [t_q, heads, 1],
     );
   }
 
@@ -1918,13 +1982,19 @@ impl<'a> Pass<'a> {
     if t_cache == 0 || ch == 0 {
       return;
     }
-    let params = [t_q as u32, ch as u32, 0, 0, 0, 0, t_cache as u32, 0];
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run(
+    self.run_portable(
+      kernels::ShiftKvCacheKernel,
+      &ops_test.shift_kv_cache_abi,
       &ops_test.shift_kv_cache,
-      &[qkv, k_cache, v_cache, k_out, v_out],
-      &params,
-      [ch.div_ceil(256), t_cache, 1],
+      &kernels::ShiftKvCacheBind {
+        sk_qkv: qkv,
+        sk_kc: k_cache,
+        sk_vc: v_cache,
+        sk_ko: k_out,
+        sk_vo: v_out,
+      },
+      &kernels::ShiftKvCacheParams { t: t_q as u32, ch: ch as u32, stride: t_cache as u32 },
     );
   }
 }

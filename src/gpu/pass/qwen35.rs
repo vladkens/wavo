@@ -1,12 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{ATTEND_KEYS, Buffer, Gpu, Q35_ARGMAX_PARTS, attend_len, kernels, shader};
+use super::super::{ATTEND_KEYS, Buffer, Gpu, Q35_ARGMAX_PARTS, attend_len, kernels};
 use super::Pass;
 
 fn qwen35(gpu: &Gpu) -> &kernels::Qwen35 {
-  gpu.kernels.qwen35.get_or_init(|| {
-    kernels::Qwen35::new(&gpu.device, gpu.reduction(32) == shader::Reduction::Subgroup)
-  })
+  gpu.kernels.qwen35.get_or_init(|| kernels::Qwen35::new(&gpu.device, gpu.use_subgroup(32)))
 }
 
 /// Parameters for [`Pass::q35_conv_silu`], [`Pass::q35_conv_silu_at`], and

@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{Abi, ActiveOp, Binding, Facts, Interface, Kernel, Slots, compile_kernel};
+#[cfg(test)]
+use super::kernels::OpsTest;
 use super::kernels::{
   self, Cohere, CompactReset, CompactResetKernel, Decode, F16Rows, FlashCausal, FlashVec4, Gemm,
   GemmF16CompactF16Kernel, GemmF16CompactF32Kernel, GemmF16CompactQ8Kernel, GemmF16Exact,
@@ -14,10 +16,10 @@ use super::kernels::{
   fast_gemm_constants, fast_gemm_def,
 };
 #[cfg(test)]
-use super::shader::Reduction;
+use super::pipeline;
 use super::{
   Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES, module,
-  pipeline, pipeline_with_layout, shader,
+  pipeline_with_layout,
 };
 use crate::{Error, Result};
 
@@ -283,42 +285,6 @@ impl PortableGemm {
   }
 }
 
-/// Test-only `ops_test.wgsl` kernels, compiled lazily on first test use instead of eagerly in
-/// [`Portable::new`].
-#[cfg(test)]
-pub(super) struct OpsTest {
-  pub(super) argmax_rows: Pipeline,
-  pub(super) fddt: Pipeline,
-  pub(super) fddt4: Pipeline,
-  pub(super) add_inplace: Pipeline,
-  pub(super) causal_conv2d: Pipeline,
-  pub(super) scale_rows: Pipeline,
-  pub(super) causal_conv_glu_p1: Pipeline,
-  pub(super) causal_conv_glu_p2: Pipeline,
-  pub(super) rel_attn_stream: Pipeline,
-  pub(super) shift_kv_cache: Pipeline,
-}
-
-#[cfg(test)]
-impl OpsTest {
-  fn compile(device: &wgpu::Device) -> Self {
-    let m = module(device, &shader::ops_test_source(Reduction::Portable));
-    let k = |entry: &str| pipeline(device, &m, entry, &[]);
-    Self {
-      argmax_rows: k("argmax_rows"),
-      fddt: k("fddt"),
-      fddt4: k("fddt4"),
-      add_inplace: k("add_inplace"),
-      causal_conv2d: k("causal_conv2d"),
-      scale_rows: k("scale_rows"),
-      causal_conv_glu_p1: k("causal_conv_glu_p1"),
-      causal_conv_glu_p2: k("causal_conv_glu_p2"),
-      rel_attn_stream: k("rel_attn_stream"),
-      shift_kv_cache: k("shift_kv_cache"),
-    }
-  }
-}
-
 /// The portable kernels, which every adapter runs; `Fast` replaces some of them.
 pub(super) struct Portable {
   pub(super) gemm: PortableGemm,
@@ -333,7 +299,7 @@ pub(super) struct Portable {
   pub(super) softmax: Slots<SoftmaxKernel>,
   pub(super) values_abi: Abi<Values>,
   pub(super) values: Slots<ValuesKernel>,
-  /// Compiled on first use in tests only: test-only `ops_test.wgsl` kernels.
+  /// Compiled on first use in tests only: test-only `kernels::OpsTest` kernels.
   #[cfg(test)]
   ops_test: OnceLock<OpsTest>,
   /// Exponent-preserving `gemm_tile.wgsl` (`staging_f32.wgsl`), compiled lazily on first use by
@@ -529,7 +495,7 @@ impl Portable {
 
   #[cfg(test)]
   pub(super) fn ops_test(&self, device: &wgpu::Device) -> &OpsTest {
-    self.ops_test.get_or_init(|| OpsTest::compile(device))
+    self.ops_test.get_or_init(|| OpsTest::new(device))
   }
 
   /// Whether a portable flash kernel runs heads of `head_dim` on this adapter.
@@ -776,10 +742,8 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
 pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResult<FastPipelines> {
   let (layer_norm, conv_glu, attention, relative) = match tier {
     FastTier::Matrix8 => {
-      let (ln, cg) = try_compile(device, || {
-        let ops = module(device, &shader::ops_fast_source());
-        (pipeline(device, &ops, "layer_norm", &[]), pipeline(device, &ops, "conv_glu", &[]))
-      })?;
+      let ln = compile_kernel::<kernels::LayerNormFastKernel>(device)?;
+      let cg = compile_kernel::<kernels::ConvGluFastKernel>(device)?;
       let flash = compile_kernel::<kernels::FlashCoop8Kernel>(device)?;
       let relative = compile_kernel::<kernels::AttentionFastKernel>(device)?;
       (Some(ln), Some(cg), Some(flash), Some(relative))
@@ -903,8 +867,6 @@ pub(super) struct ProbeSpec<'a> {
 }
 
 impl<'a> ProbeSpec<'a> {
-  pub(super) const CONV_GLU_PARAMS: usize = 6;
-
   pub(super) const fn of_interface<I: Interface>(pipeline: Option<&'a Pipeline>) -> Self {
     Self {
       pipeline,
@@ -914,12 +876,18 @@ impl<'a> ProbeSpec<'a> {
     }
   }
 
-  pub(super) const fn layer_norm(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 6, output: 3, params: 4 }
-  }
-
-  pub(super) const fn conv_glu(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 6, output: 5, params: Self::CONV_GLU_PARAMS }
+  /// Like [`Self::of_interface`] for interfaces with multiple `read_write` bindings, checking at
+  /// compile time that `output` is writable.
+  pub(super) const fn of_interface_out<I: Interface>(
+    pipeline: Option<&'a Pipeline>,
+    output: usize,
+  ) -> Self {
+    assert!(output < I::BINDS.len(), "probe output index out of bounds");
+    assert!(
+      matches!(I::BINDS[output].access.as_bytes(), b"read_write"),
+      "probe output binding must be read_write"
+    );
+    Self { pipeline, bindings: I::BINDS.len(), output, params: I::PARAMS.len() }
   }
 }
 
@@ -970,23 +938,4 @@ pub(super) enum MetalGemm {
 pub(super) struct TensorGemm {
   pub(super) cast: Pipeline,
   pub(super) gemm: ByWeight<Pipeline>,
-}
-
-#[cfg(test)]
-mod probe_tests {
-  use super::ProbeSpec;
-
-  fn params_fields(wgsl: &str) -> usize {
-    let start = wgsl.find("struct Params {").expect("Params struct present");
-    let body = &wgsl[start..];
-    let body = &body[..body.find('}').expect("Params struct closes")];
-    body.lines().filter(|l| l.contains(':') && !l.trim_start().starts_with("//")).count()
-  }
-
-  #[test]
-  fn probe_param_counts_match_shader_structs() {
-    use super::super::shader;
-
-    assert_eq!(ProbeSpec::CONV_GLU_PARAMS, params_fields(&shader::ops_fast_source()));
-  }
 }

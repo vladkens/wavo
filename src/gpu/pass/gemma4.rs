@@ -1,12 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{Buffer, Channels, G4_MAX_HEAD, Gpu, kernels, shader};
+use super::super::{Buffer, Channels, G4_MAX_HEAD, Gpu, kernels};
 use super::Pass;
 
 fn gemma4(gpu: &Gpu) -> &kernels::Gemma4 {
-  gpu.kernels.gemma4.get_or_init(|| {
-    kernels::Gemma4::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup)
-  })
+  gpu.kernels.gemma4.get_or_init(|| kernels::Gemma4::new(&gpu.device, gpu.use_subgroup(0)))
 }
 
 /// Parameters for [`Pass::g4_rms_add_scale`].

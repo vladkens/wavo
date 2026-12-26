@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Portable 256-thread workgroup reduction matching `shader::emit_reduce(Reduction::Portable)`.
+// Portable 256-thread workgroup reduction.
 
 var<workgroup> red: array<f32, 256>;
 fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {

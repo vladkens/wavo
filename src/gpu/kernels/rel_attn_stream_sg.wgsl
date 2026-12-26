@@ -4,12 +4,6 @@
 // zero workgroup barriers, zero LDS. Works identically on Wave32 (e.g. RADV cswave32) and Wave64.
 // A dispatch with t == 0 is a probe: it writes (subgroup_size, num_subgroups) to ra_o[0].xy.
 
-@group(0) @binding(0) var<storage, read> ra_qkv: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> ra_kc: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> ra_vc: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> ra_pos: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> ra_o: array<vec4<f32>>;
-
 struct Kv4 {
   k: vec4<f32>,
   v: vec4<f32>,
@@ -32,8 +26,8 @@ fn sum32(v: f32) -> f32 {
   return r + subgroupShuffleXor(r, 16u);
 }
 
-@compute @workgroup_size(64)
-fn rel_attn_stream_sg(
+@compute @workgroup_size(WG)
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
   @builtin(subgroup_invocation_id) sg_lane: u32,

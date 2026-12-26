@@ -3,18 +3,70 @@
 //! specialization axes, shared fragments, and lazy `Slots<K>` caches.
 
 use super::{ACTIVATIONS, HALF, HALF_PACK4};
+use crate::gpu::WEIGHT_TYPES;
 use crate::gpu::formats::GemmWeight;
-use crate::gpu::kernel::{Abi, Axis, Frag, Slots, interface};
+use crate::gpu::kernel::{Abi, Axis, Frag, Interface, Slots, interface, msl_params};
 use crate::gpu::tiers::{FastTier, Matrix16, PortableTile, RowTiling};
-use crate::gpu::{WEIGHT_TYPES, shader};
 
 // Shared GEMM/GEMV fragments (pointer identity deduplicates across the DAG).
-pub(super) static WEIGHTS: Frag = Frag { src: shader::WEIGHTS, uses: &[] };
-pub(super) static GEMM_EPILOGUE: Frag = Frag { src: shader::GEMM_EPILOGUE, uses: &[&ACTIVATIONS] };
-pub(super) static STAGING_F16: Frag = Frag { src: shader::STAGING_F16, uses: &[&HALF_PACK4] };
-pub(super) static STAGING_F32: Frag = Frag { src: shader::STAGING_F32, uses: &[] };
-pub(super) static FAST_STAGE_PACKED: Frag = Frag { src: shader::FAST_STAGE_PACKED, uses: &[] };
-pub(super) static FAST_STAGE_F16: Frag = Frag { src: shader::FAST_STAGE_F16, uses: &[] };
+pub(super) static WEIGHTS: Frag = Frag { src: include_str!("../wgsl/weights.wgsl"), uses: &[] };
+pub(in crate::gpu) static GEMM_EPILOGUE: Frag =
+  Frag { src: include_str!("../wgsl/gemm_epilogue.wgsl"), uses: &[&ACTIVATIONS] };
+pub(super) static STAGING_F16: Frag =
+  Frag { src: include_str!("../wgsl/staging_f16.wgsl"), uses: &[&HALF_PACK4] };
+pub(super) static STAGING_F32: Frag =
+  Frag { src: include_str!("../wgsl/staging_f32.wgsl"), uses: &[] };
+pub(super) static FAST_STAGE_PACKED: Frag =
+  Frag { src: include_str!("../wgsl/fast_stage_packed.wgsl"), uses: &[] };
+pub(super) static FAST_STAGE_F16: Frag =
+  Frag { src: include_str!("../wgsl/fast_stage_f16.wgsl"), uses: &[] };
+
+const METAL_COMMON: &str = include_str!("../gemm_common.metal");
+const GEMM_TENSOR_BODY: &str = include_str!("../gemm_tensor.metal");
+const GEMM_SIMD_BODY: &str = include_str!("../gemm_simd.metal");
+
+const METAL_TENSOR_PRELUDE: &str = concat!(
+  "#include <metal_stdlib>\n",
+  "#include <metal_tensor>\n",
+  "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
+  "using namespace metal;\n",
+  "using namespace mpp::tensor_ops;\n",
+);
+
+const METAL_SIMD_PRELUDE: &str = concat!("#include <metal_stdlib>\n", "using namespace metal;\n");
+
+fn assemble_msl(prelude: &str, parts: &[&str]) -> String {
+  let cap = prelude.len() + 1 + parts.iter().map(|s| s.len() + 2).sum::<usize>();
+  let mut out = String::with_capacity(cap);
+  for p in std::iter::once(prelude).chain(parts.iter().copied()) {
+    out.push_str(p);
+    if !p.ends_with('\n') {
+      out.push('\n');
+    }
+    out.push('\n');
+  }
+  out
+}
+
+pub(in crate::gpu) fn gemm_tensor_source(weights: &[GemmWeight]) -> String {
+  use std::fmt::Write as _;
+  let params = msl_params(Gemm::PARAMS);
+  let mut inst = String::new();
+  for &w in weights {
+    let _ = writeln!(
+      inst,
+      "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);",
+      w.tensor_entry(),
+      w as u8,
+    );
+  }
+  assemble_msl(METAL_TENSOR_PRELUDE, &[&params, METAL_COMMON, GEMM_TENSOR_BODY, &inst])
+}
+
+pub(in crate::gpu) fn gemm_simd_source() -> String {
+  let params = msl_params(Gemm::PARAMS);
+  assemble_msl(METAL_SIMD_PRELUDE, &[&params, METAL_COMMON, GEMM_SIMD_BODY])
+}
 
 pub(super) static GEMM_WTYPE: Frag = Frag { src: "override WTYPE: u32;", uses: &[] };
 pub(super) static GEMM_BIND_A: Frag =

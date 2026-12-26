@@ -1,12 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{Buffer, Gpu, kernels, shader};
+use super::super::{Buffer, Gpu, kernels};
 use super::{HeadNormMode, Pass};
 
 fn cohere(gpu: &Gpu) -> &kernels::Cohere {
-  gpu.kernels.cohere.get_or_init(|| {
-    kernels::Cohere::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup)
-  })
+  gpu.kernels.cohere.get_or_init(|| kernels::Cohere::new(&gpu.device, gpu.use_subgroup(0)))
 }
 
 struct HeadNormArgs<'a> {

@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Dynamic-key P×V accumulator over `fk` (4×f16 packed) matching `shader::emit_pv_acc`.
+// Dynamic-key P×V accumulator over `fk` (4×f16 packed).
 
 fn pv_acc_fk(n_keys: u32, lx: u32, ly: u32) -> PvOut {
   var a0 = vec4(0.0);

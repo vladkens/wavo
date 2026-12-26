@@ -5,8 +5,8 @@ use std::sync::PoisonError;
 use naga::back::{hlsl, msl, pipeline_constants, spv};
 use naga::valid::{Capabilities as Caps, ModuleInfo, ValidationFlags, Validator};
 
-use super::*;
 use crate::gpu::device::{AdapterFacts, COOP, Driver, KernelPlan, Metal8Gemm, Silicon, Vendor};
+use crate::gpu::kernels::{gemm_simd_source, gemm_tensor_source};
 use crate::gpu::tiers::{
   FastGemm, FastTier, Matrix16, Portable, PortableTile, RowTiling, compile_fast, compile_pipeline,
   try_compile, wide_tile,
@@ -170,14 +170,9 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   };
 
   let portable_caps = Caps::IMMEDIATES | Caps::SHADER_FLOAT16_IN_FLOAT32;
-  let subgroup_caps = portable_caps | Caps::SUBGROUP;
   let f16_naga_caps = portable_caps | Caps::SHADER_FLOAT16;
   let coop_caps =
     f16_naga_caps | Caps::SUBGROUP | Caps::SUBGROUP_BARRIER | Caps::COOPERATIVE_MATRIX;
-  let caps_for = |red: Reduction| match red {
-    Reduction::Portable => portable_caps,
-    Reduction::Subgroup => subgroup_caps,
-  };
 
   // Validate all GEMM weight types and 64×32 compact wide tile across F16/F32 staging & CPU.
   for def in [GemmKernel::DEF, GemmWideKernel::DEF] {
@@ -259,19 +254,6 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   for def in [GemmF16Q8Kernel::DEF, GemmF16F16Kernel::DEF, GemmF16F32Kernel::DEF] {
     let src = def.wgsl();
     check_shader(&format!("{}[ROWS=32]", def.name), &src, f16_naga_caps, &[("ROWS", 32.0)]);
-  }
-
-  for (label, src, caps) in [
-    ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
-    ("ops_fast", ops_fast_source(), subgroup_caps),
-  ] {
-    check_shader(label, &src, caps, &[]);
-  }
-
-  for red in [Reduction::Portable, Reduction::Subgroup] {
-    let caps = caps_for(red);
-    let label = format!("ops_test({red:?})");
-    check_shader(&label, &ops_test_source(red), caps, &[]);
   }
 
   for def in crate::gpu::kernels::ALL {
@@ -815,29 +797,56 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
       "Metal epilogue missing case {mode}"
     );
     assert!(
-      GEMM_EPILOGUE.contains(&format!("case {mode}u:")),
+      crate::gpu::kernels::GEMM_EPILOGUE.src.contains(&format!("case {mode}u:")),
       "WGSL epilogue missing case {mode}u"
     );
   }
 }
 
 pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
-  for mode in [PortableGroupSum::PerGroup, PortableGroupSum::WholeGroup] {
-    let src = emit_group_sum(mode, Reduction::Portable);
-    assert!(src.contains("workgroupBarrier();\n  return r;"), "portable {mode:?} group_sum: {src}");
+  use crate::gpu::kernels::{
+    GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG, MAX64, MAX64_SG, REDUCE128,
+    REDUCE128_SG, REDUCE256, REDUCE256_SG,
+  };
+  let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor(", "subgroupShuffle("];
+  for (label, src) in [
+    ("gemm_group_sum", GEMM_GROUP_SUM.src),
+    ("gemm_sum64", GEMM_SUM64.src),
+    ("max64", MAX64.src),
+    ("reduce128", REDUCE128.src),
+    ("reduce256", REDUCE256.src),
+    ("q3b_max32", include_str!("kernels/q3b_max32.wgsl")),
+    ("q3b_reduce256_pair", include_str!("kernels/q3b_reduce256_pair.wgsl")),
+  ] {
+    assert!(
+      src.contains("workgroupBarrier();\n  return r;"),
+      "portable {label} missing trailing barrier before return:\n{src}"
+    );
+    for op in subgroup_ops {
+      assert!(!src.contains(op), "portable {label} contains subgroup op `{op}`");
+    }
   }
-  let narrow = emit_group_sum(PortableGroupSum::PerGroup, Reduction::Subgroup);
+  let narrow = GEMM_GROUP_SUM_SG.src;
   assert!(narrow.contains("if (width == 32u) { return subgroupAdd(s); }"), "{narrow}");
   assert!(narrow.contains("if (width >= 64u) {"), "{narrow}");
   assert!(narrow.contains("red[lid] = s;"), "no portable fallback below 32 lanes: {narrow}");
   assert!(narrow.contains("workgroupBarrier();\n  return r;"), "{narrow}");
-  let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, Reduction::Subgroup);
-  assert!(r256.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return r;"), "{r256}");
-  let pair = emit_reduce256_pair(Reduction::Subgroup);
+  for (label, src, wg) in [
+    ("gemm_sum64_sg", GEMM_SUM64_SG.src, 64),
+    ("max64_sg", MAX64_SG.src, 64),
+    ("reduce128_sg", REDUCE128_SG.src, 128),
+    ("reduce256_sg", REDUCE256_SG.src, 256),
+  ] {
+    let fast_return = format!("if (width >= {wg}u) {{\n    workgroupBarrier();\n    return r;");
+    assert!(src.contains(&fast_return), "{label} missing fast-path barrier:\n{src}");
+    assert!(src.contains("workgroupBarrier();\n  return t;"), "{label}:\n{src}");
+  }
+  let pair = include_str!("kernels/q3b_reduce256_pair_sg.wgsl");
   assert!(
     pair.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return vec2(r0, r1);"),
     "{pair}"
   );
+  assert!(pair.contains("workgroupBarrier();\n  return vec2(t0, t1);"), "{pair}");
 }
 
 pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
@@ -854,13 +863,6 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
       })
     })
   };
-  for (name, src) in [("ops_test", ops_test_source(Reduction::Portable))] {
-    for op in subgroup_ops {
-      assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
-    }
-    assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
-    assert!(!has_tanh_call(&src), "portable {name} contains FXC-unsafe `tanh(`");
-  }
   for def in [
     crate::gpu::kernels::GemmF16Q8Kernel::DEF,
     crate::gpu::kernels::GemmF16F16Kernel::DEF,
@@ -889,26 +891,39 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
 pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   use crate::gpu::kernel::Kernel;
   use crate::gpu::kernels::{
-    ArgmaxMergeKernel, ArgmaxPartKernel, LayerNormKernel, Q3bAttendKernel, Q3bAttendQ8Kernel,
-    Q35ArgmaxBMergeKernel, Q35ArgmaxBPartKernel, RotaryKernel,
+    ArgmaxMergeKernel, ArgmaxPartKernel, ArgmaxRowsKernel, ConvGluFastKernel, LayerNormFastKernel,
+    LayerNormKernel, Q3bAttendKernel, Q3bAttendQ8Kernel, Q35ArgmaxBMergeKernel,
+    Q35ArgmaxBPartKernel, RotaryKernel,
   };
   let argmax_part = ArgmaxPartKernel::DEF.wgsl();
   let argmax_merge = ArgmaxMergeKernel::DEF.wgsl();
+  let argmax_rows = ArgmaxRowsKernel::DEF.wgsl();
   let q35_argmax_part = Q35ArgmaxBPartKernel::DEF.wgsl();
   let q35_argmax_merge = Q35ArgmaxBMergeKernel::DEF.wgsl();
-  let ops_test = ops_test_source(Reduction::Portable);
   for (label, src) in [
     ("argmax_part", &argmax_part),
     ("argmax_merge", &argmax_merge),
+    ("argmax_rows", &argmax_rows),
     ("q35_argmax_b_part", &q35_argmax_part),
     ("q35_argmax_b_merge", &q35_argmax_merge),
-    ("ops_test", &ops_test),
   ] {
     assert_eq!(src.matches("fn argmax_step(").count(), 1, "{label}: argmax_step");
     assert_eq!(src.matches("fn argmax_reduce256(").count(), 1, "{label}: argmax_reduce256");
     assert!(!src.contains("amb_v"), "{label}: stale amb_v declaration");
   }
-  assert!(ops_fast_source().contains("rope_rot("), "ops_fast should reuse rope_rot");
+  assert!(
+    LayerNormFastKernel::DEF.wgsl().contains("rope_rot("),
+    "layer_norm_fast should reuse rope_rot"
+  );
+  assert!(
+    LayerNormFastKernel::DEF.wgsl().contains("normalized("),
+    "layer_norm_fast should reuse normalized"
+  );
+  assert!(
+    ConvGluFastKernel::DEF.wgsl().contains("conv_glu_acc(")
+      && ConvGluFastKernel::DEF.wgsl().contains("silu("),
+    "conv_glu_fast should reuse conv_glu_acc and silu"
+  );
   assert!(LayerNormKernel::DEF.wgsl().contains("rope_rot("), "layer_norm should reuse rope_rot");
   assert!(RotaryKernel::DEF.wgsl().contains("rope_rot("), "rotary should reuse rope_rot");
 
@@ -991,15 +1006,17 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
 pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   use crate::gpu::kernel::{Caps, Def, Frag, Interface, Kernel, msl_params};
   use crate::gpu::kernels::{
-    ArgmaxMergeParams, ArgmaxParams, AttentionFast, AttentionFastKernel, ConvGluKernel,
-    ConvGluParams, ConvGluSgKernel, CopyColsParams, DepthwiseParams, FirstDepthwiseParams,
-    FlashCausal, FlashCausalKernel, FlashCausalParams, FlashCoop8, FlashCoop8Kernel, FlashF16,
-    FlashF16W32Kernel, FlashF16W64Kernel, FlashParams, FlashPortableKernel, FlashSgKernel,
-    FlashVec4, FlattenParams, GroupNormParams, Im2colParams, LayerNormKernel, LayerNormParams,
-    LayerNormSgKernel, MarkParams, PV_ACC, PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2,
-    REDUCE256, REDUCE256_SG, Relative16kKernel, RelativeF16, RelativeF16Kernel,
+    ArgmaxMergeParams, ArgmaxParams, ArgmaxRowsParams, AttentionFast, AttentionFastKernel,
+    CausalConv2dParams, CausalConvGluParams, ConvGlu, ConvGluFastKernel, ConvGluKernel,
+    ConvGluParams, ConvGluSgKernel, CopyColsParams, DepthwiseParams, FddtParams,
+    FirstDepthwiseParams, FlashCausal, FlashCausalKernel, FlashCausalParams, FlashCoop8,
+    FlashCoop8Kernel, FlashF16, FlashF16W32Kernel, FlashF16W64Kernel, FlashParams,
+    FlashPortableKernel, FlashSgKernel, FlashVec4, FlattenParams, GroupNormParams, Im2colParams,
+    LayerNorm, LayerNormFastKernel, LayerNormKernel, LayerNormParams, LayerNormSgKernel,
+    MarkParams, PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2, RelAttnStreamParams,
+    RelAttnStreamSg, RelAttnStreamSgKernel, Relative16kKernel, RelativeF16, RelativeF16Kernel,
     RelativePortableKernel, RelativeVec4, ReluParams, RotaryParams, ScoresParams, Shape,
-    SoftmaxParams, SwigluParams, ValuesParams,
+    ShiftKvCacheParams, SoftmaxParams, SwigluParams, ValuesParams,
   };
 
   // Diamond DAG: shared leaf `A` is referenced via both `B` and `C`, emitted once before both.
@@ -1054,6 +1071,12 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     ("ScoresParams", std::mem::size_of::<ScoresParams>()),
     ("ValuesParams", std::mem::size_of::<ValuesParams>()),
     ("FlashParams", std::mem::size_of::<FlashParams>()),
+    ("ArgmaxRowsParams", std::mem::size_of::<ArgmaxRowsParams>()),
+    ("FddtParams", std::mem::size_of::<FddtParams>()),
+    ("CausalConv2dParams", std::mem::size_of::<CausalConv2dParams>()),
+    ("CausalConvGluParams", std::mem::size_of::<CausalConvGluParams>()),
+    ("RelAttnStreamParams", std::mem::size_of::<RelAttnStreamParams>()),
+    ("ShiftKvCacheParams", std::mem::size_of::<ShiftKvCacheParams>()),
   ] {
     assert!(size > 0 && size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name}: {size} B");
     assert_eq!(size % 4, 0, "{name}: {size} B not 4-byte aligned");
@@ -1082,84 +1105,30 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   check_probe(ProbeSpec::of_interface::<RelativeVec4>(None), 3, 2, 7);
   check_probe(ProbeSpec::of_interface::<RelativeF16>(None), 4, 3, 7);
   check_probe(ProbeSpec::of_interface::<AttentionFast>(None), 4, 3, 7);
-
-  // Split fragments stay in sync with `shader::emit`.
-  let norm = |s: &str| {
-    s.lines()
-      .map(str::trim)
-      .filter(|l| !l.is_empty() && !l.starts_with("//"))
-      .collect::<Vec<_>>()
-      .join("\n")
-  };
-  let want_reduce = format!(
-    "var<workgroup> red: array<f32, 256>;\n{}",
-    emit::emit_reduce("reduce", 256, "red", emit::ReduceOp::Dynamic, Reduction::Portable)
-  );
-  assert_eq!(norm(REDUCE256.src), norm(&want_reduce), "reduce256.wgsl drifted from emit_reduce");
-  let want_reduce_sg = format!(
-    "var<workgroup> red: array<f32, 256>;\n{}",
-    emit::emit_reduce("reduce", 256, "red", emit::ReduceOp::Dynamic, Reduction::Subgroup)
-  );
-  assert_eq!(
-    norm(REDUCE256_SG.src),
-    norm(&want_reduce_sg),
-    "reduce256_sg.wgsl drifted from emit_reduce"
-  );
-
-  // GEMM reduction & gemv_b8* split fragments stay in sync with `shader::emit` / `gemv_b8`.
-  use crate::gpu::kernels::{
-    GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG, GemvB8Kernel, GemvB8RmsKernel,
-    GemvB8RmsSwiGluKernel,
-  };
-  for (label, frag, want) in [
-    (
-      "gemm_group_sum",
-      GEMM_GROUP_SUM.src,
-      emit::emit_group_sum(PortableGroupSum::PerGroup, Reduction::Portable),
-    ),
-    (
-      "gemm_group_sum_sg",
-      GEMM_GROUP_SUM_SG.src,
-      emit::emit_group_sum(PortableGroupSum::PerGroup, Reduction::Subgroup),
-    ),
-    (
-      "gemm_sum64",
-      GEMM_SUM64.src,
-      emit::emit_reduce("sum64", 64, "red", ReduceOp::Sum, Reduction::Portable),
-    ),
-    (
-      "gemm_sum64_sg",
-      GEMM_SUM64_SG.src,
-      emit::emit_reduce("sum64", 64, "red", ReduceOp::Sum, Reduction::Subgroup),
-    ),
-  ] {
-    assert_eq!(norm(frag), norm(&want), "{label}.wgsl drifted from emitter");
-  }
-  for (kind, entry, body) in [
-    (gemv_b8::B8Kind::Plain, "fn gemv_b8(", GemvB8Kernel::DEF.body),
-    (gemv_b8::B8Kind::Rms, "fn gemv_b8_rms(", GemvB8RmsKernel::DEF.body),
-    (gemv_b8::B8Kind::RmsSwiGlu, "fn gemv_b8_rms_swiglu(", GemvB8RmsSwiGluKernel::DEF.body),
-  ] {
-    let want = gemv_b8::emit_gemv_b8(kind)
-      .replace("@workgroup_size(128)", "@workgroup_size(WG)")
-      .replace(entry, "fn main(");
-    assert_eq!(norm(body), norm(&want), "{entry} drifted from emit_gemv_b8");
-  }
+  check_probe(ProbeSpec::of_interface_out::<LayerNorm>(None, 3), 6, 3, 4);
+  check_probe(ProbeSpec::of_interface::<ConvGlu>(None), 6, 5, 4);
+  check_probe(ProbeSpec::of_interface::<RelAttnStreamSg>(None), 5, 4, 6);
 
   // `ops` / `spatial` shared helper dedup and subgroup capability gates.
-  for def in [LayerNormKernel::DEF, LayerNormSgKernel::DEF] {
+  for def in [LayerNormKernel::DEF, LayerNormSgKernel::DEF, LayerNormFastKernel::DEF] {
     let wgsl = def.wgsl();
-    assert_eq!(wgsl.matches("fn reduce(").count(), 1, "{}: duplicate reduce", def.name);
+    assert!(wgsl.matches("fn reduce(").count() <= 1, "{}: duplicate reduce", def.name);
     assert_eq!(wgsl.matches("fn normalized(").count(), 1, "{}: duplicate normalized", def.name);
     assert_eq!(wgsl.matches("fn rope_rot(").count(), 1, "{}: duplicate rope_rot", def.name);
   }
-  for def in [ConvGluKernel::DEF, ConvGluSgKernel::DEF] {
+  for def in [ConvGluKernel::DEF, ConvGluSgKernel::DEF, ConvGluFastKernel::DEF] {
     let wgsl = def.wgsl();
-    assert_eq!(wgsl.matches("fn reduce(").count(), 1, "{}: duplicate reduce", def.name);
+    assert!(wgsl.matches("fn reduce(").count() <= 1, "{}: duplicate reduce", def.name);
     assert_eq!(wgsl.matches("fn conv_glu_acc(").count(), 1, "{}: duplicate conv_glu_acc", def.name);
     assert_eq!(wgsl.matches("fn silu(").count(), 1, "{}: duplicate silu", def.name);
   }
-  for def in [LayerNormSgKernel::DEF, ConvGluSgKernel::DEF] {
+  for def in [
+    LayerNormSgKernel::DEF,
+    LayerNormFastKernel::DEF,
+    ConvGluSgKernel::DEF,
+    ConvGluFastKernel::DEF,
+    RelAttnStreamSgKernel::DEF,
+  ] {
     let m = naga::front::wgsl::parse_str(&def.wgsl()).expect("subgroup op parses");
     assert!(
       Validator::new(ValidationFlags::all(), Caps::PORTABLE.to_naga()).validate(&m).is_err(),
@@ -1168,16 +1137,13 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     );
   }
 
-  let want_pv = emit::emit_pv_acc("pv_acc_fk", "fk", true, None);
-  assert_eq!(norm(PV_ACC.src), norm(&want_pv), "pv_acc.wgsl drifted from emit_pv_acc");
-  for (label, frag, name, buf, packed) in [
-    ("PV_ACC_FK_32", &PV_ACC_FK_32, "pv_acc_fk", "fk", true),
-    ("PV_ACC_FK_F32", &PV_ACC_FK_F32, "pv_acc_fk", "fk", false),
-    ("PV_ACC_RQ", &PV_ACC_RQ, "pv_acc_rq", "rq", false),
-    ("PV_ACC_RR2", &PV_ACC_RR2, "pv_acc_rr2", "rr2", true),
+  for (label, frag) in [
+    ("PV_ACC_FK_32", &PV_ACC_FK_32),
+    ("PV_ACC_FK_F32", &PV_ACC_FK_F32),
+    ("PV_ACC_RQ", &PV_ACC_RQ),
+    ("PV_ACC_RR2", &PV_ACC_RR2),
   ] {
-    let want = emit::emit_pv_acc(name, buf, packed, Some(32));
-    assert_eq!(norm(frag.src), norm(&want), "{label} drifted from emit_pv_acc");
+    assert_eq!(frag.src.matches("for (var j = 0u; j < 32u; j++)").count(), 1, "{label} loop");
   }
 
   // Attention Frag DAG dedup: shared helpers appear once per module.
@@ -1289,17 +1255,17 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     DecodeAttendSgKernel, DecodeCombineSgKernel, DecodePackParams, G3AttendParams, G3GegluParams,
     G3KvPackParams, G3RmsAddParams, G3ScaleParams, G4AttendParams, G4AttendRowsPosSgKernel,
     G4AttendRowsSgKernel, G4GeluMulParams, G4HeadNormRowsParams, G4HeadNormRowsSgKernel,
-    G4PackParams, G4PleParams, G4RmsAddScaleParams, G4RmsAddScaleSgKernel, Im2col2dFlags, MAX64,
-    MAX64_SG, Q3bAttendParams, Q3bAttendQ8SgKernel, Q3bAttendSgKernel, Q3bCombineSgKernel,
-    Q3bHeadsTpw, Q3bPackQ8AtSgKernel, Q3bPackQ8Params, Q3bQkvNormPackQ8SgKernel,
-    Q3bQkvNormPackSgKernel, Q3bQkvParams, Q3bRopeSpec, Q35ArgmaxBMergeParams, Q35ArgmaxBPartParams,
-    Q35AttendBParams, Q35AttendGatedBSgKernel, Q35AttendGatedSgKernel, Q35AttendParams,
-    Q35AttnPrepBParams, Q35AttnPrepBSgKernel, Q35AttnPrepParams, Q35AttnPrepSgKernel, Q35BaLayout,
+    G4PackParams, G4PleParams, G4RmsAddScaleParams, G4RmsAddScaleSgKernel, Im2col2dFlags,
+    Q3bAttendParams, Q3bAttendQ8SgKernel, Q3bAttendSgKernel, Q3bCombineSgKernel, Q3bHeadsTpw,
+    Q3bPackQ8AtSgKernel, Q3bPackQ8Params, Q3bQkvNormPackQ8SgKernel, Q3bQkvNormPackSgKernel,
+    Q3bQkvParams, Q3bRopeSpec, Q35ArgmaxBMergeParams, Q35ArgmaxBPartParams, Q35AttendBParams,
+    Q35AttendGatedBSgKernel, Q35AttendGatedSgKernel, Q35AttendParams, Q35AttnPrepBParams,
+    Q35AttnPrepBSgKernel, Q35AttnPrepParams, Q35AttnPrepSgKernel, Q35BaLayout,
     Q35CombineGatedBSgKernel, Q35CombineGatedSgKernel, Q35ConvBParams, Q35ConvParams,
     Q35CopyU32Params, Q35GdnPrepParams, Q35GdnPrepSgKernel, Q35GdnRecurBParams,
     Q35GdnRecurBSgKernel, Q35GdnRecurParams, Q35GdnRecurSgKernel, Q35HeadCounts, Q35HeadLane,
     Q35HeadRope, Q35IncPosParams, Q35NormGatedParams, Q35NormGatedSgKernel, Q35RowsReset,
-    REDUCE128, REDUCE128_SG, TigerAddPackResParams, TigerAvgPool5HParams, TigerAvgPoolAddHParams,
+    TigerAddPackResParams, TigerAvgPool5HParams, TigerAvgPoolAddHParams,
     TigerConcatTransposeParams, TigerDwConvFlags, TigerDwConvParams, TigerDwImsParams,
     TigerDwPairParams, TigerGlobLnParams, TigerLnAddResTransposeParams, TigerLnResParams,
     TigerOutProjPostParams, TigerQkvPostParams, TigerScatterCtxParams, TigerScatterFlag,
@@ -1415,43 +1381,6 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     assert_eq!(size, expected, "{name} byte size drifted");
     assert!(size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name} exceeds 32 B");
     assert_eq!(size % 4, 0, "{name} not 4-byte aligned");
-  }
-
-  for (label, frag, want) in [
-    ("max64", MAX64.src, emit::emit_reduce("max64", 64, "red", ReduceOp::Max, Reduction::Portable)),
-    (
-      "max64_sg",
-      MAX64_SG.src,
-      emit::emit_reduce("max64", 64, "red", ReduceOp::Max, Reduction::Subgroup),
-    ),
-    (
-      "reduce128",
-      REDUCE128.src,
-      emit::emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, Reduction::Portable),
-    ),
-    (
-      "reduce128_sg",
-      REDUCE128_SG.src,
-      emit::emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, Reduction::Subgroup),
-    ),
-    ("q3b_max32", include_str!("../kernels/q3b_max32.wgsl"), emit::emit_max32(Reduction::Portable)),
-    (
-      "q3b_max32_sg",
-      include_str!("../kernels/q3b_max32_sg.wgsl"),
-      emit::emit_max32(Reduction::Subgroup),
-    ),
-    (
-      "q3b_reduce256_pair",
-      include_str!("../kernels/q3b_reduce256_pair.wgsl"),
-      emit::emit_reduce256_pair(Reduction::Portable),
-    ),
-    (
-      "q3b_reduce256_pair_sg",
-      include_str!("../kernels/q3b_reduce256_pair_sg.wgsl"),
-      emit::emit_reduce256_pair(Reduction::Subgroup),
-    ),
-  ] {
-    assert_eq!(norm(frag), norm(&want), "{label}.wgsl drifted from emitter");
   }
 
   for def in crate::gpu::kernels::ALL {

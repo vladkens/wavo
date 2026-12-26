@@ -1,8 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Declarative GPU kernel interfaces, fragments, and tier chains built on [`super::kernel`].
 
+use super::KernelId;
 use super::kernel::{Abi, Candidate, Caps, Facts, Frag, Op, Slots, interface, kernels, packed};
-use super::{KernelId, shader};
 
 mod attention;
 mod cohere;
@@ -10,6 +10,8 @@ mod decode;
 mod gemm;
 mod gemma3;
 mod gemma4;
+#[cfg(test)]
+mod ops_test;
 mod qwen35;
 mod qwen3_batch;
 mod tiger;
@@ -43,19 +45,20 @@ pub(super) use gemm::{
   BatchCap, CompactReset, Embed, EmbedBind, F16Rows, FastRowM8, FastRowM16, FastW64Axis, Gemm,
   GemmBind, GemmCompactParams, GemmF16Exact, GemmF16F16, GemmF16F16Bind, GemmF16F32,
   GemmF16F32Bind, GemmF16Ovf, GemmF16OvfBind, GemmF16Q8, GemmF16Q8Bind, GemmKernels, GemmParams,
-  GemmTile, GemvKernels, fast_gemm_constants, fast_gemm_def,
+  GemmTile, GemvKernels, fast_gemm_constants, fast_gemm_def, gemm_simd_source, gemm_tensor_source,
 };
 use gemm::{
   COOP8_F16_ALIASES, COOP16_F16_ALIASES, F16_GEMM_HELPERS, F16_Q8_HELPERS, FAST_STAGE_F16,
   FAST_STAGE_PACKED, GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_BIND_W, GEMM_DOT_K, GEMM_DOT8,
-  GEMM_EPILOGUE, GEMM_F16_16K_EXACT_TILE, GEMM_F16_16K_TILE, GEMM_F16_TILE, GEMM_LOAD_W8,
-  GEMM_RED256, GEMM_W_WORDS, GEMM_WTYPE, GEMV_B8_LDS, GEMV_B8_Q_RED, STAGING_F16, STAGING_F32,
-  WEIGHTS,
+  GEMM_F16_16K_EXACT_TILE, GEMM_F16_16K_TILE, GEMM_F16_TILE, GEMM_LOAD_W8, GEMM_RED256,
+  GEMM_W_WORDS, GEMM_WTYPE, GEMV_B8_LDS, GEMV_B8_Q_RED, STAGING_F16, STAGING_F32, WEIGHTS,
 };
-#[cfg(test)]
-pub(super) use gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
 #[cfg(not(test))]
-use gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
+use gemm::{GEMM_EPILOGUE, GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
+#[cfg(test)]
+pub(super) use gemm::{
+  GEMM_EPILOGUE, GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG,
+};
 pub(super) use gemma3::{
   G3Attend, G3AttendBind, G3AttendParams, G3Combine, G3CombineBind, G3Geglu, G3GegluBind,
   G3GegluParams, G3KvPack, G3KvPackBind, G3KvPackParams, G3RmsAdd, G3RmsAddBind, G3RmsAddParams,
@@ -67,6 +70,16 @@ pub(super) use gemma4::{
   G4GeluMulParams, G4HeadNormRows, G4HeadNormRowsBind, G4HeadNormRowsParams, G4Pack, G4PackBind,
   G4PackParams, G4PackRows, G4PackRowsBind, G4Ple, G4PleBind, G4PleParams, G4RmsAddScale,
   G4RmsAddScaleBind, G4RmsAddScaleParams, Gemma4,
+};
+#[cfg(test)]
+pub(super) use ops_test::{
+  AddInplaceBind, AddInplaceKernel, ArgmaxRowsBind, ArgmaxRowsKernel, ArgmaxRowsParams,
+  CausalConv2dBind, CausalConv2dKernel, CausalConv2dParams, CausalConvGluP1Bind,
+  CausalConvGluP1Kernel, CausalConvGluP2Bind, CausalConvGluP2Kernel, CausalConvGluParams,
+  Fddt4Bind, Fddt4Kernel, FddtBind, FddtKernel, FddtParams, OpsTest, RelAttnStreamBind,
+  RelAttnStreamKernel, RelAttnStreamParams, RelAttnStreamSg, RelAttnStreamSgBind,
+  RelAttnStreamSgKernel, ScaleRowsBind, ScaleRowsKernel, ShiftKvCacheBind, ShiftKvCacheKernel,
+  ShiftKvCacheParams,
 };
 use qwen3_batch::{
   Q3B_HEADS_TPW, Q3B_KV_DOT_K_PAIR, Q3B_KV_V_ACC_PAIR, Q3B_MAX32, Q3B_MAX32_SG, Q3B_NORM_ROPE,
@@ -121,16 +134,35 @@ pub(super) use zap::{
   ZapZero, ZapZeroBind, ZapZeroParams,
 };
 
-pub(super) static HALF: Frag = Frag { src: shader::HALF, uses: &[] };
-pub(super) static HALF_PACK4: Frag = Frag { src: shader::HALF_PACK4, uses: &[] };
-pub(super) static LANE_REDUCE8: Frag = Frag { src: shader::LANE_REDUCE8, uses: &[] };
-pub(super) static FLASH_SG_TILE: Frag = Frag { src: shader::FLASH_SG_TILE, uses: &[&HALF_PACK4] };
-pub(super) static STORE_FP: Frag = Frag { src: shader::STORE_FP, uses: &[] };
-pub(super) static PV_OUT: Frag = Frag { src: shader::PV_OUT_STRUCT, uses: &[] };
+const STORE_FP_SRC: &str = "\
+fn store_fp(lx: u32, ly: u32, e0: vec4<f32>, e1: vec4<f32>) {
+  fp[4u * lx * 16u + ly] = vec2(e0.x, e1.x);
+  fp[(4u * lx + 1u) * 16u + ly] = vec2(e0.y, e1.y);
+  fp[(4u * lx + 2u) * 16u + ly] = vec2(e0.z, e1.z);
+  fp[(4u * lx + 3u) * 16u + ly] = vec2(e0.w, e1.w);
+}";
+
+const PV_OUT_STRUCT_SRC: &str = "\
+struct PvOut {
+  a0: vec4<f32>,
+  b0: vec4<f32>,
+  a1: vec4<f32>,
+  b1: vec4<f32>,
+}";
+
+pub(super) static HALF: Frag = Frag { src: include_str!("../wgsl/half.wgsl"), uses: &[] };
+pub(super) static HALF_PACK4: Frag =
+  Frag { src: include_str!("../wgsl/half_pack4.wgsl"), uses: &[] };
+pub(super) static LANE_REDUCE8: Frag =
+  Frag { src: include_str!("../wgsl/lane_reduce8.wgsl"), uses: &[] };
+pub(super) static FLASH_SG_TILE: Frag =
+  Frag { src: include_str!("../wgsl/flash_sg_tile.wgsl"), uses: &[&HALF_PACK4] };
+pub(super) static STORE_FP: Frag = Frag { src: STORE_FP_SRC, uses: &[] };
+pub(super) static PV_OUT: Frag = Frag { src: PV_OUT_STRUCT_SRC, uses: &[] };
 pub(super) static PV_ACC: Frag =
   Frag { src: include_str!("pv_acc.wgsl"), uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE] };
-pub(super) static REDUCE256: Frag = Frag { src: shader::REDUCE256, uses: &[] };
-pub(super) static REDUCE256_SG: Frag = Frag { src: shader::REDUCE256_SG, uses: &[] };
+pub(super) static REDUCE256: Frag = Frag { src: include_str!("reduce256.wgsl"), uses: &[] };
+pub(super) static REDUCE256_SG: Frag = Frag { src: include_str!("reduce256_sg.wgsl"), uses: &[] };
 pub(super) static RED128: Frag = Frag { src: "var<workgroup> red: array<f32, 128>;", uses: &[] };
 pub(super) static MAX64: Frag = Frag { src: include_str!("max64.wgsl"), uses: &[&GEMM_RED256] };
 pub(super) static MAX64_SG: Frag =
@@ -143,13 +175,17 @@ pub(super) static KV_DOT_K: Frag = Frag { src: include_str!("kv_dot_k.wgsl"), us
 pub(super) static KV_DOT_K_T: Frag = Frag { src: include_str!("kv_dot_k_t.wgsl"), uses: &[] };
 pub(super) static KV_V_ACC: Frag = Frag { src: include_str!("kv_v_acc.wgsl"), uses: &[] };
 pub(super) static LANE_PHYS: Frag = Frag { src: include_str!("lane_phys.wgsl"), uses: &[] };
-pub(super) static ROW1024: Frag = Frag { src: shader::ROW1024, uses: &[] };
-pub(super) static ACTIVATIONS: Frag = Frag { src: shader::ACTIVATIONS, uses: &[] };
-pub(super) static ROPE: Frag = Frag { src: shader::ROPE, uses: &[] };
-pub(super) static ARGMAX: Frag = Frag { src: shader::ARGMAX, uses: &[] };
-pub(super) static ARGMAX_SCAN: Frag = Frag { src: shader::ARGMAX_SCAN, uses: &[&ARGMAX] };
-pub(super) static NORMALIZED: Frag = Frag { src: shader::NORM_HELPER, uses: &[] };
-pub(super) static CONV_GLU_ACC: Frag = Frag { src: shader::CONV_GLU_HELPER, uses: &[] };
+pub(super) static ROW1024: Frag = Frag { src: "var<workgroup> row: array<f32, 1024>;", uses: &[] };
+pub(super) static ACTIVATIONS: Frag =
+  Frag { src: include_str!("../wgsl/activations.wgsl"), uses: &[] };
+pub(super) static ROPE: Frag = Frag { src: include_str!("../wgsl/rope.wgsl"), uses: &[] };
+pub(super) static ARGMAX: Frag = Frag { src: include_str!("../wgsl/argmax.wgsl"), uses: &[] };
+pub(super) static ARGMAX_SCAN: Frag =
+  Frag { src: include_str!("../wgsl/argmax_scan.wgsl"), uses: &[&ARGMAX] };
+pub(super) static NORMALIZED: Frag =
+  Frag { src: include_str!("../wgsl/norm_helper.wgsl"), uses: &[] };
+pub(super) static CONV_GLU_ACC: Frag =
+  Frag { src: include_str!("../wgsl/conv_glu_helper.wgsl"), uses: &[] };
 pub(super) static HALF_DIM: Frag =
   Frag { src: "fn half(n: u32) -> u32 { return (n - 1u) / 2u + 1u; }", uses: &[] };
 
@@ -305,6 +341,7 @@ interface! {
 }
 
 kernels! {
+  @emit PROD_ALL;
   /// Tiled subgroup causal GQA flash attention (32×32 tiles, 8 KiB LDS, `head_dim <= 128`).
   FlashCausalKernel = "flash_causal": FlashCausal {
     body: "flash_causal.wgsl",
@@ -341,6 +378,15 @@ kernels! {
     axis: (),
     grid: |p| [p.t, 1, 1],
   }
+  /// Fast 4-row-per-workgroup subgroup LayerNorm (`layer_norm_fast.wgsl`).
+  LayerNormFastKernel = "layer_norm_fast": LayerNorm {
+    body: "layer_norm_fast.wgsl",
+    uses: [NORMALIZED, ROPE],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(4), 1, 1],
+  }
   /// Portable 1D conv `im2col` padded to 32-column multiples.
   Im2colKernel = "im2col": Im2col {
     body: "im2col.wgsl",
@@ -371,6 +417,15 @@ kernels! {
     wg: 256,
     axis: (),
     grid: |p| [p.t, 1, 1],
+  }
+  /// Fast 4-frame-per-workgroup subgroup Conformer conv module (`conv_glu_fast.wgsl`).
+  ConvGluFastKernel = "conv_glu_fast": ConvGlu {
+    body: "conv_glu_fast.wgsl",
+    uses: [ACTIVATIONS, CONV_GLU_ACC],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(4), 1, 1],
   }
   /// Portable in-place GPT-J / GPT-NeoX rotary embedding.
   RotaryKernel = "rotary": Rotary {
@@ -1926,6 +1981,29 @@ kernels! {
     grid: |p| tiger_grid_2d(p.rows),
   }
 }
+
+#[cfg(test)]
+const ALL_COUNT: usize = PROD_ALL.len() + ops_test::ALL.len();
+
+#[cfg(test)]
+const ALL_BUF: [&crate::gpu::kernel::Def; ALL_COUNT] = {
+  let mut out = [PROD_ALL[0]; ALL_COUNT];
+  let mut i = 0;
+  while i < PROD_ALL.len() {
+    out[i] = PROD_ALL[i];
+    i += 1;
+  }
+  let mut j = 0;
+  while j < ops_test::ALL.len() {
+    out[i + j] = ops_test::ALL[j];
+    j += 1;
+  }
+  out
+};
+
+/// Every declared kernel (production and `#[cfg(test)]`), so shader validation cannot skip one.
+#[cfg(test)]
+pub(super) const ALL: &[&crate::gpu::kernel::Def] = &ALL_BUF;
 
 /// Shared explicit layouts and lazy pipeline caches for `ops` and `spatial` kernels.
 pub(super) struct OpsKernels {

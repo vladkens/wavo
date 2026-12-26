@@ -599,10 +599,18 @@ macro_rules! kernels {
     body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
     axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
   })+) => {
+    crate::gpu::kernel::kernels!(@emit ALL; $($(#[$doc])* $ty = $name: $abi {
+      body: $body, uses: [$($frag),*], needs: $needs, wg: $wg, axis: $axis, grid: |$p| $grid,
+    })+);
+  };
+  (@emit $all:ident; $($(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
+    body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
+    axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
+  })+) => {
     $(
       $(#[$doc])*
       #[derive(Clone, Copy)]
-      pub(super) struct $ty;
+      pub(in crate::gpu) struct $ty;
 
       impl crate::gpu::kernel::Kernel for $ty {
         type Abi = $abi;
@@ -625,9 +633,9 @@ macro_rules! kernels {
       }
     )+
 
-    /// Every declared kernel, so shader validation cannot skip one.
+    /// Every declared kernel in this module, so shader validation cannot skip one.
     #[cfg(test)]
-    pub(super) const ALL: &[&crate::gpu::kernel::Def] =
+    pub(super) const $all: &[&crate::gpu::kernel::Def] =
       &[$(<$ty as crate::gpu::kernel::Kernel>::DEF),+];
   };
 }

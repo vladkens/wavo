@@ -9,15 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 mod device;
 mod formats;
 mod kernel;
+#[cfg(test)]
+pub(crate) mod kernel_tests;
 mod kernels;
-mod shader;
 pub(crate) use device::Vram;
 pub use device::debug_kernels;
 use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
 use formats::{PackedWeight, WeightClass};
-use shader::Reduction;
 #[cfg(test)]
-pub(crate) use shader::tests as shader_checks;
+pub(crate) use kernel_tests as shader_checks;
 use wgpu::BindGroup;
 pub use wgpu::Buffer;
 
@@ -813,8 +813,6 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 }
 
 mod tiers;
-#[cfg(test)]
-use tiers::compile_pipeline;
 use tiers::{
   AttentionTier, ByWeight, CompileResult, Decoder, Fast, FastGemm, FastPipelines, FastTier,
   GemmPair, GemmWeight, MatrixSize, MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile,
@@ -1497,8 +1495,8 @@ impl Gpu {
       ),
     };
     let specs = [
-      ProbeSpec::layer_norm(layer_norm.as_ref()),
-      ProbeSpec::conv_glu(conv_glu.as_ref()),
+      ProbeSpec::of_interface_out::<kernels::LayerNorm>(layer_norm.as_ref(), 3),
+      ProbeSpec::of_interface::<kernels::ConvGlu>(conv_glu.as_ref()),
       flash_spec,
       rel_spec,
     ];
@@ -1641,10 +1639,8 @@ impl Gpu {
 
   #[cfg(test)]
   fn probe_rel_attn_stream(&self) -> Option<Pipeline> {
-    let pipe =
-      compile_pipeline(&self.device, &shader::rel_attn_stream_sg_source(), "rel_attn_stream_sg")
-        .ok()?;
-    let spec = ProbeSpec { pipeline: Some(&pipe), bindings: 5, output: 4, params: 8 };
+    let pipe = kernel::compile_kernel::<kernels::RelAttnStreamSgKernel>(&self.device).ok()?;
+    let spec = ProbeSpec::of_interface::<kernels::RelAttnStreamSg>(Some(&pipe));
     let got = self.run_probes_raw(&[spec]).ok()?;
     let [res] = *got.as_slice() else {
       return None;
@@ -2156,12 +2152,8 @@ impl Gpu {
     self.fast.gemm.as_ref().map_or(0, FastGemm::compiled_count)
   }
 
-  fn reduction(&self, min_wave: u32) -> Reduction {
-    if self.device.features().contains(wgpu::Features::SUBGROUP) && self.subgroups[0] >= min_wave {
-      Reduction::Subgroup
-    } else {
-      Reduction::Portable
-    }
+  fn use_subgroup(&self, min_wave: u32) -> bool {
+    self.device.features().contains(wgpu::Features::SUBGROUP) && self.subgroups[0] >= min_wave
   }
 
   /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.
@@ -2455,7 +2447,7 @@ enum CompiledFast {
 /// Compiles `gemm_tensor.metal` from source; returns the error text if it fails.
 fn compile_tensor(device: &wgpu::Device) -> CompileResult<TensorGemm> {
   // One instantiation per weight type, generated from the registry.
-  let source = shader::gemm_tensor_source(&GemmWeight::ALL);
+  let source = kernels::gemm_tensor_source(&GemmWeight::ALL);
   let (cast, gemm) = compile_msl(device, &source, true, &GemmWeight::ALL)?;
   let cast = cast.ok_or_else(|| RejectionReason::Compile("missing cast pipeline".to_owned()))?;
   Ok(TensorGemm { cast, gemm })
@@ -2467,7 +2459,7 @@ const SIMD_WEIGHTS: [GemmWeight; 3] = [GemmWeight::F32, GemmWeight::F16, GemmWei
 
 /// Compiles `gemm_simd.metal`'s three weight kernels; returns the error text if it fails.
 fn compile_simd(device: &wgpu::Device) -> CompileResult<ByWeight<Pipeline>> {
-  compile_msl(device, &shader::gemm_simd_source(), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
+  compile_msl(device, &kernels::gemm_simd_source(), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
 }
 
 /// Compiles `source`'s GEMMs for `weights` (and `cast`, if `cast`); returns the error text if it
@@ -2573,6 +2565,7 @@ pub(super) fn shared_pipeline_layout(
   (group, layout)
 }
 
+#[cfg(test)]
 fn pipeline(
   device: &wgpu::Device,
   module: &wgpu::ShaderModule,
@@ -2663,7 +2656,7 @@ mod metal_simd_tests {
   /// exactly [`SIMD_WEIGHTS`].
   #[test]
   fn simd_weights_match_the_metal_exports() {
-    let source = super::shader::gemm_simd_source();
+    let source = super::kernels::gemm_simd_source();
     let exports: Vec<&str> = source
       .split("host_name(\"")
       .skip(1)

@@ -1,12 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{ATTEND_KEYS, Buffer, Gpu, kernels, shader};
+use super::super::{ATTEND_KEYS, Buffer, Gpu, kernels};
 use super::{HeadNormMode, Pass};
 
 fn qwen3_batch(gpu: &Gpu) -> &kernels::Qwen3Batch {
-  gpu.kernels.qwen3_batch.get_or_init(|| {
-    kernels::Qwen3Batch::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup)
-  })
+  gpu.kernels.qwen3_batch.get_or_init(|| kernels::Qwen3Batch::new(&gpu.device, gpu.use_subgroup(0)))
 }
 
 /// Most parts `attend_b`/`attend_b_q8` split a lane's keys into once the grid already fills a

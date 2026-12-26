@@ -1,13 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{Buffer, Channels, Gpu, kernels, shader};
+use super::super::{Buffer, Channels, Gpu, kernels};
 use super::Pass;
 
 fn zap(gpu: &Gpu) -> &kernels::Zap {
-  gpu
-    .kernels
-    .zap
-    .get_or_init(|| kernels::Zap::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup))
+  gpu.kernels.zap.get_or_init(|| kernels::Zap::new(&gpu.device, gpu.use_subgroup(0)))
 }
 
 /// Parameters for [`Pass::im2col2d`].
