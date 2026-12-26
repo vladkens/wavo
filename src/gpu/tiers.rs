@@ -4,10 +4,12 @@ use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{Abi, ActiveOp, Slots};
-use super::kernels::{FlashCausal, Softmax, SoftmaxKernel};
+use super::kernels::{FlashCausal, OpsKernels, Softmax, SoftmaxKernel};
 use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
 use super::pipelines::{GemvCache, LazyByWeight};
-use super::shader::{self, FastStage, Reduction, WtStaging};
+#[cfg(test)]
+use super::shader::Reduction;
+use super::shader::{self, FastStage, WtStaging};
 use super::{
   Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES, module,
   pipeline,
@@ -292,9 +294,7 @@ impl OpsTest {
 /// The portable kernels, which every adapter runs; `Fast` replaces some of them.
 pub(super) struct Portable {
   pub(super) gemm: PortableGemm,
-  pub(super) layer_norm: Pipeline,
-  pub(super) im2col: Pipeline,
-  pub(super) conv_glu: Pipeline,
+  pub(super) ops: OpsKernels,
   /// `None` when the adapter's workgroup memory can't hold them (16 KiB GPUs): attention then
   /// keeps the scores in memory, as it already does for wider heads.
   pub(super) flash: Option<Pipeline>,
@@ -304,18 +304,6 @@ pub(super) struct Portable {
   pub(super) softmax_abi: Abi<Softmax>,
   pub(super) softmax: Slots<SoftmaxKernel>,
   pub(super) values: Pipeline,
-  pub(super) depthwise: Pipeline,
-  pub(super) first_depthwise: Pipeline,
-  pub(super) flatten: Pipeline,
-  pub(super) rope: Pipeline,
-  pub(super) group_norm: Pipeline,
-  pub(super) swiglu: Pipeline,
-  pub(super) relu: Pipeline,
-  pub(super) argmax: Pipeline,
-  pub(super) argmax_part: Pipeline,
-  pub(super) argmax_merge: Pipeline,
-  pub(super) mark: Pipeline,
-  pub(super) copy_cols: Pipeline,
   /// Compiled on first use in tests only: test-only `ops_test.wgsl` kernels.
   #[cfg(test)]
   ops_test: OnceLock<OpsTest>,
@@ -424,7 +412,7 @@ impl Portable {
   ) -> (wgpu::ShaderModule, PortableGemm) {
     let cpu_tile = matches!(tile, PortableTile::Cpu);
     let gemm_module =
-      module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, cpu_tile));
+      module(device, &shader::gemm_source(WtStaging::F16, shader::Reduction::Portable, cpu_tile));
     let gemm = PortableGemm::F32 { module: gemm_module.clone(), pipes: LazyByWeight::new(), tile };
     (gemm_module, gemm)
   }
@@ -455,7 +443,8 @@ impl Portable {
     };
     let (cols, rows) = wide_tile(tile, device.limits().max_compute_workgroup_storage_size);
     let pipes = self.gemm_wide.get_or_init(|| {
-      let m = module(device, &shader::gemm_source(WtStaging::F32, Reduction::Portable, false));
+      let m =
+        module(device, &shader::gemm_source(WtStaging::F32, shader::Reduction::Portable, false));
       ByWeight::new(|w| Self::compile_gemm_tile_pipe(device, &m, cols, rows, w))
     });
     (
@@ -470,9 +459,8 @@ impl Portable {
     gemm_mode: PortableGemmMode,
   ) -> Result<(Self, Vec<KernelRejection>)> {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
-    let ops = module(device, &shader::ops_source(Reduction::Portable));
     let attention = module(device, &shader::attention_source());
-    let spatial = module(device, &shader::spatial_source());
+    let ops = OpsKernels::new(device);
     let mut rejected = Vec::new();
     let (gemm_module, gemm) = match gemm_mode {
       PortableGemmMode::F16 => match Self::compile_f16_gemm(device) {
@@ -514,9 +502,7 @@ impl Portable {
     Ok((
       Self {
         gemm,
-        layer_norm: pipeline(device, &ops, "layer_norm", &[]),
-        im2col: pipeline(device, &ops, "im2col", &[]),
-        conv_glu: pipeline(device, &ops, "conv_glu", &[]),
+        ops,
         flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
         relative,
         relative_queries,
@@ -524,18 +510,6 @@ impl Portable {
         softmax_abi,
         softmax,
         values: pipeline(device, &attention, "values", &[]),
-        depthwise: pipeline(device, &spatial, "depthwise", &[]),
-        first_depthwise: pipeline(device, &spatial, "first_depthwise", &[]),
-        flatten: pipeline(device, &spatial, "flatten", &[]),
-        rope: pipeline(device, &ops, "rotary", &[]),
-        group_norm: pipeline(device, &ops, "group_norm", &[]),
-        swiglu: pipeline(device, &ops, "swiglu", &[]),
-        relu: pipeline(device, &ops, "relu", &[]),
-        argmax: pipeline(device, &ops, "argmax", &[]),
-        argmax_part: pipeline(device, &ops, "argmax_part", &[]),
-        argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
-        mark: pipeline(device, &ops, "mark", &[]),
-        copy_cols: pipeline(device, &ops, "copy_cols", &[]),
         #[cfg(test)]
         ops_test: OnceLock::new(),
         gemm_module,
@@ -885,7 +859,7 @@ pub(super) fn compile_pipeline(
 /// and, with the fast tier, a LayerNorm of one row. With the fast tier their reductions are
 /// subgroup.wgsl's.
 pub(super) struct Decoder {
-  pub(super) layer_norm: Option<Pipeline>,
+  pub(super) layer_norm_sg: bool,
   pub(super) gemvs: GemvCache,
   pub(super) attend: Pipeline,
   pub(super) combine: Pipeline,
@@ -1000,10 +974,10 @@ pub(super) struct Fast {
   /// Subgroup `rel_attn_stream_sg` pipeline for `head_dim = 128` after its alignment probe.
   #[cfg(test)]
   pub(super) rel_attn_stream: Option<Pipeline>,
-  /// `ops_source(Reduction::Subgroup)` LayerNorm and LayerNorm-mode `conv_glu` on non-cooperative
-  /// subgroup-capable GPUs (`subgroups[0] >= 32`).
-  pub(super) layer_norm_sg: Option<Pipeline>,
-  pub(super) conv_glu_ln_sg: Option<Pipeline>,
+  /// Subgroup-reduction `layer_norm` and LayerNorm-mode `conv_glu` (compiled into `Portable::ops`
+  /// slots) on non-cooperative subgroup-capable GPUs (`subgroups[0] >= 32`).
+  pub(super) layer_norm_sg: bool,
+  pub(super) conv_glu_ln_sg: bool,
 }
 
 impl Fast {

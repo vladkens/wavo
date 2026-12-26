@@ -9,7 +9,7 @@ use super::pipelines::{BatchCap, GemvOp};
 use super::tiers::{FastTier, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
-  Linear, Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, half, kernels,
+  Linear, Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, kernels,
 };
 
 mod cohere;
@@ -304,8 +304,14 @@ impl<'a> Pass<'a> {
   /// Marks the work recorded since the last mark done, once `after` is written.
   /// Cached in `groups` by `(pipeline, buffers)` like every other dispatch.
   pub(super) fn mark(&mut self, after: &Buffer) {
-    let gpu = self.gpu;
-    self.run(&gpu.kernels.mark, &[after, &gpu.marks], &[self.marked, self.call], [1, 1, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::MarkKernel,
+      &ops.mark_abi,
+      &ops.mark,
+      &kernels::MarkBind { mk_after: after, mk_marks: &self.gpu.marks },
+      &kernels::MarkParams { slot: self.marked, call: self.call },
+    );
     self.marked += 1;
   }
 
@@ -395,6 +401,20 @@ impl<'a> Pass<'a> {
       self.run_with_bytes(pipe, Some(&abi.bgl), buffers, bytes, grid);
     });
     Ok(())
+  }
+
+  /// Dispatches a portable [`Kernel`] whose compilation is expected to succeed on every adapter.
+  fn run_portable<K: Kernel<Axis = ()>>(
+    &mut self,
+    kernel: K,
+    abi: &Abi<K::Abi>,
+    slots: &Slots<K>,
+    bind: &<K::Abi as Interface>::Bind<'_>,
+    params: &<K::Abi as Interface>::Params,
+  ) {
+    self
+      .run_typed(kernel, abi, slots, (), bind, params)
+      .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
   }
 
   /// Dispatches the first compiled candidate in `op` that accepts `params`.
@@ -612,27 +632,73 @@ impl<'a> Pass<'a> {
   ) {
     let gpu = self.gpu;
     let (table, yr, head_dim) = rope.unwrap_or((x, &gpu.spare, 0));
-    let params = [rows as u32, cols as u32, head_dim as u32, eps.to_bits()];
-    let buffers = [x, &n.w, &n.b, y, table, yr];
-    let (k, grid) = match (&gpu.fast.layer_norm, &gpu.fast.layer_norm_sg) {
-      (Some(k), _) => (k, [rows.div_ceil(4), 1, 1]),
-      (None, Some(k)) => (k, [rows, 1, 1]),
-      (None, None) => (&gpu.kernels.layer_norm, [rows, 1, 1]),
+    if let Some(k) = &gpu.fast.layer_norm {
+      let params = [rows as u32, cols as u32, head_dim as u32, eps.to_bits()];
+      return self.run(k, &[x, &n.w, &n.b, y, table, yr], &params, [rows.div_ceil(4), 1, 1]);
+    }
+    let bind = kernels::LayerNormBind {
+      norm_x: x,
+      norm_g: &n.w,
+      norm_b: &n.b,
+      norm_y: y,
+      rope: table,
+      norm_yr: yr,
     };
-    self.run(k, &buffers, &params, grid);
+    let params = kernels::LayerNormParams {
+      t: rows as u32,
+      ch: cols as u32,
+      head_dim: head_dim as u32,
+      scale: eps,
+    };
+    let ops = &gpu.kernels.ops;
+    if gpu.fast.layer_norm_sg {
+      self
+        .run_typed(
+          kernels::LayerNormSgKernel,
+          &ops.layer_norm_abi,
+          &ops.layer_norm_sg,
+          (),
+          &bind,
+          &params,
+        )
+        .unwrap_or_else(|e| panic!("layer_norm_sg failed: {e}"));
+    } else {
+      self.run_portable(
+        kernels::LayerNormKernel,
+        &ops.layer_norm_abi,
+        &ops.layer_norm,
+        &bind,
+        &params,
+      );
+    }
   }
 
   /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup sums on the
   /// fast tier.
   pub fn layer_norm_row(&mut self, x: &Buffer, n: &Channels, y: &Buffer, cols: usize) {
-    match &self.gpu.decoder().layer_norm {
-      Some(k) => self.run(
-        k,
-        &[x, &n.w, &n.b, y, x, &self.gpu.spare],
-        &[1, cols as u32, 0, 1e-5f32.to_bits()],
-        [1, 1, 1],
-      ),
-      None => self.layer_norm(x, n, y, 1, cols, None),
+    if self.gpu.decoder().layer_norm_sg {
+      let ops = &self.gpu.kernels.ops;
+      let bind = kernels::LayerNormBind {
+        norm_x: x,
+        norm_g: &n.w,
+        norm_b: &n.b,
+        norm_y: y,
+        rope: x,
+        norm_yr: &self.gpu.spare,
+      };
+      let params = kernels::LayerNormParams { t: 1, ch: cols as u32, head_dim: 0, scale: 1e-5 };
+      self
+        .run_typed(
+          kernels::LayerNormSgKernel,
+          &ops.layer_norm_abi,
+          &ops.layer_norm_sg,
+          (),
+          &bind,
+          &params,
+        )
+        .unwrap_or_else(|e| panic!("layer_norm_sg failed: {e}"));
+    } else {
+      self.layer_norm(x, n, y, 1, cols, None);
     }
   }
 
@@ -662,9 +728,20 @@ impl<'a> Pass<'a> {
     if cols == 0 || rows == 0 {
       return;
     }
-    let params =
-      [rows as u32, 0, cols as u32, 0, src_stride as u32, dst_stride as u32, dst_off as u32];
-    self.run(&self.gpu.kernels.copy_cols, &[src, dst], &params, [cols.div_ceil(256), rows, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::CopyColsKernel,
+      &ops.copy_cols_abi,
+      &ops.copy_cols,
+      &kernels::CopyColsBind { cc_src: src, cc_dst: dst },
+      &kernels::CopyColsParams {
+        rows: rows as u32,
+        cols: cols as u32,
+        src_stride: src_stride as u32,
+        dst_stride: dst_stride as u32,
+        dst_off: dst_off as u32,
+      },
+    );
   }
 
   /// `Pass::gemm` for a [`StackedLinear`], copying parts through `out.scratch` only when mixed
@@ -1050,10 +1127,20 @@ impl<'a> Pass<'a> {
   /// padded with zeros to a multiple of 32.
   pub fn im2col(&mut self, x: &Buffer, col: &Buffer, t: usize, ch: usize, conv: [usize; 3]) {
     let [kernel, stride, pad] = conv;
-    let rows = (t + 2 * pad - kernel) / stride + 1;
-    let params = [t, ch, 0, 0, kernel, 0, stride, pad].map(|v| v as u32);
-    let width = (ch * kernel).next_multiple_of(32);
-    self.run(&self.gpu.kernels.im2col, &[x, col], &params, [width.div_ceil(256), rows, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::Im2colKernel,
+      &ops.im2col_abi,
+      &ops.im2col,
+      &kernels::Im2colBind { col_x: x, col_y: col },
+      &kernels::Im2colParams {
+        t: t as u32,
+        ch: ch as u32,
+        kernel: kernel as u32,
+        stride: stride as u32,
+        pad: pad as u32,
+      },
+    );
   }
 
   /// Conformer conv module between the pointwise convs: GLU, depthwise conv (odd `args.kernel`,
@@ -1068,15 +1155,36 @@ impl<'a> Pass<'a> {
   ) {
     let ConvGluArgs { kernel, norm, t, ch } = args;
     let gpu = self.gpu;
-    let buffers = [h, &dw.w, &dw.b, &n.w, &n.b, y];
     let layer_norm = (norm == ConvNorm::LayerNorm) as u32;
-    let params = [t as u32, ch as u32, 0, 0, kernel as u32, layer_norm];
-    let (k, grid) = match (&gpu.fast.conv_glu, norm, &gpu.fast.conv_glu_ln_sg) {
-      (Some(k), _, _) => (k, [t.div_ceil(4), 1, 1]),
-      (None, ConvNorm::LayerNorm, Some(k)) => (k, [t, 1, 1]),
-      (None, _, _) => (&gpu.kernels.conv_glu, [t, 1, 1]),
+    if let Some(k) = &gpu.fast.conv_glu {
+      let params = [t as u32, ch as u32, 0, 0, kernel as u32, layer_norm];
+      return self.run(k, &[h, &dw.w, &dw.b, &n.w, &n.b, y], &params, [t.div_ceil(4), 1, 1]);
+    }
+    let bind = kernels::ConvGluBind {
+      conv_h: h,
+      conv_w: &dw.w,
+      conv_b: &dw.b,
+      conv_g: &n.w,
+      conv_beta: &n.b,
+      conv_y: y,
     };
-    self.run(k, &buffers, &params, grid);
+    let params =
+      kernels::ConvGluParams { t: t as u32, ch: ch as u32, kernel: kernel as u32, layer_norm };
+    let ops = &gpu.kernels.ops;
+    if norm == ConvNorm::LayerNorm && gpu.fast.conv_glu_ln_sg {
+      self
+        .run_typed(
+          kernels::ConvGluSgKernel,
+          &ops.conv_glu_abi,
+          &ops.conv_glu_sg,
+          (),
+          &bind,
+          &params,
+        )
+        .unwrap_or_else(|e| panic!("conv_glu_sg failed: {e}"));
+    } else {
+      self.run_portable(kernels::ConvGluKernel, &ops.conv_glu_abi, &ops.conv_glu, &bind, &params);
+    }
   }
 
   /// Multi-head attention over `qk` into `o`, the input saying where the value and positions
@@ -1181,18 +1289,30 @@ impl<'a> Pass<'a> {
     args: DepthwiseArgs,
   ) {
     let DepthwiseArgs { image, t0, rows } = args;
-    let k = &self.gpu.kernels;
+    let ops = &self.gpu.kernels.ops;
     let [t, f, ch] = image.map(|v| v as u32);
     match first {
-      None => {
-        let params = [t, f, ch, t0 as u32];
-        self.run(&k.depthwise, &[x, &dw.w, &dw.b, y], &params, [half(image[1]), rows, 1])
-      }
-      Some((c, silu)) => {
-        let params = [t, f, ch, t0 as u32, silu as u32];
-        let buffers = [x, &dw.w, &dw.b, y, &c.w, &c.b];
-        self.run(&k.first_depthwise, &buffers, &params, [half(half(image[1])), rows, 1]);
-      }
+      None => self.run_portable(
+        kernels::DepthwiseKernel,
+        &ops.depthwise_abi,
+        &ops.depthwise,
+        &kernels::DepthwiseBind { x, w: &dw.w, b: &dw.b, y },
+        &kernels::DepthwiseParams { t, f, ch, t0: t0 as u32, rows: rows as u32 },
+      ),
+      Some((c, silu)) => self.run_portable(
+        kernels::FirstDepthwiseKernel,
+        &ops.first_depthwise_abi,
+        &ops.first_depthwise,
+        &kernels::FirstDepthwiseBind { x, w: &dw.w, b: &dw.b, y, w0: &c.w, b0: &c.b },
+        &kernels::FirstDepthwiseParams {
+          t,
+          f,
+          ch,
+          t0: t0 as u32,
+          rows: rows as u32,
+          silu: silu as u32,
+        },
+      ),
     }
   }
 
@@ -1210,27 +1330,59 @@ impl<'a> Pass<'a> {
     neox: bool,
   ) {
     let [heads, hd, rot] = shape;
-    let params =
-      [rows, 3 * heads * hd, hd, 0, rot, neox as usize, 2 * heads, pos].map(|v| v as u32);
-    let size = [(heads * rot).div_ceil(256), rows, 1];
-    self.run(&self.gpu.kernels.rope, &[table, qkv], &params, size);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::RotaryKernel,
+      &ops.rotary_abi,
+      &ops.rotary,
+      &kernels::RotaryBind { rp_table: table, rp_x: qkv },
+      &kernels::RotaryParams {
+        rows: rows as u32,
+        ch: (3 * heads * hd) as u32,
+        head_dim: hd as u32,
+        rot: rot as u32,
+        neox: neox as u32,
+        heads: (2 * heads) as u32,
+        pos: pos as u32,
+      },
+    );
   }
 
   /// GroupNorm with one group, in place over `x` `[t][ch]`: normalized over all its values, then
   /// times `n.w` and plus `n.b` per channel.
   pub fn group_norm(&mut self, x: &Buffer, n: &Channels, t: usize, ch: usize, eps: f32) {
-    let params = [t as u32, ch as u32, 0, eps.to_bits()];
-    self.run(&self.gpu.kernels.group_norm, &[x, &n.w, &n.b], &params, [1, 1, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::GroupNormKernel,
+      &ops.group_norm_abi,
+      &ops.group_norm,
+      &kernels::GroupNormBind { gn_x: x, gn_w: &n.w, gn_b: &n.b },
+      &kernels::GroupNormParams { t: t as u32, ch: ch as u32, eps },
+    );
   }
 
   /// SwiGLU in place over one row `h` `[x | gate]` of 2·`ch`: `h[..ch]` = SiLU(gate) · x.
   pub fn swiglu(&mut self, h: &Buffer, ch: usize) {
-    self.run(&self.gpu.kernels.swiglu, &[h], &[0, ch as u32], [ch.div_ceil(256), 1, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::SwigluKernel,
+      &ops.swiglu_abi,
+      &ops.swiglu,
+      &kernels::SwigluBind { sw_h: h },
+      &kernels::SwigluParams { ch: ch as u32 },
+    );
   }
 
   /// ReLU in place over `x[..n]`.
   pub fn relu(&mut self, x: &Buffer, n: usize) {
-    self.run(&self.gpu.kernels.relu, &[x], &[n as u32], [n.div_ceil(256), 1, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::ReluKernel,
+      &ops.relu_abi,
+      &ops.relu,
+      &kernels::ReluBind { rl_x: x },
+      &kernels::ReluParams { n: n as u32 },
+    );
   }
 
   /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
@@ -1240,21 +1392,44 @@ impl<'a> Pass<'a> {
 
   /// [`argmax`](Self::argmax) of `x[offset..offset + n]`, a batch's lane of logits.
   pub fn argmax_at(&mut self, x: &Buffer, offset: usize, (out, i): (&Buffer, usize), n: usize) {
+    let ops = &self.gpu.kernels.ops;
     if n > 4096 {
       let part = &self.gpu.argmax_part;
-      let params = [n as u32, 0, offset as u32];
-      self.run(&self.gpu.kernels.argmax_part, &[x, part], &params, [64, 1, 1]);
-      self.run(&self.gpu.kernels.argmax_merge, &[part, out], &[0, i as u32], [1, 1, 1]);
+      self.run_portable(
+        kernels::ArgmaxPartKernel,
+        &ops.argmax_abi,
+        &ops.argmax_part,
+        &kernels::ArgmaxBind { am_x: x, am_out: part },
+        &kernels::ArgmaxParams { t: n as u32, out_idx: 0, offset: offset as u32 },
+      );
+      self.run_portable(
+        kernels::ArgmaxMergeKernel,
+        &ops.argmax_merge_abi,
+        &ops.argmax_merge,
+        &kernels::ArgmaxMergeBind { amm_part: part, am_out: out },
+        &kernels::ArgmaxMergeParams { out_idx: i as u32 },
+      );
     } else {
-      let params = [n as u32, i as u32, offset as u32];
-      self.run(&self.gpu.kernels.argmax, &[x, out], &params, [1, 1, 1]);
+      self.run_portable(
+        kernels::ArgmaxKernel,
+        &ops.argmax_abi,
+        &ops.argmax,
+        &kernels::ArgmaxBind { am_x: x, am_out: out },
+        &kernels::ArgmaxParams { t: n as u32, out_idx: i as u32, offset: offset as u32 },
+      );
     }
   }
 
   /// `x` `[t][f][ch]` to `y` `[t][ch · f]` from row `row` on, channel-major.
   pub fn flatten(&mut self, x: &Buffer, (y, row): (&Buffer, usize), t: usize, f: usize, ch: usize) {
-    let k = &self.gpu.kernels.flatten;
-    self.run(k, &[x, y], &[t, f, ch, row].map(|v| v as u32), [t, 1, 1]);
+    let ops = &self.gpu.kernels.ops;
+    self.run_portable(
+      kernels::FlattenKernel,
+      &ops.flatten_abi,
+      &ops.flatten,
+      &kernels::FlattenBind { fl_x: x, fl_y: y },
+      &kernels::FlattenParams { t: t as u32, f: f as u32, ch: ch as u32, t0: row as u32 },
+    );
   }
 
   /// Batched row-wise argmax over `x[row * stride .. row * stride + n]` for `rows` rows, writing

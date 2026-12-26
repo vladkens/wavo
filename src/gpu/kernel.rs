@@ -505,7 +505,7 @@ macro_rules! interface {
 macro_rules! kernels {
   ($($(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
     body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
-    axis: $axis:ty, grid: |$p:ident| $grid:expr $(,)?
+    axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
   })+) => {
     $(
       $(#[$doc])*

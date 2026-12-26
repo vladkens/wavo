@@ -17,7 +17,7 @@ mod tiger;
 
 pub(super) use attention::{
   attention_fast_source, attention_source, flash_coop8_source, flash_f16_source, flash_sg_source,
-  ops_fast_source, ops_source, relative_16k_source, relative_f16_source, spatial_source,
+  ops_fast_source, relative_16k_source, relative_f16_source,
 };
 #[cfg(test)]
 pub(super) use attention::{ops_test_source, rel_attn_stream_sg_source};
@@ -63,18 +63,25 @@ pub(super) enum FastStage {
 }
 
 pub(super) const WEIGHTS: &str = include_str!("../wgsl/weights.wgsl");
-pub(super) const ACTIVATIONS: &str = include_str!("../wgsl/activations.wgsl");
-pub(super) const ARGMAX: &str = include_str!("../wgsl/argmax.wgsl");
+pub(in crate::gpu) const ACTIVATIONS: &str = include_str!("../wgsl/activations.wgsl");
+pub(in crate::gpu) const ARGMAX: &str = include_str!("../wgsl/argmax.wgsl");
+pub(in crate::gpu) const ARGMAX_SCAN: &str = include_str!("../wgsl/argmax_scan.wgsl");
 pub(in crate::gpu) const HALF: &str = include_str!("../wgsl/half.wgsl");
 pub(in crate::gpu) const HALF_PACK4: &str = include_str!("../wgsl/half_pack4.wgsl");
 pub(super) const PARAMS: &str = include_str!("../wgsl/params.wgsl");
-pub(super) const ROPE: &str = include_str!("../wgsl/rope.wgsl");
+pub(in crate::gpu) const ROPE: &str = include_str!("../wgsl/rope.wgsl");
 pub(in crate::gpu) const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
 pub(in crate::gpu) const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");
 pub(super) const F16_GEMM_COMMON: &str = include_str!("../wgsl/f16_gemm_common.wgsl");
 pub(super) const GEMM_EPILOGUE: &str = include_str!("../wgsl/gemm_epilogue.wgsl");
+#[cfg(test)]
 pub(super) const OPS_COMMON: &str = include_str!("../wgsl/ops_common.wgsl");
 pub(super) const OPS_NORM_CONV: &str = include_str!("../wgsl/ops_norm_conv.wgsl");
+pub(in crate::gpu) const NORM_HELPER: &str = include_str!("../wgsl/norm_helper.wgsl");
+pub(in crate::gpu) const CONV_GLU_HELPER: &str = include_str!("../wgsl/conv_glu_helper.wgsl");
+pub(in crate::gpu) const REDUCE256: &str = include_str!("../kernels/reduce256.wgsl");
+pub(in crate::gpu) const REDUCE256_SG: &str = include_str!("../kernels/reduce256_sg.wgsl");
+pub(in crate::gpu) const ROW1024: &str = "var<workgroup> row: array<f32, 1024>;";
 pub(super) const STAGING_F16: &str = include_str!("../wgsl/staging_f16.wgsl");
 pub(super) const STAGING_F32: &str = include_str!("../wgsl/staging_f32.wgsl");
 pub(super) const FAST_STAGE_PACKED: &str = include_str!("../wgsl/fast_stage_packed.wgsl");

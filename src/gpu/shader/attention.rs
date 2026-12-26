@@ -1,13 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Attention, flash attention, relative attention, spatial, and encoder ops shader assembly.
 
-use super::emit::{
-  PV_OUT_STRUCT, ReduceOp, STORE_FP, emit_attn_params, emit_ops_params, emit_pv_acc, emit_reduce,
-};
+use super::emit::{PV_OUT_STRUCT, STORE_FP, emit_attn_params, emit_ops_params, emit_pv_acc};
 use super::{
-  ACTIVATIONS, ARGMAX, FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, OPS_COMMON, OPS_NORM_CONV, ROPE,
-  Reduction, assemble,
+  ACTIVATIONS, CONV_GLU_HELPER, FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, NORM_HELPER,
+  OPS_NORM_CONV, ROPE, assemble,
 };
+#[cfg(test)]
+use super::{ARGMAX, ARGMAX_SCAN, OPS_COMMON, REDUCE256, REDUCE256_SG, ROW1024, Reduction};
 
 const ATTENTION_BODY: &str = include_str!("../attention.wgsl");
 const ATTENTION_FAST_BODY: &str = include_str!("../attention_fast.wgsl");
@@ -18,8 +18,6 @@ const FLASH_SG_BODY: &str = include_str!("../flash_sg.wgsl");
 const REL_ATTN_STREAM_SG_BODY: &str = include_str!("../rel_attn_stream_sg.wgsl");
 const RELATIVE_F16_BODY: &str = include_str!("../relative_f16.wgsl");
 const RELATIVE_16K_BODY: &str = include_str!("../relative_16k.wgsl");
-const SPATIAL_BODY: &str = include_str!("../spatial.wgsl");
-const OPS_BODY: &str = include_str!("../ops.wgsl");
 #[cfg(test)]
 const OPS_TEST_BODY: &str = include_str!("../ops_test.wgsl");
 const OPS_FAST_BODY: &str = include_str!("../ops_fast.wgsl");
@@ -91,24 +89,38 @@ pub(in crate::gpu) fn relative_16k_source() -> String {
   assemble(&["enable f16;"], &[emit_attn_params(false), RELATIVE_16K_BODY])
 }
 
-pub(in crate::gpu) fn spatial_source() -> String {
-  assemble(&[], &[SPATIAL_BODY, ACTIVATIONS])
-}
-
-pub(in crate::gpu) fn ops_source(reduction: Reduction) -> String {
-  let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
+#[cfg(test)]
+pub(in crate::gpu) fn ops_test_source(reduction: Reduction) -> String {
+  let r256 = match reduction {
+    Reduction::Portable => REDUCE256,
+    Reduction::Subgroup => REDUCE256_SG,
+  };
   assemble(
     &[],
-    &[emit_ops_params(true), OPS_COMMON, OPS_NORM_CONV, OPS_BODY, ACTIVATIONS, ARGMAX, ROPE, &r256],
+    &[
+      emit_ops_params(true),
+      OPS_COMMON,
+      ROW1024,
+      OPS_TEST_BODY,
+      ACTIVATIONS,
+      ARGMAX,
+      ARGMAX_SCAN,
+      r256,
+    ],
   )
 }
 
-#[cfg(test)]
-pub(in crate::gpu) fn ops_test_source(reduction: Reduction) -> String {
-  let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[emit_ops_params(true), OPS_COMMON, OPS_TEST_BODY, ACTIVATIONS, ARGMAX, &r256])
-}
-
 pub(in crate::gpu) fn ops_fast_source() -> String {
-  assemble(&[], &[emit_ops_params(false), OPS_NORM_CONV, OPS_FAST_BODY, ACTIVATIONS, ROPE])
+  assemble(
+    &[],
+    &[
+      emit_ops_params(false),
+      OPS_NORM_CONV,
+      NORM_HELPER,
+      CONV_GLU_HELPER,
+      OPS_FAST_BODY,
+      ACTIVATIONS,
+      ROPE,
+    ],
+  )
 }

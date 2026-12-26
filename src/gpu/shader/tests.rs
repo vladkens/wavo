@@ -228,7 +228,6 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     ("gemm_f16_compact_exact", gemm_f16_compact_exact_source(), portable_caps),
     ("compact_reset", compact_reset_source().to_string(), portable_caps),
     ("attention", attention_source(), portable_caps),
-    ("spatial", spatial_source(), portable_caps),
     ("relative_16k", relative_16k_source(), f16_caps),
     ("relative_f16", relative_f16_source(), subgroup_caps),
     ("flash_sg", flash_sg_source(), subgroup_caps),
@@ -261,7 +260,6 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     let caps = caps_for(red);
     for (name, src) in [
       ("decode", decode_source(red)),
-      ("ops", ops_source(red)),
       ("ops_test", ops_test_source(red)),
       ("zap", zap_source(red)),
       ("cohere", cohere_source(red)),
@@ -717,8 +715,11 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     "expected WGSL type error text, got: {shader_err:?}"
   );
 
-  let ops_sg = module(&gpu.device, &ops_source(Reduction::Subgroup));
-  let pipe_err = try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "missing_entry", &[]))
+  let ln_sg = module(
+    &gpu.device,
+    &<crate::gpu::kernels::LayerNormSgKernel as crate::gpu::kernel::Kernel>::DEF.wgsl(),
+  );
+  let pipe_err = try_compile(&gpu.device, || pipeline(&gpu.device, &ln_sg, "missing_entry", &[]))
     .expect_err("missing entry point must fail inside try_compile");
   assert!(
     matches!(&pipe_err, RejectionReason::Compile(msg) if msg.contains("missing_entry")),
@@ -777,14 +778,23 @@ pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
 
 pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
   let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor(", "subgroupShuffle("];
+  let has_tanh_call = |src: &str| {
+    src.lines().any(|line| {
+      let code = line.split("//").next().unwrap_or("");
+      code.match_indices("tanh(").any(|(i, _)| {
+        !code
+          .as_bytes()
+          .get(i.wrapping_sub(1))
+          .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+      })
+    })
+  };
   for (name, src) in [
     ("gemm", gemm_source(WtStaging::F16, Reduction::Portable, false)),
     ("gemm_f32_wt", gemm_source(WtStaging::F32, Reduction::Portable, false)),
     ("gemm_cpu", gemm_source(WtStaging::F16, Reduction::Portable, true)),
     ("attention", attention_source()),
-    ("spatial", spatial_source()),
     ("decode", decode_source(Reduction::Portable)),
-    ("ops", ops_source(Reduction::Portable)),
     ("ops_test", ops_test_source(Reduction::Portable)),
     ("zap", zap_source(Reduction::Portable)),
     ("cohere", cohere_source(Reduction::Portable)),
@@ -800,16 +810,7 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
       assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
     }
     assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
-    let has_tanh_call = src.lines().any(|line| {
-      let code = line.split("//").next().unwrap_or("");
-      code.match_indices("tanh(").any(|(i, _)| {
-        !code
-          .as_bytes()
-          .get(i.wrapping_sub(1))
-          .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-      })
-    });
-    assert!(!has_tanh_call, "portable {name} contains FXC-unsafe `tanh(`");
+    assert!(!has_tanh_call(&src), "portable {name} contains FXC-unsafe `tanh(`");
   }
   for (name, src) in [
     ("gemm_f16", gemm_f16_source()),
@@ -827,22 +828,31 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
         assert!(!src.contains(op), "portable kernel {} contains subgroup op `{op}`", def.name);
       }
       assert!(!src.contains("enable f16;"), "portable kernel {} contains `enable f16;`", def.name);
-      assert!(!src.contains("tanh("), "portable kernel {} contains FXC-unsafe `tanh(`", def.name);
+      assert!(!has_tanh_call(&src), "portable kernel {} contains FXC-unsafe `tanh(`", def.name);
     }
   }
 }
 
 pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
-  let ops = ops_source(Reduction::Portable);
+  use crate::gpu::kernel::Kernel;
+  use crate::gpu::kernels::{ArgmaxMergeKernel, ArgmaxPartKernel, LayerNormKernel, RotaryKernel};
+  let argmax_part = ArgmaxPartKernel::DEF.wgsl();
+  let argmax_merge = ArgmaxMergeKernel::DEF.wgsl();
   let ops_test = ops_test_source(Reduction::Portable);
   let q35 = qwen35_source(Reduction::Portable);
-  for (label, src) in [("ops", &ops), ("ops_test", &ops_test), ("qwen35", &q35)] {
+  for (label, src) in [
+    ("argmax_part", &argmax_part),
+    ("argmax_merge", &argmax_merge),
+    ("ops_test", &ops_test),
+    ("qwen35", &q35),
+  ] {
     assert_eq!(src.matches("fn argmax_step(").count(), 1, "{label}: argmax_step");
     assert_eq!(src.matches("fn argmax_reduce256(").count(), 1, "{label}: argmax_reduce256");
     assert!(!src.contains("amb_v"), "{label}: stale amb_v declaration");
   }
   assert!(ops_fast_source().contains("rope_rot("), "ops_fast should reuse rope_rot");
-  assert!(ops.contains("rope_rot("), "ops should reuse rope_rot");
+  assert!(LayerNormKernel::DEF.wgsl().contains("rope_rot("), "layer_norm should reuse rope_rot");
+  assert!(RotaryKernel::DEF.wgsl().contains("rope_rot("), "rotary should reuse rope_rot");
 
   let q3b = qwen3_batch_source(Reduction::Portable);
   for sig in [
@@ -889,7 +899,11 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
 pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   use crate::gpu::kernel::{Caps, Def, Frag, Interface, Kernel, msl_params};
   use crate::gpu::kernels::{
-    FlashCausal, FlashCausalKernel, FlashCausalParams, PV_ACC, REDUCE256, Shape, SoftmaxParams,
+    ArgmaxMergeParams, ArgmaxParams, ConvGluKernel, ConvGluParams, ConvGluSgKernel, CopyColsParams,
+    DepthwiseParams, FirstDepthwiseParams, FlashCausal, FlashCausalKernel, FlashCausalParams,
+    FlattenParams, GroupNormParams, Im2colParams, LayerNormKernel, LayerNormParams,
+    LayerNormSgKernel, MarkParams, PV_ACC, REDUCE256, REDUCE256_SG, ReluParams, RotaryParams,
+    Shape, SoftmaxParams, SwigluParams,
   };
 
   // Diamond DAG: shared leaf `A` is referenced via both `B` and `C`, emitted once before both.
@@ -926,7 +940,25 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   // Immediate layout sizes and MSL struct generation.
   assert_eq!(std::mem::size_of::<FlashCausalParams>(), 28);
   assert_eq!(std::mem::size_of::<SoftmaxParams>(), 8);
-  assert!(std::mem::size_of::<FlashCausalParams>() <= crate::gpu::kernel::MAX_IMMEDIATES);
+  for (name, size) in [
+    ("LayerNormParams", std::mem::size_of::<LayerNormParams>()),
+    ("Im2colParams", std::mem::size_of::<Im2colParams>()),
+    ("ConvGluParams", std::mem::size_of::<ConvGluParams>()),
+    ("RotaryParams", std::mem::size_of::<RotaryParams>()),
+    ("GroupNormParams", std::mem::size_of::<GroupNormParams>()),
+    ("SwigluParams", std::mem::size_of::<SwigluParams>()),
+    ("ReluParams", std::mem::size_of::<ReluParams>()),
+    ("ArgmaxParams", std::mem::size_of::<ArgmaxParams>()),
+    ("ArgmaxMergeParams", std::mem::size_of::<ArgmaxMergeParams>()),
+    ("MarkParams", std::mem::size_of::<MarkParams>()),
+    ("CopyColsParams", std::mem::size_of::<CopyColsParams>()),
+    ("DepthwiseParams", std::mem::size_of::<DepthwiseParams>()),
+    ("FirstDepthwiseParams", std::mem::size_of::<FirstDepthwiseParams>()),
+    ("FlattenParams", std::mem::size_of::<FlattenParams>()),
+  ] {
+    assert!(size > 0 && size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name}: {size} B");
+    assert_eq!(size % 4, 0, "{name}: {size} B not 4-byte aligned");
+  }
   assert_eq!(
     msl_params(FlashCausal::PARAMS),
     "struct Params {\n  uint rows;\n  uint pos;\n  uint cols;\n  uint stride;\n  uint shape;\n  float scale;\n  uint kv_off;\n};\n"
@@ -945,6 +977,37 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     emit::emit_reduce("reduce", 256, "red", emit::ReduceOp::Dynamic, Reduction::Portable)
   );
   assert_eq!(norm(REDUCE256.src), norm(&want_reduce), "reduce256.wgsl drifted from emit_reduce");
+  let want_reduce_sg = format!(
+    "var<workgroup> red: array<f32, 256>;\n{}",
+    emit::emit_reduce("reduce", 256, "red", emit::ReduceOp::Dynamic, Reduction::Subgroup)
+  );
+  assert_eq!(
+    norm(REDUCE256_SG.src),
+    norm(&want_reduce_sg),
+    "reduce256_sg.wgsl drifted from emit_reduce"
+  );
+
+  // `ops` / `spatial` shared helper dedup and subgroup capability gates.
+  for def in [LayerNormKernel::DEF, LayerNormSgKernel::DEF] {
+    let wgsl = def.wgsl();
+    assert_eq!(wgsl.matches("fn reduce(").count(), 1, "{}: duplicate reduce", def.name);
+    assert_eq!(wgsl.matches("fn normalized(").count(), 1, "{}: duplicate normalized", def.name);
+    assert_eq!(wgsl.matches("fn rope_rot(").count(), 1, "{}: duplicate rope_rot", def.name);
+  }
+  for def in [ConvGluKernel::DEF, ConvGluSgKernel::DEF] {
+    let wgsl = def.wgsl();
+    assert_eq!(wgsl.matches("fn reduce(").count(), 1, "{}: duplicate reduce", def.name);
+    assert_eq!(wgsl.matches("fn conv_glu_acc(").count(), 1, "{}: duplicate conv_glu_acc", def.name);
+    assert_eq!(wgsl.matches("fn silu(").count(), 1, "{}: duplicate silu", def.name);
+  }
+  for def in [LayerNormSgKernel::DEF, ConvGluSgKernel::DEF] {
+    let m = naga::front::wgsl::parse_str(&def.wgsl()).expect("subgroup op parses");
+    assert!(
+      Validator::new(ValidationFlags::all(), Caps::PORTABLE.to_naga()).validate(&m).is_err(),
+      "{} unexpectedly validated without SUBGROUP",
+      def.name
+    );
+  }
 
   let want_pv = emit::emit_pv_acc("pv_acc_fk", "fk", true, None);
   assert_eq!(norm(PV_ACC.src), norm(&want_pv), "pv_acc.wgsl drifted from emit_pv_acc");
@@ -1095,6 +1158,68 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
       &SoftmaxParams { t: 16, heads: 2 },
     )
     .expect("softmax dispatch ok");
+
+  // Exercise all migrated ops and spatial kernels through their lazy `Slots` and shared `Abi`s.
+  let ops = &gpu.kernels.ops;
+  let (dw_b, n_b, y) = (gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096));
+  let dw = crate::gpu::Channels { w: dw_b.clone(), b: dw_b.clone() };
+  let norm = crate::gpu::Channels { w: n_b.clone(), b: n_b.clone() };
+  assert!(
+    gpu.fast.layer_norm_sg || !gpu.rejected().iter().any(|r| r.kernel == KernelId::LayerNormSg)
+  );
+  assert!(
+    gpu.fast.conv_glu_ln_sg || !gpu.rejected().iter().any(|r| r.kernel == KernelId::ConvGluLnSg)
+  );
+  pass.layer_norm(&q, &norm, &y, 4, 64, None);
+  pass.layer_norm_row(&q, &norm, &y, 64);
+  pass.im2col(&q, &y, 8, 16, [3, 2, 1]);
+  pass.conv_glu(
+    &q,
+    &dw,
+    &norm,
+    &y,
+    crate::gpu::pass::ConvGluArgs {
+      kernel: 3,
+      norm: crate::gpu::ConvNorm::LayerNorm,
+      t: 4,
+      ch: 32,
+    },
+  );
+  pass.rope(&q, &y, 2, 0, [2, 16, 8], true);
+  pass.group_norm(&y, &norm, 2, 16, 1e-5);
+  pass.swiglu(&y, 16);
+  pass.relu(&y, 32);
+  pass.argmax(&q, (&o, 0), 64);
+  pass.argmax(&q, (&o, 0), 5000);
+  pass.copy_cols(
+    &q,
+    &y,
+    crate::gpu::pass::CopyColsArgs {
+      src_stride: 32,
+      dst_stride: 32,
+      dst_off: 0,
+      cols: 16,
+      rows: 2,
+    },
+  );
+  pass.depthwise(
+    &q,
+    None,
+    &dw,
+    &y,
+    crate::gpu::pass::DepthwiseArgs { image: [8, 8, 16], t0: 0, rows: 4 },
+  );
+  pass.depthwise(
+    &q,
+    Some((&dw, true)),
+    &dw,
+    &y,
+    crate::gpu::pass::DepthwiseArgs { image: [8, 8, 16], t0: 0, rows: 4 },
+  );
+  pass.flatten(&q, (&y, 0), 4, 4, 8);
+  pass.mark(&y);
+  assert!(ops.layer_norm_sg.get(&gpu.device, &ops.layer_norm_abi.layout, ()).is_ok());
+  assert!(ops.conv_glu_sg.get(&gpu.device, &ops.conv_glu_abi.layout, ()).is_ok());
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
 }

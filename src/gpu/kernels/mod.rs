@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Declarative GPU kernel interfaces, fragments, and tier chains built on [`super::kernel`].
 
-use super::kernel::{Candidate, Caps, Facts, Frag, Op, interface, kernels, packed};
+use super::kernel::{Abi, Candidate, Caps, Facts, Frag, Op, Slots, interface, kernels, packed};
 use super::{KernelId, shader};
 
 pub(super) static HALF: Frag = Frag { src: shader::HALF, uses: &[] };
@@ -12,7 +12,17 @@ pub(super) static STORE_FP: Frag = Frag { src: shader::STORE_FP, uses: &[] };
 pub(super) static PV_OUT: Frag = Frag { src: shader::PV_OUT_STRUCT, uses: &[] };
 pub(super) static PV_ACC: Frag =
   Frag { src: include_str!("pv_acc.wgsl"), uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE] };
-pub(super) static REDUCE256: Frag = Frag { src: include_str!("reduce256.wgsl"), uses: &[] };
+pub(super) static REDUCE256: Frag = Frag { src: shader::REDUCE256, uses: &[] };
+pub(super) static REDUCE256_SG: Frag = Frag { src: shader::REDUCE256_SG, uses: &[] };
+pub(super) static ROW1024: Frag = Frag { src: shader::ROW1024, uses: &[] };
+pub(super) static ACTIVATIONS: Frag = Frag { src: shader::ACTIVATIONS, uses: &[] };
+pub(super) static ROPE: Frag = Frag { src: shader::ROPE, uses: &[] };
+pub(super) static ARGMAX: Frag = Frag { src: shader::ARGMAX, uses: &[] };
+pub(super) static ARGMAX_SCAN: Frag = Frag { src: shader::ARGMAX_SCAN, uses: &[&ARGMAX] };
+pub(super) static NORMALIZED: Frag = Frag { src: shader::NORM_HELPER, uses: &[] };
+pub(super) static CONV_GLU_ACC: Frag = Frag { src: shader::CONV_GLU_HELPER, uses: &[] };
+pub(super) static HALF_DIM: Frag =
+  Frag { src: "fn half(n: u32) -> u32 { return (n - 1u) / 2u + 1u; }", uses: &[] };
 
 packed!(pub(super) Shape("shape") = SHAPE {
   heads: 0..16,
@@ -46,6 +56,125 @@ interface! {
   SoftmaxBind { s: read_write f32 },
 }
 
+interface! {
+  /// LayerNorm (`eps` in `scale`) over `[t][ch]`, optionally writing NEOX-rotated `norm_yr`.
+  pub(super) LayerNorm,
+  LayerNormParams { t: u32, ch: u32, head_dim: u32, scale: f32 },
+  LayerNormBind {
+    norm_x: read f32,
+    norm_g: read f32,
+    norm_b: read f32,
+    norm_y: read_write f32,
+    rope: read f32,
+    norm_yr: read_write f32,
+  },
+}
+
+interface! {
+  /// 1D conv `im2col` over `[t][ch]` padded to a multiple of 32 columns.
+  pub(super) Im2col,
+  Im2colParams { t: u32, ch: u32, kernel: u32, stride: u32, pad: u32 },
+  Im2colBind { col_x: read f32, col_y: read_write f32 },
+}
+
+interface! {
+  /// Conformer conv module: GLU, depthwise conv + bias, LayerNorm or affine, SiLU.
+  pub(super) ConvGlu,
+  ConvGluParams { t: u32, ch: u32, kernel: u32, layer_norm: u32 },
+  ConvGluBind {
+    conv_h: read f32,
+    conv_w: read f32,
+    conv_b: read f32,
+    conv_g: read f32,
+    conv_beta: read f32,
+    conv_y: read_write f32,
+  },
+}
+
+interface! {
+  /// Rotary embedding in place over `[rows][ch]` (`heads` = rotated heads, typically `2 * q_heads`).
+  pub(super) Rotary,
+  RotaryParams { rows: u32, ch: u32, head_dim: u32, rot: u32, neox: u32, heads: u32, pos: u32 },
+  RotaryBind { rp_table: read f32, rp_x: read_write f32 },
+}
+
+interface! {
+  /// Single-group GroupNorm in place over `[t][ch]`.
+  pub(super) GroupNorm,
+  GroupNormParams { t: u32, ch: u32, eps: f32 },
+  GroupNormBind { gn_x: read_write f32, gn_w: read f32, gn_b: read f32 },
+}
+
+interface! {
+  /// In-place SwiGLU over `[x | gate]` of width `2 * ch`.
+  pub(super) Swiglu,
+  SwigluParams { ch: u32 },
+  SwigluBind { sw_h: read_write f32 },
+}
+
+interface! {
+  /// In-place ReLU over `n` elements.
+  pub(super) Relu,
+  ReluParams { n: u32 },
+  ReluBind { rl_x: read_write f32 },
+}
+
+interface! {
+  /// Single-pass and stage-1 parallel argmax over `am_x[offset..offset + t]`.
+  pub(super) Argmax,
+  ArgmaxParams { t: u32, out_idx: u32, offset: u32 },
+  ArgmaxBind { am_x: read f32, am_out: read_write u32 },
+}
+
+interface! {
+  /// Stage-2 merge of 64 `(max_value_bits, lowest_index)` argmax pairs.
+  pub(super) ArgmaxMerge,
+  ArgmaxMergeParams { out_idx: u32 },
+  ArgmaxMergeBind { amm_part: read u32, am_out: read_write u32 },
+}
+
+interface! {
+  /// Writes submission completion mark `call` into `mk_marks[slot]` after `mk_after`.
+  pub(super) Mark,
+  MarkParams { slot: u32, call: u32 },
+  MarkBind { mk_after: read f32, mk_marks: read_write u32 },
+}
+
+interface! {
+  /// Strided 2D column copy from `cc_src` into `cc_dst`.
+  pub(super) CopyCols,
+  CopyColsParams { rows: u32, cols: u32, src_stride: u32, dst_stride: u32, dst_off: u32 },
+  CopyColsBind { cc_src: read f32, cc_dst: read_write f32 },
+}
+
+interface! {
+  /// Depthwise 3×3 stride-2 padding-1 conv + bias over a `[t][f][ch]` chunk buffer.
+  pub(super) Depthwise,
+  DepthwiseParams { t: u32, f: u32, ch: u32, t0: u32, rows: u32 },
+  DepthwiseBind { x: read f32, w: read f32, b: read f32, y: read_write f32 },
+}
+
+interface! {
+  /// Fused first 3×3 stride-2 conv (+ ReLU/SiLU) and depthwise 3×3 stride-2 conv + bias.
+  pub(super) FirstDepthwise,
+  FirstDepthwiseParams { t: u32, f: u32, ch: u32, t0: u32, rows: u32, silu: u32 },
+  FirstDepthwiseBind {
+    x: read f32,
+    w: read f32,
+    b: read f32,
+    y: read_write f32,
+    w0: read f32,
+    b0: read f32,
+  },
+}
+
+interface! {
+  /// Transposes `[t][f][ch]` to `[t][ch * f]` starting at output row `t0`.
+  pub(super) Flatten,
+  FlattenParams { t: u32, f: u32, ch: u32, t0: u32 },
+  FlattenBind { fl_x: read f32, fl_y: read_write f32 },
+}
+
 kernels! {
   /// Tiled subgroup causal GQA flash attention (32×32 tiles, 8 KiB LDS, `head_dim <= 128`).
   FlashCausalKernel = "flash_causal": FlashCausal {
@@ -64,6 +193,241 @@ kernels! {
     wg: 256,
     axis: (),
     grid: |p| [p.t, p.heads, 1],
+  }
+  /// Portable row-wise LayerNorm with optional fused NEOX rotary output.
+  LayerNormKernel = "layer_norm": LayerNorm {
+    body: "layer_norm.wgsl",
+    uses: [ROW1024, REDUCE256, NORMALIZED, ROPE],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t, 1, 1],
+  }
+  /// Subgroup-reduction row-wise LayerNorm with optional fused NEOX rotary output.
+  LayerNormSgKernel = "layer_norm_sg": LayerNorm {
+    body: "layer_norm.wgsl",
+    uses: [ROW1024, REDUCE256_SG, NORMALIZED, ROPE],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t, 1, 1],
+  }
+  /// Portable 1D conv `im2col` padded to 32-column multiples.
+  Im2colKernel = "im2col": Im2col {
+    body: "im2col.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let rows = (p.t + 2 * p.pad - p.kernel) / p.stride + 1;
+      let width = (p.ch * p.kernel).next_multiple_of(32);
+      [width.div_ceil(256), rows, 1]
+    },
+  }
+  /// Portable Conformer conv module (GLU + depthwise + LayerNorm/affine + SiLU).
+  ConvGluKernel = "conv_glu": ConvGlu {
+    body: "conv_glu.wgsl",
+    uses: [ROW1024, REDUCE256, ACTIVATIONS, CONV_GLU_ACC],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t, 1, 1],
+  }
+  /// Subgroup-reduction Conformer conv module (used for LayerNorm mode).
+  ConvGluSgKernel = "conv_glu_sg": ConvGlu {
+    body: "conv_glu.wgsl",
+    uses: [ROW1024, REDUCE256_SG, ACTIVATIONS, CONV_GLU_ACC],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t, 1, 1],
+  }
+  /// Portable in-place GPT-J / GPT-NeoX rotary embedding.
+  RotaryKernel = "rotary": Rotary {
+    body: "rotary.wgsl",
+    uses: [ROPE],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.heads * (p.rot / 2)).div_ceil(256), p.rows, 1],
+  }
+  /// Portable single-group GroupNorm.
+  GroupNormKernel = "group_norm": GroupNorm {
+    body: "group_norm.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable in-place SwiGLU.
+  SwigluKernel = "swiglu": Swiglu {
+    body: "swiglu.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), 1, 1],
+  }
+  /// Portable in-place ReLU.
+  ReluKernel = "relu": Relu {
+    body: "relu.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256), 1, 1],
+  }
+  /// Portable single-pass argmax with lowest-index tie-breaking.
+  ArgmaxKernel = "argmax": Argmax {
+    body: "argmax.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable stage-1 parallel argmax (64 workgroups).
+  ArgmaxPartKernel = "argmax_part": Argmax {
+    body: "argmax_part.wgsl",
+    uses: [ARGMAX, ARGMAX_SCAN],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [64, 1, 1],
+  }
+  /// Portable stage-2 argmax merge over 64 partial pairs.
+  ArgmaxMergeKernel = "argmax_merge": ArgmaxMerge {
+    body: "argmax_merge.wgsl",
+    uses: [ARGMAX],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable submission completion marker.
+  MarkKernel = "mark": Mark {
+    body: "mark.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 1,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable strided 2D column copy.
+  CopyColsKernel = "copy_cols": CopyCols {
+    body: "copy_cols.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(256), p.rows, 1],
+  }
+  /// Portable depthwise 3×3 stride-2 padding-1 conv + bias.
+  DepthwiseKernel = "depthwise": Depthwise {
+    body: "depthwise.wgsl",
+    uses: [HALF_DIM],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.f.saturating_sub(1) / 2 + 1, p.rows, 1],
+  }
+  /// Portable fused first 3×3 stride-2 conv (+ ReLU/SiLU) and depthwise 3×3 conv + bias.
+  FirstDepthwiseKernel = "first_depthwise": FirstDepthwise {
+    body: "first_depthwise.wgsl",
+    uses: [HALF_DIM, ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let f1 = p.f.saturating_sub(1) / 2 + 1;
+      [f1.saturating_sub(1) / 2 + 1, p.rows, 1]
+    },
+  }
+  /// Portable `[t][f][ch]` to `[t][ch * f]` transpose.
+  FlattenKernel = "flatten": Flatten {
+    body: "flatten.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t, 1, 1],
+  }
+}
+
+/// Shared explicit layouts and lazy pipeline caches for `ops` and `spatial` kernels.
+pub(super) struct OpsKernels {
+  pub(super) layer_norm_abi: Abi<LayerNorm>,
+  pub(super) layer_norm: Slots<LayerNormKernel>,
+  pub(super) layer_norm_sg: Slots<LayerNormSgKernel>,
+  pub(super) im2col_abi: Abi<Im2col>,
+  pub(super) im2col: Slots<Im2colKernel>,
+  pub(super) conv_glu_abi: Abi<ConvGlu>,
+  pub(super) conv_glu: Slots<ConvGluKernel>,
+  pub(super) conv_glu_sg: Slots<ConvGluSgKernel>,
+  pub(super) rotary_abi: Abi<Rotary>,
+  pub(super) rotary: Slots<RotaryKernel>,
+  pub(super) group_norm_abi: Abi<GroupNorm>,
+  pub(super) group_norm: Slots<GroupNormKernel>,
+  pub(super) swiglu_abi: Abi<Swiglu>,
+  pub(super) swiglu: Slots<SwigluKernel>,
+  pub(super) relu_abi: Abi<Relu>,
+  pub(super) relu: Slots<ReluKernel>,
+  pub(super) argmax_abi: Abi<Argmax>,
+  pub(super) argmax: Slots<ArgmaxKernel>,
+  pub(super) argmax_part: Slots<ArgmaxPartKernel>,
+  pub(super) argmax_merge_abi: Abi<ArgmaxMerge>,
+  pub(super) argmax_merge: Slots<ArgmaxMergeKernel>,
+  pub(super) mark_abi: Abi<Mark>,
+  pub(super) mark: Slots<MarkKernel>,
+  pub(super) copy_cols_abi: Abi<CopyCols>,
+  pub(super) copy_cols: Slots<CopyColsKernel>,
+  pub(super) depthwise_abi: Abi<Depthwise>,
+  pub(super) depthwise: Slots<DepthwiseKernel>,
+  pub(super) first_depthwise_abi: Abi<FirstDepthwise>,
+  pub(super) first_depthwise: Slots<FirstDepthwiseKernel>,
+  pub(super) flatten_abi: Abi<Flatten>,
+  pub(super) flatten: Slots<FlattenKernel>,
+}
+
+impl OpsKernels {
+  /// Allocates explicit layouts without compiling shaders; every pipeline compiles lazily on first
+  /// use (or when probed at load for subgroup variants).
+  pub(super) fn new(device: &wgpu::Device) -> Self {
+    Self {
+      layer_norm_abi: Abi::new(device),
+      layer_norm: Slots::new(),
+      layer_norm_sg: Slots::new(),
+      im2col_abi: Abi::new(device),
+      im2col: Slots::new(),
+      conv_glu_abi: Abi::new(device),
+      conv_glu: Slots::new(),
+      conv_glu_sg: Slots::new(),
+      rotary_abi: Abi::new(device),
+      rotary: Slots::new(),
+      group_norm_abi: Abi::new(device),
+      group_norm: Slots::new(),
+      swiglu_abi: Abi::new(device),
+      swiglu: Slots::new(),
+      relu_abi: Abi::new(device),
+      relu: Slots::new(),
+      argmax_abi: Abi::new(device),
+      argmax: Slots::new(),
+      argmax_part: Slots::new(),
+      argmax_merge_abi: Abi::new(device),
+      argmax_merge: Slots::new(),
+      mark_abi: Abi::new(device),
+      mark: Slots::new(),
+      copy_cols_abi: Abi::new(device),
+      copy_cols: Slots::new(),
+      depthwise_abi: Abi::new(device),
+      depthwise: Slots::new(),
+      first_depthwise_abi: Abi::new(device),
+      first_depthwise: Slots::new(),
+      flatten_abi: Abi::new(device),
+      flatten: Slots::new(),
+    }
   }
 }
 

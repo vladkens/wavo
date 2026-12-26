@@ -1165,22 +1165,19 @@ impl Gpu {
     if matches!(plan, KernelPlan::NonCoop { subgroup_attention: true, .. })
       && facts.subgroups[0] >= 32
       && (gpu.fast.attention.is_some() || gpu.fast.relative.is_some())
-      && let Some(ops_sg) = keep_or_reject(
-        try_compile(&gpu.device, || Self::ops_sg_module(&gpu.device)),
-        KernelId::OpsSg,
-        &mut rejected,
-      )
     {
-      gpu.fast.layer_norm_sg = keep_or_reject(
-        try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "layer_norm", &[])),
-        KernelId::LayerNormSg,
-        &mut rejected,
-      );
-      gpu.fast.conv_glu_ln_sg = keep_or_reject(
-        try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "conv_glu", &[])),
-        KernelId::ConvGluLnSg,
-        &mut rejected,
-      );
+      match gpu.kernels.ops.layer_norm_sg.get(
+        &gpu.device,
+        &gpu.kernels.ops.layer_norm_abi.layout,
+        (),
+      ) {
+        Ok(_) => gpu.fast.layer_norm_sg = true,
+        Err(reason) => rejected.push(KernelRejection::new(KernelId::LayerNormSg, reason.clone())),
+      }
+      match gpu.kernels.ops.conv_glu_sg.get(&gpu.device, &gpu.kernels.ops.conv_glu_abi.layout, ()) {
+        Ok(_) => gpu.fast.conv_glu_ln_sg = true,
+        Err(reason) => rejected.push(KernelRejection::new(KernelId::ConvGluLnSg, reason.clone())),
+      }
     }
     #[cfg(test)]
     if matches!(
@@ -1531,8 +1528,8 @@ impl Gpu {
       metal_gemm: None,
       #[cfg(test)]
       rel_attn_stream: None,
-      layer_norm_sg: None,
-      conv_glu_ln_sg: None,
+      layer_norm_sg: false,
+      conv_glu_ln_sg: false,
     }
   }
 
@@ -1611,10 +1608,6 @@ impl Gpu {
     let mut all = self.info.rejected.clone();
     all.extend(self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned());
     all
-  }
-
-  fn ops_sg_module(device: &wgpu::Device) -> wgpu::ShaderModule {
-    module(device, &shader::ops_source(Reduction::Subgroup))
   }
 
   #[cfg(test)]
@@ -2103,20 +2096,24 @@ impl Gpu {
           op
         })
         .flatten();
-      let layer_norm = self.fast.layer_norm_sg.clone().or_else(|| {
-        sg.then(|| {
-          self.keep_lazy(
-            KernelId::DecoderLayerNormSg,
-            try_compile(device, || {
-              let ops_sg = Self::ops_sg_module(device);
-              pipeline(device, &ops_sg, "layer_norm", &[])
-            }),
-          )
-        })
-        .flatten()
-      });
+      let layer_norm_sg = self.fast.layer_norm_sg
+        || (sg
+          && match self.kernels.ops.layer_norm_sg.get(
+            device,
+            &self.kernels.ops.layer_norm_abi.layout,
+            (),
+          ) {
+            Ok(_) => true,
+            Err(reason) => {
+              self.record_lazy_rejected(KernelRejection::new(
+                KernelId::DecoderLayerNormSg,
+                reason.clone(),
+              ));
+              false
+            }
+          });
       Decoder {
-        layer_norm,
+        layer_norm_sg,
         gemvs: GemvCache::new(device, gemm_mod),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
