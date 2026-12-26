@@ -114,6 +114,7 @@ impl Decoder {
         down: linear("ffn.down", &[cfg.dec_ff, d])?,
       })
     })?;
+    gpu.prepare_gemms();
     Ok(Self {
       layers,
       embed_norm: norm(gpu, g, "dec.embed.norm", d, true)?,

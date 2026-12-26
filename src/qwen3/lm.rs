@@ -278,6 +278,7 @@ impl Lm {
       let lm_head = lm_head.transpose()?;
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed, lm_head))
     })?;
+    gpu.prepare_gemms();
     Ok(Self { layers, norm: channels(names.norm)?, embed, lm_head, vocab, cfg })
   }
 

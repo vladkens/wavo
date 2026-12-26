@@ -347,16 +347,14 @@ fn failed_gemm_probe() {
   let facts = kernel::Facts::from_device(&gpu.device, gpu.subgroups, gpu.probed_wave);
   let compiled = compile_fast(&gpu.device, tier, &facts, &gpu.kernels.ops, None).unwrap();
   let expected_ln = compiled.layer_norm.clone();
-  let expected_cg = compiled.conv_glu.clone();
   let expected_att = compiled.attention.as_ref().map(|a| a.probe_target().0.clone());
-  let expected_rel = compiled.relative.as_ref().map(|r| r.probe_target().0.clone());
   let fast = gpu.probe(tier, compiled);
   assert_eq!(fast.tier, Some(tier));
   assert!(fast.gemm.is_some());
   assert_eq!(fast.layer_norm, expected_ln);
-  assert_eq!(fast.conv_glu, expected_cg);
+  assert_eq!(fast.conv_glu.is_some(), tier == FastTier::Matrix8);
   assert_eq!(fast.attention.as_ref().map(|a| a.probe_target().0.clone()), expected_att);
-  assert_eq!(fast.relative.as_ref().map(|r| r.probe_target().0.clone()), expected_rel);
+  assert!(fast.relative.is_some());
 }
 
 #[test]
@@ -1653,7 +1651,11 @@ fn relative_attention() {
           AttentionArgs { t, heads, head_dim: hd },
         )
       });
-      let wide = gpu.fast.relative.as_ref().is_some_and(|r| r.supports(hd) && r.packs_f16());
+      let wide = gpu
+        .fast
+        .relative
+        .as_ref()
+        .is_some_and(|r| r.supports(&gpu.op_facts(), hd) && r.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
     }
   }

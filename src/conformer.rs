@@ -123,6 +123,7 @@ impl Conformer {
     // Repacking and uploading dominate load time, so blocks load in parallel.
     let c = &cfg;
     let blocks = crate::transformer::parallel(c.layers, |i| Block::load(gpu, g, c, i))?;
+    gpu.prepare_gemms();
     Ok(Self { cfg, blocks })
   }
 

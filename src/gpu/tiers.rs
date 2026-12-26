@@ -1,10 +1,12 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{
-  Abi, ActiveOp, Binding, Def, Facts, Interface, Kernel, Rejection, Slots, compile_def_cached,
+  Abi, ActiveOp, Binding, Def, Facts, Interface, Kernel, LazyOp, Rejection, Slots,
+  compile_def_cached,
 };
 #[cfg(test)]
 use super::kernels::OpsTest;
@@ -24,7 +26,7 @@ use super::{
   Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES,
   module_labeled, pipeline_with_layout,
 };
-use crate::{Error, Result};
+use crate::Result;
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,10 +295,12 @@ impl PortableGemm {
 pub(super) struct Portable {
   pub(super) gemm: PortableGemm,
   pub(super) ops: OpsKernels,
-  /// `None` when the adapter's workgroup memory can't hold them (16 KiB GPUs): attention then
-  /// keeps the scores in memory, as it already does for wider heads.
-  pub(super) flash: Option<ActiveOp<FlashVec4>>,
-  pub(super) relative: Option<ActiveOp<RelativeVec4>>,
+  /// Lazy portable flash attention; `supports_on` checks `max_lds` and `head_dim` without
+  /// compiling any shader.
+  pub(super) flash: LazyOp<FlashVec4>,
+  /// `None` when the adapter has `< 24 KiB` LDS without compact F16 GEMM; otherwise lazy
+  /// `relative_portable` / `relative_16k`.
+  pub(super) relative: Option<LazyOp<RelativeVec4>>,
   pub(super) scores_abi: Abi<Scores>,
   pub(super) scores: Slots<ScoresKernel>,
   pub(super) softmax_abi: Abi<Softmax>,
@@ -438,41 +442,15 @@ impl Portable {
       },
       PortableGemmMode::F32(tile) => Self::compile_f32_gemm(gemm_abi, tile),
     };
-    let facts = Facts::from_device(device, [0, 0], None);
-    let mut flash_skipped = Vec::new();
-    let flash = kernels::FLASH_PORTABLE.choose_cached(device, &facts, cache, &mut flash_skipped);
-    for (_, reason) in flash_skipped {
-      if let Some(rejection) = reason.kernel_rejection() {
-        rejected.push(rejection);
-      }
-    }
-    let relative = if max_lds < F16_COMPACT_LDS && !gemm.is_compact() {
-      None
-    } else {
-      let mut rel_skipped = Vec::new();
-      let rel = kernels::RELATIVE_PORTABLE.choose_cached(device, &facts, cache, &mut rel_skipped);
-      for (_, reason) in rel_skipped {
-        if let Some(rejection) = reason.kernel_rejection() {
-          rejected.push(rejection);
-        }
-      }
-      rel
-    };
+    let flash = LazyOp::new(&kernels::FLASH_PORTABLE);
+    let relative = (max_lds >= F16_COMPACT_LDS || gemm.is_compact())
+      .then(|| LazyOp::new(&kernels::RELATIVE_PORTABLE));
     let scores_abi = Abi::<Scores>::new(device);
     let scores = Slots::<ScoresKernel>::new();
-    scores
-      .prewarm(device, &scores_abi.layout, cache, [()])
-      .map_err(|err| Error::Gpu(format!("portable scores failed: {err}")))?;
     let softmax_abi = Abi::<Softmax>::new(device);
     let softmax = Slots::<SoftmaxKernel>::new();
-    softmax
-      .prewarm(device, &softmax_abi.layout, cache, [()])
-      .map_err(|err| Error::Gpu(format!("portable softmax failed: {err}")))?;
     let values_abi = Abi::<Values>::new(device);
     let values = Slots::<ValuesKernel>::new();
-    values
-      .prewarm(device, &values_abi.layout, cache, [()])
-      .map_err(|err| Error::Gpu(format!("portable values failed: {err}")))?;
     Ok((
       Self {
         gemm,
@@ -506,13 +484,18 @@ impl Portable {
     self.ops_test.get_or_init(|| OpsTest::new(device))
   }
 
-  /// Whether a portable flash kernel runs heads of `head_dim` on this adapter.
-  pub(super) fn portable_flash_supports(&self, head_dim: usize, relative: bool) -> bool {
+  /// Whether a portable flash kernel runs heads of `head_dim` on this adapter without compiling.
+  pub(super) fn portable_flash_supports(
+    &self,
+    facts: &Facts,
+    head_dim: usize,
+    relative: bool,
+  ) -> bool {
     let probe = kernels::probe_flash_params(head_dim);
     if relative {
-      self.relative.as_ref().is_some_and(|op| op.supports(&probe))
+      self.relative.as_ref().is_some_and(|op| op.supports(facts, &probe))
     } else {
-      self.flash.as_ref().is_some_and(|op| op.supports(&probe))
+      self.flash.supports(facts, &probe)
     }
   }
 }
@@ -530,19 +513,46 @@ pub(super) struct GemmPair {
 /// weight type compiles and probes once on demand when first uploaded or dispatched.
 pub(super) struct FastGemm {
   pub(super) tier: FastTier,
+  used: AtomicU16,
   packed_module: OnceLock<CompileResult<wgpu::ShaderModule>>,
   f16_module: OnceLock<CompileResult<wgpu::ShaderModule>>,
   pairs: ByWeight<OnceLock<Option<GemmPair>>>,
 }
 
+const _: () = assert!(WEIGHT_TYPES <= 16, "AtomicU16 bitset fits every GemmWeight");
+
 impl FastGemm {
   pub(super) fn new(tier: FastTier) -> Self {
     Self {
       tier,
+      used: AtomicU16::new(0),
       packed_module: OnceLock::new(),
       f16_module: OnceLock::new(),
       pairs: ByWeight::new(|_| OnceLock::new()),
     }
+  }
+
+  /// Records `ty` as used during parallel weight upload without compiling or probing.
+  pub(super) fn mark_used(&self, ty: GemmWeight) {
+    self.used.fetch_or(1u16 << (ty as u8), Ordering::Relaxed);
+  }
+
+  pub(super) fn used_weights(&self) -> u16 {
+    self.used.load(Ordering::Relaxed)
+  }
+
+  pub(super) fn is_initialized(&self, ty: GemmWeight) -> bool {
+    self.pairs.get(ty).get().is_some()
+  }
+
+  /// Initializes the cached pair slot for `ty` if unset, returning whether this call set it.
+  pub(super) fn set_pair(&self, ty: GemmWeight, pair: Option<GemmPair>) -> bool {
+    let mut initialized = false;
+    self.pairs.get(ty).get_or_init(|| {
+      initialized = true;
+      pair
+    });
+    initialized
   }
 
   pub(super) fn get_or_init(
@@ -683,32 +693,93 @@ impl FastAttention {
   }
 }
 
-/// Active fast relative attention op backed directly by its `Op<I>` chain and shared `Abi<I>`.
+/// Lazily compiled and subgroup-probed `conv_glu_fast` pipeline (Apple M8 `[32, 4]`).
+pub(super) struct LazyConvGlu {
+  pipe: OnceLock<Option<Pipeline>>,
+}
+
+impl LazyConvGlu {
+  pub(super) fn new() -> Self {
+    Self { pipe: OnceLock::new() }
+  }
+
+  pub(super) fn get(&self, gpu: &super::Gpu) -> Option<&Pipeline> {
+    self
+      .pipe
+      .get_or_init(|| {
+        let abi = &gpu.kernels.ops.conv_glu_abi;
+        let pipe = gpu.keep_lazy(
+          KernelId::ConvGluFast,
+          compile_def_cached(
+            &gpu.device,
+            &abi.layout,
+            kernels::ConvGluFastKernel::DEF,
+            &OnceLock::new(),
+            0,
+            gpu.pipeline_cache_ref(),
+          ),
+        )?;
+        let expected = super::SubgroupLayout::new(32.0, 4.0);
+        let spec = ProbeSpec::of_interface::<kernels::ConvGlu>(Some((&pipe, &abi.bgl)));
+        let got = match gpu.run_probes_raw(&[spec]) {
+          Ok(got) => got,
+          Err(reason) => {
+            gpu.record_lazy_rejected(KernelRejection::new(KernelId::ConvGluFast, reason));
+            return None;
+          }
+        };
+        #[cfg(test)]
+        if gpu.accept_noop_probes {
+          return Some(pipe);
+        }
+        if got.as_slice() != [expected] {
+          let reason = match got.as_slice() {
+            &[actual] => RejectionReason::ProbeLayout { got: actual, expected: Some(expected) },
+            _ => RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
+          };
+          gpu.record_lazy_rejected(KernelRejection::new(KernelId::ConvGluFast, reason));
+          return None;
+        }
+        Some(pipe)
+      })
+      .as_ref()
+  }
+}
+
+/// Active fast relative attention op backed by a [`LazyOp`] and a once-only subgroup probe so
+/// models without relative attention never compile or probe these shaders at load.
 pub(super) enum FastRelative {
-  Subgroup(ActiveOp<RelativeF16>),
-  Matrix8(ActiveOp<AttentionFast>),
-  Matrix16(ActiveOp<RelativeF16>),
+  Subgroup { op: LazyOp<RelativeF16>, probed: OnceLock<bool> },
+  Matrix8 { op: LazyOp<AttentionFast>, probed: OnceLock<bool> },
+  Matrix16 { op: LazyOp<RelativeF16>, probed: OnceLock<bool> },
 }
 
 impl FastRelative {
-  pub(super) fn supports(&self, head_dim: usize) -> bool {
+  pub(super) fn new_subgroup() -> Self {
+    Self::Subgroup { op: LazyOp::new(&kernels::RELATIVE_F16), probed: OnceLock::new() }
+  }
+
+  pub(super) fn new_matrix8() -> Self {
+    Self::Matrix8 { op: LazyOp::new(&kernels::ATTENTION_FAST), probed: OnceLock::new() }
+  }
+
+  pub(super) fn new_matrix16() -> Self {
+    Self::Matrix16 { op: LazyOp::new(&kernels::RELATIVE_F16), probed: OnceLock::new() }
+  }
+
+  pub(super) fn supports(&self, facts: &Facts, head_dim: usize) -> bool {
     let probe = kernels::probe_flash_params(head_dim);
     match self {
-      Self::Subgroup(op) | Self::Matrix16(op) => op.supports(&probe),
-      Self::Matrix8(op) => op.supports(&probe),
+      Self::Subgroup { op, probed } | Self::Matrix16 { op, probed } => {
+        probed.get() != Some(&false) && op.supports(facts, &probe)
+      }
+      Self::Matrix8 { op, probed } => probed.get() != Some(&false) && op.supports(facts, &probe),
     }
   }
 
   #[cfg(test)]
   pub(super) fn packs_f16(&self) -> bool {
-    matches!(self, Self::Matrix16(_) | Self::Subgroup(_))
-  }
-
-  pub(super) fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
-    match self {
-      Self::Subgroup(op) | Self::Matrix16(op) => op.probe_target(),
-      Self::Matrix8(op) => op.probe_target(),
-    }
+    matches!(self, Self::Matrix16 { .. } | Self::Subgroup { .. })
   }
 
   pub(super) fn dispatch(
@@ -720,32 +791,133 @@ impl FastRelative {
     o: &Buffer,
     params: &FlashParams,
   ) -> bool {
-    match self {
-      Self::Subgroup(op) | Self::Matrix16(op) => pass.run_op(
-        op,
-        &kernels::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o },
-        params,
-      ),
-      Self::Matrix8(op) => pass.run_op(
-        op,
-        &kernels::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o },
-        params,
-      ),
+    let gpu = pass.gpu();
+    let facts = gpu.op_facts();
+    let cache = gpu.pipeline_cache_ref();
+    let check_probe =
+      |probed: &OnceLock<bool>, spec: ProbeSpec<'_>, kernel: KernelId, exact: Option<[f32; 2]>| {
+        *probed.get_or_init(|| {
+          let got = match gpu.run_probes_raw(&[spec]) {
+            Ok(got) => got,
+            Err(reason) => {
+              gpu.record_lazy_rejected(KernelRejection::new(kernel, reason));
+              return false;
+            }
+          };
+          #[cfg(test)]
+          if gpu.accept_noop_probes {
+            return true;
+          }
+          let &[actual] = got.as_slice() else {
+            gpu.record_lazy_rejected(KernelRejection::new(
+              kernel,
+              RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
+            ));
+            return false;
+          };
+          match exact {
+            Some([w, c]) => {
+              let expected = super::SubgroupLayout::new(w, c);
+              if actual != expected {
+                gpu.record_lazy_rejected(KernelRejection::new(
+                  kernel,
+                  RejectionReason::ProbeLayout { got: actual, expected: Some(expected) },
+                ));
+                return false;
+              }
+              true
+            }
+            None => {
+              if !super::Gpu::subgroup_aligned(actual) {
+                gpu.record_lazy_rejected(KernelRejection::new(
+                  kernel,
+                  RejectionReason::ProbeLayout { got: actual, expected: None },
+                ));
+                return false;
+              }
+              true
+            }
+          }
+        })
+      };
+    let (pipe, bgl, grid, is_m8) = match self {
+      Self::Subgroup { op, probed } => {
+        if probed.get() == Some(&false) {
+          return false;
+        }
+        let Some((pipe, bgl, grid)) =
+          op.pick(&gpu.device, &facts, cache, params, |r| gpu.record_lazy_rejected(r))
+        else {
+          return false;
+        };
+        if !check_probe(
+          probed,
+          ProbeSpec::of_interface::<kernels::RelativeF16>(Some((pipe, bgl))),
+          KernelId::RelativeF16,
+          None,
+        ) {
+          return false;
+        }
+        (pipe, bgl, grid, false)
+      }
+      Self::Matrix16 { op, probed } => {
+        if probed.get() == Some(&false) {
+          return false;
+        }
+        let Some((pipe, bgl, grid)) =
+          op.pick(&gpu.device, &facts, cache, params, |r| gpu.record_lazy_rejected(r))
+        else {
+          return false;
+        };
+        if !check_probe(
+          probed,
+          ProbeSpec::of_interface::<kernels::RelativeF16>(Some((pipe, bgl))),
+          KernelId::RelativeFast,
+          None,
+        ) {
+          return false;
+        }
+        (pipe, bgl, grid, false)
+      }
+      Self::Matrix8 { op, probed } => {
+        if probed.get() == Some(&false) {
+          return false;
+        }
+        let Some((pipe, bgl, grid)) =
+          op.pick(&gpu.device, &facts, cache, params, |r| gpu.record_lazy_rejected(r))
+        else {
+          return false;
+        };
+        if !check_probe(
+          probed,
+          ProbeSpec::of_interface::<kernels::AttentionFast>(Some((pipe, bgl))),
+          KernelId::RelativeFast,
+          Some([32.0, 1.0]),
+        ) {
+          return false;
+        }
+        (pipe, bgl, grid, true)
+      }
+    };
+    if is_m8 {
+      let bind = kernels::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o };
+      pass.dispatch_typed_shared::<kernels::AttentionFast>(pipe, bgl, &bind, params, grid);
+    } else {
+      let bind = kernels::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o };
+      pass.dispatch_typed_shared::<kernels::RelativeF16>(pipe, bgl, &bind, params, grid);
     }
+    true
   }
 }
 
 /// Compiled non-GEMM fast kernels (before their subgroup layout probes).
 ///
-/// With F = 16 only flash attention and relative attention (`relative_f16.wgsl` on packed f16
-/// tiles) compile: on an RTX 4060 the fast `LayerNorm` and `conv_glu` were slower. Fast GEMMs
-/// live in [`FastGemm`] and compile lazily per weight type.
+/// Only the upfront probe kernels compile here (`layer_norm_fast` + `flash_coop8` on Matrix8,
+/// `flash_f16` on Matrix16); `conv_glu_fast`, `attention_fast`, `relative_f16`, and fast GEMMs
+/// compile and probe lazily on first use.
 pub(super) struct FastPipelines {
   pub(super) layer_norm: Option<Pipeline>,
-  pub(super) conv_glu: Option<Pipeline>,
   pub(super) attention: Option<FastAttention>,
-  pub(super) relative: Option<FastRelative>,
-  pub(super) relative_error: Option<RejectionReason>,
 }
 
 /// Cooperative-matrix tile edge length for fast kernels.
@@ -882,7 +1054,7 @@ pub(super) fn compile_fast(
   ops: &OpsKernels,
   cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<FastPipelines> {
-  let (layer_norm, conv_glu, attention, relative) = match tier {
+  let (layer_norm, attention) = match tier {
     FastTier::Matrix8 => {
       let ln = compile_def_cached(
         device,
@@ -892,28 +1064,11 @@ pub(super) fn compile_fast(
         0,
         cache,
       )?;
-      let cg = compile_def_cached(
-        device,
-        &ops.conv_glu_abi.layout,
-        kernels::ConvGluFastKernel::DEF,
-        &OnceLock::new(),
-        0,
-        cache,
-      )?;
       let mut sk = Vec::new();
       let flash = kernels::FLASH_COOP8
         .choose_cached(device, facts, cache, &mut sk)
         .ok_or_else(|| first_op_rejection(sk))?;
-      let mut sk = Vec::new();
-      let relative = kernels::ATTENTION_FAST
-        .choose_cached(device, facts, cache, &mut sk)
-        .ok_or_else(|| first_op_rejection(sk))?;
-      (
-        Some(ln),
-        Some(cg),
-        Some(FastAttention::Matrix8(flash)),
-        Some(FastRelative::Matrix8(relative)),
-      )
+      (Some(ln), Some(FastAttention::Matrix8(flash)))
     }
     FastTier::Matrix16(m16) => {
       let mut sk = Vec::new();
@@ -922,20 +1077,10 @@ pub(super) fn compile_fast(
         Matrix16::Wave64(_) => kernels::FLASH_F16_W64.choose_cached(device, facts, cache, &mut sk),
       }
       .ok_or_else(|| first_op_rejection(sk))?;
-      (None, None, Some(FastAttention::Matrix16(flash)), None)
+      (None, Some(FastAttention::Matrix16(flash)))
     }
   };
-  let mut fast = FastPipelines { layer_norm, conv_glu, attention, relative, relative_error: None };
-  if matches!(tier, FastTier::Matrix16(_)) {
-    // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
-    let mut sk = Vec::new();
-    if let Some(op) = kernels::RELATIVE_F16.choose_cached(device, facts, cache, &mut sk) {
-      fast.relative = Some(FastRelative::Matrix16(op));
-    } else {
-      fast.relative_error = Some(first_op_rejection(sk));
-    }
-  }
-  Ok(fast)
+  Ok(FastPipelines { layer_norm, attention })
 }
 
 /// Compiles a single WGSL entry point inside error scopes; returns the error text if validation
@@ -1022,10 +1167,10 @@ pub(super) struct Fast {
   /// `MetalGemm::Tensor` passed its probe on Apple M5+.
   pub(super) gemm: Option<FastGemm>,
   pub(super) layer_norm: Option<Pipeline>,
-  pub(super) conv_glu: Option<Pipeline>,
+  pub(super) conv_glu: Option<LazyConvGlu>,
   /// Active fast non-relative flash attention (`flash_coop8`, `flash_f16`, or `flash_sg`).
   pub(super) attention: Option<FastAttention>,
-  /// Active fast relative flash attention (`attention_fast` or `relative_f16`).
+  /// Lazy fast relative flash attention (`attention_fast` or `relative_f16`).
   pub(super) relative: Option<FastRelative>,
   /// Metal passthrough GEMM (tensor or simdgroup) replacing the 8×8 cooperative one.
   pub(super) metal_gemm: Option<MetalGemm>,

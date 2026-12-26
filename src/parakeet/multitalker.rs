@@ -1337,6 +1337,7 @@ impl MultiTalkerModel {
         let decoder = decoder.join().unwrap()?;
         Ok::<_, Error>((decoder, subsampling, spk_kernel, bg_spk_kernel, blocks, joint_enc))
       })?;
+    gpu.prepare_gemms();
     Ok(Self {
       cfg,
       frontend: Frontend::new(),

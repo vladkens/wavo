@@ -184,6 +184,7 @@ impl GpuModel {
       let tok = Rows::load(&g.tensor("per_layer_token_embd.weight", &[total_ple, cfg.vocab])?);
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?, proj?, tok?))
     })?;
+    gpu.prepare_gemms();
     let norm = gpu.channels(&g.tensor("output_norm.weight", &[d])?.to_f32()?, &vec![0.0; d])?;
     let ple_norm_w = g.tensor("per_layer_proj_norm.weight", &[cfg.ple_dim])?.to_f32()?;
     let ple_norm = gpu.channels(&ple_norm_w, &vec![0.0; cfg.ple_dim])?;

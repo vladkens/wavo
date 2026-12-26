@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 
 use wgpu::BindGroup;
 
-use super::kernel::{Abi, ActiveOp, Interface, Kernel, Slots};
+use super::kernel::{Abi, ActiveOp, Facts, Interface, Kernel, LazyOp, Slots};
 use super::tiers::{FastTier, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, Groups, Kernels, Linear,
@@ -208,6 +208,10 @@ pub(crate) struct DepthwiseArgs {
 }
 
 impl<'a> Pass<'a> {
+  pub(super) fn gpu(&self) -> &Gpu {
+    self.gpu
+  }
+
   pub(super) fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
     let (encoder, pass) = gpu.begin();
     Self {
@@ -417,6 +421,27 @@ impl<'a> Pass<'a> {
     I::with_buffers(bind, |buffers| {
       self.run_with_bytes(&selected.pipeline, &op.abi.bgl, buffers, bytes, grid);
     });
+    true
+  }
+
+  /// Lazily compiles and dispatches the first candidate in `op` that fits `facts` and accepts
+  /// `params`, recording any compilation rejection once.
+  pub(super) fn run_lazy_op<I: Interface>(
+    &mut self,
+    op: &LazyOp<I>,
+    facts: &Facts,
+    bind: &I::Bind<'_>,
+    params: &I::Params,
+  ) -> bool {
+    let gpu = self.gpu;
+    let Some((pipe, bgl, grid)) =
+      op.pick(&gpu.device, facts, gpu.pipeline_cache_ref(), params, |r| {
+        gpu.record_lazy_rejected(r)
+      })
+    else {
+      return false;
+    };
+    self.dispatch_typed_shared::<I>(pipe, bgl, bind, params, grid);
     true
   }
 
@@ -1378,7 +1403,9 @@ impl<'a> Pass<'a> {
     let params =
       kernels::ConvGluParams { t: t as u32, ch: ch as u32, kernel: kernel as u32, layer_norm };
     let ops = &gpu.kernels.ops;
-    if let Some(k) = &gpu.fast.conv_glu {
+    if let Some(cg) = &gpu.fast.conv_glu
+      && let Some(k) = cg.get(gpu)
+    {
       let grid = kernels::ConvGluFastKernel::grid(&params);
       return self.dispatch_typed_shared::<kernels::ConvGlu>(
         k,
@@ -1440,6 +1467,7 @@ impl<'a> Pass<'a> {
       v_stride,
       v_offset,
     };
+    let facts = self.gpu.op_facts();
     if is_rel {
       if let Some(rel) = &self.gpu.fast.relative
         && rel.dispatch(self, qk, v, pos, o, &flash_params)
@@ -1454,17 +1482,21 @@ impl<'a> Pass<'a> {
     let k = &self.gpu.kernels;
     if is_rel {
       if let Some(op) = &k.relative
-        && self.run_op(
+        && self.run_lazy_op(
           op,
+          &facts,
           &kernels::RelativeVec4Bind { rl_qk: qk, rl_pos: pos, rl_o: o },
           &flash_params,
         )
       {
         return;
       }
-    } else if let Some(op) = &k.flash
-      && self.run_op(op, &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o }, &flash_params)
-    {
+    } else if self.run_lazy_op(
+      &k.flash,
+      &facts,
+      &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o },
+      &flash_params,
+    ) {
       return;
     }
     self.run_portable(

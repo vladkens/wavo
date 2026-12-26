@@ -571,7 +571,9 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     (GemmFastM16W32F16Kernel::DEF, GemmWeight::F16, FastRowM16::Tall as usize),
   ] {
     let mut ov = Vec::new();
-    GemmWeight::constants(w.index(), &mut ov);
+    if w != GemmWeight::F16 {
+      GemmWeight::constants(w.index(), &mut ov);
+    }
     if def.name.contains("m8") {
       FastRowM8::constants(rows, &mut ov);
     } else {
@@ -1003,8 +1005,17 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         }
         if profile.compact_lds {
           assert!(gpu.compact_ovf.is_some(), "{}: missing compact overflow guard", profile.name);
-          assert!(gpu.kernels.relative.is_some(), "{}: missing relative_16k", profile.name);
-          assert!(gpu.kernels.flash.is_none(), "{}: 16 KiB LDS cannot hold flash", profile.name);
+          let op_facts = gpu.op_facts();
+          assert!(
+            gpu.kernels.portable_flash_supports(&op_facts, 64, true),
+            "{}: missing relative_16k",
+            profile.name
+          );
+          assert!(
+            !gpu.kernels.portable_flash_supports(&op_facts, 64, false),
+            "{}: 16 KiB LDS cannot hold flash",
+            profile.name
+          );
           let (cols, rows) =
             wide_tile(PortableTile::Rows64, gpu.device.limits().max_compute_workgroup_storage_size);
           assert_eq!((cols, rows), (64, 32), "{}: expected compact wide tile", profile.name);
@@ -1036,6 +1047,25 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         let op_facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups, None);
         compile_fast(&gpu.device, FastTier::Matrix8, &op_facts, &gpu.kernels.ops, None)
           .unwrap_or_else(|e| panic!("{}: Matrix8 compile_fast failed: {e}", profile.name));
+        let mut sk = Vec::new();
+        assert!(
+          crate::gpu::kernels::ATTENTION_FAST.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+          "{}: attention_fast failed: {sk:?}",
+          profile.name
+        );
+        assert!(
+          crate::gpu::kernel::compile_def_cached(
+            &gpu.device,
+            &gpu.kernels.ops.conv_glu_abi.layout,
+            <crate::gpu::kernels::ConvGluFastKernel as crate::gpu::kernel::Kernel>::DEF,
+            &std::sync::OnceLock::new(),
+            0,
+            None,
+          )
+          .is_ok(),
+          "{}: conv_glu_fast failed",
+          profile.name
+        );
         check_lazy_gemm(&gpu.device, &gpu.gemm_abi.layout, FastTier::Matrix8, profile.name);
         match gemm {
           Metal8Gemm::Coop => {}
@@ -1084,14 +1114,13 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
       }
       KernelPlan::Matrix16(m16) => {
         let op_facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups, None);
-        let fast =
-          compile_fast(&gpu.device, FastTier::Matrix16(m16), &op_facts, &gpu.kernels.ops, None)
-            .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
+        compile_fast(&gpu.device, FastTier::Matrix16(m16), &op_facts, &gpu.kernels.ops, None)
+          .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
+        let mut sk = Vec::new();
         assert!(
-          fast.relative_error.is_none(),
-          "{}: relative_f16 failed: {:?}",
-          profile.name,
-          fast.relative_error
+          crate::gpu::kernels::RELATIVE_F16.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+          "{}: relative_f16 failed: {sk:?}",
+          profile.name
         );
         check_lazy_gemm(&gpu.device, &gpu.gemm_abi.layout, FastTier::Matrix16(m16), profile.name);
       }
@@ -1237,16 +1266,22 @@ pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
     }
   }
   let narrow = GEMM_GROUP_SUM_SG.src;
-  assert!(narrow.contains("if (width == 32u) { return subgroupAdd(s); }"), "{narrow}");
-  assert!(narrow.contains("if (width >= 64u) {"), "{narrow}");
-  assert!(narrow.contains("red[lid] = s;"), "no portable fallback below 32 lanes: {narrow}");
-  assert!(narrow.contains("workgroupBarrier();\n  return r;"), "{narrow}");
-  for (label, src, wg) in [
-    ("gemm_sum64_sg", GEMM_SUM64_SG.src, 64),
-    ("max64_sg", MAX64_SG.src, 64),
-    ("reduce128_sg", REDUCE128_SG.src, 128),
-    ("reduce256_sg", REDUCE256_SG.src, 256),
-  ] {
+  assert!(!narrow.contains("red["), "group_sum_sg must use zero LDS: {narrow}");
+  assert!(!narrow.contains("workgroupBarrier()"), "group_sum_sg must use zero barriers: {narrow}");
+  assert!(!narrow.contains("subgroupAdd(1u)"), "group_sum_sg must not query wave width: {narrow}");
+  assert!(GEMM_GROUP_SUM_SG.uses.is_empty(), "group_sum_sg must not pull RED256");
+  for (label, src) in [("gemm_sum64_sg", GEMM_SUM64_SG.src), ("max64_sg", MAX64_SG.src)] {
+    assert!(!src.contains("red["), "{label} must use red8 (32 B), not red (1024 B):\n{src}");
+    assert!(src.contains("red8["), "{label} missing 32 B fallback:\n{src}");
+    assert!(
+      src.contains("if (width >= 64u) {\n    return r;"),
+      "{label} must skip barrier on width >= 64:\n{src}"
+    );
+    assert!(src.contains("workgroupBarrier();\n  return t;"), "{label}:\n{src}");
+  }
+  for (label, src, wg) in
+    [("reduce128_sg", REDUCE128_SG.src, 128), ("reduce256_sg", REDUCE256_SG.src, 256)]
+  {
     let fast_return = format!("if (width >= {wg}u) {{\n    workgroupBarrier();\n    return r;");
     assert!(src.contains(&fast_return), "{label} missing fast-path barrier:\n{src}");
     assert!(src.contains("workgroupBarrier();\n  return t;"), "{label}:\n{src}");
@@ -2762,7 +2797,9 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     assert_eq!(g.device.limits().max_compute_workgroup_storage_size, 16384);
     assert!(matches!(g.kernels.gemm, crate::gpu::PortableGemm::F16Compact(_)));
     assert!(g.compact_ovf.is_some());
-    assert!(g.kernels.flash.is_none() && g.kernels.relative.is_some());
+    let op_facts = g.op_facts();
+    assert!(!g.kernels.portable_flash_supports(&op_facts, 64, false));
+    assert!(g.kernels.portable_flash_supports(&op_facts, 64, true));
     dispatch_fast_suite("noop compact 16k", &g, true, false);
   }
 
@@ -2961,11 +2998,20 @@ fn is_allowed_unused_param(kernel: &str, field: &str) -> bool {
   }
   // Shared `Gemm` ABI across `gemm*`, `gemv*`, and `embed`.
   if (kernel.starts_with("gemm") || kernel.starts_with("gemv") || kernel == "embed")
-    && matches!(field, "m" | "n" | "mode" | "alpha" | "dual" | "offset")
+    && matches!(field, "m" | "n" | "mode" | "alpha" | "dual" | "offset" | "src_k")
   {
     return (kernel.starts_with("gemm") && field == "offset")
       || (kernel.starts_with("gemv") && matches!(field, "m" | "n" | "mode" | "dual"))
-      || (kernel == "embed" && matches!(field, "mode" | "alpha" | "dual"));
+      || (kernel == "embed" && matches!(field, "mode" | "alpha" | "dual"))
+      || (field == "src_k"
+        && matches!(
+          kernel,
+          "gemv_k"
+            | "gemv_k_sg"
+            | "gemm_fast_m8_f16"
+            | "gemm_fast_m16_w32_f16"
+            | "gemm_fast_m16_w64_f16"
+        ));
   }
   // Shared attention/combine/variant ABIs.
   matches!(
