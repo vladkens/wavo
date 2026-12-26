@@ -92,20 +92,94 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
     .unwrap_or("<non-string panic>")
 }
 
+fn unchecked_bounds() -> naga::proc::BoundsCheckPolicies {
+  use naga::proc::BoundsCheckPolicy::Unchecked;
+  naga::proc::BoundsCheckPolicies {
+    index: Unchecked,
+    buffer: Unchecked,
+    image_load: Unchecked,
+    binding_array: Unchecked,
+  }
+}
+
+fn build_binding_maps(
+  module: &naga::Module,
+) -> (spv::BindingMap, msl::BindingMap, hlsl::BindingMap, bool) {
+  let mut spv_map = spv::BindingMap::default();
+  let mut msl_map = msl::BindingMap::default();
+  let mut hlsl_map = hlsl::BindingMap::default();
+  let mut has_immediates = false;
+  for (_, g) in module.global_variables.iter() {
+    match g.space {
+      naga::AddressSpace::Immediate => has_immediates = true,
+      naga::AddressSpace::Storage { access } => {
+        if let Some(rb) = g.binding {
+          spv_map.insert(
+            rb,
+            spv::BindingInfo {
+              descriptor_set: rb.group,
+              binding: rb.binding,
+              binding_array_size: None,
+            },
+          );
+          msl_map.insert(
+            rb,
+            msl::BindTarget {
+              buffer: Some(rb.binding as u8),
+              mutable: access.contains(naga::StorageAccess::STORE),
+              ..msl::BindTarget::default()
+            },
+          );
+          hlsl_map.insert(
+            rb,
+            hlsl::BindTarget {
+              space: rb.group as u8,
+              register: rb.binding,
+              binding_array_size: None,
+              dynamic_storage_buffer_offsets_index: None,
+              restrict_indexing: false,
+            },
+          );
+        }
+      }
+      _ => {}
+    }
+  }
+  (spv_map, msl_map, hlsl_map, has_immediates)
+}
+
+fn prod_spv_options(binding_map: spv::BindingMap) -> spv::Options<'static> {
+  spv::Options {
+    lang_version: (1, 3),
+    fake_missing_bindings: false,
+    binding_map,
+    bounds_check_policies: unchecked_bounds(),
+    zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::None,
+    force_loop_bounding: false,
+    ..spv::Options::default()
+  }
+}
+
 fn translate_all_backends(
   label: &str,
   module: &naga::Module,
   info: &ModuleInfo,
   caps: Caps,
   overrides: &[(&str, f64)],
-) {
+) -> naga::Module {
   let constants: naga::back::PipelineConstants =
     overrides.iter().map(|&(k, v)| (k.to_string(), v)).collect();
-  let (module, info) = pipeline_constants::process_overrides(module, info, None, &constants)
+  let (module, _) = pipeline_constants::process_overrides(module, info, None, &constants)
     .unwrap_or_else(|e| panic!("{label}: override processing failed: {e}"));
+  let mut module = module.into_owned();
+  naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+  let info = Validator::new(ValidationFlags::all(), caps)
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{label}: post-compact validation failed: {e}"));
 
-  let spv_opts = spv::Options { lang_version: (1, 3), ..spv::Options::default() };
-  if label == "attention_fast" {
+  let (spv_map, msl_map, hlsl_map, has_immediates) = build_binding_maps(&module);
+  let spv_opts = prod_spv_options(spv_map);
+  if label.starts_with("attention_fast") {
     // `naga` 30.0.2's SPIR-V writer panics on Metal-only `attention_fast`'s `coopStoreT` access
     // chain (`Expression [...] is not cached!`). Keep validating it here so a `naga` upgrade
     // flags when the workaround can be removed, and still run MSL/HLSL below.
@@ -125,19 +199,43 @@ fn translate_all_backends(
       .unwrap_or_else(|e| panic!("{label}: SPIR-V translation failed: {e}"));
   }
 
-  let msl_opts = msl::Options { lang_version: (2, 4), ..msl::Options::default() };
+  let mut per_entry_point_map = msl::EntryPointResourceMap::new();
+  if let Some(ep) = module.entry_points.first() {
+    per_entry_point_map.insert(
+      ep.name.clone(),
+      msl::EntryPointResources {
+        resources: msl_map,
+        immediates_buffer: has_immediates.then_some(30),
+        sizes_buffer: None,
+      },
+    );
+  }
+  let msl_opts = msl::Options {
+    lang_version: (2, 4),
+    per_entry_point_map,
+    fake_missing_bindings: false,
+    bounds_check_policies: unchecked_bounds(),
+    zero_initialize_workgroup_memory: false,
+    force_loop_bounding: false,
+    ..msl::Options::default()
+  };
   msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default())
     .unwrap_or_else(|e| panic!("{label}: MSL translation failed: {e}"));
 
   let hlsl_opts = hlsl::Options {
     shader_model: hlsl_shader_model(caps),
-    immediates_target: Some(hlsl::BindTarget {
+    binding_map: hlsl_map,
+    fake_missing_bindings: false,
+    immediates_target: has_immediates.then_some(hlsl::BindTarget {
       space: 0,
       register: 0,
       binding_array_size: None,
       dynamic_storage_buffer_offsets_index: None,
       restrict_indexing: false,
     }),
+    zero_initialize_workgroup_memory: false,
+    restrict_indexing: false,
+    force_loop_bounding: false,
     ..hlsl::Options::default()
   };
   let mut hlsl_out = String::new();
@@ -151,64 +249,317 @@ fn translate_all_backends(
   } else {
     hlsl_res.unwrap_or_else(|e| panic!("{label}: HLSL translation failed: {e}"));
   }
+  module
 }
 
-fn check_shader(label: &str, src: &str, caps: Caps, overrides: &[(&str, f64)]) -> naga::Module {
-  assert_valid_module(label, src);
-  let (module, info) = assert_naga_valid(label, src, caps);
-  translate_all_backends(label, &module, &info, caps, overrides);
-  module
+fn is_subgroup_builtin(b: &Option<naga::Binding>) -> bool {
+  matches!(
+    b,
+    Some(naga::Binding::BuiltIn(
+      naga::BuiltIn::NumSubgroups
+        | naga::BuiltIn::SubgroupId
+        | naga::BuiltIn::SubgroupSize
+        | naga::BuiltIn::SubgroupInvocationId
+    ))
+  )
+}
+
+/// Walks `module`'s IR returning `(uses_any_subgroup_feature, uses_subgroup_barrier)`.
+fn ir_subgroup_usage(module: &naga::Module) -> (bool, bool) {
+  let mut any = false;
+  let mut sg_barrier = false;
+  let check_ty_members = |module: &naga::Module, ty: naga::Handle<naga::Type>, any: &mut bool| {
+    if let naga::TypeInner::Struct { ref members, .. } = module.types[ty].inner {
+      for m in members {
+        if is_subgroup_builtin(&m.binding) {
+          *any = true;
+        }
+      }
+    }
+  };
+  let mut scan_fn = |f: &naga::Function| {
+    for arg in &f.arguments {
+      if is_subgroup_builtin(&arg.binding) {
+        any = true;
+      }
+      check_ty_members(module, arg.ty, &mut any);
+    }
+    for (_, expr) in f.expressions.iter() {
+      if matches!(
+        expr,
+        naga::Expression::SubgroupBallotResult | naga::Expression::SubgroupOperationResult { .. }
+      ) {
+        any = true;
+      }
+    }
+    fn scan_block(block: &naga::Block, any: &mut bool, sg_barrier: &mut bool) {
+      for stmt in block.iter() {
+        match stmt {
+          naga::Statement::SubgroupBallot { .. }
+          | naga::Statement::SubgroupGather { .. }
+          | naga::Statement::SubgroupCollectiveOperation { .. } => *any = true,
+          naga::Statement::ControlBarrier(b) | naga::Statement::MemoryBarrier(b) => {
+            if b.contains(naga::Barrier::SUB_GROUP) {
+              *any = true;
+              *sg_barrier = true;
+            }
+          }
+          naga::Statement::Block(b) => scan_block(b, any, sg_barrier),
+          naga::Statement::If { accept, reject, .. } => {
+            scan_block(accept, any, sg_barrier);
+            scan_block(reject, any, sg_barrier);
+          }
+          naga::Statement::Switch { cases, .. } => {
+            for c in cases {
+              scan_block(&c.body, any, sg_barrier);
+            }
+          }
+          naga::Statement::Loop { body, continuing, .. } => {
+            scan_block(body, any, sg_barrier);
+            scan_block(continuing, any, sg_barrier);
+          }
+          _ => {}
+        }
+      }
+    }
+    scan_block(&f.body, &mut any, &mut sg_barrier);
+  };
+  for (_, f) in module.functions.iter() {
+    scan_fn(f);
+  }
+  for ep in &module.entry_points {
+    scan_fn(&ep.function);
+  }
+  (any, sg_barrier)
+}
+
+fn stmt_touches_workgroup_write(
+  module: &naga::Module,
+  func: &naga::Function,
+  expr_h: naga::Handle<naga::Expression>,
+) -> bool {
+  let mut cur = expr_h;
+  loop {
+    match func.expressions[cur] {
+      naga::Expression::GlobalVariable(g) => {
+        return module.global_variables[g].space == naga::AddressSpace::WorkGroup;
+      }
+      naga::Expression::Access { base, .. } | naga::Expression::AccessIndex { base, .. } => {
+        cur = base;
+      }
+      _ => return false,
+    }
+  }
+}
+
+/// Checks reduction helper functions in `module`: every `Return` after a `WorkGroup` store must
+/// have executed a `ControlBarrier(WORK_GROUP)` since the last `WorkGroup` store on that path.
+fn ir_check_reduction_barriers(label: &str, module: &naga::Module) {
+  const REDUCTION_FNS: &[&str] =
+    &["group_sum", "sum64", "max64", "reduce128", "reduce", "max32", "reduce256_pair"];
+  fn check_block(
+    label: &str,
+    fn_name: &str,
+    module: &naga::Module,
+    func: &naga::Function,
+    block: &naga::Block,
+    mut dirty: bool,
+  ) -> bool {
+    for stmt in block.iter() {
+      match stmt {
+        naga::Statement::Store { pointer, .. } => {
+          if stmt_touches_workgroup_write(module, func, *pointer) {
+            dirty = true;
+          }
+        }
+        naga::Statement::ControlBarrier(b) if b.contains(naga::Barrier::WORK_GROUP) => {
+          dirty = false;
+        }
+        naga::Statement::Return { .. } => {
+          assert!(
+            !dirty,
+            "{label}: reduction fn `{fn_name}` returns after a workgroup write without workgroupBarrier()"
+          );
+        }
+        naga::Statement::Block(b) => {
+          dirty = check_block(label, fn_name, module, func, b, dirty);
+        }
+        naga::Statement::If { accept, reject, .. } => {
+          let d1 = check_block(label, fn_name, module, func, accept, dirty);
+          let d2 = check_block(label, fn_name, module, func, reject, dirty);
+          dirty = d1 || d2;
+        }
+        naga::Statement::Loop { body, continuing, .. } => {
+          let d1 = check_block(label, fn_name, module, func, body, dirty);
+          let d2 = check_block(label, fn_name, module, func, continuing, d1);
+          dirty = d2;
+        }
+        naga::Statement::Switch { cases, .. } => {
+          let mut out = false;
+          for c in cases {
+            out |= check_block(label, fn_name, module, func, &c.body, dirty);
+          }
+          dirty = out;
+        }
+        _ => {}
+      }
+    }
+    dirty
+  }
+  for (_, f) in module.functions.iter() {
+    let name = f.name.as_deref().unwrap_or("");
+    if REDUCTION_FNS.contains(&name) {
+      let _ = check_block(label, name, module, f, &f.body, false);
+    }
+  }
+}
+
+/// Existing portable kernels whose workgroup-uniform early `return` precedes a later
+/// `workgroupBarrier()` (validated uniform by Naga `CONTROL_FLOW_UNIFORMITY`). Keep this list
+/// exact so new portable kernels cannot introduce barrier-after-return hazards on FXC SM 5.0.
+const ALLOWED_UNIFORM_BARRIER_AFTER_RETURN: &[(&str, &str)] = &[
+  ("cohere_qkv_norm_pack", "main"),
+  ("decode_combine", "main"),
+  ("decode_pack", "main"),
+  ("q35_attn_prep", "attn_prep_impl"),
+  ("q35_attn_prep_b", "attn_prep_impl"),
+  ("q3b_attend", "main"),
+  ("q3b_attend_q8", "main"),
+  ("q3b_combine", "main"),
+  ("q3b_qkv_norm_pack", "qnp_norm_rope"),
+  ("q3b_qkv_norm_pack_q8", "main"),
+  ("q3b_qkv_norm_pack_q8", "qnp_norm_rope"),
+  ("rel_attn_stream", "main"),
+];
+
+/// Existing kernels with intentional dynamic indexing into `AddressSpace::Function` arrays
+/// (potential register-spill sites tracked explicitly so no new kernel adds one silently).
+const ALLOWED_DYNAMIC_FN_ARRAYS: &[(&str, &str, &str)] = &[
+  ("attention_fast", "main", "l"),
+  ("attention_fast", "main", "m"),
+  ("flash_f16_w32", "main", "sv"),
+  ("flash_f16_w64", "main", "sv"),
+  ("flash_portable", "main", "k"),
+  ("q35_conv_silu", "main", "st"),
+  ("relative_f16", "main", "k"),
+  ("relative_f16", "main", "out"),
+  ("relative_f16", "main", "out1"),
+  ("relative_portable", "main", "out"),
+  ("relative_portable", "main", "out1"),
+  ("values", "main", "acc"),
+];
+
+/// Checks portable (SM 5.0 / FXC) kernels for `ControlBarrier(WORK_GROUP)` appearing after a
+/// conditional `Return` in the same function/block.
+fn ir_check_portable_barriers_after_return(
+  kernel: &'static str,
+  module: &naga::Module,
+  findings: &mut BTreeSet<(&'static str, String)>,
+) {
+  fn check(
+    kernel: &'static str,
+    fn_name: &str,
+    block: &naga::Block,
+    mut saw_cond_return: bool,
+    findings: &mut BTreeSet<(&'static str, String)>,
+  ) -> bool {
+    for stmt in block.iter() {
+      match stmt {
+        naga::Statement::ControlBarrier(b) if b.contains(naga::Barrier::WORK_GROUP) => {
+          if saw_cond_return {
+            findings.insert((kernel, fn_name.to_owned()));
+          }
+        }
+        naga::Statement::If { accept, reject, .. } => {
+          let r1 = check(kernel, fn_name, accept, saw_cond_return, findings);
+          let r2 = check(kernel, fn_name, reject, saw_cond_return, findings);
+          saw_cond_return |= r1 || r2;
+        }
+        naga::Statement::Switch { cases, .. } => {
+          let mut any_ret = false;
+          for c in cases {
+            any_ret |= check(kernel, fn_name, &c.body, saw_cond_return, findings);
+          }
+          saw_cond_return |= any_ret;
+        }
+        naga::Statement::Loop { body, continuing, .. } => {
+          let r1 = check(kernel, fn_name, body, saw_cond_return, findings);
+          let r2 = check(kernel, fn_name, continuing, saw_cond_return, findings);
+          saw_cond_return |= r1 || r2;
+        }
+        naga::Statement::Block(b) => {
+          saw_cond_return = check(kernel, fn_name, b, saw_cond_return, findings);
+        }
+        naga::Statement::Return { .. } => saw_cond_return = true,
+        _ => {}
+      }
+    }
+    saw_cond_return
+  }
+  for (_, f) in module.functions.iter() {
+    let _ = check(kernel, f.name.as_deref().unwrap_or("<anon>"), &f.body, false, findings);
+  }
+  for ep in &module.entry_points {
+    let _ = check(kernel, &ep.name, &ep.function.body, false, findings);
+  }
+}
+
+/// Returns `(fn_name, local_var_name)` for any dynamic index (`Expression::Access`) into a
+/// `LocalVariable` (`AddressSpace::Function`) array.
+fn ir_dynamic_function_array_indices(module: &naga::Module) -> Vec<(String, String)> {
+  fn is_const_index(func: &naga::Function, idx: naga::Handle<naga::Expression>) -> bool {
+    matches!(func.expressions[idx], naga::Expression::Literal(_) | naga::Expression::Constant(_))
+  }
+  fn root_local_array(
+    module: &naga::Module,
+    func: &naga::Function,
+    mut expr: naga::Handle<naga::Expression>,
+  ) -> Option<String> {
+    loop {
+      match func.expressions[expr] {
+        naga::Expression::LocalVariable(lv) => {
+          let var = &func.local_variables[lv];
+          if matches!(module.types[var.ty].inner, naga::TypeInner::Array { .. }) {
+            return Some(var.name.clone().unwrap_or_else(|| "<unnamed>".into()));
+          }
+          return None;
+        }
+        naga::Expression::Access { base, .. } | naga::Expression::AccessIndex { base, .. } => {
+          expr = base;
+        }
+        _ => return None,
+      }
+    }
+  }
+  let mut found = BTreeSet::new();
+  let mut scan = |f: &naga::Function| {
+    let fname = f.name.clone().unwrap_or_else(|| "<entry>".into());
+    for (_, expr) in f.expressions.iter() {
+      if let naga::Expression::Access { base, index } = *expr
+        && !is_const_index(f, index)
+        && let Some(var_name) = root_local_array(module, f, base)
+      {
+        found.insert((fname.clone(), var_name));
+      }
+    }
+  };
+  for (_, f) in module.functions.iter() {
+    scan(f);
+  }
+  for ep in &module.entry_points {
+    scan(&ep.function);
+  }
+  found.into_iter().collect()
 }
 
 pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   use crate::gpu::kernel::{Axis, Kernel};
   use crate::gpu::kernels::{
-    FastRowM8, FastRowM16, FastW64Axis, GemmCpuKernel, GemmF16F16Kernel, GemmF16F32Kernel,
-    GemmF16Q8Kernel, GemmFastM8F16Kernel, GemmFastM8PackedKernel, GemmFastM16W32F16Kernel,
-    GemmFastM16W32PackedKernel, GemmFastM16W64F16Kernel, GemmFastM16W64PackedKernel, GemmKernel,
-    GemmTile, GemmWideKernel,
+    FastRowM8, FastRowM16, GemmFastM8F16Kernel, GemmFastM8PackedKernel, GemmFastM16W32F16Kernel,
+    GemmFastM16W32PackedKernel,
   };
 
-  let portable_caps = Caps::IMMEDIATES | Caps::SHADER_FLOAT16_IN_FLOAT32;
-  let f16_naga_caps = portable_caps | Caps::SHADER_FLOAT16;
-  let coop_caps =
-    f16_naga_caps | Caps::SUBGROUP | Caps::SUBGROUP_BARRIER | Caps::COOPERATIVE_MATRIX;
-
-  // Validate all GEMM weight types and 64×32 compact wide tile across F16/F32 staging & CPU.
-  for def in [GemmKernel::DEF, GemmWideKernel::DEF] {
-    let src = def.wgsl();
-    assert_valid_module(def.name, &src);
-    let (module, info) = assert_naga_valid(def.name, &src, portable_caps);
-    for w in GemmWeight::ALL {
-      let mut ov = Vec::new();
-      GemmWeight::constants(w.index(), &mut ov);
-      GemmTile::constants(GemmTile::Cols128Rows64.index(), &mut ov);
-      translate_all_backends(&format!("{}[{w:?}]", def.name), &module, &info, portable_caps, &ov);
-    }
-    let mut ov64x32 = Vec::new();
-    GemmWeight::constants(GemmWeight::F32.index(), &mut ov64x32);
-    GemmTile::constants(GemmTile::Cols64Rows32.index(), &mut ov64x32);
-    translate_all_backends(
-      &format!("{}[64x32]", def.name),
-      &module,
-      &info,
-      portable_caps,
-      &ov64x32,
-    );
-  }
-  {
-    let def = GemmCpuKernel::DEF;
-    let src = def.wgsl();
-    assert_valid_module(def.name, &src);
-    let (module, info) = assert_naga_valid(def.name, &src, portable_caps);
-    for w in GemmWeight::ALL {
-      let mut ov = Vec::new();
-      GemmWeight::constants(w.index(), &mut ov);
-      translate_all_backends(&format!("{}[{w:?}]", def.name), &module, &info, portable_caps, &ov);
-    }
-  }
-
-  // Validate cooperative-matrix gemm_fast across Matrix8/Matrix16 Wave32/Wave64 Single/Paired.
+  // Validate cooperative-matrix gemm_fast staging selection strings across Matrix8/16.
   for (def, w, rows) in [
     (GemmFastM8PackedKernel::DEF, GemmWeight::Q8_0, FastRowM8::Short as usize),
     (GemmFastM8PackedKernel::DEF, GemmWeight::Q8_0, FastRowM8::Tall as usize),
@@ -233,52 +584,87 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
       "stage_w_tile(n0, k0, lane);"
     };
     assert!(src.contains(want), "{}: missing {want}", def.name);
-    check_shader(&format!("{}[{w:?},r={rows}]", def.name), &src, coop_caps, &ov);
   }
-  for (def, w) in [
-    (GemmFastM16W64PackedKernel::DEF, GemmWeight::Q8_0),
-    (GemmFastM16W64F16Kernel::DEF, GemmWeight::F16),
-  ] {
+
+  // Parse once per Def, then override/compact/validate/translate EVERY variant 0..def.variants
+  // with production flags and real IR hazard lints.
+  let mut dyn_fn_arrays = BTreeSet::new();
+  let mut barrier_hazards = BTreeSet::new();
+  for def in crate::gpu::kernels::ALL {
     let src = def.wgsl();
-    for tiling in [RowTiling::Single, RowTiling::Paired] {
-      for tall in [false, true] {
-        let mut ov = Vec::new();
-        GemmWeight::constants(w.index(), &mut ov);
-        FastW64Axis::constants(FastW64Axis::from_tiling(tiling, tall).index(), &mut ov);
-        check_shader(&format!("{}[{w:?},{tiling:?},tall={tall}]", def.name), &src, coop_caps, &ov);
+    assert_valid_module(def.name, &src);
+    let caps = def.needs.to_naga();
+    let (base_module, base_info) = assert_naga_valid(def.name, &src, caps);
+    for variant in 0..def.variants {
+      let mut ov = Vec::new();
+      if def.variants > 1 {
+        (def.constants)(variant, &mut ov);
+      }
+      let label =
+        if def.variants == 1 { def.name.to_string() } else { format!("{}[v={variant}]", def.name) };
+      let module = translate_all_backends(&label, &base_module, &base_info, caps, &ov);
+
+      // IR subgroup & barrier audits.
+      let (has_sg, has_sg_barrier) = ir_subgroup_usage(&module);
+      if def.needs == crate::gpu::kernel::Caps::PORTABLE {
+        assert!(!has_sg && !has_sg_barrier, "{label}: portable kernel uses subgroup ops/barrier");
+        ir_check_portable_barriers_after_return(def.name, &module, &mut barrier_hazards);
+      } else if def.needs.has(crate::gpu::kernel::Caps::SUBGROUP)
+        && !def.needs.has(crate::gpu::kernel::Caps::COOP)
+      {
+        assert!(
+          !has_sg_barrier,
+          "{label}: non-coop subgroup kernel must not emit Barrier::SUB_GROUP"
+        );
+      }
+      ir_check_reduction_barriers(&label, &module);
+
+      for item in ir_dynamic_function_array_indices(&module) {
+        dyn_fn_arrays.insert((def.name, item.0, item.1));
+      }
+
+      // All-kernel / all-variant LDS budgets.
+      let lds = workgroup_bytes(&module);
+      assert!(lds <= 32768, "{label}: workgroup storage {lds} B exceeds 32 KiB");
+      let exact_lds = match def.name {
+        "flash_portable" => Some(crate::gpu::kernels::FLASH_LDS),
+        "relative_portable" => Some(crate::gpu::kernels::RELATIVE_LDS),
+        "relative_16k" => Some(crate::gpu::kernels::RELATIVE_16K_LDS),
+        "flash_sg" => Some(crate::gpu::kernels::FLASH_SG_LDS),
+        "relative_f16" => Some(crate::gpu::kernels::RELATIVE_F16_LDS),
+        "flash_coop8" => Some(crate::gpu::kernels::FLASH_COOP8_LDS),
+        "flash_f16_w32" | "flash_f16_w64" => Some(crate::gpu::kernels::FLASH_F16_LDS),
+        "attention_fast" => Some(crate::gpu::kernels::ATTENTION_FAST_LDS),
+        "gemm_f16_16k_q8" | "gemm_f16_16k_f16" | "gemm_f16_16k_f32" => Some(2052),
+        "gemm_f16_16k_exact_q8" | "gemm_f16_16k_exact_f16" | "gemm_f16_16k_exact_f32" => Some(4),
+        _ => None,
+      };
+      if let Some(want) = exact_lds {
+        assert_eq!(lds, want, "{label}: LDS constant drifted");
+      }
+      if def.name == "flash_causal" {
+        assert!(lds <= 8192, "{label}: exceeds flash_causal 8 KiB floor ({lds} B)");
+      }
+      if def.name == "relative_16k"
+        || def.name.starts_with("gemm_f16_16k_")
+        || (def.name == "gemm_wide" && variant % 4 == 3)
+      {
+        assert!(lds <= 16384, "{label}: compact variant exceeds 16 KiB ({lds} B)");
       }
     }
   }
-
-  // Validate gemm_f16 at ROWS=32 as well as default ROWS=64.
-  for def in [GemmF16Q8Kernel::DEF, GemmF16F16Kernel::DEF, GemmF16F32Kernel::DEF] {
-    let src = def.wgsl();
-    check_shader(&format!("{}[ROWS=32]", def.name), &src, f16_naga_caps, &[("ROWS", 32.0)]);
-  }
-
-  for def in crate::gpu::kernels::ALL {
-    let mut ov = Vec::new();
-    if def.variants > 1 {
-      (def.constants)(0, &mut ov);
-    }
-    let module = check_shader(def.name, &def.wgsl(), def.needs.to_naga(), &ov);
-    let expected_lds = match def.name {
-      "flash_portable" => Some(crate::gpu::kernels::FLASH_LDS),
-      "relative_portable" => Some(crate::gpu::kernels::RELATIVE_LDS),
-      "relative_16k" => Some(crate::gpu::kernels::RELATIVE_16K_LDS),
-      "flash_sg" => Some(crate::gpu::kernels::FLASH_SG_LDS),
-      "relative_f16" => Some(crate::gpu::kernels::RELATIVE_F16_LDS),
-      "flash_coop8" => Some(crate::gpu::kernels::FLASH_COOP8_LDS),
-      "flash_f16_w32" | "flash_f16_w64" => Some(crate::gpu::kernels::FLASH_F16_LDS),
-      "attention_fast" => Some(crate::gpu::kernels::ATTENTION_FAST_LDS),
-      "gemm_f16_16k_q8" | "gemm_f16_16k_f16" | "gemm_f16_16k_f32" => Some(2052),
-      "gemm_f16_16k_exact_q8" | "gemm_f16_16k_exact_f16" | "gemm_f16_16k_exact_f32" => Some(4),
-      _ => None,
-    };
-    if let Some(want) = expected_lds {
-      assert_eq!(workgroup_bytes(&module), want, "{} LDS constant drifted", def.name);
-    }
-  }
+  let got_barriers: Vec<(&str, &str)> =
+    barrier_hazards.iter().map(|(k, f)| (*k, f.as_str())).collect();
+  assert_eq!(
+    got_barriers, ALLOWED_UNIFORM_BARRIER_AFTER_RETURN,
+    "portable barrier-after-return set drifted"
+  );
+  let got_dyn: Vec<(&str, &str, &str)> =
+    dyn_fn_arrays.iter().map(|(k, f, v)| (*k, f.as_str(), v.as_str())).collect();
+  assert_eq!(
+    got_dyn, ALLOWED_DYNAMIC_FN_ARRAYS,
+    "dynamic AddressSpace::Function array set drifted"
+  );
 }
 
 fn coop_matrix(n: u32, scalar: wgpu::CooperativeScalarType) -> wgpu::CooperativeMatrixProperties {
@@ -347,7 +733,12 @@ fn assert_no_failure(label: &str, gpu: &Gpu) {
   assert!(err.is_none(), "{label}: unexpected wgpu error: {err:?}");
 }
 
-fn check_lazy_gemm(device: &wgpu::Device, tier: FastTier, name: &str) {
+fn check_lazy_gemm(
+  device: &wgpu::Device,
+  layout: &wgpu::PipelineLayout,
+  tier: FastTier,
+  name: &str,
+) {
   let fg = FastGemm::new(tier);
   assert_eq!(fg.compiled_count(), 0, "{name}: FastGemm must start empty");
   for (idx, ty) in GemmWeight::ALL.into_iter().enumerate() {
@@ -355,7 +746,7 @@ fn check_lazy_gemm(device: &wgpu::Device, tier: FastTier, name: &str) {
       let shader =
         fg.module_for(device, ty, |label, err| panic!("{name}: {label} failed: {err}")).unwrap();
       Some(
-        fg.compile_pair(device, shader, ty, None)
+        fg.compile_pair(device, layout, shader, ty, None)
           .unwrap_or_else(|e| panic!("{name}: gemm_fast({ty:?}) failed: {e}")),
       )
     };
@@ -623,27 +1014,36 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           );
         }
         if subgroup_attention {
-          crate::gpu::kernel::compile_kernel::<crate::gpu::kernels::RelativeF16Kernel>(&gpu.device)
-            .unwrap_or_else(|e| panic!("{}: relative_f16 failed: {e}", profile.name));
-          crate::gpu::kernel::compile_kernel::<crate::gpu::kernels::FlashSgKernel>(&gpu.device)
-            .unwrap_or_else(|e| panic!("{}: flash_sg failed: {e}", profile.name));
-          let facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups);
+          let op_facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups, None);
+          let mut sk = Vec::new();
+          assert!(
+            crate::gpu::kernels::RELATIVE_F16.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+            "{}: relative_f16 failed: {sk:?}",
+            profile.name
+          );
+          sk.clear();
+          assert!(
+            crate::gpu::kernels::FLASH_SG.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+            "{}: flash_sg failed: {sk:?}",
+            profile.name
+          );
           let mut skipped = Vec::new();
-          let fc = crate::gpu::kernels::FLASH_CAUSAL.choose(&gpu.device, &facts, &mut skipped);
+          let fc = crate::gpu::kernels::FLASH_CAUSAL.choose(&gpu.device, &op_facts, &mut skipped);
           assert!(fc.is_some(), "{}: flash_causal rejected: {skipped:?}", profile.name);
         }
       }
       KernelPlan::Matrix8(gemm) => {
-        compile_fast(&gpu.device, FastTier::Matrix8, None)
+        let op_facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups, None);
+        compile_fast(&gpu.device, FastTier::Matrix8, &op_facts, &gpu.kernels.ops, None)
           .unwrap_or_else(|e| panic!("{}: Matrix8 compile_fast failed: {e}", profile.name));
-        check_lazy_gemm(&gpu.device, FastTier::Matrix8, profile.name);
+        check_lazy_gemm(&gpu.device, &gpu.gemm_abi.layout, FastTier::Matrix8, profile.name);
         match gemm {
           Metal8Gemm::Coop => {}
           // `wgpu-core` rejects `create_shader_module_passthrough` on `Backend::Noop` with
           // `NotCompiledForBackend`; `compile_simd`/`compile_tensor` must fail cleanly with error
           // text recorded on `Device::rejected` without panicking or leaking an uncaptured error.
           Metal8Gemm::Simd => {
-            let err = compile_simd(&gpu.device, None)
+            let err = compile_simd(&gpu.device, &gpu.gemm_abi, None)
               .err()
               .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
             assert!(
@@ -662,7 +1062,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
             );
           }
           Metal8Gemm::Tensor => {
-            let err = compile_tensor(&gpu.device, None)
+            let err = compile_tensor(&gpu.device, &gpu.gemm_abi, None)
               .err()
               .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
             assert!(
@@ -683,15 +1083,17 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         }
       }
       KernelPlan::Matrix16(m16) => {
-        let fast = compile_fast(&gpu.device, FastTier::Matrix16(m16), None)
-          .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
+        let op_facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups, None);
+        let fast =
+          compile_fast(&gpu.device, FastTier::Matrix16(m16), &op_facts, &gpu.kernels.ops, None)
+            .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
         assert!(
           fast.relative_error.is_none(),
           "{}: relative_f16 failed: {:?}",
           profile.name,
           fast.relative_error
         );
-        check_lazy_gemm(&gpu.device, FastTier::Matrix16(m16), profile.name);
+        check_lazy_gemm(&gpu.device, &gpu.gemm_abi.layout, FastTier::Matrix16(m16), profile.name);
       }
       KernelPlan::Portable(_) => {}
     }
@@ -1551,9 +1953,27 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     Candidate::of::<SoftmaxKernel>(None, |_| Ok(()), |_| true),
   ]);
 
-  let sg32 = Facts { caps: Caps::SUBGROUP, min_subgroup: 32, max_subgroup: 32, max_lds: 32768 };
-  let sg8 = Facts { caps: Caps::SUBGROUP, min_subgroup: 8, max_subgroup: 8, max_lds: 32768 };
-  let portable = Facts { caps: Caps::PORTABLE, min_subgroup: 0, max_subgroup: 0, max_lds: 16384 };
+  let sg32 = Facts {
+    caps: Caps::SUBGROUP,
+    min_subgroup: 32,
+    max_subgroup: 32,
+    max_lds: 32768,
+    probed_wave: None,
+  };
+  let sg8 = Facts {
+    caps: Caps::SUBGROUP,
+    min_subgroup: 8,
+    max_subgroup: 8,
+    max_lds: 32768,
+    probed_wave: None,
+  };
+  let portable = Facts {
+    caps: Caps::PORTABLE,
+    min_subgroup: 0,
+    max_subgroup: 0,
+    max_lds: 16384,
+    probed_wave: None,
+  };
 
   // Tier-chain compile error preserves `KernelRejection`, then falls back to the portable tier.
   let mut skipped = Vec::new();
@@ -1577,10 +1997,24 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert!(skipped_sg8.is_empty(), "8-lane aligned subgroups fit flash_causal");
 
   let mut skipped_sg4 = Vec::new();
-  let sg4 = Facts { caps: Caps::SUBGROUP, min_subgroup: 4, max_subgroup: 32, max_lds: 32768 };
+  let sg4 = Facts {
+    caps: Caps::SUBGROUP,
+    min_subgroup: 4,
+    max_subgroup: 32,
+    max_lds: 32768,
+    probed_wave: None,
+  };
   assert!(FLASH_CAUSAL.choose(&gpu.device, &sg4, &mut skipped_sg4).is_none());
   assert!(matches!(skipped_sg4.as_slice(), [(_, Rejection::DoesNotFit(_))]));
   assert!(skipped_sg4[0].1.kernel_rejection().is_none());
+
+  // Metal reports `subgroup_min_size = 4` even when probes prove 32-lane SIMD groups.
+  let mut skipped_sg4_probed = Vec::new();
+  let sg4_probed = Facts { probed_wave: Some(32), ..sg4 };
+  assert_eq!(sg4.effective_min_subgroup(), 4);
+  assert_eq!(sg4_probed.effective_min_subgroup(), 32);
+  assert!(FLASH_CAUSAL.choose(&gpu.device, &sg4_probed, &mut skipped_sg4_probed).is_some());
+  assert!(skipped_sg4_probed.is_empty());
 
   let mut skipped_port = Vec::new();
   assert!(FLASH_CAUSAL.choose(&gpu.device, &portable, &mut skipped_port).is_none());
@@ -1701,9 +2135,17 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     RELATIVE_PORTABLE, probe_flash_params,
   };
   let mut sk = Vec::new();
-  let port_32k = Facts { caps: Caps::PORTABLE, min_subgroup: 0, max_subgroup: 0, max_lds: 32768 };
-  let f16_16k = Facts { caps: Caps::F16, min_subgroup: 0, max_subgroup: 0, max_lds: 16384 };
-  let f16_1k = Facts { caps: Caps::F16, min_subgroup: 0, max_subgroup: 0, max_lds: 1024 };
+  let port_32k = Facts {
+    caps: Caps::PORTABLE,
+    min_subgroup: 0,
+    max_subgroup: 0,
+    max_lds: 32768,
+    probed_wave: None,
+  };
+  let f16_16k =
+    Facts { caps: Caps::F16, min_subgroup: 0, max_subgroup: 0, max_lds: 16384, probed_wave: None };
+  let f16_1k =
+    Facts { caps: Caps::F16, min_subgroup: 0, max_subgroup: 0, max_lds: 1024, probed_wave: None };
 
   // Portable flash: fits on 32 KiB, rejected on 16 KiB; accepts hd <= 64 divisible by 4.
   let fp = FLASH_PORTABLE.choose(&gpu.device, &port_32k, &mut sk).expect("flash_portable kept");
@@ -1736,14 +2178,26 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert!(RELATIVE_PORTABLE.choose(&gpu.device, &f16_1k, &mut sk).is_none());
   assert_eq!(sk.len(), 2);
 
-  // Subgroup flash/relative reject < 8-lane subgroups and < LDS floor.
-  let sg4_attn = Facts { caps: Caps::SUBGROUP, min_subgroup: 4, max_subgroup: 32, max_lds: 32768 };
+  // Subgroup flash/relative reject < 8-lane unprobed subgroups and < LDS floor, but accept
+  // `probed_wave = Some(32)`.
+  let sg4_attn = Facts {
+    caps: Caps::SUBGROUP,
+    min_subgroup: 4,
+    max_subgroup: 32,
+    max_lds: 32768,
+    probed_wave: None,
+  };
+  let sg4_attn_probed = Facts { probed_wave: Some(32), ..sg4_attn };
   sk.clear();
   assert!(FLASH_SG.choose(&gpu.device, &sg4_attn, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
   sk.clear();
+  assert!(FLASH_SG.choose(&gpu.device, &sg4_attn_probed, &mut sk).is_some());
+  sk.clear();
   assert!(RELATIVE_F16.choose(&gpu.device, &sg4_attn, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
+  sk.clear();
+  assert!(RELATIVE_F16.choose(&gpu.device, &sg4_attn_probed, &mut sk).is_some());
   sk.clear();
   let fsg = FLASH_SG.choose(&gpu.device, &sg32, &mut sk).expect("flash_sg compiles");
   assert!(fsg.pick(&probe_flash_params(64)).is_some());
@@ -1785,6 +2239,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     min_subgroup: 32,
     max_subgroup: 32,
     max_lds: 32768,
+    probed_wave: None,
   };
   sk.clear();
   let fc8 = FLASH_COOP8.choose(&coop_device, &coop_facts, &mut sk).expect("flash_coop8 compiles");
@@ -2205,6 +2660,160 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
 
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
+
+  // Real fast & F16/compact dispatches through `Pass` + `wgpu-core` validation on `Backend::Noop`
+  // using the test-only probe-accept path.
+  let mk_linear = |g: &Gpu, ty: GemmWeight| {
+    let n = 128;
+    let k = 64;
+    let (weight, fits_f16) = match ty {
+      GemmWeight::F32 => (crate::gpu::LinearWeight::F32(g.buffer(n * k)), true),
+      GemmWeight::F16 => (crate::gpu::LinearWeight::F16(g.buffer(n * k / 2)), true),
+      GemmWeight::Q8_0 => (
+        crate::gpu::LinearWeight::Q8_0 { data: g.buffer(n * k / 4), scales: g.buffer(n * k / 64) },
+        true,
+      ),
+      _ => unreachable!("test uses F32/F16/Q8_0"),
+    };
+    crate::gpu::Linear { n, cols: n, k, src_k: 0, dual: 0, fits_f16, weight, bias: g.buffer(n) }
+  };
+  let dispatch_fast_suite = |label: &str, g: &Gpu, do_gemm: bool, do_ln_cg: bool| {
+    let (x, y, s, o) = (g.buffer(16384), g.buffer(16384), g.buffer(16384), g.buffer(16384));
+    let ch = crate::gpu::Channels { w: g.buffer(4096), b: g.buffer(4096) };
+    let mut gs = crate::gpu::Groups::new();
+    let mut p = Pass::new(g, &mut gs, 1);
+    if do_gemm {
+      for ty in [GemmWeight::F32, GemmWeight::F16, GemmWeight::Q8_0] {
+        let lin = mk_linear(g, ty);
+        p.gemm(&x, &lin, &o, 64, crate::gpu::Epilogue::Bias);
+      }
+    }
+    if do_ln_cg {
+      p.layer_norm(&x, &ch, &y, 8, 64, None);
+      p.conv_glu(
+        &x,
+        &ch,
+        &ch,
+        &y,
+        crate::gpu::pass::ConvGluArgs {
+          kernel: 3,
+          norm: crate::gpu::ConvNorm::LayerNorm,
+          t: 8,
+          ch: 32,
+        },
+      );
+    }
+    p.attention(
+      &x,
+      crate::gpu::pass::AttentionInput::Split(&y),
+      &s,
+      &o,
+      crate::gpu::pass::AttentionArgs { t: 64, heads: 2, head_dim: 64 },
+    );
+    p.attention(
+      &x,
+      crate::gpu::pass::AttentionInput::Relative(&y),
+      &s,
+      &o,
+      crate::gpu::pass::AttentionArgs { t: 64, heads: 2, head_dim: 64 },
+    );
+    drop(p.into_encoder());
+    assert_no_failure(label, g);
+  };
+
+  // 1. NonCoop F16Gemm + FlashSg + RelativeF16 + LayerNormSg + ConvGluLnSg.
+  {
+    let features = Features::IMMEDIATES | Features::SHADER_F16 | Features::SUBGROUP;
+    let adapter = noop_adapter(features, noop_limits(65536, 16), DeviceType::DiscreteGpu, [32, 64]);
+    let info = wgpu::AdapterInfo {
+      name: "noop non-coop f16+sg".into(),
+      backend: Backend::Vulkan,
+      device_type: DeviceType::DiscreteGpu,
+      subgroup_min_size: 32,
+      subgroup_max_size: 64,
+      ..wgpu::AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan)
+    };
+    let facts = AdapterFacts::from_adapter(&adapter, &info);
+    let plan = KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true };
+    let g = Gpu::from_plan_noop_accepted(&adapter, &info, &facts, plan, None).expect("non-coop");
+    assert!(matches!(g.kernels.gemm, crate::gpu::PortableGemm::F16(_)));
+    assert!(g.fast.attention.is_some() && g.fast.relative.is_some());
+    assert!(g.fast.layer_norm_sg && g.fast.conv_glu_ln_sg);
+    dispatch_fast_suite("noop non-coop f16+sg", &g, true, true);
+  }
+
+  // 2. Compact 16 KiB F16CompactGemm + `run_guarded` + Relative16k.
+  {
+    let features = Features::IMMEDIATES | Features::SHADER_F16;
+    let adapter =
+      noop_adapter(features, noop_limits(65536, 16), DeviceType::IntegratedGpu, [32, 32]);
+    let info = wgpu::AdapterInfo {
+      name: "noop compact 16k".into(),
+      backend: Backend::Vulkan,
+      device_type: DeviceType::IntegratedGpu,
+      subgroup_min_size: 32,
+      subgroup_max_size: 32,
+      ..wgpu::AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan)
+    };
+    let facts = AdapterFacts::from_adapter(&adapter, &info);
+    let plan = KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false };
+    let g = Gpu::from_plan_noop_accepted(&adapter, &info, &facts, plan, Some(16384))
+      .expect("compact 16k");
+    assert_eq!(g.device.limits().max_compute_workgroup_storage_size, 16384);
+    assert!(matches!(g.kernels.gemm, crate::gpu::PortableGemm::F16Compact(_)));
+    assert!(g.compact_ovf.is_some());
+    assert!(g.kernels.flash.is_none() && g.kernels.relative.is_some());
+    dispatch_fast_suite("noop compact 16k", &g, true, false);
+  }
+
+  // 3. Matrix8 (Apple Metal `subgroups: [4, 64]` -> `probed_wave = Some(32)`): FastGemm +
+  //    FlashCoop8 + AttentionFast + LayerNormFast + ConvGluFast + FlashCausal.
+  {
+    let features = Features::IMMEDIATES | COOP;
+    let adapter =
+      noop_adapter(features, noop_limits(32768, 16), DeviceType::IntegratedGpu, [4, 64]);
+    let info = wgpu::AdapterInfo {
+      name: "Apple M1 noop".into(),
+      backend: Backend::Metal,
+      device_type: DeviceType::IntegratedGpu,
+      subgroup_min_size: 4,
+      subgroup_max_size: 64,
+      ..wgpu::AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Metal)
+    };
+    let facts = AdapterFacts::from_adapter(&adapter, &info);
+    let plan = KernelPlan::Matrix8(Metal8Gemm::Coop);
+    let g = Gpu::from_plan_noop_accepted(&adapter, &info, &facts, plan, None).expect("matrix8");
+    assert_eq!(g.probed_wave, Some(32), "Matrix8 probe must record probed_wave = 32");
+    assert!(g.use_subgroup(32), "probed_wave = 32 overrides Metal min_subgroup = 4");
+    assert!(g.decoder().flash_causal.is_some(), "flash_causal must activate on probed Metal");
+    assert!(g.fast.layer_norm.is_some() && g.fast.conv_glu.is_some());
+    assert!(g.fast.attention.is_some() && g.fast.relative.is_some());
+    dispatch_fast_suite("noop matrix8", &g, true, true);
+  }
+
+  // 4. Matrix16 Wave32 and Wave64(Paired): FastGemm + FlashF16 + RelativeF16.
+  for (name, m16, subgroups) in [
+    ("noop matrix16 w32", Matrix16::Wave32, [32, 32]),
+    ("noop matrix16 w64 paired", Matrix16::Wave64(RowTiling::Paired), [32, 64]),
+  ] {
+    let features = Features::IMMEDIATES | COOP;
+    let adapter =
+      noop_adapter(features, noop_limits(65536, 16), DeviceType::DiscreteGpu, subgroups);
+    let info = wgpu::AdapterInfo {
+      name: name.into(),
+      backend: Backend::Vulkan,
+      device_type: DeviceType::DiscreteGpu,
+      subgroup_min_size: subgroups[0],
+      subgroup_max_size: subgroups[1],
+      ..wgpu::AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan)
+    };
+    let facts = AdapterFacts::from_adapter(&adapter, &info);
+    let plan = KernelPlan::Matrix16(m16);
+    let g = Gpu::from_plan_noop_accepted(&adapter, &info, &facts, plan, None).expect(name);
+    assert_eq!(g.probed_wave, Some(u32::from(FastTier::Matrix16(m16).wave())));
+    assert!(g.fast.attention.is_some() && g.fast.relative.is_some());
+    dispatch_fast_suite(name, &g, true, false);
+  }
 }
 
 fn wgsl_scalar_name(scalar: naga::Scalar) -> String {
@@ -2290,7 +2899,7 @@ fn compile_spv_stats(
     overrides.iter().map(|&(k, v)| (k.to_string(), v)).collect();
   let (module, info) = pipeline_constants::process_overrides(module, info, None, &constants)
     .unwrap_or_else(|e| panic!("{label}: override processing failed: {e}"));
-  let spv_opts = spv::Options { lang_version: (1, 3), ..spv::Options::default() };
+  let spv_opts = prod_spv_options(build_binding_maps(&module).0);
   if label == "attention_fast" {
     return None;
   }

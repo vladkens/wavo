@@ -4,24 +4,25 @@ use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{
-  Abi, ActiveOp, Binding, Facts, Interface, Kernel, Slots, compile_kernel_cached,
+  Abi, ActiveOp, Binding, Def, Facts, Interface, Kernel, Rejection, Slots, compile_def_cached,
 };
 #[cfg(test)]
 use super::kernels::OpsTest;
 use super::kernels::{
-  self, Cohere, CompactReset, CompactResetKernel, Decode, F16Rows, FlashCausal, FlashVec4, Gemm,
-  GemmF16CompactF16Kernel, GemmF16CompactF32Kernel, GemmF16CompactQ8Kernel, GemmF16Exact,
-  GemmF16ExactF16Kernel, GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel,
-  GemmF16F32, GemmF16F32Kernel, GemmF16Ovf, GemmF16Q8, GemmF16Q8Kernel, GemmKernels, GemmTile,
-  GemmWideKernel, Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35, RelativeVec4,
-  Scores, ScoresKernel, Softmax, SoftmaxKernel, Tiger, Values, ValuesKernel, Zap,
-  fast_gemm_constants, fast_gemm_def,
+  self, AttentionFast, Cohere, CompactReset, CompactResetKernel, Decode, F16Rows, FlashCausal,
+  FlashCoop8, FlashF16, FlashParams, FlashVec4, Gemm, GemmF16CompactF16Kernel,
+  GemmF16CompactF32Kernel, GemmF16CompactQ8Kernel, GemmF16Exact, GemmF16ExactF16Kernel,
+  GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel, GemmF16F32,
+  GemmF16F32Kernel, GemmF16Ovf, GemmF16Q8, GemmF16Q8Kernel, GemmKernels, GemmTile, GemmWideKernel,
+  Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35, RelativeF16, RelativeVec4, Scores,
+  ScoresKernel, Softmax, SoftmaxKernel, Tiger, Values, ValuesKernel, Zap, fast_gemm_constants,
+  fast_gemm_def,
 };
 #[cfg(test)]
 use super::pipeline;
 use super::{
-  Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES, module,
-  pipeline_with_layout,
+  Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES,
+  module_labeled, pipeline_with_layout,
 };
 use crate::{Error, Result};
 
@@ -306,9 +307,8 @@ pub(super) struct Portable {
   #[cfg(test)]
   ops_test: OnceLock<OpsTest>,
   /// Exponent-preserving `gemm_tile.wgsl` (`staging_f32.wgsl`), compiled lazily on first use by
-  /// a [`Linear`] whose weights are not guaranteed to fit binary16. Only allocated when `gemm` is
-  /// `PortableGemm::F16*`.
-  pub(super) gemm_wide: OnceLock<(Abi<Gemm>, Slots<GemmWideKernel>)>,
+  /// a [`Linear`] whose weights are not guaranteed to fit binary16. Shares `Gpu::gemm_abi`.
+  pub(super) gemm_wide: Slots<GemmWideKernel>,
   /// Compiled on first use: only encoder–decoder models need them.
   pub(super) decoder: OnceLock<Decoder>,
   /// Compiled on first use: only GigaAM's Zapformer needs them.
@@ -379,8 +379,8 @@ impl Portable {
     }
   }
 
-  pub(super) fn compile_f32_gemm(device: &wgpu::Device, tile: PortableTile) -> PortableGemm {
-    PortableGemm::F32(GemmKernels::new(device, tile))
+  pub(super) fn compile_f32_gemm(gemm_abi: &Abi<Gemm>, tile: PortableTile) -> PortableGemm {
+    PortableGemm::F32(GemmKernels::new(gemm_abi.clone(), tile))
   }
 
   /// Selects the exponent-preserving GEMM (`staging_f32.wgsl`) for weights that may exceed
@@ -388,6 +388,7 @@ impl Portable {
   pub(super) fn dispatch_wide<'a>(
     &'a self,
     device: &wgpu::Device,
+    gemm_abi: &'a Abi<Gemm>,
     l: &Linear,
     m: usize,
   ) -> (&'a Pipeline, &'a wgpu::BindGroupLayout, [usize; 3]) {
@@ -406,8 +407,7 @@ impl Portable {
       }
       PortableGemm::F32(g) => (&g.abi, &g.f32_staged, g.tile),
       PortableGemm::F16(_) | PortableGemm::F16Compact(_) => {
-        let (abi, slots) = self.gemm_wide.get_or_init(|| (Abi::new(device), Slots::new()));
-        (abi, slots, PortableTile::Rows64)
+        (gemm_abi, &self.gemm_wide, PortableTile::Rows64)
       }
     };
     let (cols, rows) = wide_tile(tile, max_lds);
@@ -419,6 +419,7 @@ impl Portable {
 
   pub(super) fn new(
     device: &wgpu::Device,
+    gemm_abi: &Abi<Gemm>,
     gemm_mode: PortableGemmMode,
     cache: Option<&wgpu::PipelineCache>,
   ) -> Result<(Self, Vec<KernelRejection>)> {
@@ -432,12 +433,12 @@ impl Portable {
           let kernel =
             if max_lds < F16_COMPACT_LDS { KernelId::GemmF16Compact } else { KernelId::GemmF16 };
           rejected.push(KernelRejection::new(kernel, reason));
-          Self::compile_f32_gemm(device, PortableTile::Rows64)
+          Self::compile_f32_gemm(gemm_abi, PortableTile::Rows64)
         }
       },
-      PortableGemmMode::F32(tile) => Self::compile_f32_gemm(device, tile),
+      PortableGemmMode::F32(tile) => Self::compile_f32_gemm(gemm_abi, tile),
     };
-    let facts = Facts::from_device(device, [0, 0]);
+    let facts = Facts::from_device(device, [0, 0], None);
     let mut flash_skipped = Vec::new();
     let flash = kernels::FLASH_PORTABLE.choose_cached(device, &facts, cache, &mut flash_skipped);
     for (_, reason) in flash_skipped {
@@ -486,7 +487,7 @@ impl Portable {
         values,
         #[cfg(test)]
         ops_test: OnceLock::new(),
-        gemm_wide: OnceLock::new(),
+        gemm_wide: Slots::new(),
         decoder: OnceLock::new(),
         zap: OnceLock::new(),
         cohere: OnceLock::new(),
@@ -529,7 +530,6 @@ pub(super) struct GemmPair {
 /// weight type compiles and probes once on demand when first uploaded or dispatched.
 pub(super) struct FastGemm {
   pub(super) tier: FastTier,
-  abi: OnceLock<Abi<Gemm>>,
   packed_module: OnceLock<CompileResult<wgpu::ShaderModule>>,
   f16_module: OnceLock<CompileResult<wgpu::ShaderModule>>,
   pairs: ByWeight<OnceLock<Option<GemmPair>>>,
@@ -539,15 +539,10 @@ impl FastGemm {
   pub(super) fn new(tier: FastTier) -> Self {
     Self {
       tier,
-      abi: OnceLock::new(),
       packed_module: OnceLock::new(),
       f16_module: OnceLock::new(),
       pairs: ByWeight::new(|_| OnceLock::new()),
     }
-  }
-
-  fn abi(&self, device: &wgpu::Device) -> &Abi<Gemm> {
-    self.abi.get_or_init(|| Abi::new(device))
   }
 
   pub(super) fn get_or_init(
@@ -577,7 +572,7 @@ impl FastGemm {
     slot
       .get_or_init(|| {
         let def = fast_gemm_def(self.tier, ty);
-        let res = try_compile(device, || module(device, &def.wgsl()));
+        let res = try_compile(device, || module_labeled(device, Some(def.name), &def.wgsl()));
         if let Err(ref reason) = res {
           on_err(KernelId::GemmFast, reason.clone());
         }
@@ -591,17 +586,18 @@ impl FastGemm {
   pub(super) fn compile_pair(
     &self,
     device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     ty: GemmWeight,
     cache: Option<&wgpu::PipelineCache>,
   ) -> CompileResult<GemmPair> {
-    let layout = &self.abi(device).layout;
+    let label = fast_gemm_def(self.tier, ty).name;
     try_compile(device, || {
       let short_c = fast_gemm_constants(self.tier, ty, false);
       let tall_c = fast_gemm_constants(self.tier, ty, true);
       GemmPair {
-        short: pipeline_with_layout(device, shader, "main", &short_c, Some(layout), cache),
-        tall: pipeline_with_layout(device, shader, "main", &tall_c, Some(layout), cache),
+        short: pipeline_with_layout(device, shader, label, "main", &short_c, Some(layout), cache),
+        tall: pipeline_with_layout(device, shader, label, "main", &tall_c, Some(layout), cache),
       }
     })
   }
@@ -613,17 +609,142 @@ impl FastGemm {
   }
 }
 
+/// Active fast non-relative attention op backed directly by its `Op<I>` chain and shared `Abi<I>`.
+pub(super) enum FastAttention {
+  Subgroup(ActiveOp<FlashVec4>),
+  Matrix8(ActiveOp<FlashCoop8>),
+  Matrix16(ActiveOp<FlashF16>),
+}
+
+impl FastAttention {
+  pub(super) fn supports(&self, head_dim: usize) -> bool {
+    let probe = kernels::probe_flash_params(head_dim);
+    match self {
+      Self::Subgroup(op) => op.supports(&probe),
+      Self::Matrix8(op) => op.supports(&probe),
+      Self::Matrix16(op) => op.supports(&probe),
+    }
+  }
+
+  pub(super) fn is_subgroup(&self) -> bool {
+    matches!(self, Self::Subgroup(_))
+  }
+
+  #[cfg(test)]
+  pub(super) fn packs_f16(&self) -> bool {
+    matches!(self, Self::Matrix16(_) | Self::Subgroup(_))
+  }
+
+  pub(super) fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
+    match self {
+      Self::Subgroup(op) => op.probe_target(),
+      Self::Matrix8(op) => op.probe_target(),
+      Self::Matrix16(op) => op.probe_target(),
+    }
+  }
+
+  pub(super) fn dispatch(
+    &self,
+    pass: &mut super::Pass<'_>,
+    qk: &Buffer,
+    v: &Buffer,
+    o: &Buffer,
+    params: &FlashParams,
+  ) -> bool {
+    match self {
+      Self::Subgroup(op) => {
+        pass.run_op(op, &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o }, params)
+      }
+      Self::Matrix8(op) => pass.run_op(op, &kernels::FlashCoop8Bind { qk, v, o }, params),
+      Self::Matrix16(op) => pass.run_op(op, &kernels::FlashF16Bind { qk, v, o }, params),
+    }
+  }
+
+  pub(super) fn dispatch_batched(
+    &self,
+    pass: &mut super::Pass<'_>,
+    qk: &Buffer,
+    o: &Buffer,
+    params: &FlashParams,
+    chunks: u32,
+  ) {
+    let Self::Subgroup(op) = self else {
+      panic!("attention_batched requires Subgroup flash");
+    };
+    let (selected, [gx, gy, _]) =
+      op.pick(params).expect("attention_batched head_dim unsupported by flash_sg");
+    pass.dispatch_typed_shared::<FlashVec4>(
+      &selected.pipeline,
+      &op.abi.bgl,
+      &kernels::FlashVec4Bind { fl_qk: qk, fl_v: qk, fl_o: o },
+      params,
+      [gx, gy, chunks],
+    );
+  }
+}
+
+/// Active fast relative attention op backed directly by its `Op<I>` chain and shared `Abi<I>`.
+pub(super) enum FastRelative {
+  Subgroup(ActiveOp<RelativeF16>),
+  Matrix8(ActiveOp<AttentionFast>),
+  Matrix16(ActiveOp<RelativeF16>),
+}
+
+impl FastRelative {
+  pub(super) fn supports(&self, head_dim: usize) -> bool {
+    let probe = kernels::probe_flash_params(head_dim);
+    match self {
+      Self::Subgroup(op) | Self::Matrix16(op) => op.supports(&probe),
+      Self::Matrix8(op) => op.supports(&probe),
+    }
+  }
+
+  #[cfg(test)]
+  pub(super) fn packs_f16(&self) -> bool {
+    matches!(self, Self::Matrix16(_) | Self::Subgroup(_))
+  }
+
+  pub(super) fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
+    match self {
+      Self::Subgroup(op) | Self::Matrix16(op) => op.probe_target(),
+      Self::Matrix8(op) => op.probe_target(),
+    }
+  }
+
+  pub(super) fn dispatch(
+    &self,
+    pass: &mut super::Pass<'_>,
+    qk: &Buffer,
+    v: &Buffer,
+    pos: &Buffer,
+    o: &Buffer,
+    params: &FlashParams,
+  ) -> bool {
+    match self {
+      Self::Subgroup(op) | Self::Matrix16(op) => pass.run_op(
+        op,
+        &kernels::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o },
+        params,
+      ),
+      Self::Matrix8(op) => pass.run_op(
+        op,
+        &kernels::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o },
+        params,
+      ),
+    }
+  }
+}
+
 /// Compiled non-GEMM fast kernels (before their subgroup layout probes).
 ///
 /// With F = 16 only flash attention and relative attention (`relative_f16.wgsl` on packed f16
 /// tiles) compile: on an RTX 4060 the fast `LayerNorm` and `conv_glu` were slower. Fast GEMMs
 /// live in [`FastGemm`] and compile lazily per weight type.
-#[derive(Clone)]
 pub(super) struct FastPipelines {
   pub(super) layer_norm: Option<Pipeline>,
   pub(super) conv_glu: Option<Pipeline>,
-  pub(super) attention: Option<Pipeline>,
-  pub(super) relative: Option<Pipeline>,
+  pub(super) attention: Option<FastAttention>,
+  pub(super) relative: Option<FastRelative>,
   pub(super) relative_error: Option<RejectionReason>,
 }
 
@@ -641,13 +762,6 @@ impl MatrixSize {
     match self {
       Self::M8 => 8,
       Self::M16 => 16,
-    }
-  }
-
-  pub(super) const fn attention_tier(self) -> AttentionTier {
-    match self {
-      Self::M8 => AttentionTier::Matrix8,
-      Self::M16 => AttentionTier::Matrix16,
     }
   }
 }
@@ -745,35 +859,80 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
   if errors.is_empty() { Ok(out) } else { Err(RejectionReason::Compile(errors.join("; "))) }
 }
 
-/// Compiles the non-GEMM fast kernels for `tier`; fast GEMMs compile lazily per weight type via
-/// [`FastGemm`]. Returns the error text if the core cooperative kernels fail.
+fn first_op_rejection(skipped: Vec<(&'static Def, Rejection)>) -> RejectionReason {
+  match skipped.into_iter().next() {
+    Some((_, Rejection::Compile { reason, .. })) => reason,
+    Some((def, Rejection::DoesNotFit(why))) => {
+      RejectionReason::Compile(format!("{}: {why}", def.name))
+    }
+    Some((def, Rejection::MissingCaps(caps))) => {
+      RejectionReason::Compile(format!("{}: missing caps ({})", def.name, caps.describe()))
+    }
+    None => RejectionReason::Compile("no matching candidate".into()),
+  }
+}
+
+/// Compiles the non-GEMM fast kernels for `tier` using shared `Abi`s and `Op<I>` chains; fast
+/// GEMMs compile lazily per weight type via [`FastGemm`]. Returns the error text if the core
+/// cooperative kernels fail.
 pub(super) fn compile_fast(
   device: &wgpu::Device,
   tier: FastTier,
+  facts: &Facts,
+  ops: &OpsKernels,
   cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<FastPipelines> {
   let (layer_norm, conv_glu, attention, relative) = match tier {
     FastTier::Matrix8 => {
-      let ln = compile_kernel_cached::<kernels::LayerNormFastKernel>(device, cache)?;
-      let cg = compile_kernel_cached::<kernels::ConvGluFastKernel>(device, cache)?;
-      let flash = compile_kernel_cached::<kernels::FlashCoop8Kernel>(device, cache)?;
-      let relative = compile_kernel_cached::<kernels::AttentionFastKernel>(device, cache)?;
-      (Some(ln), Some(cg), Some(flash), Some(relative))
+      let ln = compile_def_cached(
+        device,
+        &ops.layer_norm_abi.layout,
+        kernels::LayerNormFastKernel::DEF,
+        &OnceLock::new(),
+        0,
+        cache,
+      )?;
+      let cg = compile_def_cached(
+        device,
+        &ops.conv_glu_abi.layout,
+        kernels::ConvGluFastKernel::DEF,
+        &OnceLock::new(),
+        0,
+        cache,
+      )?;
+      let mut sk = Vec::new();
+      let flash = kernels::FLASH_COOP8
+        .choose_cached(device, facts, cache, &mut sk)
+        .ok_or_else(|| first_op_rejection(sk))?;
+      let mut sk = Vec::new();
+      let relative = kernels::ATTENTION_FAST
+        .choose_cached(device, facts, cache, &mut sk)
+        .ok_or_else(|| first_op_rejection(sk))?;
+      (
+        Some(ln),
+        Some(cg),
+        Some(FastAttention::Matrix8(flash)),
+        Some(FastRelative::Matrix8(relative)),
+      )
     }
     FastTier::Matrix16(m16) => {
+      let mut sk = Vec::new();
       let flash = match m16 {
-        Matrix16::Wave32 => compile_kernel_cached::<kernels::FlashF16W32Kernel>(device, cache)?,
-        Matrix16::Wave64(_) => compile_kernel_cached::<kernels::FlashF16W64Kernel>(device, cache)?,
-      };
-      (None, None, Some(flash), None)
+        Matrix16::Wave32 => kernels::FLASH_F16_W32.choose_cached(device, facts, cache, &mut sk),
+        Matrix16::Wave64(_) => kernels::FLASH_F16_W64.choose_cached(device, facts, cache, &mut sk),
+      }
+      .ok_or_else(|| first_op_rejection(sk))?;
+      (None, None, Some(FastAttention::Matrix16(flash)), None)
     }
   };
   let mut fast = FastPipelines { layer_norm, conv_glu, attention, relative, relative_error: None };
   if matches!(tier, FastTier::Matrix16(_)) {
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
-    match compile_kernel_cached::<kernels::RelativeF16Kernel>(device, cache) {
-      Ok(pipe) => fast.relative = Some(pipe),
-      Err(reason) => fast.relative_error = Some(reason),
+    let mut sk = Vec::new();
+    if let Some(op) = kernels::RELATIVE_F16.choose_cached(device, facts, cache, &mut sk) {
+      fast.relative = Some(FastRelative::Matrix16(op));
+    } else {
+      fast.relative_error = Some(first_op_rejection(sk));
     }
   }
   Ok(fast)
@@ -788,7 +947,7 @@ pub(super) fn compile_pipeline(
   entry: &str,
 ) -> CompileResult<Pipeline> {
   try_compile(device, || {
-    let shader = module(device, source);
+    let shader = module_labeled(device, Some(entry), source);
     pipeline(device, &shader, entry, &[])
   })
 }
@@ -801,56 +960,6 @@ pub(super) struct Decoder {
   pub(super) gemvs: GemvKernels,
   pub(super) decode: Decode,
   pub(super) flash_causal: Option<ActiveOp<FlashCausal>>,
-}
-
-/// Which fast attention kernel family a probed pipeline belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AttentionTier {
-  /// Non-cooperative subgroup fast attention (`flash_sg.wgsl` / `relative_f16.wgsl`).
-  Subgroup,
-  /// 8×8 cooperative matrices (Apple: `flash.wgsl` / `attention_fast.wgsl`).
-  Matrix8,
-  /// 16×16 cooperative matrices (NVIDIA / RADV Wave64: `flash_f16.wgsl` / `relative_f16.wgsl`).
-  Matrix16,
-}
-
-impl AttentionTier {
-  /// Whether this tier supports `head_dim` for standard (`relative == false`) or relative
-  /// attention.
-  pub(super) const fn supports(self, head_dim: usize, relative: bool) -> bool {
-    match (self, relative) {
-      // Apple's kernel takes wider heads in blocks of 64 v columns.
-      (Self::Matrix8, false) => {
-        head_dim >= 32
-          && (head_dim.is_multiple_of(32) || (head_dim <= 64 && head_dim.is_multiple_of(4)))
-      }
-      (Self::Matrix8, true) => head_dim >= 8 && head_dim <= 128 && head_dim.is_multiple_of(8),
-      (Self::Matrix16 | Self::Subgroup, false) => {
-        head_dim >= 4 && head_dim <= 64 && head_dim.is_multiple_of(4)
-      }
-      (Self::Matrix16 | Self::Subgroup, true) => {
-        head_dim >= 4 && head_dim <= 128 && head_dim.is_multiple_of(4)
-      }
-    }
-  }
-
-  /// Queries processed per workgroup by this tier's fast kernel.
-  pub(super) const fn queries(self, relative: bool) -> usize {
-    match (self, relative) {
-      (Self::Subgroup, _) | (Self::Matrix16, true) => 32,
-      (Self::Matrix8 | Self::Matrix16, false) => 64,
-      (Self::Matrix8, true) => 16,
-    }
-  }
-
-  /// Whether this tier packs K/V tiles in f16 (wider tolerance in unit tests).
-  #[cfg(test)]
-  pub(super) const fn packs_f16(self) -> bool {
-    match self {
-      Self::Matrix8 => false,
-      Self::Matrix16 | Self::Subgroup => true,
-    }
-  }
 }
 
 /// Returns the index of the single `read_write` binding in `binds`.
@@ -870,18 +979,20 @@ const fn single_rw_binding(binds: &[Binding]) -> usize {
   }
 }
 
-/// Dispatch shape for one subgroup-layout probe inside [`Gpu::run_probes`].
+/// Dispatch shape for one subgroup-layout probe inside [`Gpu::run_probes_raw`].
 pub(super) struct ProbeSpec<'a> {
-  pub(super) pipeline: Option<&'a Pipeline>,
+  pub(super) target: Option<(&'a Pipeline, &'a wgpu::BindGroupLayout)>,
   pub(super) bindings: usize,
   pub(super) output: usize,
   pub(super) params: usize,
 }
 
 impl<'a> ProbeSpec<'a> {
-  pub(super) const fn of_interface<I: Interface>(pipeline: Option<&'a Pipeline>) -> Self {
+  pub(super) const fn of_interface<I: Interface>(
+    target: Option<(&'a Pipeline, &'a wgpu::BindGroupLayout)>,
+  ) -> Self {
     Self {
-      pipeline,
+      target,
       bindings: I::BINDS.len(),
       output: single_rw_binding(I::BINDS),
       params: I::PARAMS.len(),
@@ -891,7 +1002,7 @@ impl<'a> ProbeSpec<'a> {
   /// Like [`Self::of_interface`] for interfaces with multiple `read_write` bindings, checking at
   /// compile time that `output` is writable.
   pub(super) const fn of_interface_out<I: Interface>(
-    pipeline: Option<&'a Pipeline>,
+    target: Option<(&'a Pipeline, &'a wgpu::BindGroupLayout)>,
     output: usize,
   ) -> Self {
     assert!(output < I::BINDS.len(), "probe output index out of bounds");
@@ -899,7 +1010,7 @@ impl<'a> ProbeSpec<'a> {
       matches!(I::BINDS[output].access.as_bytes(), b"read_write"),
       "probe output binding must be read_write"
     );
-    Self { pipeline, bindings: I::BINDS.len(), output, params: I::PARAMS.len() }
+    Self { target, bindings: I::BINDS.len(), output, params: I::PARAMS.len() }
   }
 }
 
@@ -912,19 +1023,15 @@ pub(super) struct Fast {
   pub(super) gemm: Option<FastGemm>,
   pub(super) layer_norm: Option<Pipeline>,
   pub(super) conv_glu: Option<Pipeline>,
-  /// Flash attention paired with its tier: `flash.wgsl` (`Matrix8`, `head_dim` 32..=64 or multiple
-  /// of 32), `flash_f16.wgsl` (`Matrix16`, `head_dim` ≤ 64), or `flash_sg.wgsl` (`Subgroup`,
-  /// `head_dim` ≤ 64), all in steps of 4.
-  pub(super) attention: Option<(AttentionTier, Pipeline)>,
-  /// Flash attention with relative positions paired with its tier: `attention_fast.wgsl`
-  /// (`Matrix8`, `head_dim` 8..=128 in steps of 8) or `relative_f16.wgsl` (`Matrix16`/`Subgroup`,
-  /// `head_dim` ≤ 128 in steps of 4).
-  pub(super) relative: Option<(AttentionTier, Pipeline)>,
+  /// Active fast non-relative flash attention (`flash_coop8`, `flash_f16`, or `flash_sg`).
+  pub(super) attention: Option<FastAttention>,
+  /// Active fast relative flash attention (`attention_fast` or `relative_f16`).
+  pub(super) relative: Option<FastRelative>,
   /// Metal passthrough GEMM (tensor or simdgroup) replacing the 8×8 cooperative one.
   pub(super) metal_gemm: Option<MetalGemm>,
   /// Subgroup `rel_attn_stream_sg` pipeline for `head_dim = 128` after its alignment probe.
   #[cfg(test)]
-  pub(super) rel_attn_stream: Option<Pipeline>,
+  pub(super) rel_attn_stream: Option<(Abi<kernels::RelAttnStreamSg>, Pipeline)>,
   /// Subgroup-reduction `layer_norm` and LayerNorm-mode `conv_glu` (compiled into `Portable::ops`
   /// slots) on non-cooperative subgroup-capable GPUs (`subgroups[0] >= 32`).
   pub(super) layer_norm_sg: bool,
@@ -948,6 +1055,7 @@ pub(super) enum MetalGemm {
 
 /// `gemm_tensor.metal`: `cast` and per weight type the GEMM.
 pub(super) struct TensorGemm {
+  pub(super) cast_abi: Abi<kernels::Cast>,
   pub(super) cast: Pipeline,
   pub(super) gemm: ByWeight<Pipeline>,
 }

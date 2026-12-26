@@ -5,10 +5,10 @@ use std::mem::MaybeUninit;
 use wgpu::BindGroup;
 
 use super::kernel::{Abi, ActiveOp, Interface, Kernel, Slots};
-use super::tiers::{AttentionTier, FastTier, MetalGemm};
+use super::tiers::{FastTier, MetalGemm};
 use super::{
-  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
-  Linear, Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, kernels,
+  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, Groups, Kernels, Linear,
+  Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, kernels,
 };
 
 mod cohere;
@@ -346,7 +346,7 @@ impl<'a> Pass<'a> {
     let bytes = bytemuck::bytes_of(params);
     let grid = K::grid(params);
     K::Abi::with_buffers(bind, |buffers| {
-      self.run_with_bytes(pipe, Some(&abi.bgl), buffers, bytes, grid);
+      self.run_with_bytes(pipe, &abi.bgl, buffers, bytes, grid);
     });
     Ok(())
   }
@@ -415,21 +415,9 @@ impl<'a> Pass<'a> {
     let Some((selected, grid)) = op.pick(params) else { return false };
     let bytes = bytemuck::bytes_of(params);
     I::with_buffers(bind, |buffers| {
-      self.run_with_bytes(&selected.pipeline, Some(&op.abi.bgl), buffers, bytes, grid);
+      self.run_with_bytes(&selected.pipeline, &op.abi.bgl, buffers, bytes, grid);
     });
     true
-  }
-
-  /// Dispatches an already-compiled pipeline with typed `bind`, `params`, and an explicit grid.
-  pub(super) fn dispatch_typed_pipe<I: Interface>(
-    &mut self,
-    kernel: &Pipeline,
-    bind: &I::Bind<'_>,
-    params: &I::Params,
-    grid: [u32; 3],
-  ) {
-    let bytes = bytemuck::bytes_of(params);
-    I::with_buffers(bind, |buffers| self.run_with_bytes(kernel, None, buffers, bytes, grid));
   }
 
   /// Dispatches an already-compiled pipeline with a shared explicit bind-group layout.
@@ -442,37 +430,33 @@ impl<'a> Pass<'a> {
     grid: [u32; 3],
   ) {
     let bytes = bytemuck::bytes_of(params);
-    I::with_buffers(bind, |buffers| self.run_with_bytes(kernel, Some(bgl), buffers, bytes, grid));
+    I::with_buffers(bind, |buffers| self.run_with_bytes(kernel, bgl, buffers, bytes, grid));
   }
 
-  /// Dispatches a compiled probe pipeline (if present) with typed `bind` and zeroed `params`.
-  pub(super) fn run_probe<I: Interface>(&mut self, kernel: Option<&Pipeline>, bind: &I::Bind<'_>) {
-    if let Some(k) = kernel {
-      let params: I::Params = bytemuck::Zeroable::zeroed();
-      self.dispatch_typed_pipe::<I>(k, bind, &params, [1, 1, 1]);
-    }
+  /// Dispatches a compiled probe pipeline with typed `bind`, shared layout, and zeroed `params`.
+  pub(super) fn run_probe<I: Interface>(
+    &mut self,
+    kernel: &Pipeline,
+    bgl: &wgpu::BindGroupLayout,
+    bind: &I::Bind<'_>,
+  ) {
+    let params: I::Params = bytemuck::Zeroable::zeroed();
+    self.dispatch_typed_shared::<I>(kernel, bgl, bind, &params, [1, 1, 1]);
   }
 
   pub(super) fn run_with_bytes(
     &mut self,
     kernel: &Pipeline,
-    shared: Option<&wgpu::BindGroupLayout>,
+    shared: &wgpu::BindGroupLayout,
     buffers: &[&Buffer],
     params: &[u8],
     size: [u32; 3],
   ) {
-    let key = match shared {
-      Some(l) => GroupKeyRef::Shared(l),
-      None => GroupKeyRef::Pipeline(kernel),
-    };
-    let group = if let Some(bg) = self.groups.get(key, buffers) {
+    let group = if let Some(bg) = self.groups.get(shared, buffers) {
       bg
     } else {
-      let bg = match shared {
-        Some(l) => Self::bind_group_with_layout(&self.gpu.device, l, buffers),
-        None => Self::bind_group(&self.gpu.device, kernel, buffers),
-      };
-      self.groups.insert(key.into_owned(), buffers, bg)
+      let bg = Self::bind_group_with_layout(&self.gpu.device, shared, buffers);
+      self.groups.insert(shared.clone(), buffers, bg)
     };
     let ptr = std::ptr::from_ref(kernel);
     let set_pipe = self.last_pipeline != Some(ptr);
@@ -480,11 +464,6 @@ impl<'a> Pass<'a> {
       self.last_pipeline = Some(ptr);
     }
     Self::dispatch(self.pass.as_mut().unwrap(), kernel, set_pipe, group, params, size);
-  }
-
-  fn bind_group(device: &wgpu::Device, kernel: &Pipeline, buffers: &[&Buffer]) -> BindGroup {
-    let layout = kernel.get_bind_group_layout(0);
-    Self::bind_group_with_layout(device, &layout, buffers)
   }
 
   fn bind_group_with_layout(
@@ -554,22 +533,46 @@ impl<'a> Pass<'a> {
         let cast_bind = kernels::CastBind { a, h: &h };
         let cast_params = kernels::CastParams { n4: n4 as u32 };
         let cast_grid = [n4.div_ceil(256).min(65535) as u32, 1, 1];
-        self.dispatch_typed_pipe::<kernels::Cast>(&t.cast, &cast_bind, &cast_params, cast_grid);
+        self.dispatch_typed_shared::<kernels::Cast>(
+          &t.cast,
+          &t.cast_abi.bgl,
+          &cast_bind,
+          &cast_params,
+          cast_grid,
+        );
         let grid = [(l.n / 64) as u32, m.div_ceil(128) as u32, 1];
         let bind = kernels::GemmBind { a4: &h, norm_w4: &l.bias, c, w2: weight, scales };
-        return self.dispatch_typed_pipe::<kernels::Gemm>(t.gemm.get(ty), &bind, &params, grid);
+        return self.dispatch_typed_shared::<kernels::Gemm>(
+          t.gemm.get(ty),
+          &gpu.gemm_abi.bgl,
+          &bind,
+          &params,
+          grid,
+        );
       }
       Some(MetalGemm::Simd(k)) if SIMD_WEIGHTS.contains(&ty) => {
         let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
         let grid = [m.div_ceil(32) as u32, (l.n / 64) as u32, 1];
-        return self.dispatch_typed_pipe::<kernels::Gemm>(k.get(ty), &bind, &params, grid);
+        return self.dispatch_typed_shared::<kernels::Gemm>(
+          k.get(ty),
+          &gpu.gemm_abi.bgl,
+          &bind,
+          &params,
+          grid,
+        );
       }
       // `gemm_simd.metal` reads only F32, F16 and Q8_0: packed weights take the path below.
       Some(MetalGemm::Simd(_)) | None => {}
     }
     let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
     if let Some((k, grid)) = gpu.fast_gemm(l, m) {
-      return self.dispatch_typed_pipe::<kernels::Gemm>(k, &bind, &params, grid.map(|v| v as u32));
+      return self.dispatch_typed_shared::<kernels::Gemm>(
+        k,
+        &gpu.gemm_abi.bgl,
+        &bind,
+        &params,
+        grid.map(|v| v as u32),
+      );
     }
     if l.fits_f16 {
       match &gpu.kernels.gemm {
@@ -637,7 +640,7 @@ impl<'a> Pass<'a> {
         }
       }
     }
-    let (pipe, bgl, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m);
+    let (pipe, bgl, grid) = gpu.kernels.dispatch_wide(&gpu.device, &gpu.gemm_abi, l, m);
     self.dispatch_typed_shared::<kernels::Gemm>(pipe, bgl, &bind, &params, grid.map(|v| v as u32));
   }
 
@@ -661,20 +664,18 @@ impl<'a> Pass<'a> {
       d.grid.map(|v| v as u32),
     );
     let exact_bufs = [b[0], b[1], b[2], b[3], b[4], &d.guard.bits];
-    let exact_key = GroupKeyRef::Shared(d.exact_bgl);
-    if self.groups.get(exact_key, &exact_bufs).is_none() {
+    if self.groups.get(d.exact_bgl, &exact_bufs).is_none() {
       let bg = Self::bind_group_with_layout(&self.gpu.device, d.exact_bgl, &exact_bufs);
-      self.groups.insert(exact_key.into_owned(), &exact_bufs, bg);
+      self.groups.insert(d.exact_bgl.clone(), &exact_bufs, bg);
     }
     let reset_bufs = [&d.guard.ind];
-    let reset_key = GroupKeyRef::Shared(&d.guard.reset_abi.bgl);
-    if self.groups.get(reset_key, &reset_bufs).is_none() {
+    if self.groups.get(&d.guard.reset_abi.bgl, &reset_bufs).is_none() {
       let bg = Self::bind_group_with_layout(&self.gpu.device, &d.guard.reset_abi.bgl, &reset_bufs);
-      self.groups.insert(reset_key.into_owned(), &reset_bufs, bg);
+      self.groups.insert(d.guard.reset_abi.bgl.clone(), &reset_bufs, bg);
     }
     self.last_pipeline = Some(std::ptr::from_ref(&d.guard.reset));
-    let bg = self.groups.get(exact_key, &exact_bufs).unwrap();
-    let rbg = self.groups.get(reset_key, &reset_bufs).unwrap();
+    let bg = self.groups.get(d.exact_bgl, &exact_bufs).unwrap();
+    let rbg = self.groups.get(&d.guard.reset_abi.bgl, &reset_bufs).unwrap();
     let pass = self.pass.as_mut().unwrap();
     pass.set_pipeline(d.exact);
     pass.set_bind_group(0, bg, &[]);
@@ -726,11 +727,17 @@ impl<'a> Pass<'a> {
       head_dim: head_dim as u32,
       scale: eps,
     };
+    let ops = &gpu.kernels.ops;
     if let Some(k) = &gpu.fast.layer_norm {
       let grid = kernels::LayerNormFastKernel::grid(&params);
-      return self.dispatch_typed_pipe::<kernels::LayerNorm>(k, &bind, &params, grid);
+      return self.dispatch_typed_shared::<kernels::LayerNorm>(
+        k,
+        &ops.layer_norm_abi.bgl,
+        &bind,
+        &params,
+        grid,
+      );
     }
-    let ops = &gpu.kernels.ops;
     if gpu.fast.layer_norm_sg {
       self
         .run_typed(
@@ -1370,11 +1377,17 @@ impl<'a> Pass<'a> {
     };
     let params =
       kernels::ConvGluParams { t: t as u32, ch: ch as u32, kernel: kernel as u32, layer_norm };
+    let ops = &gpu.kernels.ops;
     if let Some(k) = &gpu.fast.conv_glu {
       let grid = kernels::ConvGluFastKernel::grid(&params);
-      return self.dispatch_typed_pipe::<kernels::ConvGlu>(k, &bind, &params, grid);
+      return self.dispatch_typed_shared::<kernels::ConvGlu>(
+        k,
+        &ops.conv_glu_abi.bgl,
+        &bind,
+        &params,
+        grid,
+      );
     }
-    let ops = &gpu.kernels.ops;
     if norm == ConvNorm::LayerNorm && gpu.fast.conv_glu_ln_sg {
       self
         .run_typed(
@@ -1427,46 +1440,16 @@ impl<'a> Pass<'a> {
       v_stride,
       v_offset,
     };
-    if let Some((tier, pipe)) = self.gpu.flash(head_dim, is_rel) {
-      let blocks = if is_rel { 1 } else { head_dim.div_ceil(64) };
-      let grid = [t.div_ceil(tier.queries(is_rel)) as u32, heads as u32, blocks as u32];
-      return match input {
-        AttentionInput::Relative(pos) => match tier {
-          AttentionTier::Matrix8 => self.dispatch_typed_pipe::<kernels::AttentionFast>(
-            pipe,
-            &kernels::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o },
-            &flash_params,
-            grid,
-          ),
-          AttentionTier::Matrix16 | AttentionTier::Subgroup => self
-            .dispatch_typed_pipe::<kernels::RelativeF16>(
-              pipe,
-              &kernels::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o },
-              &flash_params,
-              grid,
-            ),
-        },
-        AttentionInput::Split(_) | AttentionInput::Packed => match tier {
-          AttentionTier::Matrix8 => self.dispatch_typed_pipe::<kernels::FlashCoop8>(
-            pipe,
-            &kernels::FlashCoop8Bind { qk, v, o },
-            &flash_params,
-            grid,
-          ),
-          AttentionTier::Matrix16 => self.dispatch_typed_pipe::<kernels::FlashF16>(
-            pipe,
-            &kernels::FlashF16Bind { qk, v, o },
-            &flash_params,
-            grid,
-          ),
-          AttentionTier::Subgroup => self.dispatch_typed_pipe::<kernels::FlashVec4>(
-            pipe,
-            &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o },
-            &flash_params,
-            grid,
-          ),
-        },
-      };
+    if is_rel {
+      if let Some(rel) = &self.gpu.fast.relative
+        && rel.dispatch(self, qk, v, pos, o, &flash_params)
+      {
+        return;
+      }
+    } else if let Some(att) = &self.gpu.fast.attention
+      && att.dispatch(self, qk, v, o, &flash_params)
+    {
+      return;
     }
     let k = &self.gpu.kernels;
     if is_rel {
@@ -1550,14 +1533,8 @@ impl<'a> Pass<'a> {
       v_stride: 3 * ch,
       v_offset: 2 * ch,
     };
-    let (tier, pipe) =
-      self.gpu.flash(head_dim, false).expect("attention_batched requires Subgroup flash");
-    self.dispatch_typed_pipe::<kernels::FlashVec4>(
-      pipe,
-      &kernels::FlashVec4Bind { fl_qk: qk, fl_v: qk, fl_o: o },
-      &params,
-      [t.div_ceil(tier.queries(false)) as u32, heads as u32, chunks as u32],
-    );
+    let att = self.gpu.fast.attention.as_ref().expect("attention_batched requires Subgroup flash");
+    att.dispatch_batched(self, qk, o, &params, chunks as u32);
   }
 
   /// Depthwise 3×3 conv, stride 2, padding 1, + bias (weight `[9][ch]`) over the image
@@ -1913,7 +1890,7 @@ impl<'a> Pass<'a> {
       pad: valid_cache as u32,
     };
     if head_dim == 128
-      && let Some(k) = &self.gpu.fast.rel_attn_stream
+      && let Some((abi, k)) = &self.gpu.fast.rel_attn_stream
     {
       let bind = kernels::RelAttnStreamSgBind {
         ra_qkv: qkv,
@@ -1923,7 +1900,7 @@ impl<'a> Pass<'a> {
         ra_o: out,
       };
       let grid = kernels::RelAttnStreamSgKernel::grid(&params);
-      self.dispatch_typed_pipe::<kernels::RelAttnStreamSg>(k, &bind, &params, grid);
+      self.dispatch_typed_shared::<kernels::RelAttnStreamSg>(k, &abi.bgl, &bind, &params, grid);
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);

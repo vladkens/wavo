@@ -291,7 +291,7 @@ fn relative_takes(p: &FlashParams) -> bool {
 }
 
 fn flash_sg_fits(f: &Facts) -> std::result::Result<(), &'static str> {
-  if f.min_subgroup < 8 {
+  if f.effective_min_subgroup() < 8 {
     return Err("min subgroup size under 8 lanes");
   }
   if f.max_lds < FLASH_SG_LDS {
@@ -301,7 +301,7 @@ fn flash_sg_fits(f: &Facts) -> std::result::Result<(), &'static str> {
 }
 
 fn relative_f16_fits(f: &Facts) -> std::result::Result<(), &'static str> {
-  if f.min_subgroup < 8 {
+  if f.effective_min_subgroup() < 8 {
     return Err("min subgroup size under 8 lanes");
   }
   if f.max_lds < RELATIVE_F16_LDS {
@@ -374,6 +374,20 @@ pub(in crate::gpu) static FLASH_COOP8: Op<FlashCoop8> = Op(&[Candidate::of::<Fla
   Some(KernelId::FlashFast),
   flash_coop8_fits,
   flash_coop8_takes,
+)]);
+
+/// Fast tier chain for 16×16 cooperative f16 flash attention (Wave32).
+pub(in crate::gpu) static FLASH_F16_W32: Op<FlashF16> = Op(&[Candidate::of::<FlashF16W32Kernel>(
+  Some(KernelId::FlashFast),
+  flash_f16_fits,
+  flash_portable_takes,
+)]);
+
+/// Fast tier chain for 16×16 cooperative f16 flash attention (Wave64).
+pub(in crate::gpu) static FLASH_F16_W64: Op<FlashF16> = Op(&[Candidate::of::<FlashF16W64Kernel>(
+  Some(KernelId::FlashFast),
+  flash_f16_fits,
+  flash_portable_takes,
 )]);
 
 /// Fast tier chain for 16×16 cooperative f16 flash attention (Wave32 / Wave64).
