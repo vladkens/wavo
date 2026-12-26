@@ -115,6 +115,10 @@ impl Caps {
     self.0 & needed.0 == needed.0
   }
 
+  pub const fn or(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+
   pub const fn missing(self, needed: Self) -> Self {
     Self(needed.0 & !self.0)
   }
@@ -289,6 +293,12 @@ impl<K: Kernel> Slots<K> {
   }
 }
 
+/// Compiles a single [`Kernel`] against a fresh explicit [`Abi`] layout inside wgpu error scopes.
+pub(super) fn compile_kernel<K: Kernel>(device: &wgpu::Device) -> CompileResult<Pipeline> {
+  let abi = Abi::<K::Abi>::new(device);
+  compile_def(device, &abi.layout, K::DEF, &OnceLock::new(), 0)
+}
+
 fn compile_def(
   device: &wgpu::Device,
   layout: &wgpu::PipelineLayout,
@@ -391,6 +401,11 @@ impl<I: Interface> ActiveOp<I> {
   pub fn pick(&self, params: &I::Params) -> Option<(&Selected<I>, [u32; 3])> {
     self.tiers.iter().find(|s| (s.candidate.takes)(params)).map(|s| (s, (s.candidate.grid)(params)))
   }
+
+  /// Whether any compiled tier accepts `params`.
+  pub fn supports(&self, params: &I::Params) -> bool {
+    self.tiers.iter().any(|s| (s.candidate.takes)(params))
+  }
 }
 
 /// Ordered candidate kernels for one op, fastest first with the portable tier last.
@@ -488,6 +503,44 @@ macro_rules! interface {
         #[cfg(test)]
         msl: <$ft as crate::gpu::kernel::Scalar>::MSL,
       }),+];
+      const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
+        name: stringify!($b),
+        access: stringify!($acc),
+        elem: stringify!($elem),
+      }),+];
+
+      fn with_buffers<R>(b: &Self::Bind<'_>, f: impl FnOnce(&[&crate::gpu::Buffer]) -> R) -> R {
+        f(&[$(b.$b),+])
+      }
+    }
+  };
+  ($(#[$doc:meta])* $vis:vis $abi:ident,
+   params: $base:ident,
+   $bind:ident { $($(#[$bd:meta])* $b:ident: $acc:ident $elem:ty),+ $(,)? } $(,)?) => {
+    $(#[$doc])*
+    #[derive(Clone, Copy)]
+    $vis struct $abi;
+
+    #[derive(Clone, Copy)]
+    $vis struct $bind<'a> { $($(#[$bd])* pub $b: &'a crate::gpu::Buffer),+ }
+
+    const _: () = {
+      const fn assert_access(acc: &str) {
+        match acc.as_bytes() {
+          b"read" | b"read_write" => {}
+          _ => panic!("binding access must be `read` or `read_write`"),
+        }
+      }
+      $(assert_access(stringify!($acc));)+
+      assert!([$(stringify!($b)),+].len() <= 8);
+    };
+
+    impl crate::gpu::kernel::Interface for $abi {
+      const NAME: &'static str = stringify!($abi);
+      type Params = <$base as crate::gpu::kernel::Interface>::Params;
+      type Bind<'a> = $bind<'a>;
+      const PARAMS: &'static [crate::gpu::kernel::Field] =
+        <$base as crate::gpu::kernel::Interface>::PARAMS;
       const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
         name: stringify!($b),
         access: stringify!($acc),

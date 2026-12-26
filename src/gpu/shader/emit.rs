@@ -57,38 +57,6 @@ var<immediate> p: Params;"
   }
 }
 
-pub(super) const fn emit_attn_params(with_relative: bool) -> &'static str {
-  if with_relative {
-    "\
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  // v [t][..] rows: their stride and the offset of v in them.
-  v_stride: u32,
-  v_offset: u32,
-  relative: u32,
-}
-
-var<immediate> p: Params;"
-  } else {
-    "\
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  v_stride: u32,
-  v_offset: u32,
-}
-
-var<immediate> p: Params;"
-  }
-}
-
 pub(super) const fn emit_ops_params(full: bool) -> &'static str {
   if full {
     "\
@@ -123,6 +91,7 @@ var<immediate> p: Params;"
   }
 }
 
+#[cfg(test)]
 pub(super) fn emit_pv_acc(
   name: &str,
   v_buf: &str,

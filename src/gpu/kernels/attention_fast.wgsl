@@ -1,32 +1,27 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// attention.wgsl's attention with relative positions (same Params and layouts) as a flash kernel
-// on 8×8 F32 cooperative matrices, heads of head_dim ≤ 128, a multiple of 8. A workgroup is one
-// 32-lane subgroup that owns 16 queries of one head and walks all keys in blocks of 64 with an online
-// softmax, loading q, k and v fragments straight from memory; only its scores and output
-// accumulator live in shared memory. Per block it first scores its queries (q + v) against the 80
-// positions the block needs (key c of row r needs position c + 15 − r of them) and stores those
-// scores skewed by one per row so each lands on its key; the key scores then accumulate onto them.
-// Rows of qk past t up to the next multiple of 64, and of pos from 16 before to 80 after the 2t − 1
-// used ones, are read (and masked), so must be finite: the arenas keep them so. A dispatch with
-// t == 0 is a probe: it writes the subgroup size and count to the first two floats of o.
+// Portable attention with relative positions as a flash kernel on 8x8 F32 cooperative matrices,
+// heads of head_dim <= 128, a multiple of 8. A workgroup is one 32-lane subgroup that owns 16
+// queries of one head and walks all keys in blocks of 64 with an online softmax, loading q, k and
+// v fragments straight from memory; only its scores and output accumulator live in shared memory.
+// Per block it first scores its queries (q + v) against the 80 positions the block needs (key c of
+// row r needs position c + 15 - r of them) and stores those scores skewed by one per row so each
+// lands on its key; the key scores then accumulate onto them. Rows of qk past t up to the next
+// multiple of 64, and of pos from 16 before to 80 after the 2t - 1 used ones, are read (and
+// masked), so must be finite: the arenas keep them so. A dispatch with t == 0 is a probe: it writes
+// the subgroup size and count to the first two floats of o.
 
 // The scores' row stride and lead.
 const STRIDE: u32 = 80u;
 const LEAD: u32 = 16u;
 
-@group(0) @binding(0) var<storage, read> att_qk: array<f32>;
-@group(0) @binding(1) var<storage, read> att_v: array<f32>;
-@group(0) @binding(2) var<storage, read> att_pos: array<f32>;
-@group(0) @binding(3) var<storage, read_write> att_o: array<f32>;
-
-// The scores, then probabilities, of row r and key c at LEAD + STRIDE·r + c; columns 64..79 and
+// The scores, then probabilities, of row r and key c at LEAD + STRIDE*r + c; columns 64..79 and
 // the 16 lead floats take the positions that fall outside the block.
 var<workgroup> sc: array<f32, 1296>;
 // The [16][head_dim] output accumulator.
 var<workgroup> acc: array<f32, 2048>;
 
-@compute @workgroup_size(32)
-fn attention(
+@compute @workgroup_size(WG)
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(subgroup_invocation_id) sl: u32,
   @builtin(subgroup_size) width: u32,
@@ -58,7 +53,7 @@ fn attention(
   for (var j0 = 0u; j0 < p.t; j0 += 64u) {
     subgroupBarrier();
     let qv = qa + 3u * p.ch;
-    // Position f of this block is logical row j0 − q0 + t − 16 + f.
+    // Position f of this block is logical row j0 - q0 + t - 16 + f.
     let pb = (j0 + p.t - q0) * p.ch + wg.y * hd;
     for (var f0 = 0u; f0 < 80u; f0 += 40u) {
       var s00: CM;
@@ -91,7 +86,7 @@ fn attention(
         s13 = coopMultiplyAdd(a1, b3, s13);
         s14 = coopMultiplyAdd(a1, b4, s14);
       }
-      // Position f of row r goes to key f − 15 + r: a row stride of 81 from 15 floats back.
+      // Position f of row r goes to key f - 15 + r: a row stride of 81 from 15 floats back.
       let o = sb - 15u + f0;
       coopStoreT(s00, &sc[o], 81u);
       coopStoreT(s01, &sc[o + 8u], 81u);
@@ -128,7 +123,7 @@ fn attention(
       for (var d = 0u; d < hd; d += 8u) {
         let a0 = coopLoadT<AM>(&att_qk[qa + d], qs);
         let a1 = coopLoadT<AM>(&att_qk[qa + 8u * qs + d], qs);
-        // Column-major loads of k rows give kᵀ.
+        // Column-major loads of k rows give k^T.
         let b0 = coopLoad<BM>(&att_qk[kb + d], qs);
         let b1 = coopLoad<BM>(&att_qk[kb + 8u * qs + d], qs);
         let b2 = coopLoad<BM>(&att_qk[kb + 16u * qs + d], qs);

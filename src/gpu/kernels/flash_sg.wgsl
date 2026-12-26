@@ -1,13 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// attention.wgsl's flash attention (no relative positions, head_dim <= 64, multiple of 4) for
-// non-cooperative adapters with subgroups >= 8: register-hoisted f16-packed queries shared via
-// subgroupShuffle, f16-packed k/v shared tiles (8 KiB total LDS), exp2 softmax, and 8-lane
-// subgroup reductions. A dispatch with t == 0 is a probe: it writes the subgroup size and count to
-// the first two floats of o.
-
-@group(0) @binding(0) var<storage, read> fl_qk: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> fl_v: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> fl_o: array<vec4<f32>>;
+// Flash attention (no relative positions, head_dim <= 64, multiple of 4) for non-cooperative
+// adapters with subgroups >= 8: register-hoisted f16-packed queries shared via subgroupShuffle,
+// f16-packed k/v shared tiles (8 KiB total LDS), exp2 softmax, and 8-lane subgroup reductions. A
+// dispatch with t == 0 is a probe: it writes the subgroup size and count to the first two floats of
+// o.
 
 fn load_q_chunk(
   c0: u32,
@@ -32,8 +28,8 @@ fn load_q_chunk(
   return pack_q_pair(x, y);
 }
 
-@compute @workgroup_size(128)
-fn flash(
+@compute @workgroup_size(WG)
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
   @builtin(subgroup_invocation_id) sg_lane: u32,

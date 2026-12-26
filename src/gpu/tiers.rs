@@ -3,8 +3,11 @@
 use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
-use super::kernel::{Abi, ActiveOp, Slots};
-use super::kernels::{FlashCausal, OpsKernels, Softmax, SoftmaxKernel};
+use super::kernel::{Abi, ActiveOp, Binding, Facts, Interface, Slots, compile_kernel};
+use super::kernels::{
+  self, FlashCausal, FlashVec4, OpsKernels, RelativeVec4, Scores, ScoresKernel, Softmax,
+  SoftmaxKernel, Values, ValuesKernel,
+};
 use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
 use super::pipelines::{GemvCache, LazyByWeight};
 #[cfg(test)]
@@ -297,13 +300,14 @@ pub(super) struct Portable {
   pub(super) ops: OpsKernels,
   /// `None` when the adapter's workgroup memory can't hold them (16 KiB GPUs): attention then
   /// keeps the scores in memory, as it already does for wider heads.
-  pub(super) flash: Option<Pipeline>,
-  pub(super) relative: Option<Pipeline>,
-  pub(super) relative_queries: usize,
-  pub(super) scores: Pipeline,
+  pub(super) flash: Option<ActiveOp<FlashVec4>>,
+  pub(super) relative: Option<ActiveOp<RelativeVec4>>,
+  pub(super) scores_abi: Abi<Scores>,
+  pub(super) scores: Slots<ScoresKernel>,
   pub(super) softmax_abi: Abi<Softmax>,
   pub(super) softmax: Slots<SoftmaxKernel>,
-  pub(super) values: Pipeline,
+  pub(super) values_abi: Abi<Values>,
+  pub(super) values: Slots<ValuesKernel>,
   /// Compiled on first use in tests only: test-only `ops_test.wgsl` kernels.
   #[cfg(test)]
   ops_test: OnceLock<OpsTest>,
@@ -335,14 +339,8 @@ pub(super) struct Portable {
 /// (`576` activation quads + `1024` weight quads, 16 bytes each).
 const WIDE_FULL_LDS: u32 = (576 + 1024) * 16;
 
-/// Workgroup storage of `attention.wgsl`'s `flash` (`fq` 8 KiB + `fk` 8 KiB + `fp` 4 KiB + `fx`
-/// 1 KiB) and `relative` (`rq` 8 KiB + `rk` 4 KiB + `rr` 8 KiB + `fp` 4 KiB + `fx` 1 KiB).
-const FLASH_LDS: u32 = 1024 * 8 + 512 * 16 + 512 * 8 + 256 * 4;
-const RELATIVE_LDS: u32 = 512 * 16 + 512 * 8 + 1024 * 8 + 512 * 8 + 256 * 4;
-/// Compact `relative_16k.wgsl` (`rr` 1 KiB + `fx` 512 B + `fp` 512 B).
-const RELATIVE_16K_LDS: u32 = 128 * 8 + 128 * 4 + 256 * 2;
 /// Adapters below this workgroup storage limit run compact 2 KiB `gemm_f16_16k.wgsl` (64×64 only).
-const F16_COMPACT_LDS: u32 = 24 * 1024;
+pub(super) const F16_COMPACT_LDS: u32 = 24 * 1024;
 
 /// Tile geometry `(cols, rows)` for `gemm_wide` given the adapter's workgroup storage limit.
 /// Adapters below [`WIDE_FULL_LDS`] (e.g. mobile 16 KiB Vulkan parts) drop to `64×32`
@@ -459,7 +457,6 @@ impl Portable {
     gemm_mode: PortableGemmMode,
   ) -> Result<(Self, Vec<KernelRejection>)> {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
-    let attention = module(device, &shader::attention_source());
     let ops = OpsKernels::new(device);
     let mut rejected = Vec::new();
     let (gemm_module, gemm) = match gemm_mode {
@@ -478,38 +475,54 @@ impl Portable {
         (Some(m), gemm)
       }
     };
-    let (relative, relative_queries) = if max_lds >= RELATIVE_LDS {
-      (Some(pipeline(device, &attention, "relative", &[])), 32)
-    } else if max_lds >= RELATIVE_16K_LDS
-      && matches!(gemm, PortableGemm::F16 { exact: Some(_), .. })
-    {
-      match keep_or_reject(
-        compile_pipeline(device, &shader::relative_16k_source(), "relative"),
-        KernelId::Relative16k,
-        &mut rejected,
-      ) {
-        Some(p) => (Some(p), 16),
-        None => (None, 32),
+    let facts = Facts::from_device(device, [0, 0]);
+    let mut flash_skipped = Vec::new();
+    let flash = kernels::FLASH_PORTABLE.choose(device, &facts, &mut flash_skipped);
+    for (_, reason) in flash_skipped {
+      if let Some(rejection) = reason.kernel_rejection() {
+        rejected.push(rejection);
       }
-    } else {
-      (None, 32)
-    };
+    }
+    let relative =
+      if max_lds < F16_COMPACT_LDS && !matches!(gemm, PortableGemm::F16 { exact: Some(_), .. }) {
+        None
+      } else {
+        let mut rel_skipped = Vec::new();
+        let rel = kernels::RELATIVE_PORTABLE.choose(device, &facts, &mut rel_skipped);
+        for (_, reason) in rel_skipped {
+          if let Some(rejection) = reason.kernel_rejection() {
+            rejected.push(rejection);
+          }
+        }
+        rel
+      };
+    let scores_abi = Abi::<Scores>::new(device);
+    let scores = Slots::<ScoresKernel>::new();
+    if let Err(err) = scores.get(device, &scores_abi.layout, ()) {
+      return Err(Error::Gpu(format!("portable scores failed: {err}")));
+    }
     let softmax_abi = Abi::<Softmax>::new(device);
     let softmax = Slots::<SoftmaxKernel>::new();
     if let Err(err) = softmax.get(device, &softmax_abi.layout, ()) {
       return Err(Error::Gpu(format!("portable softmax failed: {err}")));
     }
+    let values_abi = Abi::<Values>::new(device);
+    let values = Slots::<ValuesKernel>::new();
+    if let Err(err) = values.get(device, &values_abi.layout, ()) {
+      return Err(Error::Gpu(format!("portable values failed: {err}")));
+    }
     Ok((
       Self {
         gemm,
         ops,
-        flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
+        flash,
         relative,
-        relative_queries,
-        scores: pipeline(device, &attention, "scores", &[]),
+        scores_abi,
+        scores,
         softmax_abi,
         softmax,
-        values: pipeline(device, &attention, "values", &[]),
+        values_abi,
+        values,
         #[cfg(test)]
         ops_test: OnceLock::new(),
         gemm_module,
@@ -532,12 +545,14 @@ impl Portable {
     self.ops_test.get_or_init(|| OpsTest::compile(device))
   }
 
-  /// The flash kernel for heads of `head_dim`, when this adapter's workgroup memory holds it.
-  pub(super) fn portable_flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
-    if head_dim > if relative { 128 } else { 64 } || !head_dim.is_multiple_of(4) {
-      return None;
+  /// Whether a portable flash kernel runs heads of `head_dim` on this adapter.
+  pub(super) fn portable_flash_supports(&self, head_dim: usize, relative: bool) -> bool {
+    let probe = kernels::probe_flash_params(head_dim);
+    if relative {
+      self.relative.as_ref().is_some_and(|op| op.supports(&probe))
+    } else {
+      self.flash.as_ref().is_some_and(|op| op.supports(&probe))
     }
-    if relative { self.relative.as_ref() } else { self.flash.as_ref() }
   }
 }
 
@@ -701,19 +716,6 @@ pub(super) enum Matrix16 {
   Wave64(RowTiling),
 }
 
-impl Matrix16 {
-  pub(super) const fn flash_f16_prelude(self) -> &'static str {
-    match self {
-      Self::Wave32 => {
-        concat!("enable f16;\n", "enable wgpu_cooperative_matrix;\n", "const WG: u32 = 128u;\n")
-      }
-      Self::Wave64(_) => {
-        concat!("enable f16;\n", "enable wgpu_cooperative_matrix;\n", "const WG: u32 = 256u;\n")
-      }
-    }
-  }
-}
-
 /// Supported cooperative-matrix tile size and subgroup layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FastTier {
@@ -811,30 +813,28 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
 /// Compiles the non-GEMM fast kernels for `tier`; fast GEMMs compile lazily per weight type via
 /// [`FastGemm`]. Returns the error text if the core cooperative kernels fail.
 pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResult<FastPipelines> {
-  let mut fast = try_compile(device, || {
-    let (layer_norm, conv_glu, attention, relative) = match tier {
-      FastTier::Matrix8 => {
+  let (layer_norm, conv_glu, attention, relative) = match tier {
+    FastTier::Matrix8 => {
+      let (ln, cg) = try_compile(device, || {
         let ops = module(device, &shader::ops_fast_source());
-        let relative = module(device, &shader::attention_fast_source());
-        let flash = module(device, &shader::flash_coop8_source());
-        (
-          Some(pipeline(device, &ops, "layer_norm", &[])),
-          Some(pipeline(device, &ops, "conv_glu", &[])),
-          Some(pipeline(device, &flash, "flash", &[])),
-          Some(pipeline(device, &relative, "attention", &[])),
-        )
-      }
-      FastTier::Matrix16(m16) => {
-        let source = shader::flash_f16_source(m16.flash_f16_prelude());
-        let flash = module(device, &source);
-        (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
-      }
-    };
-    FastPipelines { layer_norm, conv_glu, attention, relative, relative_error: None }
-  })?;
+        (pipeline(device, &ops, "layer_norm", &[]), pipeline(device, &ops, "conv_glu", &[]))
+      })?;
+      let flash = compile_kernel::<kernels::FlashCoop8Kernel>(device)?;
+      let relative = compile_kernel::<kernels::AttentionFastKernel>(device)?;
+      (Some(ln), Some(cg), Some(flash), Some(relative))
+    }
+    FastTier::Matrix16(m16) => {
+      let flash = match m16 {
+        Matrix16::Wave32 => compile_kernel::<kernels::FlashF16W32Kernel>(device)?,
+        Matrix16::Wave64(_) => compile_kernel::<kernels::FlashF16W64Kernel>(device)?,
+      };
+      (None, None, Some(flash), None)
+    }
+  };
+  let mut fast = FastPipelines { layer_norm, conv_glu, attention, relative, relative_error: None };
   if matches!(tier, FastTier::Matrix16(_)) {
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
-    match compile_pipeline(device, &shader::relative_f16_source(), "relative") {
+    match compile_kernel::<kernels::RelativeF16Kernel>(device) {
       Ok(pipe) => fast.relative = Some(pipe),
       Err(reason) => fast.relative_error = Some(reason),
     }
@@ -844,6 +844,7 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResu
 
 /// Compiles a single WGSL entry point inside error scopes; returns the error text if validation
 /// or compilation fails.
+#[cfg(test)]
 pub(super) fn compile_pipeline(
   device: &wgpu::Device,
   source: &str,
@@ -917,6 +918,23 @@ impl AttentionTier {
   }
 }
 
+/// Returns the index of the single `read_write` binding in `binds`.
+const fn single_rw_binding(binds: &[Binding]) -> usize {
+  let mut found = None;
+  let mut i = 0;
+  while i < binds.len() {
+    if matches!(binds[i].access.as_bytes(), b"read_write") {
+      assert!(found.is_none(), "probe interface must have exactly one read_write binding");
+      found = Some(i);
+    }
+    i += 1;
+  }
+  match found {
+    Some(idx) => idx,
+    None => panic!("probe interface must have one read_write binding"),
+  }
+}
+
 /// Dispatch shape for one subgroup-layout probe inside [`Gpu::run_probes`].
 pub(super) struct ProbeSpec<'a> {
   pub(super) pipeline: Option<&'a Pipeline>,
@@ -928,8 +946,15 @@ pub(super) struct ProbeSpec<'a> {
 impl<'a> ProbeSpec<'a> {
   pub(super) const GEMM_PARAMS: usize = 8;
   pub(super) const CONV_GLU_PARAMS: usize = 6;
-  pub(super) const FLASH_PARAMS: usize = 7;
-  pub(super) const RELATIVE_PARAMS: usize = 8;
+
+  pub(super) const fn of_interface<I: Interface>(pipeline: Option<&'a Pipeline>) -> Self {
+    Self {
+      pipeline,
+      bindings: I::BINDS.len(),
+      output: single_rw_binding(I::BINDS),
+      params: I::PARAMS.len(),
+    }
+  }
 
   pub(super) const fn gemm(pipeline: &'a Pipeline) -> Self {
     Self { pipeline: Some(pipeline), bindings: 5, output: 2, params: Self::GEMM_PARAMS }
@@ -941,14 +966,6 @@ impl<'a> ProbeSpec<'a> {
 
   pub(super) const fn conv_glu(pipeline: Option<&'a Pipeline>) -> Self {
     Self { pipeline, bindings: 6, output: 5, params: Self::CONV_GLU_PARAMS }
-  }
-
-  pub(super) const fn flash(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 3, output: 2, params: Self::FLASH_PARAMS }
-  }
-
-  pub(super) const fn relative(pipeline: Option<&'a Pipeline>) -> Self {
-    Self { pipeline, bindings: 4, output: 3, params: Self::RELATIVE_PARAMS }
   }
 }
 
@@ -1015,22 +1032,12 @@ mod probe_tests {
   #[test]
   fn probe_param_counts_match_shader_structs() {
     use super::super::shader::{self, FastStage};
-    use super::{FastTier, Matrix16};
+    use super::FastTier;
 
     assert_eq!(
       ProbeSpec::GEMM_PARAMS,
       params_fields(&shader::gemm_fast_source(FastTier::Matrix8.gemm_prelude(), FastStage::Packed))
     );
     assert_eq!(ProbeSpec::CONV_GLU_PARAMS, params_fields(&shader::ops_fast_source()));
-    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(&shader::flash_coop8_source()));
-    assert_eq!(
-      ProbeSpec::FLASH_PARAMS,
-      params_fields(&shader::flash_f16_source(Matrix16::Wave32.flash_f16_prelude()))
-    );
-    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(&shader::flash_sg_source()));
-    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(&shader::relative_16k_source()));
-    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(&shader::attention_fast_source()));
-    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(&shader::relative_f16_source()));
-    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(&shader::attention_source()));
   }
 }

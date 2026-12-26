@@ -227,28 +227,14 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     ("gemm_f16_compact", gemm_f16_compact_source(), f16_caps),
     ("gemm_f16_compact_exact", gemm_f16_compact_exact_source(), portable_caps),
     ("compact_reset", compact_reset_source().to_string(), portable_caps),
-    ("attention", attention_source(), portable_caps),
-    ("relative_16k", relative_16k_source(), f16_caps),
-    ("relative_f16", relative_f16_source(), subgroup_caps),
-    ("flash_sg", flash_sg_source(), subgroup_caps),
     ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
     ("ops_fast", ops_fast_source(), subgroup_caps),
-    ("attention_fast", attention_fast_source(), f32_coop_caps),
-    ("flash_coop8", flash_coop8_source(), f32_coop_caps),
-    ("flash_f16_w32", flash_f16_source(Matrix16::Wave32.flash_f16_prelude()), coop_caps),
-    (
-      "flash_f16_w64",
-      flash_f16_source(Matrix16::Wave64(RowTiling::Single).flash_f16_prelude()),
-      coop_caps,
-    ),
     ("gemma3", gemma3_source(), portable_caps),
     ("tiger", tiger_source(), portable_caps),
   ] {
     let module = check_shader(label, &src, caps, &[]);
     if label == "gemm_f16" {
       check_shader("gemm_f16[ROWS=32]", &src, caps, &[("ROWS", 32.0)]);
-    } else if label == "relative_16k" {
-      assert_eq!(workgroup_bytes(&module), 2048, "relative_16k LDS changed");
     } else if label == "gemm_f16_compact" {
       assert_eq!(workgroup_bytes(&module), 2052, "gemm_f16_compact LDS changed");
     } else if label == "gemm_f16_compact_exact" {
@@ -272,8 +258,23 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     }
   }
 
+  let _ = (f32_coop_caps, coop_caps);
   for def in crate::gpu::kernels::ALL {
-    check_shader(def.name, &def.wgsl(), def.needs.to_naga(), &[]);
+    let module = check_shader(def.name, &def.wgsl(), def.needs.to_naga(), &[]);
+    let expected_lds = match def.name {
+      "flash_portable" => Some(crate::gpu::kernels::FLASH_LDS),
+      "relative_portable" => Some(crate::gpu::kernels::RELATIVE_LDS),
+      "relative_16k" => Some(crate::gpu::kernels::RELATIVE_16K_LDS),
+      "flash_sg" => Some(crate::gpu::kernels::FLASH_SG_LDS),
+      "relative_f16" => Some(crate::gpu::kernels::RELATIVE_F16_LDS),
+      "flash_coop8" => Some(crate::gpu::kernels::FLASH_COOP8_LDS),
+      "flash_f16_w32" | "flash_f16_w64" => Some(crate::gpu::kernels::FLASH_F16_LDS),
+      "attention_fast" => Some(crate::gpu::kernels::ATTENTION_FAST_LDS),
+      _ => None,
+    };
+    if let Some(want) = expected_lds {
+      assert_eq!(workgroup_bytes(&module), want, "{} LDS constant drifted", def.name);
+    }
   }
 }
 
@@ -617,9 +618,9 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           let _ = module(&gpu.device, &gemm_source(WtStaging::F32, Reduction::Portable, false));
         }
         if subgroup_attention {
-          compile_pipeline(&gpu.device, &relative_f16_source(), "relative")
+          crate::gpu::kernel::compile_kernel::<crate::gpu::kernels::RelativeF16Kernel>(&gpu.device)
             .unwrap_or_else(|e| panic!("{}: relative_f16 failed: {e}", profile.name));
-          compile_pipeline(&gpu.device, &flash_sg_source(), "flash")
+          crate::gpu::kernel::compile_kernel::<crate::gpu::kernels::FlashSgKernel>(&gpu.device)
             .unwrap_or_else(|e| panic!("{}: flash_sg failed: {e}", profile.name));
           let facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups);
           let mut skipped = Vec::new();
@@ -793,7 +794,6 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     ("gemm", gemm_source(WtStaging::F16, Reduction::Portable, false)),
     ("gemm_f32_wt", gemm_source(WtStaging::F32, Reduction::Portable, false)),
     ("gemm_cpu", gemm_source(WtStaging::F16, Reduction::Portable, true)),
-    ("attention", attention_source()),
     ("decode", decode_source(Reduction::Portable)),
     ("ops_test", ops_test_source(Reduction::Portable)),
     ("zap", zap_source(Reduction::Portable)),
@@ -812,11 +812,9 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
     assert!(!has_tanh_call(&src), "portable {name} contains FXC-unsafe `tanh(`");
   }
-  for (name, src) in [
-    ("gemm_f16", gemm_f16_source()),
-    ("gemm_f16_compact", gemm_f16_compact_source()),
-    ("relative_16k", relative_16k_source()),
-  ] {
+  for (name, src) in
+    [("gemm_f16", gemm_f16_source()), ("gemm_f16_compact", gemm_f16_compact_source())]
+  {
     for op in subgroup_ops {
       assert!(!src.contains(op), "{name} contains subgroup op `{op}`");
     }
@@ -865,14 +863,18 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   ] {
     assert_eq!(q3b.matches(sig).count(), 1, "qwen3_batch: expected 1 `{sig}`");
   }
-  for (label, src) in [("flash_sg", flash_sg_source()), ("relative_f16", relative_f16_source())] {
-    assert_eq!(src.matches("online_softmax_exp2(").count(), 2, "{label}: def + call");
+  for def in [crate::gpu::kernels::FlashSgKernel::DEF, crate::gpu::kernels::RelativeF16Kernel::DEF]
+  {
+    let src = def.wgsl();
+    assert_eq!(src.matches("online_softmax_exp2(").count(), 2, "{}: def + call", def.name);
   }
-  assert_eq!(
-    attention_source().matches("online_softmax_fx(").count(),
-    3,
-    "attention: def + flash + relative"
-  );
+  for def in [
+    crate::gpu::kernels::FlashPortableKernel::DEF,
+    crate::gpu::kernels::RelativePortableKernel::DEF,
+  ] {
+    let src = def.wgsl();
+    assert_eq!(src.matches("online_softmax_fx(").count(), 2, "{}: def + call", def.name);
+  }
 
   let tiger = tiger_source();
   for entry in [
@@ -899,11 +901,15 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
 pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   use crate::gpu::kernel::{Caps, Def, Frag, Interface, Kernel, msl_params};
   use crate::gpu::kernels::{
-    ArgmaxMergeParams, ArgmaxParams, ConvGluKernel, ConvGluParams, ConvGluSgKernel, CopyColsParams,
-    DepthwiseParams, FirstDepthwiseParams, FlashCausal, FlashCausalKernel, FlashCausalParams,
-    FlattenParams, GroupNormParams, Im2colParams, LayerNormKernel, LayerNormParams,
-    LayerNormSgKernel, MarkParams, PV_ACC, REDUCE256, REDUCE256_SG, ReluParams, RotaryParams,
-    Shape, SoftmaxParams, SwigluParams,
+    ArgmaxMergeParams, ArgmaxParams, AttentionFast, AttentionFastKernel, ConvGluKernel,
+    ConvGluParams, ConvGluSgKernel, CopyColsParams, DepthwiseParams, FirstDepthwiseParams,
+    FlashCausal, FlashCausalKernel, FlashCausalParams, FlashCoop8, FlashCoop8Kernel, FlashF16,
+    FlashF16W32Kernel, FlashF16W64Kernel, FlashParams, FlashPortableKernel, FlashSgKernel,
+    FlashVec4, FlattenParams, GroupNormParams, Im2colParams, LayerNormKernel, LayerNormParams,
+    LayerNormSgKernel, MarkParams, PV_ACC, PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2,
+    REDUCE256, REDUCE256_SG, Relative16kKernel, RelativeF16, RelativeF16Kernel,
+    RelativePortableKernel, RelativeVec4, ReluParams, RotaryParams, ScoresParams, Shape,
+    SoftmaxParams, SwigluParams, ValuesParams,
   };
 
   // Diamond DAG: shared leaf `A` is referenced via both `B` and `C`, emitted once before both.
@@ -955,14 +961,32 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     ("DepthwiseParams", std::mem::size_of::<DepthwiseParams>()),
     ("FirstDepthwiseParams", std::mem::size_of::<FirstDepthwiseParams>()),
     ("FlattenParams", std::mem::size_of::<FlattenParams>()),
+    ("ScoresParams", std::mem::size_of::<ScoresParams>()),
+    ("ValuesParams", std::mem::size_of::<ValuesParams>()),
+    ("FlashParams", std::mem::size_of::<FlashParams>()),
   ] {
     assert!(size > 0 && size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name}: {size} B");
     assert_eq!(size % 4, 0, "{name}: {size} B not 4-byte aligned");
   }
+  assert_eq!(std::mem::size_of::<ScoresParams>(), 24);
+  assert_eq!(std::mem::size_of::<ValuesParams>(), 20);
+  assert_eq!(std::mem::size_of::<FlashParams>(), 28);
   assert_eq!(
     msl_params(FlashCausal::PARAMS),
     "struct Params {\n  uint rows;\n  uint pos;\n  uint cols;\n  uint stride;\n  uint shape;\n  float scale;\n  uint kv_off;\n};\n"
   );
+
+  // Attention ProbeSpecs derive bindings, output index, and immediate counts from `Interface`.
+  use crate::gpu::tiers::ProbeSpec;
+  let check_probe = |spec: ProbeSpec<'_>, bindings: usize, output: usize, params: usize| {
+    assert_eq!((spec.bindings, spec.output, spec.params), (bindings, output, params));
+  };
+  check_probe(ProbeSpec::of_interface::<FlashVec4>(None), 3, 2, 7);
+  check_probe(ProbeSpec::of_interface::<FlashF16>(None), 3, 2, 7);
+  check_probe(ProbeSpec::of_interface::<FlashCoop8>(None), 3, 2, 7);
+  check_probe(ProbeSpec::of_interface::<RelativeVec4>(None), 3, 2, 7);
+  check_probe(ProbeSpec::of_interface::<RelativeF16>(None), 4, 3, 7);
+  check_probe(ProbeSpec::of_interface::<AttentionFast>(None), 4, 3, 7);
 
   // Split fragments stay in sync with `shader::emit`.
   let norm = |s: &str| {
@@ -1011,8 +1035,57 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
 
   let want_pv = emit::emit_pv_acc("pv_acc_fk", "fk", true, None);
   assert_eq!(norm(PV_ACC.src), norm(&want_pv), "pv_acc.wgsl drifted from emit_pv_acc");
+  for (label, frag, name, buf, packed) in [
+    ("PV_ACC_FK_32", &PV_ACC_FK_32, "pv_acc_fk", "fk", true),
+    ("PV_ACC_FK_F32", &PV_ACC_FK_F32, "pv_acc_fk", "fk", false),
+    ("PV_ACC_RQ", &PV_ACC_RQ, "pv_acc_rq", "rq", false),
+    ("PV_ACC_RR2", &PV_ACC_RR2, "pv_acc_rr2", "rr2", true),
+  ] {
+    let want = emit::emit_pv_acc(name, buf, packed, Some(32));
+    assert_eq!(norm(frag.src), norm(&want), "{label} drifted from emit_pv_acc");
+  }
 
-  // Strict capability gate rejects subgroup kernels when declared portable.
+  // Attention Frag DAG dedup: shared helpers appear once per module.
+  for def in [
+    FlashPortableKernel::DEF,
+    RelativePortableKernel::DEF,
+    Relative16kKernel::DEF,
+    FlashSgKernel::DEF,
+    RelativeF16Kernel::DEF,
+    FlashCoop8Kernel::DEF,
+    FlashF16W32Kernel::DEF,
+    FlashF16W64Kernel::DEF,
+    AttentionFastKernel::DEF,
+  ] {
+    let src = def.wgsl();
+    for helper in [
+      "fn pack4(",
+      "fn unpack4(",
+      "fn store_fp(",
+      "fn max_lanes(",
+      "fn sum_lanes(",
+      "fn online_softmax_fx(",
+      "fn online_softmax_exp2(",
+      "fn pv_acc_fk(",
+      "fn pv_acc_rq(",
+      "fn pv_acc_rr2(",
+      "alias AM =",
+    ] {
+      assert!(src.matches(helper).count() <= 1, "{}: duplicated `{helper}`", def.name);
+    }
+  }
+  assert!(
+    Relative16kKernel::DEF.wgsl().contains("enable f16;")
+      && !Relative16kKernel::DEF.wgsl().contains("subgroup"),
+    "relative_16k must use f16 without subgroup ops"
+  );
+  assert!(
+    FlashF16W32Kernel::DEF.wgsl().contains("const WG: u32 = 128u;")
+      && FlashF16W64Kernel::DEF.wgsl().contains("const WG: u32 = 256u;"),
+    "flash_f16 WG constants mismatch"
+  );
+
+  // Strict capability gate rejects subgroup/coop/f16 attention kernels when declared portable.
   let fc_src = FlashCausalKernel::DEF.wgsl();
   let module = naga::front::wgsl::parse_str(&fc_src).expect("flash_causal parses");
   assert!(
@@ -1022,6 +1095,20 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   Validator::new(ValidationFlags::all(), Caps::SUBGROUP.to_naga())
     .validate(&module)
     .expect("flash_causal validates with SUBGROUP");
+  for def in [
+    FlashSgKernel::DEF,
+    RelativeF16Kernel::DEF,
+    FlashCoop8Kernel::DEF,
+    FlashF16W32Kernel::DEF,
+    AttentionFastKernel::DEF,
+  ] {
+    let m = naga::front::wgsl::parse_str(&def.wgsl()).expect("attention kernel parses");
+    assert!(
+      Validator::new(ValidationFlags::all(), Caps::PORTABLE.to_naga()).validate(&m).is_err(),
+      "{} unexpectedly validated as PORTABLE",
+      def.name
+    );
+  }
 }
 
 pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
@@ -1045,7 +1132,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     ..wgpu::AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan)
   };
   let facts = AdapterFacts::from_adapter(&adapter, &info);
-  let plan = KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: true };
+  let plan = KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true };
   let gpu = Gpu::from_plan(&adapter, &info, &facts, plan).expect("noop subgroup device");
 
   #[derive(Clone, Copy)]
@@ -1220,6 +1307,139 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   pass.mark(&y);
   assert!(ops.layer_norm_sg.get(&gpu.device, &ops.layer_norm_abi.layout, ()).is_ok());
   assert!(ops.conv_glu_sg.get(&gpu.device, &ops.conv_glu_abi.layout, ()).is_ok());
+
+  // Attention Op<I> tier-chain `fits` / `takes` selection on wgpu/noop.
+  use crate::gpu::kernels::{
+    ATTENTION_FAST, FLASH_COOP8, FLASH_F16, FLASH_PORTABLE, FLASH_SG, RELATIVE_F16,
+    RELATIVE_PORTABLE, probe_flash_params,
+  };
+  let mut sk = Vec::new();
+  let port_32k = Facts { caps: Caps::PORTABLE, min_subgroup: 0, max_subgroup: 0, max_lds: 32768 };
+  let f16_16k = Facts { caps: Caps::F16, min_subgroup: 0, max_subgroup: 0, max_lds: 16384 };
+  let f16_1k = Facts { caps: Caps::F16, min_subgroup: 0, max_subgroup: 0, max_lds: 1024 };
+
+  // Portable flash: fits on 32 KiB, rejected on 16 KiB; accepts hd <= 64 divisible by 4.
+  let fp = FLASH_PORTABLE.choose(&gpu.device, &port_32k, &mut sk).expect("flash_portable kept");
+  assert!(sk.is_empty());
+  assert!(fp.pick(&probe_flash_params(64)).is_some());
+  assert!(fp.pick(&probe_flash_params(68)).is_none());
+  assert!(fp.pick(&probe_flash_params(0)).is_none());
+  assert!(fp.pick(&probe_flash_params(6)).is_none());
+  sk.clear();
+  assert!(FLASH_PORTABLE.choose(&gpu.device, &f16_16k, &mut sk).is_none());
+  assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
+
+  // Portable relative: picks `relative_portable` on 32 KiB (q_tile 32), `relative_16k` on 16 KiB
+  // f16 (q_tile 16), and rejects both on 1 KiB.
+  sk.clear();
+  let rp = RELATIVE_PORTABLE.choose(&gpu.device, &port_32k, &mut sk).expect("relative_portable");
+  let (_, grid_32) = rp.pick(&probe_flash_params(128)).expect("hd=128 accepted");
+  assert_eq!(grid_32, [1, 1, 1]);
+  let mut p65 = probe_flash_params(64);
+  p65.t = 65;
+  assert_eq!(rp.pick(&p65).unwrap().1[0], 3, "relative_portable tiles by 32 queries");
+  assert!(rp.pick(&probe_flash_params(132)).is_none());
+
+  sk.clear();
+  let r16 = RELATIVE_PORTABLE.choose(&gpu.device, &f16_16k, &mut sk).expect("relative_16k");
+  assert_eq!(r16.pick(&p65).unwrap().1[0], 5, "relative_16k tiles by 16 queries");
+  assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
+
+  sk.clear();
+  assert!(RELATIVE_PORTABLE.choose(&gpu.device, &f16_1k, &mut sk).is_none());
+  assert_eq!(sk.len(), 2);
+
+  // Subgroup flash/relative reject < 8-lane subgroups and < LDS floor.
+  let sg4_attn = Facts { caps: Caps::SUBGROUP, min_subgroup: 4, max_subgroup: 32, max_lds: 32768 };
+  sk.clear();
+  assert!(FLASH_SG.choose(&gpu.device, &sg4_attn, &mut sk).is_none());
+  assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
+  sk.clear();
+  assert!(RELATIVE_F16.choose(&gpu.device, &sg4_attn, &mut sk).is_none());
+  assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
+  sk.clear();
+  let fsg = FLASH_SG.choose(&gpu.device, &sg32, &mut sk).expect("flash_sg compiles");
+  assert!(fsg.pick(&probe_flash_params(64)).is_some());
+  assert!(fsg.pick(&probe_flash_params(68)).is_none());
+  sk.clear();
+  let rf16 = RELATIVE_F16.choose(&gpu.device, &sg32, &mut sk).expect("relative_f16 compiles");
+  assert!(rf16.pick(&probe_flash_params(128)).is_some());
+  assert!(rf16.pick(&probe_flash_params(132)).is_none());
+
+  // Coop tier chains reject missing COOP/F16 cleanly.
+  sk.clear();
+  assert!(FLASH_COOP8.choose(&gpu.device, &sg32, &mut sk).is_none());
+  assert!(matches!(sk.as_slice(), [(_, Rejection::MissingCaps(_))]));
+  sk.clear();
+  assert!(FLASH_F16.choose(&gpu.device, &sg32, &mut sk).is_none());
+  assert!(sk.iter().all(|(_, r)| matches!(r, Rejection::MissingCaps(_))));
+  sk.clear();
+  assert!(ATTENTION_FAST.choose(&gpu.device, &sg32, &mut sk).is_none());
+  assert!(matches!(sk.as_slice(), [(_, Rejection::MissingCaps(_))]));
+
+  // Coop tier chains compile and filter head_dim on a coop-capable noop adapter.
+  let coop_adapter = noop_adapter(
+    Features::IMMEDIATES | COOP,
+    noop_limits(32768, 16),
+    DeviceType::IntegratedGpu,
+    [32, 32],
+  );
+  let (coop_device, _coop_queue) =
+    pollster::block_on(coop_adapter.request_device(&wgpu::DeviceDescriptor {
+      required_features: Features::IMMEDIATES | COOP,
+      required_limits: noop_limits(32768, 16),
+      // SAFETY: noop test device only validates shader modules without running a real GPU.
+      experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+      ..Default::default()
+    }))
+    .expect("noop coop device");
+  let coop_facts = Facts {
+    caps: Caps::SUBGROUP.or(Caps::COOP).or(Caps::F16),
+    min_subgroup: 32,
+    max_subgroup: 32,
+    max_lds: 32768,
+  };
+  sk.clear();
+  let fc8 = FLASH_COOP8.choose(&coop_device, &coop_facts, &mut sk).expect("flash_coop8 compiles");
+  assert!(fc8.pick(&probe_flash_params(32)).is_some());
+  assert!(fc8.pick(&probe_flash_params(40)).is_some());
+  assert!(fc8.pick(&probe_flash_params(96)).is_some());
+  assert!(fc8.pick(&probe_flash_params(28)).is_none());
+  assert!(fc8.pick(&probe_flash_params(68)).is_none());
+  sk.clear();
+  let ff16 = FLASH_F16.choose(&coop_device, &coop_facts, &mut sk).expect("flash_f16 compiles");
+  assert!(ff16.pick(&probe_flash_params(64)).is_some());
+  assert!(ff16.pick(&probe_flash_params(68)).is_none());
+  sk.clear();
+  let af = ATTENTION_FAST.choose(&coop_device, &coop_facts, &mut sk).expect("attention_fast");
+  assert!(af.pick(&probe_flash_params(128)).is_some());
+  assert!(af.pick(&probe_flash_params(4)).is_none());
+  assert!(af.pick(&probe_flash_params(136)).is_none());
+
+  // Exercise portable `Pass::attention` (flash, relative, and scores+softmax+values fallback).
+  let s_big = gpu.buffer(16384);
+  pass.attention(
+    &q,
+    crate::gpu::pass::AttentionInput::Split(&y),
+    &s_big,
+    &o,
+    crate::gpu::pass::AttentionArgs { t: 8, heads: 2, head_dim: 32 },
+  );
+  pass.attention(
+    &q,
+    crate::gpu::pass::AttentionInput::Relative(&y),
+    &s_big,
+    &o,
+    crate::gpu::pass::AttentionArgs { t: 8, heads: 2, head_dim: 32 },
+  );
+  pass.attention(
+    &q,
+    crate::gpu::pass::AttentionInput::Split(&y),
+    &s_big,
+    &o,
+    crate::gpu::pass::AttentionArgs { t: 8, heads: 1, head_dim: 96 },
+  );
+
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
 }

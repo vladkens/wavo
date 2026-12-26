@@ -6,10 +6,6 @@
 // accumulating scores, online softmax, and outputs in `f32`. Supports `head_dim <= 128` divisible
 // by 4.
 
-@group(0) @binding(0) var<storage, read> rl_qk: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> rl_pos: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> rl_o: array<vec4<f32>>;
-
 var<workgroup> rr: array<vec4<f16>, 128>;
 var<workgroup> fx: array<f32, 128>;
 var<workgroup> fp: array<f16, 256>;
@@ -26,7 +22,7 @@ fn fx_reduce(row: u32, col: u32, v: f32, init: f32, is_max: bool) -> f32 {
 }
 
 @compute @workgroup_size(8, 16)
-fn relative(
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) l: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,

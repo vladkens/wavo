@@ -15,10 +15,7 @@ mod models;
 pub(crate) mod tests;
 mod tiger;
 
-pub(super) use attention::{
-  attention_fast_source, attention_source, flash_coop8_source, flash_f16_source, flash_sg_source,
-  ops_fast_source, relative_16k_source, relative_f16_source,
-};
+pub(super) use attention::ops_fast_source;
 #[cfg(test)]
 pub(super) use attention::{ops_test_source, rel_attn_stream_sg_source};
 pub(in crate::gpu) use emit::{PV_OUT_STRUCT, STORE_FP};

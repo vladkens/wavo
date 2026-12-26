@@ -1,22 +1,17 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// attention.wgsl's relative-position attention with f16-packed shared tiles, base-2 exponential,
-// and subgroup reductions across the 8 key-lanes per query pair. A dispatch with t == 0 is a probe:
-// it writes the subgroup size and count to the first two floats of o.
+// Relative-position attention with f16-packed shared tiles, base-2 exponential, and subgroup
+// reductions across the 8 key-lanes per query pair. A dispatch with t == 0 is a probe: it writes
+// the subgroup size and count to the first two floats of o.
 
-@group(0) @binding(0) var<storage, read> rl_qk: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> rl_v: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> rl_pos: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> rl_o: array<vec4<f32>>;
-
-// The chunk's k as [column][key quad] packed as 4×f16.
+// The chunk's k as [column][key quad] packed as 4xf16.
 var<workgroup> rk: array<vec2<u32>, 256>;
-// The chunk's 64 rows of positions as [column][row quad] packed as 2×(2×f16); later reused for
+// The chunk's 64 rows of positions as [column][row quad] packed as 2x(2xf16); later reused for
 // half a block of v (64 columns packed as [key][column quad]).
 var<workgroup> rr2: array<vec2<u32>, 512>;
 // Exponentiated block probabilities P[32 keys][16 query pairs].
 var<workgroup> fp: array<vec2<f32>, 512>;
 
-// Four scalar columns of (q + u, q + v) for one query pair, packed as 4×f16 per column.
+// Four scalar columns of (q + u, q + v) for one query pair, packed as 4xf16 per column.
 struct Q4 {
   x: vec2<u32>,
   y: vec2<u32>,
@@ -48,7 +43,7 @@ fn load_q(c0: u32, r: u32, h4: u32, s4: u32, ch4: u32, head4: u32, lx: u32) -> Q
   );
 }
 
-// Stages columns 64·half.. of v for keys j0.. into rr2 (dead after the QK loop).
+// Stages columns 64*half.. of v for keys j0.. into rr2 (dead after the QK loop).
 fn stage_v(half: u32, j0: u32, head4: u32, lid: u32) {
   for (var e = lid; e < 512u; e += 128u) {
     let r = e / 16u;
@@ -62,8 +57,8 @@ fn stage_v(half: u32, j0: u32, head4: u32, lid: u32) {
   workgroupBarrier();
 }
 
-@compute @workgroup_size(128)
-fn relative(
+@compute @workgroup_size(WG)
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
   @builtin(subgroup_invocation_id) sg_lane: u32,

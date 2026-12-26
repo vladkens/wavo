@@ -6,7 +6,7 @@ use wgpu::BindGroup;
 
 use super::kernel::{Abi, ActiveOp, Interface, Kernel, Slots};
 use super::pipelines::{BatchCap, GemvOp};
-use super::tiers::{FastTier, MetalGemm};
+use super::tiers::{AttentionTier, FastTier, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
   Linear, Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, kernels,
@@ -430,6 +430,26 @@ impl<'a> Pass<'a> {
       self.run_with_bytes(&selected.pipeline, Some(&op.abi.bgl), buffers, bytes, grid);
     });
     true
+  }
+
+  /// Dispatches an already-compiled pipeline with typed `bind`, `params`, and an explicit grid.
+  fn dispatch_typed_pipe<I: Interface>(
+    &mut self,
+    kernel: &Pipeline,
+    bind: &I::Bind<'_>,
+    params: &I::Params,
+    grid: [u32; 3],
+  ) {
+    let bytes = bytemuck::bytes_of(params);
+    I::with_buffers(bind, |buffers| self.run_with_bytes(kernel, None, buffers, bytes, grid));
+  }
+
+  /// Dispatches a compiled probe pipeline (if present) with typed `bind` and zeroed `params`.
+  pub(super) fn run_probe<I: Interface>(&mut self, kernel: Option<&Pipeline>, bind: &I::Bind<'_>) {
+    if let Some(k) = kernel {
+      let params: I::Params = bytemuck::Zeroable::zeroed();
+      self.dispatch_typed_pipe::<I>(k, bind, &params, [1, 1, 1]);
+    }
   }
 
   fn run_with(
@@ -1207,37 +1227,107 @@ impl<'a> Pass<'a> {
     let ch = (heads * head_dim) as u32;
     // attention.wgsl's params: stride, v_stride, v_offset and relative after t, ch, head_dim and
     // the scale.
-    let (v, pos, [a, b, c, d]) = match input {
+    let (v, pos, [stride, v_stride, v_offset, relative]) = match input {
       AttentionInput::Split(v) => (v, qk, [2 * ch, ch, 0, 0]),
       AttentionInput::Packed => (qk, qk, [3 * ch, 3 * ch, 2 * ch, 0]),
       AttentionInput::Relative(pos) => (qk, pos, [4 * ch, 4 * ch, 2 * ch, 1]),
     };
-    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
-    let params = [t as u32, ch, head_dim as u32, scale, a, b, c, d];
-    if let Some((tier, k)) = self.gpu.flash(head_dim, d == 1) {
-      let buffers: &[&Buffer] = if d == 1 { &[qk, v, pos, o] } else { &[qk, v, o] };
-      let blocks = if d == 1 { 1 } else { head_dim.div_ceil(64) };
-      let size = [t.div_ceil(tier.queries(d == 1)), heads, blocks];
-      return self.run(k, buffers, &params[..7 + d as usize], size);
+    let is_rel = relative == 1;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let flash_params = kernels::FlashParams {
+      t: t as u32,
+      ch,
+      head_dim: head_dim as u32,
+      scale,
+      stride,
+      v_stride,
+      v_offset,
+    };
+    if let Some((tier, pipe)) = self.gpu.flash(head_dim, is_rel) {
+      let blocks = if is_rel { 1 } else { head_dim.div_ceil(64) };
+      let grid = [t.div_ceil(tier.queries(is_rel)) as u32, heads as u32, blocks as u32];
+      return match input {
+        AttentionInput::Relative(pos) => match tier {
+          AttentionTier::Matrix8 => self.dispatch_typed_pipe::<kernels::AttentionFast>(
+            pipe,
+            &kernels::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o },
+            &flash_params,
+            grid,
+          ),
+          AttentionTier::Matrix16 | AttentionTier::Subgroup => self
+            .dispatch_typed_pipe::<kernels::RelativeF16>(
+              pipe,
+              &kernels::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o },
+              &flash_params,
+              grid,
+            ),
+        },
+        AttentionInput::Split(_) | AttentionInput::Packed => match tier {
+          AttentionTier::Matrix8 => self.dispatch_typed_pipe::<kernels::FlashCoop8>(
+            pipe,
+            &kernels::FlashCoop8Bind { qk, v, o },
+            &flash_params,
+            grid,
+          ),
+          AttentionTier::Matrix16 => self.dispatch_typed_pipe::<kernels::FlashF16>(
+            pipe,
+            &kernels::FlashF16Bind { qk, v, o },
+            &flash_params,
+            grid,
+          ),
+          AttentionTier::Subgroup => self.dispatch_typed_pipe::<kernels::FlashVec4>(
+            pipe,
+            &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o },
+            &flash_params,
+            grid,
+          ),
+        },
+      };
     }
-    let (k, tiles) = (&self.gpu.kernels, t.div_ceil(16));
-    if let Some(flash) = k.portable_flash(head_dim, d == 1) {
-      let buffers: &[&Buffer] = if d == 1 { &[qk, pos, o] } else { &[qk, v, o] };
-      let q_tile = if d == 1 { k.relative_queries } else { 32 };
-      return self.run(flash, buffers, &params[..7], [t.div_ceil(q_tile), heads, 1]);
+    let k = &self.gpu.kernels;
+    if is_rel {
+      if let Some(op) = &k.relative
+        && self.run_op(
+          op,
+          &kernels::RelativeVec4Bind { rl_qk: qk, rl_pos: pos, rl_o: o },
+          &flash_params,
+        )
+      {
+        return;
+      }
+    } else if let Some(op) = &k.flash
+      && self.run_op(op, &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o }, &flash_params)
+    {
+      return;
     }
-    self.run(&k.scores, &[qk, pos, s], &params, [tiles, tiles, heads]);
-    self
-      .run_typed(
-        kernels::SoftmaxKernel,
-        &k.softmax_abi,
-        &k.softmax,
-        (),
-        &kernels::SoftmaxBind { s },
-        &kernels::SoftmaxParams { t: t as u32, heads: heads as u32 },
-      )
-      .unwrap_or_else(|e| panic!("portable softmax failed: {e}"));
-    self.run(&k.values, &[s, v, o], &params, [tiles, heads, 1]);
+    self.run_portable(
+      kernels::ScoresKernel,
+      &k.scores_abi,
+      &k.scores,
+      &kernels::ScoresBind { sc_qk: qk, sc_pos: pos, sc_s: s },
+      &kernels::ScoresParams {
+        t: t as u32,
+        ch,
+        head_dim: head_dim as u32,
+        scale,
+        stride,
+        relative,
+      },
+    );
+    self.run_portable(
+      kernels::SoftmaxKernel,
+      &k.softmax_abi,
+      &k.softmax,
+      &kernels::SoftmaxBind { s },
+      &kernels::SoftmaxParams { t: t as u32, heads: heads as u32 },
+    );
+    self.run_portable(
+      kernels::ValuesKernel,
+      &k.values_abi,
+      &k.values,
+      &kernels::ValuesBind { va_s: s, va_v: v, va_o: o },
+      &kernels::ValuesParams { t: t as u32, ch, head_dim: head_dim as u32, v_stride, v_offset },
+    );
   }
 
   /// [`AttentionInput`] for a separate value projection `v`.
@@ -1267,11 +1357,23 @@ impl<'a> Pass<'a> {
     head_dim: usize,
   ) {
     let ch = (heads * head_dim) as u32;
-    let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
-    let params = [t as u32, ch, head_dim as u32, scale, 3 * ch, 3 * ch, 2 * ch];
-    let (tier, k) =
+    let params = kernels::FlashParams {
+      t: t as u32,
+      ch,
+      head_dim: head_dim as u32,
+      scale: 1.0 / (head_dim as f32).sqrt(),
+      stride: 3 * ch,
+      v_stride: 3 * ch,
+      v_offset: 2 * ch,
+    };
+    let (tier, pipe) =
       self.gpu.flash(head_dim, false).expect("attention_batched requires Subgroup flash");
-    self.run(k, &[qk, qk, o], &params, [t.div_ceil(tier.queries(false)), heads, chunks]);
+    self.dispatch_typed_pipe::<kernels::FlashVec4>(
+      pipe,
+      &kernels::FlashVec4Bind { fl_qk: qk, fl_v: qk, fl_o: o },
+      &params,
+      [t.div_ceil(tier.queries(false)) as u32, heads as u32, chunks as u32],
+    );
   }
 
   /// Depthwise 3×3 conv, stride 2, padding 1, + bias (weight `[9][ch]`) over the image

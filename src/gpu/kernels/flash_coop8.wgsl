@@ -1,23 +1,19 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// attention.wgsl's attention without relative positions (same Params and layouts) as a flash kernel
-// on 8×8 F32 cooperative matrices, heads of head_dim 32..64 (a multiple of 4: a last fragment of 4
-// columns takes q from a zero-padded copy, reads 4 floats past each v row and writes only its first
-// 4 output columns) or a multiple of 32. Each 32-lane subgroup owns 16 queries of one head and walks
-// the keys in blocks of 32 on its own, loading q, k and v fragments straight from memory; its
-// output stays in registers, so it sums 64 of the head's v columns, those from 64·wg.z on, and
-// heads over 64 columns score each key once per block of 64. The softmax runs against a
-// reference maximum per row that moves (rescaling the output) only when a score passes it by more
-// than 8, so a probability stays below e⁸. Rows of qk and v past t up to the next multiple of 32 are
-// read (and masked), so must be finite: the arenas keep them so. A dispatch with t == 0 is a probe:
-// it writes the subgroup size and count to the first two floats of o.
-
-@group(0) @binding(0) var<storage, read> qk: array<f32>;
-@group(0) @binding(1) var<storage, read> v: array<f32>;
-@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+// Portable attention without relative positions as a flash kernel on 8x8 F32 cooperative matrices,
+// heads of head_dim 32..64 (a multiple of 4: a last fragment of 4 columns takes q from a
+// zero-padded copy, reads 4 floats past each v row and writes only its first 4 output columns) or a
+// multiple of 32. Each 32-lane subgroup owns 16 queries of one head and walks the keys in blocks
+// of 32 on its own, loading q, k and v fragments straight from memory; its output stays in
+// registers, so it sums 64 of the head's v columns, those from 64*wg.z on, and heads over 64
+// columns score each key once per block of 64. The softmax runs against a reference maximum per
+// row that moves (rescaling the output) only when a score passes it by more than 8, so a
+// probability stays below e^8. Rows of qk and v past t up to the next multiple of 32 are read (and
+// masked), so must be finite: the arenas keep them so. A dispatch with t == 0 is a probe: it writes
+// the subgroup size and count to the first two floats of o.
 
 // Per subgroup the scores, then probabilities, [16 queries][32 keys].
 var<workgroup> sc: array<f32, 2048>;
-// Per subgroup an 8×8 fragment, then per query the output's factor and the probabilities' sum.
+// Per subgroup an 8x8 fragment, then per query the output's factor and the probabilities' sum.
 var<workgroup> xs: array<f32, 384>;
 // Per subgroup the q columns of a last partial fragment, zero-padded: [16 queries][8].
 var<workgroup> qt: array<f32, 512>;
@@ -68,8 +64,8 @@ fn store4(b: u32, i: vec4<u32>, e: vec4<f32>) {
   sc[b + i.w] = e.w;
 }
 
-@compute @workgroup_size(128)
-fn flash(
+@compute @workgroup_size(WG)
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(subgroup_id) sg: u32,
   @builtin(subgroup_invocation_id) sl: u32,
@@ -131,7 +127,7 @@ fn flash(
   var m = -3.0e38;
   var l = 0.0;
   for (var j0 = 0u; j0 < p.t; j0 += 32u) {
-    // Sᵀ = K·Qᵀ: k rows load as they are, only q transposed.
+    // S^T = K*Q^T: k rows load as they are, only q transposed.
     var s00: CM;
     var s01: CM;
     var s10: CM;
@@ -173,7 +169,7 @@ fn flash(
       s30 = coopMultiplyAdd(k3, b0, s30);
       s31 = coopMultiplyAdd(k3, b1, s31);
     }
-    // Column-major stores of Sᵀ give S [query][key].
+    // Column-major stores of S^T give S [query][key].
     coopStore(s00, &sc[sb], 32u);
     coopStore(s01, &sc[sb + 256u], 32u);
     coopStore(s10, &sc[sb + 8u], 32u);

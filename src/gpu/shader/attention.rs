@@ -1,92 +1,20 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Attention, flash attention, relative attention, spatial, and encoder ops shader assembly.
+//! Remaining unmigrated encoder ops, test ops, and streaming relative-attention shader assembly.
 
-use super::emit::{PV_OUT_STRUCT, STORE_FP, emit_attn_params, emit_ops_params, emit_pv_acc};
-use super::{
-  ACTIVATIONS, CONV_GLU_HELPER, FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, NORM_HELPER,
-  OPS_NORM_CONV, ROPE, assemble,
-};
+use super::emit::emit_ops_params;
+use super::{ACTIVATIONS, CONV_GLU_HELPER, NORM_HELPER, OPS_NORM_CONV, ROPE, assemble};
 #[cfg(test)]
 use super::{ARGMAX, ARGMAX_SCAN, OPS_COMMON, REDUCE256, REDUCE256_SG, ROW1024, Reduction};
 
-const ATTENTION_BODY: &str = include_str!("../attention.wgsl");
-const ATTENTION_FAST_BODY: &str = include_str!("../attention_fast.wgsl");
-const FLASH_COOP8_BODY: &str = include_str!("../flash.wgsl");
-const FLASH_F16_BODY: &str = include_str!("../flash_f16.wgsl");
-const FLASH_SG_BODY: &str = include_str!("../flash_sg.wgsl");
 #[cfg(test)]
 const REL_ATTN_STREAM_SG_BODY: &str = include_str!("../rel_attn_stream_sg.wgsl");
-const RELATIVE_F16_BODY: &str = include_str!("../relative_f16.wgsl");
-const RELATIVE_16K_BODY: &str = include_str!("../relative_16k.wgsl");
 #[cfg(test)]
 const OPS_TEST_BODY: &str = include_str!("../ops_test.wgsl");
 const OPS_FAST_BODY: &str = include_str!("../ops_fast.wgsl");
 
-const COOP8_F32_PRELUDE: &str = concat!(
-  "enable wgpu_cooperative_matrix;\n",
-  "alias AM = coop_mat8x8<f32, A>;\n",
-  "alias BM = coop_mat8x8<f32, B>;\n",
-  "alias CM = coop_mat8x8<f32, C>;\n",
-);
-
-pub(in crate::gpu) fn attention_source() -> String {
-  let pv_fk = emit_pv_acc("pv_acc_fk", "fk", false, Some(32));
-  let pv_rq = emit_pv_acc("pv_acc_rq", "rq", false, Some(32));
-  assemble(&[], &[emit_attn_params(true), ATTENTION_BODY, STORE_FP, PV_OUT_STRUCT, &pv_fk, &pv_rq])
-}
-
-pub(in crate::gpu) fn attention_fast_source() -> String {
-  assemble(&[COOP8_F32_PRELUDE], &[emit_attn_params(true), ATTENTION_FAST_BODY])
-}
-
-pub(in crate::gpu) fn flash_coop8_source() -> String {
-  assemble(&[COOP8_F32_PRELUDE], &[emit_attn_params(false), FLASH_COOP8_BODY])
-}
-
-pub(in crate::gpu) fn flash_f16_source(prelude: &str) -> String {
-  assemble(&[prelude], &[emit_attn_params(false), FLASH_F16_BODY])
-}
-
-pub(in crate::gpu) fn flash_sg_source() -> String {
-  let pv_fk = emit_pv_acc("pv_acc_fk", "fk", true, Some(32));
-  assemble(
-    &[],
-    &[
-      emit_attn_params(false),
-      HALF_PACK4,
-      LANE_REDUCE8,
-      FLASH_SG_TILE,
-      FLASH_SG_BODY,
-      STORE_FP,
-      PV_OUT_STRUCT,
-      &pv_fk,
-    ],
-  )
-}
-
 #[cfg(test)]
 pub(in crate::gpu) fn rel_attn_stream_sg_source() -> String {
   assemble(&[], &[emit_ops_params(true), REL_ATTN_STREAM_SG_BODY])
-}
-
-pub(in crate::gpu) fn relative_f16_source() -> String {
-  let pv_rr2 = emit_pv_acc("pv_acc_rr2", "rr2", true, Some(32));
-  assemble(
-    &[],
-    &[
-      emit_attn_params(true),
-      HALF_PACK4,
-      LANE_REDUCE8,
-      RELATIVE_F16_BODY,
-      STORE_FP,
-      PV_OUT_STRUCT,
-      &pv_rr2,
-    ],
-  )
-}
-
-pub(in crate::gpu) fn relative_16k_source() -> String {
-  assemble(&["enable f16;"], &[emit_attn_params(false), RELATIVE_16K_BODY])
 }
 
 #[cfg(test)]

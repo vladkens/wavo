@@ -815,10 +815,12 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 }
 
 mod tiers;
+#[cfg(test)]
+use tiers::compile_pipeline;
 use tiers::{
   AttentionTier, ByWeight, CompileResult, Decoder, Fast, FastGemm, FastPipelines, FastTier,
   GemmPair, GemmWeight, MatrixSize, MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile,
-  ProbeSpec, TensorGemm, compile_fast, compile_pipeline, keep_or_reject, try_compile,
+  ProbeSpec, TensorGemm, compile_fast, keep_or_reject, try_compile,
 };
 
 /// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
@@ -1050,12 +1052,12 @@ impl Gpu {
           }
           KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
             relative: keep_or_reject(
-              compile_pipeline(&device, &shader::relative_f16_source(), "relative"),
+              kernel::compile_kernel::<kernels::RelativeF16Kernel>(&device),
               KernelId::RelativeF16,
               &mut rejected,
             ),
             flash: keep_or_reject(
-              compile_pipeline(&device, &shader::flash_sg_source(), "flash"),
+              kernel::compile_kernel::<kernels::FlashSgKernel>(&device),
               KernelId::FlashSg,
               &mut rejected,
             ),
@@ -1298,15 +1300,23 @@ impl Gpu {
     let read = self.readback(6);
     let mut groups = Groups::new();
     let mut p = Pass::new(self, &mut groups, 0);
-    let mut run_zero = |spec: ProbeSpec<'_>| -> Buffer {
-      let mut buffers: Vec<Buffer> = (0..spec.bindings).map(|_| self.buffer(16)).collect();
-      if let Some(k) = spec.pipeline {
-        p.run(k, &buffers.iter().collect::<Vec<_>>(), &[0; 8][..spec.params], [1, 1, 1]);
-      }
-      buffers.swap_remove(spec.output)
-    };
-    let rel_out = run_zero(ProbeSpec::relative(relative.as_ref()));
-    let fl_out = run_zero(ProbeSpec::flash(flash.as_ref()));
+    let rel_bufs = [self.buffer(16), self.buffer(16), self.buffer(16), self.buffer(16)];
+    p.run_probe::<kernels::RelativeF16>(
+      relative.as_ref(),
+      &kernels::RelativeF16Bind {
+        rl_qk: &rel_bufs[0],
+        rl_v: &rel_bufs[1],
+        rl_pos: &rel_bufs[2],
+        rl_o: &rel_bufs[3],
+      },
+    );
+    let rel_out = &rel_bufs[3];
+    let fl_bufs = [self.buffer(16), self.buffer(16), self.buffer(16)];
+    p.run_probe::<kernels::FlashVec4>(
+      flash.as_ref(),
+      &kernels::FlashVec4Bind { fl_qk: &fl_bufs[0], fl_v: &fl_bufs[1], fl_o: &fl_bufs[2] },
+    );
+    let fl_out = &fl_bufs[2];
     let f16_out = if let Some(pipe) = f16_pipe {
       // 1 × 64 × 32 probe: a = [65520, 1, 0..], W col 0 = [1, 0..], W col 1 = [0, 2, 0..].
       let mut a_data = [0.0f32; 32];
@@ -1345,8 +1355,8 @@ impl Gpu {
       None
     };
     let mut encoder = p.into_encoder();
-    encoder.copy_buffer_to_buffer(&rel_out, 0, &read, 0, 8);
-    encoder.copy_buffer_to_buffer(&fl_out, 0, &read, 8, 8);
+    encoder.copy_buffer_to_buffer(rel_out, 0, &read, 0, 8);
+    encoder.copy_buffer_to_buffer(fl_out, 0, &read, 8, 8);
     if let Some(c) = &f16_out {
       encoder.copy_buffer_to_buffer(c, 0, &read, 16, 8);
     }
@@ -1470,11 +1480,21 @@ impl Gpu {
     if let Some(reason) = relative_error {
       rejected.push(KernelRejection::new(KernelId::RelativeF16, reason));
     }
+    let (flash_spec, rel_spec) = match tier {
+      FastTier::Matrix8 => (
+        ProbeSpec::of_interface::<kernels::FlashCoop8>(attention.as_ref()),
+        ProbeSpec::of_interface::<kernels::AttentionFast>(relative.as_ref()),
+      ),
+      FastTier::Matrix16(_) => (
+        ProbeSpec::of_interface::<kernels::FlashF16>(attention.as_ref()),
+        ProbeSpec::of_interface::<kernels::RelativeF16>(relative.as_ref()),
+      ),
+    };
     let specs = [
       ProbeSpec::layer_norm(layer_norm.as_ref()),
       ProbeSpec::conv_glu(conv_glu.as_ref()),
-      ProbeSpec::flash(attention.as_ref()),
-      ProbeSpec::relative(relative.as_ref()),
+      flash_spec,
+      rel_spec,
     ];
     let got = match self.run_probes_raw(&specs) {
       Ok(got) => got,
@@ -2189,7 +2209,7 @@ impl Gpu {
   /// all scores.
   pub fn scores_len(&self, t: usize, heads: usize, head_dim: usize, relative: bool) -> usize {
     if self.flash(head_dim, relative).is_some()
-      || self.kernels.portable_flash(head_dim, relative).is_some()
+      || self.kernels.portable_flash_supports(head_dim, relative)
     {
       1
     } else {
