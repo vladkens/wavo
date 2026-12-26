@@ -23,10 +23,7 @@ pub(in crate::gpu) use emit::{PV_OUT_STRUCT, STORE_FP};
 #[cfg(test)]
 use emit::{PortableGroupSum, ReduceOp, emit_group_sum, emit_reduce, emit_reduce256_pair};
 pub(super) use gemm::{gemm_simd_source, gemm_tensor_source};
-pub(super) use models::{
-  cohere_source, decode_source, gemma3_source, gemma4_source, qwen3_batch_source, qwen35_source,
-  zap_source,
-};
+pub(super) use models::{qwen3_batch_source, qwen35_source};
 pub(super) use tiger::tiger_source;
 
 /// Reduction strategy selected from adapter subgroup capabilities.

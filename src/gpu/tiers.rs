@@ -5,14 +5,14 @@ use std::sync::OnceLock;
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{Abi, ActiveOp, Binding, Facts, Interface, Kernel, Slots, compile_kernel};
 use super::kernels::{
-  self, CompactReset, CompactResetKernel, F16Rows, FlashCausal, FlashVec4, Gemm,
+  self, Cohere, CompactReset, CompactResetKernel, Decode, F16Rows, FlashCausal, FlashVec4, Gemm,
   GemmF16CompactF16Kernel, GemmF16CompactF32Kernel, GemmF16CompactQ8Kernel, GemmF16Exact,
   GemmF16ExactF16Kernel, GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel,
   GemmF16F32, GemmF16F32Kernel, GemmF16Ovf, GemmF16Q8, GemmF16Q8Kernel, GemmKernels, GemmTile,
-  GemmWideKernel, GemvKernels, OpsKernels, RelativeVec4, Scores, ScoresKernel, Softmax,
-  SoftmaxKernel, Values, ValuesKernel, fast_gemm_constants, fast_gemm_def,
+  GemmWideKernel, Gemma3, Gemma4, GemvKernels, OpsKernels, RelativeVec4, Scores, ScoresKernel,
+  Softmax, SoftmaxKernel, Values, ValuesKernel, Zap, fast_gemm_constants, fast_gemm_def,
 };
-use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
+use super::pass::{Qwen3Batch, Qwen35, Tiger};
 #[cfg(test)]
 use super::shader::Reduction;
 use super::{
@@ -823,10 +823,8 @@ pub(super) fn compile_pipeline(
 pub(super) struct Decoder {
   pub(super) layer_norm_sg: bool,
   pub(super) gemvs: GemvKernels,
-  pub(super) attend: Pipeline,
-  pub(super) combine: Pipeline,
+  pub(super) decode: Decode,
   pub(super) flash_causal: Option<ActiveOp<FlashCausal>>,
-  pub(super) pack: Pipeline,
 }
 
 /// Which fast attention kernel family a probed pipeline belongs to.

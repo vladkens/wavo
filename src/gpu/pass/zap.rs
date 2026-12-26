@@ -1,46 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{Buffer, Channels, Gpu, Pipeline, module, pipeline, shader};
+use super::super::{Buffer, Channels, Gpu, kernels, shader};
 use super::Pass;
 
-/// `zap.wgsl`.
-pub(in crate::gpu) struct Zap {
-  pub(super) im2col2d: Pipeline,
-  pub(super) dw2d: Pipeline,
-  pub(super) rms_norm: Pipeline,
-  pub(super) rms_norm_row: Pipeline,
-  pub(super) mix_norm: Pipeline,
-  pub(super) gate: Pipeline,
-  pub(super) col_mean: Pipeline,
-  pub(super) conv: Pipeline,
-  pub(super) scale2: Pipeline,
-  pub(super) zero: Pipeline,
-  pub(super) rope: Pipeline,
-}
-
-impl Zap {
-  pub(super) fn compile(gpu: &Gpu) -> Self {
-    let device = &gpu.device;
-    let m = module(device, &shader::zap_source(gpu.reduction(0)));
-    let k = |entry: &str| pipeline(device, &m, entry, &[]);
-    Zap {
-      im2col2d: k("im2col2d"),
-      dw2d: k("dw2d"),
-      rms_norm: k("rms_norm"),
-      rms_norm_row: k("rms_norm_row"),
-      mix_norm: k("mix_norm"),
-      gate: k("gate"),
-      col_mean: k("col_mean"),
-      conv: k("zap_conv"),
-      scale2: k("scale2"),
-      zero: k("zero"),
-      rope: k("rope_pairs"),
-    }
-  }
-
-  fn get(gpu: &Gpu) -> &Self {
-    gpu.kernels.zap.get_or_init(|| Self::compile(gpu))
-  }
+fn zap(gpu: &Gpu) -> &kernels::Zap {
+  gpu
+    .kernels
+    .zap
+    .get_or_init(|| kernels::Zap::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup))
 }
 
 /// Parameters for [`Pass::im2col2d`].
@@ -96,22 +63,39 @@ impl Pass<'_> {
     let to = (t + pt + pb - 3) / args.stride + 1;
     let fo = (f + 2 * pf - 3) / args.stride + 1;
     let width = (ch * 9).next_multiple_of(32);
-    let e = pt | pf << 8 | (args.transposed as usize) << 15 | first << 16;
-    let params = [t, f, ch, args.stride, e, cs, fo, width].map(|v| v as u32);
-    let size = [(fo * width).div_ceil(256), to, n];
-    self.run(&Zap::get(self.gpu).im2col2d, &[x, col], &params, size);
+    let pad_flags = kernels::Im2col2dFlags::new(pt, pf, args.transposed as usize, first)
+      .expect("im2col2d pad/flag fields out of range");
+    let z = zap(self.gpu);
+    self.run_portable_grid(
+      kernels::ZapIm2col2dKernel,
+      &z.im2col2d_abi,
+      &z.im2col2d,
+      &kernels::ZapIm2col2dBind { ic_x: x, ic_col: col },
+      &kernels::ZapIm2col2dParams {
+        t: t as u32,
+        f: f as u32,
+        ch: ch as u32,
+        stride: args.stride as u32,
+        pad_flags,
+        cs: cs as u32,
+        fo: fo as u32,
+        width: width as u32,
+      },
+      [(fo * width).div_ceil(256), to, n],
+    );
     [to, fo]
   }
 
   /// The causal depthwise 3×3 conv of GigaAM's ConvNeXt block (2 frames before, 1 band each
   /// side) + bias over `x` `[t][f][ch]` into `y`; `dw` holds the taps `[ch][3][3]`.
   pub fn dw2d(&mut self, x: &Buffer, dw: &Channels, y: &Buffer, [t, f, ch]: [usize; 3]) {
-    let params = [t, f, ch].map(|v| v as u32);
-    self.run(
-      &Zap::get(self.gpu).dw2d,
-      &[x, &dw.w, &dw.b, y],
-      &params,
-      [(f * ch).div_ceil(256), t, 1],
+    let z = zap(self.gpu);
+    self.run_portable(
+      kernels::ZapDw2dKernel,
+      &z.dw2d_abi,
+      &z.dw2d,
+      &kernels::ZapDw2dBind { dw_x: x, dw_w: &dw.w, dw_b: &dw.b, dw_y: y },
+      &kernels::ZapDw2dParams { t: t as u32, f: f as u32, ch: ch as u32 },
     );
   }
 
@@ -125,13 +109,32 @@ impl Pass<'_> {
     copy: Option<&Buffer>,
     args: RmsNormArgs,
   ) {
-    let params = [args.cols as u32, args.eps.to_bits(), copy.is_some() as u32];
+    let z = zap(self.gpu);
+    let params = kernels::ZapRmsNormParams {
+      cols: args.cols as u32,
+      eps: args.eps,
+      copy: copy.is_some() as u32,
+    };
     if copy.is_none() && args.cols.is_multiple_of(4) && args.cols <= 2048 {
-      self.run(&Zap::get(self.gpu).rms_norm_row, &[x, &n.w, y], &params, [args.rows, 1, 1]);
+      self.run_sg_or_portable(
+        &z.rms_norm_row_abi,
+        z.sg.then_some(&z.rms_norm_row_sg),
+        &z.rms_norm_row,
+        &kernels::ZapRmsNormRowBind { rn_x4: x, rn_w4: &n.w, rn_y4: y },
+        &params,
+        [args.rows, 1, 1],
+      );
       return;
     }
     let c = copy.unwrap_or(&self.gpu.spare);
-    self.run(&Zap::get(self.gpu).rms_norm, &[x, &n.w, y, c], &params, [args.rows, 1, 1]);
+    self.run_sg_or_portable(
+      &z.rms_norm_abi,
+      z.sg.then_some(&z.rms_norm_sg),
+      &z.rms_norm,
+      &kernels::ZapRmsNormBind { rn_x: x, rn_w: &n.w, rn_y: y, rn_c: c },
+      &params,
+      [args.rows, 1, 1],
+    );
   }
 
   /// A Zapformer layer's end in place over its input `x`: `x = RMS(x + ¼(y − x))·n.w + n.b`,
@@ -144,8 +147,15 @@ impl Pass<'_> {
     bypass: &Buffer,
     args: MixNormArgs,
   ) {
-    let params = [args.cols as u32, args.alpha.to_bits()];
-    self.run(&Zap::get(self.gpu).mix_norm, &[x, y, &n.w, &n.b, bypass], &params, [args.rows, 1, 1]);
+    let z = zap(self.gpu);
+    self.run_sg_or_portable(
+      &z.mix_norm_abi,
+      z.sg.then_some(&z.mix_norm_sg),
+      &z.mix_norm,
+      &kernels::ZapMixNormBind { mx_x: x, mx_y: y, mx_w: &n.w, mx_b: &n.b, mx_byp: bypass },
+      &kernels::ZapMixNormParams { cols: args.cols as u32, alpha: args.alpha },
+      [args.rows, 1, 1],
+    );
   }
 
   /// `o[r][c] = x[r][ox + c] · sigmoid(g[r][og + c])` for `rows` rows and `cols` columns, rows of
@@ -159,8 +169,22 @@ impl Pass<'_> {
     rows: usize,
     cols: usize,
   ) {
-    let params = [cols, sx, ox, sg, og, so].map(|v| v as u32);
-    self.run(&Zap::get(self.gpu).gate, &[x, g, o], &params, [cols.div_ceil(256), rows, 1]);
+    let z = zap(self.gpu);
+    self.run_portable_grid(
+      kernels::ZapGateKernel,
+      &z.gate_abi,
+      &z.gate,
+      &kernels::ZapGateBind { gt_x: x, gt_g: g, gt_o: o },
+      &kernels::ZapGateParams {
+        cols: cols as u32,
+        sx: sx as u32,
+        ox: ox as u32,
+        sg: sg as u32,
+        og: og as u32,
+        so: so as u32,
+      },
+      [cols.div_ceil(256), rows, 1],
+    );
   }
 
   /// `m[c] = w.w[c] · mean(a[..rows][c])`, rows of `a` `stride` floats apart.
@@ -173,35 +197,64 @@ impl Pass<'_> {
     cols: usize,
     stride: usize,
   ) {
-    let params = [rows, cols, stride].map(|v| v as u32);
-    self.run(&Zap::get(self.gpu).col_mean, &[a, &w.w, m], &params, [cols.div_ceil(64), 1, 1]);
+    let z = zap(self.gpu);
+    self.run_portable(
+      kernels::ZapColMeanKernel,
+      &z.col_mean_abi,
+      &z.col_mean,
+      &kernels::ZapColMeanBind { cm_a: a, cm_w: &w.w, cm_m: m },
+      &kernels::ZapColMeanParams { rows: rows as u32, cols: cols as u32, stride: stride as u32 },
+    );
   }
 
   /// GigaAM's Zapformer conv module between its linear layers over `a` `[t][x | gate]` of 2·`ch`:
   /// `act((dw(x) + dw.b + m) · sigmoid(gate))` into `z` `[t][ch]`, the taps `[kernel][ch]`
   /// centred; `act` 0: SiLU, 1: SwishR, 2: SwishL.
-  pub fn zap_conv(&mut self, a: &Buffer, dw: &Channels, m: &Buffer, z: &Buffer, args: ZapConvArgs) {
-    let params = [args.t as u32, args.ch as u32, args.kernel as u32, args.act];
-    self.run(
-      &Zap::get(self.gpu).conv,
-      &[a, &dw.w, &dw.b, m, z],
-      &params,
-      [args.ch.div_ceil(256), args.t, 1],
+  pub fn zap_conv(
+    &mut self,
+    a: &Buffer,
+    dw: &Channels,
+    m: &Buffer,
+    out: &Buffer,
+    args: ZapConvArgs,
+  ) {
+    let z = zap(self.gpu);
+    self.run_portable(
+      kernels::ZapConvKernel,
+      &z.conv_abi,
+      &z.conv,
+      &kernels::ZapConvBind { zc_a: a, zc_w: &dw.w, zc_b: &dw.b, zc_m: m, zc_z: out },
+      &kernels::ZapConvParams {
+        t: args.t as u32,
+        ch: args.ch as u32,
+        kernel: args.kernel as u32,
+        act: args.act,
+      },
     );
   }
 
   /// `x = s1 · h`, then `h = s0 · h`, over `n` floats.
   pub fn scale2(&mut self, h: &Buffer, x: &Buffer, n: usize, s0: f32, s1: f32) {
-    let params = [n as u32, s0.to_bits(), s1.to_bits()];
-    let groups = n.div_ceil(256);
-    let size = [groups.min(65535), groups.div_ceil(65535), 1];
-    self.run(&Zap::get(self.gpu).scale2, &[h, x], &params, size);
+    let z = zap(self.gpu);
+    self.run_portable(
+      kernels::ZapScale2Kernel,
+      &z.scale2_abi,
+      &z.scale2,
+      &kernels::ZapScale2Bind { sc_h: h, sc_x: x },
+      &kernels::ZapScale2Params { n: n as u32, s0, s1 },
+    );
   }
 
   /// Zeros `x[start..start + n]`.
   pub fn zero(&mut self, x: &Buffer, start: usize, n: usize) {
-    let params = [start as u32, n as u32];
-    self.run(&Zap::get(self.gpu).zero, &[x], &params, [n.div_ceil(256).max(1), 1, 1]);
+    let z = zap(self.gpu);
+    self.run_portable(
+      kernels::ZapZeroKernel,
+      &z.zero_abi,
+      &z.zero,
+      &kernels::ZapZeroBind { zr_x: x },
+      &kernels::ZapZeroParams { start: start as u32, n: n as u32 },
+    );
   }
 
   /// Interleaved rotary embedding in place over the first `heads` heads of `hd` of `rows` rows of
@@ -216,11 +269,13 @@ impl Pass<'_> {
     heads: usize,
     hd: usize,
   ) {
-    let params = [stride, hd, heads].map(|v| v as u32);
-    self.run(
-      &Zap::get(self.gpu).rope,
-      &[table, x],
-      &params,
+    let z = zap(self.gpu);
+    self.run_portable_grid(
+      kernels::ZapRopePairsKernel,
+      &z.rope_abi,
+      &z.rope,
+      &kernels::ZapRopePairsBind { ro_t: table, ro_x: x },
+      &kernels::ZapRopePairsParams { stride: stride as u32, hd: hd as u32, heads: heads as u32 },
       [(heads * hd / 2).div_ceil(256), rows, 1],
     );
   }

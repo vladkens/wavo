@@ -19,11 +19,8 @@ mod qwen3_batch;
 mod tiger;
 mod zap;
 
-pub(super) use cohere::Cohere;
 pub(crate) use cohere::{QkNormArgs, QkvNormPackArgs};
-pub(super) use gemma3::Gemma3;
 pub(crate) use gemma3::{G3AttendArgs, G3KvPackArgs, G3RmsAddArgs};
-pub(super) use gemma4::Gemma4;
 pub(crate) use gemma4::{G4AttendArgs, G4HeadNormArgs, G4RmsAddArgs};
 pub(super) use qwen3_batch::Qwen3Batch;
 pub(crate) use qwen3_batch::{KvCacheRef, Q3bAttendArgs, Q3bPackQ8Args, Q3bQkvArgs};
@@ -37,7 +34,6 @@ pub(crate) use tiger::{
   TigerAvgPoolArgs, TigerConvDims, TigerDwConvArgs, TigerGlobLnArgs, TigerImsArgs, TigerLnResDims,
   TigerPackDims, TigerQkvPostArgs, TigerScatterCtxArgs, TigerTransposeDims, tiger_linear_view,
 };
-pub(super) use zap::Zap;
 pub(crate) use zap::{Im2col2dArgs, MixNormArgs, RmsNormArgs, ZapConvArgs};
 
 /// Head normalization and rotary ordering mode shared by head-norm / QKV-pack kernels.
@@ -390,6 +386,46 @@ impl<'a> Pass<'a> {
     self
       .run_typed(kernel, abi, slots, (), bind, params)
       .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
+  }
+
+  /// Dispatches a portable [`Kernel`] with an explicit dispatch grid via its shared [`Abi`].
+  fn run_portable_grid<K: Kernel<Axis = ()>>(
+    &mut self,
+    _: K,
+    abi: &Abi<K::Abi>,
+    slots: &Slots<K>,
+    bind: &<K::Abi as Interface>::Bind<'_>,
+    params: &<K::Abi as Interface>::Params,
+    grid: [usize; 3],
+  ) {
+    let pipe = slots
+      .get(&self.gpu.device, &abi.layout, ())
+      .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
+    self.dispatch_typed_shared::<K::Abi>(pipe, &abi.bgl, bind, params, grid.map(|v| v as u32));
+  }
+
+  /// Dispatches a subgroup [`Kernel`] when `sg` is `Some` and it compiles cleanly, otherwise
+  /// falls back to the portable sibling sharing the same [`Abi`].
+  fn run_sg_or_portable<I, S, P>(
+    &mut self,
+    abi: &Abi<I>,
+    sg: Option<&Slots<S>>,
+    portable: &Slots<P>,
+    bind: &I::Bind<'_>,
+    params: &I::Params,
+    grid: [usize; 3],
+  ) where
+    I: Interface,
+    S: Kernel<Abi = I, Axis = ()>,
+    P: Kernel<Abi = I, Axis = ()>,
+  {
+    let pipe =
+      sg.and_then(|s| s.get(&self.gpu.device, &abi.layout, ()).ok()).unwrap_or_else(|| {
+        portable
+          .get(&self.gpu.device, &abi.layout, ())
+          .unwrap_or_else(|e| panic!("portable {} failed: {e}", P::DEF.name))
+      });
+    self.dispatch_typed_shared::<I>(pipe, &abi.bgl, bind, params, grid.map(|v| v as u32));
   }
 
   /// Dispatches the first compiled candidate in `op` that accepts `params`.
@@ -1194,7 +1230,6 @@ impl<'a> Pass<'a> {
     let [n, cols] = args.cache;
     let [heads, hd, group] = args.heads;
     let scale_f32 = 1.0 / (hd as f32).sqrt();
-    let scale = scale_f32.to_bits();
     let k = self.gpu.decoder();
     if rows >= 16
       && let Some(shape) = kernels::Shape::new(heads, group, hd)
@@ -1215,17 +1250,40 @@ impl<'a> Pass<'a> {
     {
       return;
     }
+    let dec = &k.decode;
     let per = (len / attend_len(n, heads, hd)).max(1);
     for first in (0..rows).step_by(per) {
       let r = per.min(rows - first);
       // The group's last row reads the keys up to its own position.
       let keys = n + first + r - rows;
-      let [n, c, g, f, s, ko] = [keys, cols, group, first, stride, kv_off].map(|v| v as u32);
-      let params = [n, hd as u32, scale, c, g, f, s, ko];
-      self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      let params = kernels::DecodeAttendParams {
+        n: keys as u32,
+        dim: hd as u32,
+        scale: scale_f32,
+        cols: cols as u32,
+        group: group as u32,
+        src: first as u32,
+        stride: stride as u32,
+        kv_off: kv_off as u32,
+      };
+      self.run_sg_or_portable(
+        &dec.attend_abi,
+        dec.sg.then_some(&dec.attend_sg),
+        &dec.attend,
+        &kernels::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
+        &params,
+        [keys.div_ceil(ATTEND_KEYS), heads, r],
+      );
       // With one part per head `attend` writes o.
       if keys > ATTEND_KEYS {
-        self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+        self.run_sg_or_portable(
+          &dec.combine_abi,
+          dec.sg.then_some(&dec.combine_sg),
+          &dec.combine,
+          &kernels::DecodeCombineBind { cb_part: part, cb_o: o },
+          &params,
+          [heads, r, 1],
+        );
       }
     }
   }
@@ -1246,21 +1304,34 @@ impl<'a> Pass<'a> {
   ) {
     let [n, cols] = args.cache;
     let [heads, hd, group] = args.heads;
-    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let k = self.gpu.decoder();
-    let params = [
-      n as u32,
-      hd as u32,
-      scale,
-      cols as u32,
-      group as u32,
-      row as u32,
-      stride as u32,
-      kv_off as u32,
-    ];
-    self.run(&k.attend, &[q, kv, part, o], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
+    let dec = &self.gpu.decoder().decode;
+    let params = kernels::DecodeAttendParams {
+      n: n as u32,
+      dim: hd as u32,
+      scale: 1.0 / (hd as f32).sqrt(),
+      cols: cols as u32,
+      group: group as u32,
+      src: row as u32,
+      stride: stride as u32,
+      kv_off: kv_off as u32,
+    };
+    self.run_sg_or_portable(
+      &dec.attend_abi,
+      dec.sg.then_some(&dec.attend_sg),
+      &dec.attend,
+      &kernels::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
+      &params,
+      [n.div_ceil(ATTEND_KEYS), heads, 1],
+    );
     if n > ATTEND_KEYS {
-      self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
+      self.run_sg_or_portable(
+        &dec.combine_abi,
+        dec.sg.then_some(&dec.combine_sg),
+        &dec.combine,
+        &kernels::DecodeCombineBind { cb_part: part, cb_o: o },
+        &params,
+        [heads, 1, 1],
+      );
     }
   }
 
@@ -1275,10 +1346,22 @@ impl<'a> Pass<'a> {
   /// Like [`pack`](Self::pack), writing to `y[kv_off..]` inside a contiguous multi-lane KV cache.
   pub(crate) fn pack_at(&mut self, x: &Buffer, (y, kv_off): (&Buffer, usize), args: PackArgs) {
     let PackArgs { src: [src, stride], rows, d, cache: [cols, col] } = args;
-    let params = [rows, d, 0, cols, col, src, stride, kv_off].map(|v| v as u32);
-    let size =
-      if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(16), d.div_ceil(16), 1] };
-    self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
+    let dec = &self.gpu.decoder().decode;
+    self.run_portable(
+      kernels::DecodePackKernel,
+      &dec.pack_abi,
+      &dec.pack,
+      &kernels::DecodePackBind { pk_x: x, pk_y: y },
+      &kernels::DecodePackParams {
+        rows: rows as u32,
+        dim: d as u32,
+        cols: cols as u32,
+        col: col as u32,
+        src: src as u32,
+        stride: stride as u32,
+        kv_off: kv_off as u32,
+      },
+    );
   }
 
   /// Columns for a conv1d with `[kernel, stride, pad]` over `x` `[t][ch]`, rows of `ch · kernel`

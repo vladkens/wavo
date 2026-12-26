@@ -264,7 +264,6 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   for (label, src, caps) in [
     ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
     ("ops_fast", ops_fast_source(), subgroup_caps),
-    ("gemma3", gemma3_source(), portable_caps),
     ("tiger", tiger_source(), portable_caps),
   ] {
     check_shader(label, &src, caps, &[]);
@@ -273,12 +272,8 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   for red in [Reduction::Portable, Reduction::Subgroup] {
     let caps = caps_for(red);
     for (name, src) in [
-      ("decode", decode_source(red)),
       ("ops_test", ops_test_source(red)),
-      ("zap", zap_source(red)),
-      ("cohere", cohere_source(red)),
       ("qwen35", qwen35_source(red)),
-      ("gemma4", gemma4_source(red)),
       ("qwen3_batch", qwen3_batch_source(red)),
     ] {
       let label = format!("{name}({red:?})");
@@ -867,14 +862,9 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     })
   };
   for (name, src) in [
-    ("decode", decode_source(Reduction::Portable)),
     ("ops_test", ops_test_source(Reduction::Portable)),
-    ("zap", zap_source(Reduction::Portable)),
-    ("cohere", cohere_source(Reduction::Portable)),
-    ("gemma3", gemma3_source()),
     ("tiger", tiger_source()),
     ("qwen35", qwen35_source(Reduction::Portable)),
-    ("gemma4", gemma4_source(Reduction::Portable)),
     ("qwen3_batch", qwen3_batch_source(Reduction::Portable)),
   ] {
     for op in subgroup_ops {
@@ -1267,6 +1257,141 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
       }
     }
   }
+
+  // Migrated small model/decoder kernels: packed flags, Params sizes, Frag drift, DAG dedup, and
+  // subgroup capability gates.
+  use crate::gpu::kernels::{
+    CohereHeadNormKernel, CohereHeadNormParams, CohereHeadNormSgKernel, CohereQkvNormPackKernel,
+    CohereQkvNormPackParams, CohereQkvNormPackSgKernel, CohereSwigluRowsParams, DecodeAttendParams,
+    DecodeAttendSgKernel, DecodeCombineSgKernel, DecodePackParams, G3AttendParams, G3GegluParams,
+    G3KvPackParams, G3RmsAddParams, G3ScaleParams, G4AttendParams, G4AttendRowsPosSgKernel,
+    G4AttendRowsSgKernel, G4GeluMulParams, G4HeadNormRowsParams, G4HeadNormRowsSgKernel,
+    G4PackParams, G4PleParams, G4RmsAddScaleParams, G4RmsAddScaleSgKernel, Im2col2dFlags, KV_DOT_K,
+    KV_DOT_K_T, KV_V_ACC, MAX64, MAX64_SG, REDUCE128, REDUCE128_SG, ZapColMeanParams,
+    ZapConvParams, ZapDw2dParams, ZapGateParams, ZapIm2col2dParams, ZapMixNormParams,
+    ZapMixNormSgKernel, ZapRmsNormParams, ZapRmsNormRowSgKernel, ZapRmsNormSgKernel,
+    ZapRopePairsParams, ZapScale2Params, ZapZeroParams,
+  };
+  let flags = Im2col2dFlags::new(2, 1, 1, 3).expect("valid im2col2d flags");
+  assert_eq!((flags.pt(), flags.pf(), flags.transposed(), flags.first()), (2, 1, 1, 3));
+  let max_flags = Im2col2dFlags::new(0xff, 0x7f, 1, 0xffff).expect("max im2col2d flags");
+  assert_eq!(
+    (max_flags.pt(), max_flags.pf(), max_flags.transposed(), max_flags.first()),
+    (0xff, 0x7f, 1, 0xffff)
+  );
+  assert!(Im2col2dFlags::new(0x100, 0, 0, 0).is_none());
+  assert!(Im2col2dFlags::new(0, 0x80, 0, 0).is_none());
+  assert!(Im2col2dFlags::new(0, 0, 2, 0).is_none());
+  assert!(Im2col2dFlags::new(0, 0, 0, 0x1_0000).is_none());
+
+  for (name, size, expected) in [
+    ("CohereHeadNormParams", std::mem::size_of::<CohereHeadNormParams>(), 32),
+    ("CohereQkvNormPackParams", std::mem::size_of::<CohereQkvNormPackParams>(), 32),
+    ("CohereSwigluRowsParams", std::mem::size_of::<CohereSwigluRowsParams>(), 8),
+    ("G3GegluParams", std::mem::size_of::<G3GegluParams>(), 4),
+    ("G3ScaleParams", std::mem::size_of::<G3ScaleParams>(), 12),
+    ("G3KvPackParams", std::mem::size_of::<G3KvPackParams>(), 20),
+    ("G3AttendParams", std::mem::size_of::<G3AttendParams>(), 32),
+    ("G3RmsAddParams", std::mem::size_of::<G3RmsAddParams>(), 12),
+    ("G4GeluMulParams", std::mem::size_of::<G4GeluMulParams>(), 12),
+    ("G4PleParams", std::mem::size_of::<G4PleParams>(), 12),
+    ("G4RmsAddScaleParams", std::mem::size_of::<G4RmsAddScaleParams>(), 12),
+    ("G4PackParams", std::mem::size_of::<G4PackParams>(), 12),
+    ("G4HeadNormRowsParams", std::mem::size_of::<G4HeadNormRowsParams>(), 20),
+    ("G4AttendParams", std::mem::size_of::<G4AttendParams>(), 24),
+    ("ZapIm2col2dParams", std::mem::size_of::<ZapIm2col2dParams>(), 32),
+    ("ZapDw2dParams", std::mem::size_of::<ZapDw2dParams>(), 12),
+    ("ZapRmsNormParams", std::mem::size_of::<ZapRmsNormParams>(), 12),
+    ("ZapMixNormParams", std::mem::size_of::<ZapMixNormParams>(), 8),
+    ("ZapGateParams", std::mem::size_of::<ZapGateParams>(), 24),
+    ("ZapColMeanParams", std::mem::size_of::<ZapColMeanParams>(), 12),
+    ("ZapConvParams", std::mem::size_of::<ZapConvParams>(), 16),
+    ("ZapScale2Params", std::mem::size_of::<ZapScale2Params>(), 12),
+    ("ZapZeroParams", std::mem::size_of::<ZapZeroParams>(), 8),
+    ("ZapRopePairsParams", std::mem::size_of::<ZapRopePairsParams>(), 12),
+    ("DecodeAttendParams", std::mem::size_of::<DecodeAttendParams>(), 32),
+    ("DecodePackParams", std::mem::size_of::<DecodePackParams>(), 28),
+  ] {
+    assert_eq!(size, expected, "{name} byte size drifted");
+    assert!(size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name} exceeds 32 B");
+    assert_eq!(size % 4, 0, "{name} not 4-byte aligned");
+  }
+
+  for (label, frag, want) in [
+    ("max64", MAX64.src, emit::emit_reduce("max64", 64, "red", ReduceOp::Max, Reduction::Portable)),
+    (
+      "max64_sg",
+      MAX64_SG.src,
+      emit::emit_reduce("max64", 64, "red", ReduceOp::Max, Reduction::Subgroup),
+    ),
+    (
+      "reduce128",
+      REDUCE128.src,
+      emit::emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, Reduction::Portable),
+    ),
+    (
+      "reduce128_sg",
+      REDUCE128_SG.src,
+      emit::emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, Reduction::Subgroup),
+    ),
+    ("kv_dot_k", KV_DOT_K.src, combine::emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", false)),
+    ("kv_dot_k_t", KV_DOT_K_T.src, combine::emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", true)),
+    ("kv_v_acc", KV_V_ACC.src, combine::emit_kv_v_acc("kv_v_acc", "att_s", "at_kv")),
+  ] {
+    assert_eq!(norm(frag), norm(&want), "{label}.wgsl drifted from emitter");
+  }
+
+  for def in crate::gpu::kernels::ALL {
+    let is_small_model = ["cohere_", "g3_", "g4_", "zap_", "decode_"]
+      .iter()
+      .any(|prefix| def.name.starts_with(prefix));
+    if is_small_model {
+      let src = def.wgsl();
+      for helper in [
+        "var<workgroup> red:",
+        "fn sum64(",
+        "fn max64(",
+        "fn reduce(",
+        "fn reduce128(",
+        "fn rope_rot(",
+        "fn norm_rotate_pair(",
+        "fn g4_attend_row(",
+        "fn kv_dot_k(",
+        "fn kv_v_acc(",
+        "fn silu(",
+        "fn gelu_tanh(",
+        "fn to_half(",
+        "fn pack_half2(",
+      ] {
+        assert!(src.matches(helper).count() <= 1, "{}: duplicated `{helper}`", def.name);
+      }
+    }
+  }
+  assert!(
+    CohereHeadNormKernel::DEF.wgsl().contains("fn norm_rotate_pair(")
+      && CohereQkvNormPackKernel::DEF.wgsl().contains("fn norm_rotate_pair("),
+    "cohere kernels must share norm_rotate_pair"
+  );
+  for def in [
+    CohereHeadNormSgKernel::DEF,
+    CohereQkvNormPackSgKernel::DEF,
+    G4RmsAddScaleSgKernel::DEF,
+    G4HeadNormRowsSgKernel::DEF,
+    G4AttendRowsSgKernel::DEF,
+    G4AttendRowsPosSgKernel::DEF,
+    ZapRmsNormSgKernel::DEF,
+    ZapRmsNormRowSgKernel::DEF,
+    ZapMixNormSgKernel::DEF,
+    DecodeAttendSgKernel::DEF,
+    DecodeCombineSgKernel::DEF,
+  ] {
+    let m = naga::front::wgsl::parse_str(&def.wgsl()).expect("subgroup model kernel parses");
+    assert!(
+      Validator::new(ValidationFlags::all(), Caps::PORTABLE.to_naga()).validate(&m).is_err(),
+      "{} unexpectedly validated as PORTABLE",
+      def.name
+    );
+  }
 }
 
 pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
@@ -1614,6 +1739,165 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert_eq!(gpu.decoder_pipeline_count(), 3);
   let _ = dec.gemvs.embed(&gpu.device, GemmWeight::Q8_0);
   assert_eq!(gpu.decoder_pipeline_count(), 4);
+
+  // Lazy model families stay uninitialized until first dispatch and execute cleanly on noop.
+  assert!(gpu.kernels.cohere.get().is_none());
+  assert!(gpu.kernels.gemma3.get().is_none());
+  assert!(gpu.kernels.gemma4.get().is_none());
+  assert!(gpu.kernels.zap.get().is_none());
+
+  let (w_b, t_b, aux_b, kv_b, part_b, pos_b) = (
+    gpu.buffer(4096),
+    gpu.buffer(4096),
+    gpu.buffer(4096),
+    gpu.buffer(8192),
+    gpu.buffer(8192),
+    gpu.buffer(64),
+  );
+  let ch = crate::gpu::Channels { w: w_b.clone(), b: w_b.clone() };
+
+  // Decode (`decode.rs`) single-row and multi-row pack, single-part and split-part attend/combine.
+  pass.pack(&q, &kv_b, crate::gpu::pass::PackArgs { src: [0, 64], rows: 1, d: 32, cache: [32, 0] });
+  pass.pack(&q, &kv_b, crate::gpu::pass::PackArgs { src: [0, 64], rows: 4, d: 32, cache: [32, 0] });
+  pass.attend(
+    &q,
+    &kv_b,
+    &part_b,
+    &o,
+    crate::gpu::pass::AttendArgs { cache: [16, 32], heads: [2, 16, 1] },
+  );
+  pass.attend_rows(
+    &q,
+    &kv_b,
+    (&part_b, 8192),
+    &o,
+    [2, 32],
+    crate::gpu::pass::AttendArgs { cache: [300, 320], heads: [2, 16, 1] },
+  );
+
+  // Cohere (`cohere.rs`).
+  pass.qk_norm(&y, &w_b, 2, [64, 2, 2, 16], 1e-5, Some((&t_b, 0)));
+  pass.rope_heads(&y, 2, [64, 0, 2, 16], (&t_b, 0));
+  pass.qkv_norm_pack_order(
+    &y,
+    &w_b,
+    &t_b,
+    &kv_b,
+    crate::gpu::pass::QkvNormPackArgs { dims: [2, 1, 16], eps: 1e-5, pos_cols: [32, 0] },
+    true,
+  );
+  pass.qkv_rope_pack_order(&y, &t_b, &kv_b, [2, 1, 16], [32, 0]);
+  pass.swiglu_rows_layout(&q, &y, 2, 32, false);
+  pass.swiglu_rows_layout(&q, &y, 2, 32, true);
+  assert!(gpu.kernels.cohere.get().is_some());
+
+  // Gemma 3 (`gemma3.rs`).
+  pass.g3_geglu(&q, &t_b, &y, 2, 32);
+  pass.g3_scale(&y, 0, 32, 0.5);
+  pass.g3_rms_add(
+    &y,
+    &t_b,
+    &ch,
+    crate::gpu::pass::G3RmsAddArgs { rows: 2, cols: 32, offset: 0, eps: 1e-6 },
+  );
+  pass.g3_kv_pack(
+    &q,
+    &t_b,
+    &kv_b,
+    crate::gpu::pass::G3KvPackArgs { rows: 2, pos: 0, kv_heads: 1, hd: 16, cols: 32 },
+  );
+  pass.g3_attend(
+    &q,
+    &kv_b,
+    (&part_b, 8192),
+    &o,
+    crate::gpu::pass::G3AttendArgs {
+      keys: [300, 320],
+      query: [2, 32],
+      heads: [2, 16, 2],
+      window: 64,
+    },
+  );
+  assert!(gpu.kernels.gemma3.get().is_some());
+
+  // Gemma 4 (`gemma4.rs`).
+  pass.g4_gelu_mul(&q, &t_b, &y, (2, 32), (32, 0));
+  pass.g4_ple(&q, &t_b, &y, 64, (2.0, 0.5));
+  pass.g4_rms_add_scale(
+    &q,
+    &ch,
+    &t_b,
+    &y,
+    crate::gpu::pass::G4RmsAddArgs { rows: 2, cols: 32, eps: 1e-6, scale: 1.0 },
+  );
+  pass.g4_pack(&q, &kv_b, 32, 2, 0);
+  pass.g4_pack_rows(&q, &kv_b, &pos_b, 32, 2, 16);
+  pass.g4_head_norm_rows(
+    &y,
+    &w_b,
+    &t_b,
+    &pos_b,
+    crate::gpu::pass::G4HeadNormArgs { rows: 2, dims: [64, 0, 2, 16], eps: 1e-6 },
+  );
+  pass.g4_attend(
+    &q,
+    &kv_b,
+    &part_b,
+    &o,
+    0,
+    crate::gpu::pass::G4AttendArgs { dims: [2, 1, 16], cols: 16, window: 0, rows: 2 },
+  );
+  pass.g4_attend_pos(
+    &q,
+    &kv_b,
+    &part_b,
+    &o,
+    &pos_b,
+    crate::gpu::pass::G4AttendArgs { dims: [2, 1, 16], cols: 16, window: 8, rows: 2 },
+  );
+  assert!(gpu.kernels.gemma4.get().is_some());
+
+  // Zapformer (`zap.rs`).
+  pass.im2col2d(
+    &q,
+    &y,
+    crate::gpu::pass::Im2col2dArgs {
+      shape: [4, 4, 2, 4],
+      stride: 1,
+      pads: [1, 1, 1],
+      images: [0, 1],
+      transposed: true,
+    },
+  );
+  pass.dw2d(&q, &ch, &y, [2, 4, 8]);
+  pass.rms_norm(&q, &ch, &y, None, crate::gpu::pass::RmsNormArgs { rows: 2, cols: 32, eps: 1e-6 });
+  pass.rms_norm(
+    &q,
+    &ch,
+    &y,
+    Some(&aux_b),
+    crate::gpu::pass::RmsNormArgs { rows: 2, cols: 32, eps: 1e-6 },
+  );
+  pass.mix_norm(
+    &y,
+    &q,
+    &ch,
+    &aux_b,
+    crate::gpu::pass::MixNormArgs { alpha: 0.5, rows: 2, cols: 32 },
+  );
+  pass.gate((&q, 0), (&t_b, 0), &y, [32, 32, 32], 2, 32);
+  pass.col_mean(&q, &ch, &y, 4, 32, 32);
+  pass.zap_conv(
+    &q,
+    &ch,
+    &t_b,
+    &y,
+    crate::gpu::pass::ZapConvArgs { t: 4, ch: 16, kernel: 3, act: 1 },
+  );
+  pass.scale2(&y, &aux_b, 64, 0.5, 2.0);
+  pass.zero(&y, 0, 64);
+  pass.rope_pairs(&t_b, &y, 2, 64, 2, 16);
+  assert!(gpu.kernels.zap.get().is_some());
 
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);

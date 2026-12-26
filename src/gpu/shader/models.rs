@@ -1,6 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Model- and decoder-specific WGSL shader assembly (`decode`, `zap`, `cohere`, `gemma3`,
-//! `gemma4`, `tiger`, `qwen35`, and `qwen3_batch`).
+//! Model-specific WGSL shader assembly (`tiger`, `qwen35`, and `qwen3_batch`).
 
 use super::combine::{
   CombineSpec, emit_combine, emit_combine_decls, emit_kv_dot_k, emit_kv_dot_k_pair, emit_kv_v_acc,
@@ -11,76 +10,8 @@ use super::emit::{
 };
 use super::{ACTIVATIONS, ARGMAX, HALF, PARAMS, ROPE, Reduction, assemble};
 
-const DECODE_BODY: &str = include_str!("../decode.wgsl");
-const ZAP_BODY: &str = include_str!("../zap.wgsl");
-const COHERE_BODY: &str = include_str!("../cohere.wgsl");
-const GEMMA3_BODY: &str = include_str!("../gemma3.wgsl");
-const GEMMA4_BODY: &str = include_str!("../gemma4.wgsl");
 const QWEN35_BODY: &str = include_str!("../qwen35.wgsl");
 const QWEN3_BATCH_BODY: &str = include_str!("../qwen3_batch.wgsl");
-
-pub(in crate::gpu) fn decode_source(reduction: Reduction) -> String {
-  let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
-  let r128 = emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, reduction);
-  let dot_k = emit_kv_dot_k("kv_dot_k", "q", "at_kv", true);
-  let v_acc = emit_kv_v_acc("kv_v_acc", "s", "at_kv");
-  let cb = emit_combine(&CombineSpec {
-    entry: "combine",
-    wg: 128,
-    reduce_fn: "reduce128",
-    hd_expr: "p.dim",
-    parts_expr: "(p.n + KEYS - 1u) / KEYS",
-    out_base_expr: "(p.src * num_workgroups.x + head) * hd",
-    gate_base_expr: None,
-    active_mask_expr: None,
-    has_p1_and_gt256: true,
-    check_wc_pos: false,
-  });
-  assemble(&[], &[DECODE_BODY, HALF, &r256, &r128, &dot_k, &v_acc, emit_combine_decls(false), &cb])
-}
-
-pub(in crate::gpu) fn zap_source(reduction: Reduction) -> String {
-  let t256 = emit_reduce("total", 256, "red", ReduceOp::Sum, reduction);
-  let t64 = emit_reduce("total64", 64, "red", ReduceOp::Sum, reduction);
-  assemble(&[], &[PARAMS, ZAP_BODY, ACTIVATIONS, ROPE, &t256, &t64])
-}
-
-pub(in crate::gpu) fn cohere_source(reduction: Reduction) -> String {
-  let t64 = emit_reduce("total", 64, "red", ReduceOp::Sum, reduction);
-  assemble(&[], &[PARAMS, COHERE_BODY, HALF, ACTIVATIONS, ROPE, &t64])
-}
-
-pub(in crate::gpu) fn gemma3_source() -> String {
-  let r256 = emit_reduce("reduce256", 256, "att_red", ReduceOp::Dynamic, Reduction::Portable);
-  let dot_k = emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", false);
-  let v_acc = emit_kv_v_acc("kv_v_acc", "att_s", "at_kv");
-  let cb = emit_combine(&CombineSpec {
-    entry: "combine",
-    wg: 256,
-    reduce_fn: "reduce256",
-    hd_expr: "p.b",
-    parts_expr: "(p.a + KEYS - 1u) / KEYS",
-    out_base_expr: "((p.f + wg.y) * num_workgroups.x + wg.x) * hd",
-    gate_base_expr: None,
-    active_mask_expr: None,
-    has_p1_and_gt256: false,
-    check_wc_pos: true,
-  });
-  assemble(
-    &[],
-    &[
-      PARAMS,
-      GEMMA3_BODY,
-      HALF,
-      ACTIVATIONS,
-      &r256,
-      &dot_k,
-      &v_acc,
-      emit_combine_decls(false),
-      &cb,
-    ],
-  )
-}
 
 pub(in crate::gpu) fn qwen35_source(reduction: Reduction) -> String {
   let gs = emit_group_sum(PortableGroupSum::WholeGroup, reduction);
@@ -133,12 +64,6 @@ pub(in crate::gpu) fn qwen35_source(reduction: Reduction) -> String {
       &cb_b,
     ],
   )
-}
-
-pub(in crate::gpu) fn gemma4_source(reduction: Reduction) -> String {
-  let m = emit_reduce("g4_max", 64, "g4_red", ReduceOp::Max, reduction);
-  let s = emit_reduce("g4_sum", 64, "g4_red", ReduceOp::Sum, reduction);
-  assemble(&[], &[PARAMS, GEMMA4_BODY, ACTIVATIONS, ROPE, &m, &s])
 }
 
 pub(in crate::gpu) fn qwen3_batch_source(reduction: Reduction) -> String {

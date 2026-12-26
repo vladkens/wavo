@@ -2106,8 +2106,6 @@ impl Gpu {
       let fast = self.fast.tier.is_some();
       let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
       let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
-      let red = if sg { Reduction::Subgroup } else { Reduction::Portable };
-      let decode = module(device, &shader::decode_source(red));
       let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
         .then(|| {
           let facts = kernel::Facts::from_device(device, self.subgroups);
@@ -2140,10 +2138,8 @@ impl Gpu {
       Decoder {
         layer_norm_sg,
         gemvs: kernels::GemvKernels::new(device, sg),
-        attend: pipeline(device, &decode, "attend", &[]),
-        combine: pipeline(device, &decode, "combine", &[]),
+        decode: kernels::Decode::new(device, sg),
         flash_causal,
-        pack: pipeline(device, &decode, "pack", &[]),
       }
     })
   }

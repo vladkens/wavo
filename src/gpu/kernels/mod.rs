@@ -5,7 +5,12 @@ use super::kernel::{Abi, Candidate, Caps, Facts, Frag, Op, Slots, interface, ker
 use super::{KernelId, shader};
 
 mod attention;
+mod cohere;
+mod decode;
 mod gemm;
+mod gemma3;
+mod gemma4;
+mod zap;
 #[cfg(test)]
 pub(super) use attention::{
   ATTENTION_FAST, ATTENTION_FAST_LDS, FLASH_COOP8, FLASH_COOP8_LDS, FLASH_F16, FLASH_F16_LDS,
@@ -21,6 +26,16 @@ pub(super) use attention::{
 use attention::{COOP8_F32_ALIASES, ONLINE_SOFTMAX_FX};
 #[cfg(not(test))]
 use attention::{PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2};
+use cohere::COHERE_NORM_ROTATE_PAIR;
+pub(super) use cohere::{
+  Cohere, CohereHeadNorm, CohereHeadNormBind, CohereHeadNormParams, CohereQkvNormPack,
+  CohereQkvNormPackBind, CohereQkvNormPackParams, CohereSwigluRows, CohereSwigluRowsBind,
+  CohereSwigluRowsParams,
+};
+pub(super) use decode::{
+  Decode, DecodeAttend, DecodeAttendBind, DecodeAttendParams, DecodeCombine, DecodeCombineBind,
+  DecodePack, DecodePackBind, DecodePackParams,
+};
 pub(super) use gemm::{
   BatchCap, CompactReset, Embed, EmbedBind, F16Rows, FastRowM8, FastRowM16, FastW64Axis, Gemm,
   GemmBind, GemmCompactParams, GemmF16Exact, GemmF16F16, GemmF16F16Bind, GemmF16F32,
@@ -31,12 +46,33 @@ use gemm::{
   COOP8_F16_ALIASES, COOP16_F16_ALIASES, F16_GEMM_HELPERS, F16_Q8_HELPERS, FAST_STAGE_F16,
   FAST_STAGE_PACKED, GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_BIND_W, GEMM_DOT_K, GEMM_DOT8,
   GEMM_EPILOGUE, GEMM_F16_16K_EXACT_TILE, GEMM_F16_16K_TILE, GEMM_F16_TILE, GEMM_LOAD_W8,
-  GEMM_W_WORDS, GEMM_WTYPE, GEMV_B8_LDS, GEMV_B8_Q_RED, STAGING_F16, STAGING_F32, WEIGHTS,
+  GEMM_RED256, GEMM_W_WORDS, GEMM_WTYPE, GEMV_B8_LDS, GEMV_B8_Q_RED, STAGING_F16, STAGING_F32,
+  WEIGHTS,
 };
 #[cfg(test)]
 pub(super) use gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
 #[cfg(not(test))]
 use gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
+pub(super) use gemma3::{
+  G3Attend, G3AttendBind, G3AttendParams, G3Combine, G3CombineBind, G3Geglu, G3GegluBind,
+  G3GegluParams, G3KvPack, G3KvPackBind, G3KvPackParams, G3RmsAdd, G3RmsAddBind, G3RmsAddParams,
+  G3Scale, G3ScaleBind, G3ScaleParams, Gemma3,
+};
+use gemma4::G4_ATTEND_ROW;
+pub(super) use gemma4::{
+  G4Attend, G4AttendBind, G4AttendParams, G4AttendPos, G4AttendPosBind, G4GeluMul, G4GeluMulBind,
+  G4GeluMulParams, G4HeadNormRows, G4HeadNormRowsBind, G4HeadNormRowsParams, G4Pack, G4PackBind,
+  G4PackParams, G4PackRows, G4PackRowsBind, G4Ple, G4PleBind, G4PleParams, G4RmsAddScale,
+  G4RmsAddScaleBind, G4RmsAddScaleParams, Gemma4,
+};
+pub(super) use zap::{
+  IM2COL2D_FLAGS, Im2col2dFlags, Zap, ZapColMean, ZapColMeanBind, ZapColMeanParams, ZapConv,
+  ZapConvBind, ZapConvParams, ZapDw2d, ZapDw2dBind, ZapDw2dParams, ZapGate, ZapGateBind,
+  ZapGateParams, ZapIm2col2d, ZapIm2col2dBind, ZapIm2col2dParams, ZapMixNorm, ZapMixNormBind,
+  ZapMixNormParams, ZapRmsNorm, ZapRmsNormBind, ZapRmsNormParams, ZapRmsNormRow, ZapRmsNormRowBind,
+  ZapRopePairs, ZapRopePairsBind, ZapRopePairsParams, ZapScale2, ZapScale2Bind, ZapScale2Params,
+  ZapZero, ZapZeroBind, ZapZeroParams,
+};
 
 pub(super) static HALF: Frag = Frag { src: shader::HALF, uses: &[] };
 pub(super) static HALF_PACK4: Frag = Frag { src: shader::HALF_PACK4, uses: &[] };
@@ -48,6 +84,17 @@ pub(super) static PV_ACC: Frag =
   Frag { src: include_str!("pv_acc.wgsl"), uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE] };
 pub(super) static REDUCE256: Frag = Frag { src: shader::REDUCE256, uses: &[] };
 pub(super) static REDUCE256_SG: Frag = Frag { src: shader::REDUCE256_SG, uses: &[] };
+pub(super) static RED128: Frag = Frag { src: "var<workgroup> red: array<f32, 128>;", uses: &[] };
+pub(super) static MAX64: Frag = Frag { src: include_str!("max64.wgsl"), uses: &[&GEMM_RED256] };
+pub(super) static MAX64_SG: Frag =
+  Frag { src: include_str!("max64_sg.wgsl"), uses: &[&GEMM_RED256] };
+pub(super) static REDUCE128: Frag = Frag { src: include_str!("reduce128.wgsl"), uses: &[&RED128] };
+pub(super) static REDUCE128_SG: Frag =
+  Frag { src: include_str!("reduce128_sg.wgsl"), uses: &[&RED128] };
+pub(super) static ATTEND_KEYS_CONST: Frag = Frag { src: "const KEYS: u32 = 256u;", uses: &[] };
+pub(super) static KV_DOT_K: Frag = Frag { src: include_str!("kv_dot_k.wgsl"), uses: &[] };
+pub(super) static KV_DOT_K_T: Frag = Frag { src: include_str!("kv_dot_k_t.wgsl"), uses: &[] };
+pub(super) static KV_V_ACC: Frag = Frag { src: include_str!("kv_v_acc.wgsl"), uses: &[] };
 pub(super) static ROW1024: Frag = Frag { src: shader::ROW1024, uses: &[] };
 pub(super) static ACTIVATIONS: Frag = Frag { src: shader::ACTIVATIONS, uses: &[] };
 pub(super) static ROPE: Frag = Frag { src: shader::ROPE, uses: &[] };
@@ -892,6 +939,396 @@ kernels! {
     wg: 256,
     axis: (super::GemmWeight, FastW64Axis),
     grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Portable Cohere per-head RMS norm with optional NeoX RoPE (`cohere_head_norm.wgsl`).
+  CohereHeadNormKernel = "cohere_head_norm": CohereHeadNorm {
+    body: "cohere_head_norm.wgsl",
+    uses: [GEMM_SUM64, ROPE, COHERE_NORM_ROTATE_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Cohere per-head RMS norm with optional NeoX RoPE (`cohere_head_norm.wgsl`).
+  CohereHeadNormSgKernel = "cohere_head_norm_sg": CohereHeadNorm {
+    body: "cohere_head_norm.wgsl",
+    uses: [GEMM_SUM64_SG, ROPE, COHERE_NORM_ROTATE_PAIR],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable fused q/k norm, NeoX RoPE, and F16 KV pack (`cohere_qkv_norm_pack.wgsl`).
+  CohereQkvNormPackKernel = "cohere_qkv_norm_pack": CohereQkvNormPack {
+    body: "cohere_qkv_norm_pack.wgsl",
+    uses: [HALF, GEMM_SUM64, ROPE, COHERE_NORM_ROTATE_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Subgroup fused q/k norm, NeoX RoPE, and F16 KV pack (`cohere_qkv_norm_pack.wgsl`).
+  CohereQkvNormPackSgKernel = "cohere_qkv_norm_pack_sg": CohereQkvNormPack {
+    body: "cohere_qkv_norm_pack.wgsl",
+    uses: [HALF, GEMM_SUM64_SG, ROPE, COHERE_NORM_ROTATE_PAIR],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Portable row-wise SwiGLU (`cohere_swiglu_rows.wgsl`).
+  CohereSwigluRowsKernel = "cohere_swiglu_rows": CohereSwigluRows {
+    body: "cohere_swiglu_rows.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 3 GeGLU (`gemma3_geglu.wgsl`).
+  G3GegluKernel = "g3_geglu": G3Geglu {
+    body: "gemma3_geglu.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 3 slice scale (`gemma3_scale.wgsl`).
+  G3ScaleKernel = "g3_scale": G3Scale {
+    body: "gemma3_scale.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256).min(65535), 1, 1],
+  }
+  /// Portable Gemma 3 F16 KV cache packer (`gemma3_kv_pack.wgsl`).
+  G3KvPackKernel = "g3_kv_pack": G3KvPack {
+    body: "gemma3_kv_pack.wgsl",
+    uses: [HALF],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.kv_heads, 1, 1],
+  }
+  /// Portable Gemma 3 sliding-window GQA attention (`gemma3_attend.wgsl`).
+  G3AttendKernel = "g3_attend": G3Attend {
+    body: "gemma3_attend.wgsl",
+    uses: [ATTEND_KEYS_CONST, REDUCE256, KV_DOT_K, KV_V_ACC],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.keys.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 3 split-attention combine (`gemma3_combine.wgsl`).
+  G3CombineKernel = "g3_combine": G3Combine {
+    body: "gemma3_combine.wgsl",
+    uses: [ATTEND_KEYS_CONST, REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Gemma 3 in-place RMSNorm residual add (`gemma3_rms_add.wgsl`).
+  G3RmsAddKernel = "g3_rms_add": G3RmsAdd {
+    body: "gemma3_rms_add.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Gemma 4 GeGLU / PLE gate (`g4_gelu_mul.wgsl`).
+  G4GeluMulKernel = "g4_gelu_mul": G4GeluMul {
+    body: "g4_gelu_mul.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 4 per-layer input mix (`g4_ple.wgsl`).
+  G4PleKernel = "g4_ple": G4Ple {
+    body: "g4_ple.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let groups = p.n.div_ceil(256);
+      [groups.min(65535), groups.div_ceil(65535), 1]
+    },
+  }
+  /// Portable Gemma 4 post-norm residual add with scale (`g4_rms_add_scale.wgsl`).
+  G4RmsAddScaleKernel = "g4_rms_add_scale": G4RmsAddScale {
+    body: "g4_rms_add_scale.wgsl",
+    uses: [GEMM_SUM64],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Gemma 4 post-norm residual add with scale (`g4_rms_add_scale.wgsl`).
+  G4RmsAddScaleSgKernel = "g4_rms_add_scale_sg": G4RmsAddScale {
+    body: "g4_rms_add_scale.wgsl",
+    uses: [GEMM_SUM64_SG],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Gemma 4 F16 KV row packer (`g4_pack.wgsl`).
+  G4PackKernel = "g4_pack": G4Pack {
+    body: "g4_pack.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.pairs.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 4 batched F16 KV row packer (`g4_pack_rows.wgsl`).
+  G4PackRowsKernel = "g4_pack_rows": G4PackRows {
+    body: "g4_pack_rows.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.pairs.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 4 per-head RMS norm + NeoX RoPE (`g4_head_norm_rows.wgsl`).
+  G4HeadNormRowsKernel = "g4_head_norm_rows": G4HeadNormRows {
+    body: "g4_head_norm_rows.wgsl",
+    uses: [GEMM_SUM64, ROPE],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Gemma 4 per-head RMS norm + NeoX RoPE (`g4_head_norm_rows.wgsl`).
+  G4HeadNormRowsSgKernel = "g4_head_norm_rows_sg": G4HeadNormRows {
+    body: "g4_head_norm_rows.wgsl",
+    uses: [GEMM_SUM64_SG, ROPE],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Gemma 4 causal attention (`g4_attend_rows.wgsl`).
+  G4AttendRowsKernel = "g4_attend_rows": G4Attend {
+    body: "g4_attend_rows.wgsl",
+    uses: [GEMM_SUM64, MAX64, G4_ATTEND_ROW],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads, 1, 1],
+  }
+  /// Subgroup Gemma 4 causal attention (`g4_attend_rows.wgsl`).
+  G4AttendRowsSgKernel = "g4_attend_rows_sg": G4Attend {
+    body: "g4_attend_rows.wgsl",
+    uses: [GEMM_SUM64_SG, MAX64_SG, G4_ATTEND_ROW],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads, 1, 1],
+  }
+  /// Portable Gemma 4 batched causal attention (`g4_attend_rows_pos.wgsl`).
+  G4AttendRowsPosKernel = "g4_attend_rows_pos": G4AttendPos {
+    body: "g4_attend_rows_pos.wgsl",
+    uses: [GEMM_SUM64, MAX64, G4_ATTEND_ROW],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads, 1, 1],
+  }
+  /// Subgroup Gemma 4 batched causal attention (`g4_attend_rows_pos.wgsl`).
+  G4AttendRowsPosSgKernel = "g4_attend_rows_pos_sg": G4AttendPos {
+    body: "g4_attend_rows_pos.wgsl",
+    uses: [GEMM_SUM64_SG, MAX64_SG, G4_ATTEND_ROW],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads, 1, 1],
+  }
+  /// Portable Zapformer 3×3 2D im2col (`zap_im2col2d.wgsl`).
+  ZapIm2col2dKernel = "zap_im2col2d": ZapIm2col2d {
+    body: "zap_im2col2d.wgsl",
+    uses: [IM2COL2D_FLAGS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.fo * p.width).div_ceil(256), 1, 1],
+  }
+  /// Portable Zapformer causal depthwise 3×3 ConvNeXt conv (`zap_dw2d.wgsl`).
+  ZapDw2dKernel = "zap_dw2d": ZapDw2d {
+    body: "zap_dw2d.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.f * p.ch).div_ceil(256), p.t, 1],
+  }
+  /// Portable Zapformer row RMS norm (`zap_rms_norm.wgsl`).
+  ZapRmsNormKernel = "zap_rms_norm": ZapRmsNorm {
+    body: "zap_rms_norm.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Zapformer row RMS norm (`zap_rms_norm.wgsl`).
+  ZapRmsNormSgKernel = "zap_rms_norm_sg": ZapRmsNorm {
+    body: "zap_rms_norm.wgsl",
+    uses: [REDUCE256_SG],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Zapformer single-wave vec4 RMS norm (`zap_rms_norm_row.wgsl`).
+  ZapRmsNormRowKernel = "zap_rms_norm_row": ZapRmsNormRow {
+    body: "zap_rms_norm_row.wgsl",
+    uses: [GEMM_SUM64],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Zapformer single-wave vec4 RMS norm (`zap_rms_norm_row.wgsl`).
+  ZapRmsNormRowSgKernel = "zap_rms_norm_row_sg": ZapRmsNormRow {
+    body: "zap_rms_norm_row.wgsl",
+    uses: [GEMM_SUM64_SG],
+    needs: Caps::SUBGROUP,
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Zapformer layer-end mix norm (`zap_mix_norm.wgsl`).
+  ZapMixNormKernel = "zap_mix_norm": ZapMixNorm {
+    body: "zap_mix_norm.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup Zapformer layer-end mix norm (`zap_mix_norm.wgsl`).
+  ZapMixNormSgKernel = "zap_mix_norm_sg": ZapMixNorm {
+    body: "zap_mix_norm.wgsl",
+    uses: [REDUCE256_SG],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Zapformer strided sigmoid gate (`zap_gate.wgsl`).
+  ZapGateKernel = "zap_gate": ZapGate {
+    body: "zap_gate.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(256), 1, 1],
+  }
+  /// Portable Zapformer conv-module weighted column mean (`zap_col_mean.wgsl`).
+  ZapColMeanKernel = "zap_col_mean": ZapColMean {
+    body: "zap_col_mean.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(64), 1, 1],
+  }
+  /// Portable Zapformer depthwise conv module (`zap_conv.wgsl`).
+  ZapConvKernel = "zap_conv": ZapConv {
+    body: "zap_conv.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), p.t, 1],
+  }
+  /// Portable Zapformer split stack input scaling (`zap_scale2.wgsl`).
+  ZapScale2Kernel = "zap_scale2": ZapScale2 {
+    body: "zap_scale2.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let groups = p.n.div_ceil(256);
+      [groups.min(65535), groups.div_ceil(65535), 1]
+    },
+  }
+  /// Portable Zapformer range zero fill (`zap_zero.wgsl`).
+  ZapZeroKernel = "zap_zero": ZapZero {
+    body: "zap_zero.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256).max(1), 1, 1],
+  }
+  /// Portable Zapformer interleaved rotary embedding (`zap_rope_pairs.wgsl`).
+  ZapRopePairsKernel = "zap_rope_pairs": ZapRopePairs {
+    body: "zap_rope_pairs.wgsl",
+    uses: [ROPE],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.heads * p.hd / 2).div_ceil(256), 1, 1],
+  }
+  /// Portable decoder causal GQA attention (`decode_attend.wgsl`).
+  DecodeAttendKernel = "decode_attend": DecodeAttend {
+    body: "decode_attend.wgsl",
+    uses: [ATTEND_KEYS_CONST, HALF, REDUCE256, KV_DOT_K_T, KV_V_ACC],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256), 1, 1],
+  }
+  /// Subgroup decoder causal GQA attention (`decode_attend.wgsl`).
+  DecodeAttendSgKernel = "decode_attend_sg": DecodeAttend {
+    body: "decode_attend.wgsl",
+    uses: [ATTEND_KEYS_CONST, HALF, REDUCE256_SG, KV_DOT_K_T, KV_V_ACC],
+    needs: Caps::SUBGROUP,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256), 1, 1],
+  }
+  /// Portable decoder split-attention combine (`decode_combine.wgsl`).
+  DecodeCombineKernel = "decode_combine": DecodeCombine {
+    body: "decode_combine.wgsl",
+    uses: [ATTEND_KEYS_CONST, RED128, REDUCE128],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Subgroup decoder split-attention combine (`decode_combine.wgsl`).
+  DecodeCombineSgKernel = "decode_combine_sg": DecodeCombine {
+    body: "decode_combine.wgsl",
+    uses: [ATTEND_KEYS_CONST, RED128, REDUCE128_SG],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable decoder transposed F16 K/V cache packer (`decode_pack.wgsl`).
+  DecodePackKernel = "decode_pack": DecodePack {
+    body: "decode_pack.wgsl",
+    uses: [HALF],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      if p.rows == 1 {
+        [p.dim.div_ceil(256), 1, 1]
+      } else {
+        [p.rows.div_ceil(16), p.dim.div_ceil(16), 1]
+      }
+    },
   }
 }
 

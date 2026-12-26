@@ -1,29 +1,12 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{Buffer, Gpu, Pipeline, module, pipeline, shader};
+use super::super::{Buffer, Gpu, kernels, shader};
 use super::{HeadNormMode, Pass};
 
-/// `cohere.wgsl`.
-pub(in crate::gpu) struct Cohere {
-  pub(super) head_norm: Pipeline,
-  pub(super) qkv_norm_pack: Pipeline,
-  pub(super) swiglu_rows: Pipeline,
-}
-
-impl Cohere {
-  pub(super) fn compile(gpu: &Gpu) -> Self {
-    let m = module(&gpu.device, &shader::cohere_source(gpu.reduction(0)));
-    let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
-    Cohere {
-      head_norm: k("head_norm"),
-      qkv_norm_pack: k("qkv_norm_pack"),
-      swiglu_rows: k("swiglu_rows"),
-    }
-  }
-
-  fn get(gpu: &Gpu) -> &Self {
-    gpu.kernels.cohere.get_or_init(|| Self::compile(gpu))
-  }
+fn cohere(gpu: &Gpu) -> &kernels::Cohere {
+  gpu.kernels.cohere.get_or_init(|| {
+    kernels::Cohere::new(&gpu.device, gpu.reduction(0) == shader::Reduction::Subgroup)
+  })
 }
 
 struct HeadNormArgs<'a> {
@@ -176,17 +159,24 @@ impl Pass<'_> {
   ) {
     let [stride, first, heads, hd] = args.dims;
     let (table, pos) = args.rope.unwrap_or((w, 0));
-    let params = [
-      stride as u32,
-      first as u32,
-      hd as u32,
-      args.mode.eps_bits(),
-      offset as u32,
-      pos as u32,
-      args.mode.cohere_opcode(),
-      args.split.min(u32::MAX as usize) as u32,
-    ];
-    self.run(&Cohere::get(self.gpu).head_norm, &[x, w, table], &params, [heads, rows, 1]);
+    let c = cohere(self.gpu);
+    self.run_sg_or_portable(
+      &c.head_norm_abi,
+      c.sg.then_some(&c.head_norm_sg),
+      &c.head_norm,
+      &kernels::CohereHeadNormBind { hn_x: x, hn_w: w, hn_t: table },
+      &kernels::CohereHeadNormParams {
+        stride: stride as u32,
+        first: first as u32,
+        hd: hd as u32,
+        eps: f32::from_bits(args.mode.eps_bits()),
+        w_off: offset as u32,
+        pos: pos as u32,
+        mode: args.mode.cohere_opcode(),
+        split: args.split.min(u32::MAX as usize) as u32,
+      },
+      [heads, rows, 1],
+    );
   }
 
   /// Norm and RoPE-pack q, k, and v into the F16 KV cache, applying RoPE before learned norm
@@ -202,13 +192,22 @@ impl Pass<'_> {
   ) {
     let [heads, kv_heads, hd] = args.dims;
     let [cols, pos] = args.pos_cols;
-    let params =
-      [heads, kv_heads, hd, args.eps.to_bits() as usize, cols, pos, usize::from(rope_first)]
-        .map(|v| v as u32);
-    self.run(
-      &Cohere::get(self.gpu).qkv_norm_pack,
-      &[qkv, w, table, cache],
-      &params,
+    let c = cohere(self.gpu);
+    self.run_sg_or_portable(
+      &c.qkv_norm_pack_abi,
+      c.sg.then_some(&c.qkv_norm_pack_sg),
+      &c.qkv_norm_pack,
+      &kernels::CohereQkvNormPackBind { hn_x: qkv, hn_w: w, hn_t: table, qp_kv: cache },
+      &kernels::CohereQkvNormPackParams {
+        heads: heads as u32,
+        kv_heads: kv_heads as u32,
+        hd: hd as u32,
+        eps: args.eps,
+        cols: cols as u32,
+        pos: pos as u32,
+        rope_first: rope_first as u32,
+        skip_norm: 0,
+      },
       [heads + 2 * kv_heads, 1, 1],
     );
   }
@@ -224,11 +223,22 @@ impl Pass<'_> {
     [heads, kv_heads, hd]: [usize; 3],
     [cols, pos]: [usize; 2],
   ) {
-    let params = [heads, kv_heads, hd, 0, cols, pos, 0, 1].map(|v| v as u32);
-    self.run(
-      &Cohere::get(self.gpu).qkv_norm_pack,
-      &[qkv, table, table, cache],
-      &params,
+    let c = cohere(self.gpu);
+    self.run_sg_or_portable(
+      &c.qkv_norm_pack_abi,
+      c.sg.then_some(&c.qkv_norm_pack_sg),
+      &c.qkv_norm_pack,
+      &kernels::CohereQkvNormPackBind { hn_x: qkv, hn_w: table, hn_t: table, qp_kv: cache },
+      &kernels::CohereQkvNormPackParams {
+        heads: heads as u32,
+        kv_heads: kv_heads as u32,
+        hd: hd as u32,
+        eps: 0.0,
+        cols: cols as u32,
+        pos: pos as u32,
+        rope_first: 0,
+        skip_norm: 1,
+      },
       [heads + 2 * kv_heads, 1, 1],
     );
   }
@@ -247,7 +257,14 @@ impl Pass<'_> {
     ch: usize,
     interleaved: bool,
   ) {
-    let k = &Cohere::get(self.gpu).swiglu_rows;
-    self.run(k, &[h, y], &[ch as u32, interleaved as u32], [ch.div_ceil(256), rows, 1]);
+    let c = cohere(self.gpu);
+    self.run_portable_grid(
+      kernels::CohereSwigluRowsKernel,
+      &c.swiglu_rows_abi,
+      &c.swiglu_rows,
+      &kernels::CohereSwigluRowsBind { sw_h: h, sw_y: y },
+      &kernels::CohereSwigluRowsParams { ch: ch as u32, interleaved: interleaved as u32 },
+      [ch.div_ceil(256), rows, 1],
+    );
   }
 }
