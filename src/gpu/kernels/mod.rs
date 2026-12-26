@@ -12,6 +12,7 @@ mod gemma3;
 mod gemma4;
 mod qwen35;
 mod qwen3_batch;
+mod tiger;
 mod zap;
 #[cfg(test)]
 pub(super) use attention::{
@@ -90,6 +91,26 @@ pub(super) use qwen35::{
   Q35GdnRecur, Q35GdnRecurB, Q35GdnRecurBBind, Q35GdnRecurBParams, Q35GdnRecurBind,
   Q35GdnRecurParams, Q35HeadCounts, Q35HeadLane, Q35HeadRope, Q35IncPos, Q35IncPosBind,
   Q35IncPosParams, Q35NormGated, Q35NormGatedBind, Q35NormGatedParams, Q35RowsReset, Qwen35,
+};
+use tiger::{
+  TIGER_AVG_POOL, TIGER_COMMON, TIGER_DW_CONV_FLAGS, TIGER_DW_H_CONV, TIGER_IMS_STORE_F32,
+  TIGER_IMS_STORE_H, TIGER_LN_STATS, TIGER_MOMENTS, TIGER_MOMENTS_PAIR, TIGER_QKV_COMMON,
+  TIGER_SCATTER_FLAG, tiger_grid_2d,
+};
+pub(super) use tiger::{
+  Tiger, TigerAddPackRes, TigerAddPackResBind, TigerAddPackResParams, TigerAvgPool5H,
+  TigerAvgPool5HBind, TigerAvgPool5HParams, TigerAvgPoolAddH, TigerAvgPoolAddHBind,
+  TigerAvgPoolAddHParams, TigerConcatTranspose, TigerConcatTransposeBind,
+  TigerConcatTransposeParams, TigerDwConv, TigerDwConvBind, TigerDwConvFlags, TigerDwConvH,
+  TigerDwConvHBind, TigerDwConvParams, TigerDwImsF32, TigerDwImsF32Bind, TigerDwImsH,
+  TigerDwImsHBind, TigerDwImsParams, TigerDwPair, TigerDwPairBind, TigerDwPairH, TigerDwPairHBind,
+  TigerDwPairParams, TigerGlobLn, TigerGlobLnBind, TigerGlobLnParams, TigerGlobLnToH,
+  TigerGlobLnToHBind, TigerLnAddResInplace, TigerLnAddResInplaceBind, TigerLnAddResPack,
+  TigerLnAddResPackBind, TigerLnAddResTranspose, TigerLnAddResTransposeBind,
+  TigerLnAddResTransposeParams, TigerLnResParams, TigerOutProjPost, TigerOutProjPostBind,
+  TigerOutProjPostParams, TigerQkvPost, TigerQkvPostBind, TigerQkvPostParams, TigerScatterCtx,
+  TigerScatterCtxBind, TigerScatterCtxParams, TigerScatterFlag, TigerSoftmaxRows,
+  TigerSoftmaxRowsBind, TigerSoftmaxRowsParams,
 };
 pub(super) use zap::{
   IM2COL2D_FLAGS, Im2col2dFlags, Zap, ZapColMean, ZapColMeanBind, ZapColMeanParams, ZapConv,
@@ -1723,6 +1744,186 @@ kernels! {
     wg: 64,
     axis: (),
     grid: |p| [p.rows, 2 * p.kv_heads * (p.hd / 32).div_ceil(2), 1],
+  }
+  /// Portable Tiger per-sequence `GlobLN` + optional `PReLU` (`tiger_glob_ln.wgsl`).
+  TigerGlobLnKernel = "tiger_glob_ln": TigerGlobLn {
+    body: "tiger_glob_ln.wgsl",
+    uses: [TIGER_MOMENTS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger F32 -> packed F16x2 `GlobLN` + optional `PReLU` (`tiger_glob_ln_to_h.wgsl`).
+  TigerGlobLnToHKernel = "tiger_glob_ln_to_h": TigerGlobLnToH {
+    body: "tiger_glob_ln_to_h.wgsl",
+    uses: [TIGER_MOMENTS],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger 5-level packed F16x2 adaptive average pool (`tiger_avg_pool5_h.wgsl`).
+  TigerAvgPool5HKernel = "tiger_avg_pool5_h": TigerAvgPool5H {
+    body: "tiger_avg_pool5_h.wgsl",
+    uses: [TIGER_AVG_POOL],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [(p.c / 2).div_ceil(128), p.dst_len, p.other_len],
+  }
+  /// Portable Tiger single-level packed F16x2 adaptive average pool add (`tiger_avg_pool_add_h.wgsl`).
+  TigerAvgPoolAddHKernel = "tiger_avg_pool_add_h": TigerAvgPoolAddH {
+    body: "tiger_avg_pool_add_h.wgsl",
+    uses: [TIGER_AVG_POOL],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [(p.c / 2).div_ceil(128), p.dst_len, p.other_len],
+  }
+  /// Portable Tiger fused `concat_block` + transpose (`tiger_concat_transpose.wgsl`).
+  TigerConcatTransposeKernel = "tiger_concat_transpose": TigerConcatTranspose {
+    body: "tiger_concat_transpose.wgsl",
+    uses: [TIGER_COMMON],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.d1.div_ceil(4), p.d0, 1],
+  }
+  /// Portable Tiger residual add + stride pack (`tiger_add_pack_res.wgsl`).
+  TigerAddPackResKernel = "tiger_add_pack_res": TigerAddPackRes {
+    body: "tiger_add_pack_res.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows.div_ceil(4)),
+  }
+  /// Portable Tiger tiled Q/K/V `PReLU` + `LayerNorm4D` (`tiger_qkv_post_tiled.wgsl`).
+  TigerQkvPostTiledKernel = "tiger_qkv_post_tiled": TigerQkvPost {
+    body: "tiger_qkv_post_tiled.wgsl",
+    uses: [TIGER_COMMON, TIGER_QKV_COMMON],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.seq_len.div_ceil(32), p.other_len, 1],
+  }
+  /// Portable Tiger generic Q/K/V `PReLU` + `LayerNorm4D` (`tiger_qkv_post.wgsl`).
+  TigerQkvPostKernel = "tiger_qkv_post": TigerQkvPost {
+    body: "tiger_qkv_post.wgsl",
+    uses: [TIGER_COMMON, TIGER_QKV_COMMON],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d((p.other_len * p.seq_len).div_ceil(64)),
+  }
+  /// Portable Tiger row softmax (`tiger_softmax_rows.wgsl`).
+  TigerSoftmaxRowsKernel = "tiger_softmax_rows": TigerSoftmaxRows {
+    body: "tiger_softmax_rows.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.seq_len, 1, 1],
+  }
+  /// Portable Tiger attention context scatter (`tiger_scatter_ctx.wgsl`).
+  TigerScatterCtxKernel = "tiger_scatter_ctx": TigerScatterCtx {
+    body: "tiger_scatter_ctx.wgsl",
+    uses: [TIGER_SCATTER_FLAG],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.seq_len.div_ceil(4), p.other_len, 1],
+  }
+  /// Portable Tiger F32 depthwise Conv1d + optional `GlobLN` (`tiger_dw_conv_norm.wgsl`).
+  TigerDwConvNormKernel = "tiger_dw_conv_norm": TigerDwConv {
+    body: "tiger_dw_conv_norm.wgsl",
+    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger packed F16x2 depthwise Conv1d + `GlobLN` (`tiger_dw_conv_norm_h.wgsl`).
+  TigerDwConvNormHKernel = "tiger_dw_conv_norm_h": TigerDwConvH {
+    body: "tiger_dw_conv_norm_h.wgsl",
+    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS, TIGER_DW_H_CONV],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger F32 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair.wgsl`).
+  TigerDwConvNormPairKernel = "tiger_dw_conv_norm_pair": TigerDwPair {
+    body: "tiger_dw_conv_norm_pair.wgsl",
+    uses: [TIGER_MOMENTS_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger packed F16x2 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair_h.wgsl`).
+  TigerDwConvNormPairHKernel = "tiger_dw_conv_norm_pair_h": TigerDwPairH {
+    body: "tiger_dw_conv_norm_pair_h.wgsl",
+    uses: [TIGER_MOMENTS_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger fused `InjectionMultiSum` writing packed F16x2 (`tiger_dw_conv_norm_ims_h.wgsl`).
+  TigerDwConvNormImsHKernel = "tiger_dw_conv_norm_ims_h": TigerDwImsH {
+    body: "tiger_dw_conv_norm_ims_h.wgsl",
+    uses: [TIGER_MOMENTS, TIGER_DW_H_CONV, TIGER_IMS_STORE_H],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger fused `InjectionMultiSum` writing F32 (`tiger_dw_conv_norm_ims_h.wgsl`).
+  TigerDwConvNormImsF32Kernel = "tiger_dw_conv_norm_ims_h_f32": TigerDwImsF32 {
+    body: "tiger_dw_conv_norm_ims_h.wgsl",
+    uses: [TIGER_MOMENTS, TIGER_DW_H_CONV, TIGER_IMS_STORE_F32],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger `out_proj` `PReLU` + `LayerNorm4D` + residual (`tiger_out_proj_post.wgsl`).
+  TigerOutProjPostKernel = "tiger_out_proj_post": TigerOutProjPost {
+    body: "tiger_out_proj_post.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows),
+  }
+  /// Portable Tiger `LayerNorm4D` + residual + transpose (`tiger_ln_add_res_transpose.wgsl`).
+  TigerLnAddResTransposeKernel = "tiger_ln_add_res_transpose": TigerLnAddResTranspose {
+    body: "tiger_ln_add_res_transpose.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.d1, p.d0, 1],
+  }
+  /// Portable Tiger in-place `LayerNorm4D` + residual (`tiger_ln_add_res_inplace.wgsl`).
+  TigerLnAddResInplaceKernel = "tiger_ln_add_res_inplace": TigerLnAddResInplace {
+    body: "tiger_ln_add_res_inplace.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows),
+  }
+  /// Portable Tiger packed `LayerNorm4D` + residual (`tiger_ln_add_res_pack.wgsl`).
+  TigerLnAddResPackKernel = "tiger_ln_add_res_pack": TigerLnAddResPack {
+    body: "tiger_ln_add_res_pack.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows),
   }
 }
 

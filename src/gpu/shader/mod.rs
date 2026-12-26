@@ -12,7 +12,6 @@ mod gemm;
 mod gemv_b8;
 #[cfg(test)]
 pub(crate) mod tests;
-mod tiger;
 
 pub(super) use attention::ops_fast_source;
 #[cfg(test)]
@@ -21,7 +20,6 @@ pub(in crate::gpu) use emit::{PV_OUT_STRUCT, STORE_FP};
 #[cfg(test)]
 use emit::{PortableGroupSum, ReduceOp, emit_group_sum, emit_reduce, emit_reduce256_pair};
 pub(super) use gemm::{gemm_simd_source, gemm_tensor_source};
-pub(super) use tiger::tiger_source;
 
 /// Reduction strategy selected from adapter subgroup capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +34,6 @@ pub(in crate::gpu) const ARGMAX: &str = include_str!("../wgsl/argmax.wgsl");
 pub(in crate::gpu) const ARGMAX_SCAN: &str = include_str!("../wgsl/argmax_scan.wgsl");
 pub(in crate::gpu) const HALF: &str = include_str!("../wgsl/half.wgsl");
 pub(in crate::gpu) const HALF_PACK4: &str = include_str!("../wgsl/half_pack4.wgsl");
-pub(super) const PARAMS: &str = include_str!("../wgsl/params.wgsl");
 pub(in crate::gpu) const ROPE: &str = include_str!("../wgsl/rope.wgsl");
 pub(in crate::gpu) const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
 pub(in crate::gpu) const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");

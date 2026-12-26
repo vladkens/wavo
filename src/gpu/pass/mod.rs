@@ -27,7 +27,6 @@ pub(crate) use qwen35::{
   Q35ArgmaxArgs, Q35AttendArgs, Q35AttnPrepArgs, Q35AttnPrepAt, Q35BatchLanes, Q35ConvArgs,
   Q35ConvAt, Q35GdnArgs, Q35GdnAt, Q35LaneMask, Q35LaneSlice,
 };
-pub(super) use tiger::Tiger;
 pub(crate) use tiger::{
   TigerAvgPoolArgs, TigerConvDims, TigerDwConvArgs, TigerGlobLnArgs, TigerImsArgs, TigerLnResDims,
   TigerPackDims, TigerQkvPostArgs, TigerScatterCtxArgs, TigerTransposeDims, tiger_linear_view,

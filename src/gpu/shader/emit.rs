@@ -2,6 +2,7 @@
 //! Shared WGSL emitters for immediate parameter structs, attention `PV` accumulators, and
 //! portable/subgroup reductions.
 
+#[cfg(test)]
 use super::Reduction;
 
 pub(in crate::gpu) const STORE_FP: &str = "\
@@ -90,11 +91,11 @@ pub(super) fn emit_pv_acc(
   )
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReduceOp {
   Sum,
   Max,
-  #[cfg(test)]
   Dynamic,
 }
 
@@ -107,10 +108,10 @@ pub(super) enum PortableGroupSum {
   WholeGroup,
 }
 
+#[cfg(test)]
 pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Reduction) -> String {
   use std::fmt::Write as _;
   let sig = match op {
-    #[cfg(test)]
     ReduceOp::Dynamic => format!("fn {name}(v: f32, lid: u32, is_max: bool) -> f32"),
     ReduceOp::Sum | ReduceOp::Max => format!("fn {name}(v: f32, lid: u32) -> f32"),
   };
@@ -128,7 +129,6 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
         ReduceOp::Max => {
           let _ = writeln!(out, "      {buf}[lid] = max({buf}[lid], {buf}[lid + s]);");
         }
-        #[cfg(test)]
         ReduceOp::Dynamic => {
           let _ = writeln!(
             out,
@@ -148,7 +148,6 @@ pub(super) fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Red
         ReduceOp::Max => {
           let _ = writeln!(out, "  let r = subgroupMax(v);");
         }
-        #[cfg(test)]
         ReduceOp::Dynamic => {
           let _ = writeln!(out, "  let r = select(subgroupAdd(v), subgroupMax(v), is_max);");
         }

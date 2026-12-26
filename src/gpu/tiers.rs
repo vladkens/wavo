@@ -10,10 +10,9 @@ use super::kernels::{
   GemmF16ExactF16Kernel, GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel,
   GemmF16F32, GemmF16F32Kernel, GemmF16Ovf, GemmF16Q8, GemmF16Q8Kernel, GemmKernels, GemmTile,
   GemmWideKernel, Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35, RelativeVec4,
-  Scores, ScoresKernel, Softmax, SoftmaxKernel, Values, ValuesKernel, Zap, fast_gemm_constants,
-  fast_gemm_def,
+  Scores, ScoresKernel, Softmax, SoftmaxKernel, Tiger, Values, ValuesKernel, Zap,
+  fast_gemm_constants, fast_gemm_def,
 };
-use super::pass::Tiger;
 #[cfg(test)]
 use super::shader::Reduction;
 use super::{

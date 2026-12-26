@@ -264,7 +264,6 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   for (label, src, caps) in [
     ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
     ("ops_fast", ops_fast_source(), subgroup_caps),
-    ("tiger", tiger_source(), portable_caps),
   ] {
     check_shader(label, &src, caps, &[]);
   }
@@ -855,8 +854,7 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
       })
     })
   };
-  for (name, src) in [("ops_test", ops_test_source(Reduction::Portable)), ("tiger", tiger_source())]
-  {
+  for (name, src) in [("ops_test", ops_test_source(Reduction::Portable))] {
     for op in subgroup_ops {
       assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
     }
@@ -935,26 +933,59 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
     assert_eq!(src.matches("online_softmax_fx(").count(), 2, "{}: def + call", def.name);
   }
 
-  let tiger = tiger_source();
-  for entry in [
-    "fn glob_ln(",
-    "fn dw_pass1_stats(",
-    "fn dw_conv_norm(",
-    "fn dw_conv_norm_pair(",
-    "fn concat_transpose(",
-    "fn add_pack_res(",
-    "fn qkv_post_tiled(",
-    "fn qkv_post(",
-    "fn softmax_rows(",
-    "fn scatter_ctx(",
-    "fn out_proj_post(",
-    "fn ln_add_res_transpose(",
-    "fn ln_add_res_inplace(",
-    "fn ln_add_res_pack(",
+  use crate::gpu::kernels::{
+    TigerDwConvNormHKernel, TigerDwConvNormImsF32Kernel, TigerDwConvNormImsHKernel,
+    TigerDwConvNormKernel, TigerDwConvNormPairHKernel, TigerDwConvNormPairKernel,
+    TigerGlobLnKernel, TigerLnAddResInplaceKernel, TigerLnAddResPackKernel,
+    TigerLnAddResTransposeKernel, TigerOutProjPostKernel, TigerQkvPostKernel,
+    TigerQkvPostTiledKernel, TigerSoftmaxRowsKernel,
+  };
+  for def in [
+    TigerGlobLnKernel::DEF,
+    TigerDwConvNormKernel::DEF,
+    TigerDwConvNormHKernel::DEF,
+    TigerDwConvNormPairKernel::DEF,
+    TigerDwConvNormPairHKernel::DEF,
+    TigerDwConvNormImsHKernel::DEF,
+    TigerDwConvNormImsF32Kernel::DEF,
+    TigerQkvPostTiledKernel::DEF,
+    TigerQkvPostKernel::DEF,
+    TigerSoftmaxRowsKernel::DEF,
+    TigerOutProjPostKernel::DEF,
+    TigerLnAddResTransposeKernel::DEF,
+    TigerLnAddResInplaceKernel::DEF,
+    TigerLnAddResPackKernel::DEF,
   ] {
-    assert_eq!(tiger.matches(entry).count(), 1, "tiger: expected 1 `{entry}`");
+    let src = def.wgsl();
+    assert_eq!(src.matches("fn main(").count(), 1, "{}: expected 1 `fn main(`", def.name);
   }
-  assert_eq!(tiger.matches("zero_qkv_pad(").count(), 3, "tiger: def + 2 calls");
+  assert!(
+    TigerQkvPostTiledKernel::DEF.wgsl().contains("zero_qkv_pad(")
+      && TigerQkvPostKernel::DEF.wgsl().contains("zero_qkv_pad("),
+    "tiger qkv kernels should share zero_qkv_pad"
+  );
+  assert!(
+    TigerSoftmaxRowsKernel::DEF.wgsl().contains("fn reduce("),
+    "tiger_softmax_rows should reuse REDUCE256"
+  );
+  for def in [
+    TigerOutProjPostKernel::DEF,
+    TigerLnAddResTransposeKernel::DEF,
+    TigerLnAddResInplaceKernel::DEF,
+    TigerLnAddResPackKernel::DEF,
+  ] {
+    let src = def.wgsl();
+    assert_eq!(src.matches("fn ln_stats64(").count(), 1, "{}: expected 1 ln_stats64", def.name);
+    assert_eq!(src.matches("fn sum64(").count(), 1, "{}: expected 1 sum64", def.name);
+  }
+  for def in
+    [TigerDwConvNormHKernel::DEF, TigerDwConvNormImsHKernel::DEF, TigerDwConvNormImsF32Kernel::DEF]
+  {
+    let src = def.wgsl();
+    assert_eq!(src.matches("fn dw_h_stats(").count(), 1, "{}: expected 1 dw_h_stats", def.name);
+    assert_eq!(src.matches("fn dw_h_apply(").count(), 1, "{}: expected 1 dw_h_apply", def.name);
+    assert_eq!(src.matches("fn dw_h_store(").count(), 1, "{}: expected 1 dw_h_store", def.name);
+  }
 }
 
 pub(crate) fn kernel_frag_dedup_packed_and_interface() {
@@ -1268,10 +1299,26 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     Q35CopyU32Params, Q35GdnPrepParams, Q35GdnPrepSgKernel, Q35GdnRecurBParams,
     Q35GdnRecurBSgKernel, Q35GdnRecurParams, Q35GdnRecurSgKernel, Q35HeadCounts, Q35HeadLane,
     Q35HeadRope, Q35IncPosParams, Q35NormGatedParams, Q35NormGatedSgKernel, Q35RowsReset,
-    REDUCE128, REDUCE128_SG, ZapColMeanParams, ZapConvParams, ZapDw2dParams, ZapGateParams,
+    REDUCE128, REDUCE128_SG, TigerAddPackResParams, TigerAvgPool5HParams, TigerAvgPoolAddHParams,
+    TigerConcatTransposeParams, TigerDwConvFlags, TigerDwConvParams, TigerDwImsParams,
+    TigerDwPairParams, TigerGlobLnParams, TigerLnAddResTransposeParams, TigerLnResParams,
+    TigerOutProjPostParams, TigerQkvPostParams, TigerScatterCtxParams, TigerScatterFlag,
+    TigerSoftmaxRowsParams, ZapColMeanParams, ZapConvParams, ZapDw2dParams, ZapGateParams,
     ZapIm2col2dParams, ZapMixNormParams, ZapMixNormSgKernel, ZapRmsNormParams,
     ZapRmsNormRowSgKernel, ZapRmsNormSgKernel, ZapRopePairsParams, ZapScale2Params, ZapZeroParams,
   };
+  let tdw = TigerDwConvFlags::new(2, 5, 1, 1, 0, 1).expect("valid tiger dw flags");
+  assert_eq!(
+    (tdw.stride(), tdw.kernel(), tdw.has_bias(), tdw.do_sig(), tdw.do_relu(), tdw.skip_norm()),
+    (2, 5, 1, 1, 0, 1)
+  );
+  assert!(TigerDwConvFlags::new(16, 5, 0, 0, 0, 0).is_none());
+  assert!(TigerDwConvFlags::new(1, 16, 0, 0, 0, 0).is_none());
+  assert!(TigerDwConvFlags::new(1, 5, 2, 0, 0, 0).is_none());
+  let tsc = TigerScatterFlag::new(128, 1).expect("valid tiger scatter flag");
+  assert_eq!((tsc.h_off(), tsc.is_last()), (128, 1));
+  assert!(TigerScatterFlag::new(1 << 16, 0).is_none());
+  assert!(TigerScatterFlag::new(0, 2).is_none());
   let rr = Q35RowsReset::new(1234, 1).expect("valid rows_reset");
   assert_eq!((rr.rows(), rr.reset()), (1234, 1));
   assert!(Q35RowsReset::new(1 << 31, 0).is_none());
@@ -1350,6 +1397,20 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     ("Q3bQkvParams", std::mem::size_of::<Q3bQkvParams>(), 32),
     ("Q3bAttendParams", std::mem::size_of::<Q3bAttendParams>(), 32),
     ("Q3bPackQ8Params", std::mem::size_of::<Q3bPackQ8Params>(), 32),
+    ("TigerGlobLnParams", std::mem::size_of::<TigerGlobLnParams>(), 24),
+    ("TigerAvgPool5HParams", std::mem::size_of::<TigerAvgPool5HParams>(), 32),
+    ("TigerAvgPoolAddHParams", std::mem::size_of::<TigerAvgPoolAddHParams>(), 20),
+    ("TigerConcatTransposeParams", std::mem::size_of::<TigerConcatTransposeParams>(), 28),
+    ("TigerAddPackResParams", std::mem::size_of::<TigerAddPackResParams>(), 16),
+    ("TigerQkvPostParams", std::mem::size_of::<TigerQkvPostParams>(), 32),
+    ("TigerSoftmaxRowsParams", std::mem::size_of::<TigerSoftmaxRowsParams>(), 16),
+    ("TigerScatterCtxParams", std::mem::size_of::<TigerScatterCtxParams>(), 28),
+    ("TigerDwConvParams", std::mem::size_of::<TigerDwConvParams>(), 20),
+    ("TigerDwPairParams", std::mem::size_of::<TigerDwPairParams>(), 20),
+    ("TigerDwImsParams", std::mem::size_of::<TigerDwImsParams>(), 24),
+    ("TigerOutProjPostParams", std::mem::size_of::<TigerOutProjPostParams>(), 20),
+    ("TigerLnAddResTransposeParams", std::mem::size_of::<TigerLnAddResTransposeParams>(), 16),
+    ("TigerLnResParams", std::mem::size_of::<TigerLnResParams>(), 12),
   ] {
     assert_eq!(size, expected, "{name} byte size drifted");
     assert!(size <= crate::gpu::kernel::MAX_IMMEDIATES, "{name} exceeds 32 B");
@@ -1394,7 +1455,7 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   }
 
   for def in crate::gpu::kernels::ALL {
-    let is_model = ["cohere_", "g3_", "g4_", "zap_", "decode_", "q35_", "q3b_"]
+    let is_model = ["cohere_", "g3_", "g4_", "zap_", "decode_", "q35_", "q3b_", "tiger_"]
       .iter()
       .any(|prefix| def.name.starts_with(prefix));
     if is_model {
@@ -1402,6 +1463,11 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
       for helper in [
         "var<workgroup> red:",
         "var<workgroup> red2:",
+        "var<workgroup> red_n:",
+        "var<workgroup> red_m:",
+        "var<workgroup> red_v:",
+        "var<workgroup> red_m2:",
+        "var<workgroup> red_v2:",
         "fn sum64(",
         "fn max64(",
         "fn max32(",
@@ -1428,6 +1494,16 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
         "fn gelu_tanh(",
         "fn to_half(",
         "fn pack_half2(",
+        "fn chan_merge(",
+        "fn moments_eq(",
+        "fn moments(",
+        "fn moments_pair_eq(",
+        "fn avg_pool_bounds(",
+        "fn zero_qkv_pad(",
+        "fn ln_stats64(",
+        "fn dw_h_stats(",
+        "fn dw_h_apply(",
+        "fn ims_store(",
       ] {
         assert!(src.matches(helper).count() <= 1, "{}: duplicated `{helper}`", def.name);
       }
@@ -1829,6 +1905,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert!(gpu.kernels.zap.get().is_none());
   assert!(gpu.kernels.qwen35.get().is_none());
   assert!(gpu.kernels.qwen3_batch.get().is_none());
+  assert!(gpu.kernels.tiger.get().is_none());
 
   let (w_b, t_b, aux_b, kv_b, part_b, pos_b) = (
     gpu.buffer(4096),
@@ -2108,6 +2185,77 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     },
   );
   assert!(gpu.kernels.qwen3_batch.get().is_some());
+
+  // Tiger (`tiger.rs`): lazy init and all 20 portable FXC-safe kernels + `tiger_linear_view`.
+  let tg_w = gpu.buffer(4096);
+  let tg_b = gpu.buffer(4096);
+  let _ = crate::gpu::pass::tiger_linear_view(&tg_w, &tg_b, 64, 64);
+  let tg_glob =
+    crate::gpu::pass::TigerGlobLnArgs { other: 2, len: 8, c: 16, eps: 1e-8, prelu: Some(0.1) };
+  pass.tiger_glob_ln(&y, &tg_w, &tg_b, tg_glob);
+  pass.tiger_glob_ln_to_h(&y, &tg_w, &tg_b, &aux_b, tg_glob);
+  let tg_dw = crate::gpu::pass::TigerDwConvArgs {
+    other: 2,
+    in_len: 8,
+    c: 16,
+    kernel: 5,
+    stride: 1,
+    sigmoid: false,
+    relu: true,
+  };
+  pass.tiger_dw_conv_norm(&q, &tg_w, Some(&tg_b), None, &y, tg_dw);
+  pass.tiger_dw_conv_norm_h(&q, &tg_w, Some(&tg_b), (&tg_w, &tg_b), &y, tg_dw);
+  let tg_conv = crate::gpu::pass::TigerConvDims { other: 2, in_len: 8, c: 16, kernel: 5 };
+  pass.tiger_dw_conv_norm_pair(&q, &tg_w, &aux_b, tg_conv);
+  pass.tiger_dw_conv_norm_pair_h(&q, &tg_w, &aux_b, tg_conv);
+  let tg_ims =
+    crate::gpu::pass::TigerImsArgs { other: 2, local_len: 8, global_len: 4, c: 16, kernel: 5 };
+  pass.tiger_dw_conv_norm_ims_h(&q, &tg_w, (&tg_w, &tg_b), &aux_b, &y, tg_ims, false);
+  pass.tiger_dw_conv_norm_ims_h(&q, &tg_w, (&tg_w, &tg_b), &aux_b, &y, tg_ims, true);
+  pass.tiger_avg_pool5_h([&q, &q, &q, &q, &q], [8, 4, 2, 1, 1], &y, 2, 16, 4);
+  pass.tiger_avg_pool_add_h(
+    &q,
+    &y,
+    crate::gpu::pass::TigerAvgPoolArgs { other: 2, c: 16, src_len: 8, dst_len: 4, overwrite: true },
+  );
+  let tg_tr = crate::gpu::pass::TigerTransposeDims { d0: 2, d1: 4, d: 16, d_k: 32 };
+  pass.tiger_concat_transpose(&q, &y, Some((&tg_w, &tg_b, 0.1)), &o, tg_tr);
+  let tg_pk = crate::gpu::pass::TigerPackDims { rows: 4, d: 16, d_n: 32, d_k: 32 };
+  pass.tiger_add_pack_res(&q, &y, &o, tg_pk);
+  let tg_qkv_tiled = crate::gpu::pass::TigerQkvPostArgs {
+    seq_len: 8,
+    other_len: 2,
+    hc: 8,
+    vh: 8,
+    qkv_all_n: 32,
+    qk_dim_p: 32,
+    seq_len_k: 32,
+    head_idx: 0,
+  };
+  pass.tiger_qkv_post(&q, &tg_w, &y, &o, &aux_b, tg_qkv_tiled);
+  let tg_qkv_gen = crate::gpu::pass::TigerQkvPostArgs { hc: 24, vh: 24, ..tg_qkv_tiled };
+  pass.tiger_qkv_post(&q, &tg_w, &y, &o, &aux_b, tg_qkv_gen);
+  pass.tiger_softmax_rows(&y, 8, 32, 32, 0.25);
+  pass.tiger_scatter_ctx(
+    &q,
+    &y,
+    crate::gpu::pass::TigerScatterCtxArgs {
+      seq_len: 8,
+      other_len: 2,
+      vh: 8,
+      v_dim_n: 32,
+      d: 16,
+      d_k: 32,
+      head_idx: 0,
+      is_last: true,
+    },
+  );
+  pass.tiger_out_proj_post(&q, &tg_w, &tg_b, &y, tg_pk, 0.1);
+  pass.tiger_ln_add_res_transpose(&q, &y, &tg_w, &tg_b, &o, tg_tr);
+  let tg_ln = crate::gpu::pass::TigerLnResDims { rows: 4, d: 16, d_k: 32 };
+  pass.tiger_ln_add_res_inplace(&q, &tg_w, &tg_b, &y, tg_ln);
+  pass.tiger_ln_add_res_pack(&q, &y, &tg_w, &tg_b, &o, tg_ln);
+  assert!(gpu.kernels.tiger.get().is_some());
 
   drop(pass.into_encoder());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
