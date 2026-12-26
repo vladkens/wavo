@@ -16,12 +16,12 @@ pub(crate) mod tests;
 mod tiger;
 
 pub(super) use attention::{
-  attention_fast_source, attention_source, flash_causal_source, flash_coop8_source,
-  flash_f16_source, flash_sg_source, ops_fast_source, ops_source, relative_16k_source,
-  relative_f16_source, spatial_source,
+  attention_fast_source, attention_source, flash_coop8_source, flash_f16_source, flash_sg_source,
+  ops_fast_source, ops_source, relative_16k_source, relative_f16_source, spatial_source,
 };
 #[cfg(test)]
 pub(super) use attention::{ops_test_source, rel_attn_stream_sg_source};
+pub(in crate::gpu) use emit::{PV_OUT_STRUCT, STORE_FP};
 #[cfg(test)]
 use emit::{PortableGroupSum, ReduceOp, emit_group_sum, emit_reduce, emit_reduce256_pair};
 #[cfg(test)]
@@ -65,12 +65,12 @@ pub(super) enum FastStage {
 pub(super) const WEIGHTS: &str = include_str!("../wgsl/weights.wgsl");
 pub(super) const ACTIVATIONS: &str = include_str!("../wgsl/activations.wgsl");
 pub(super) const ARGMAX: &str = include_str!("../wgsl/argmax.wgsl");
-pub(super) const HALF: &str = include_str!("../wgsl/half.wgsl");
-pub(super) const HALF_PACK4: &str = include_str!("../wgsl/half_pack4.wgsl");
+pub(in crate::gpu) const HALF: &str = include_str!("../wgsl/half.wgsl");
+pub(in crate::gpu) const HALF_PACK4: &str = include_str!("../wgsl/half_pack4.wgsl");
 pub(super) const PARAMS: &str = include_str!("../wgsl/params.wgsl");
 pub(super) const ROPE: &str = include_str!("../wgsl/rope.wgsl");
-pub(super) const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
-pub(super) const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");
+pub(in crate::gpu) const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
+pub(in crate::gpu) const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");
 pub(super) const F16_GEMM_COMMON: &str = include_str!("../wgsl/f16_gemm_common.wgsl");
 pub(super) const GEMM_EPILOGUE: &str = include_str!("../wgsl/gemm_epilogue.wgsl");
 pub(super) const OPS_COMMON: &str = include_str!("../wgsl/ops_common.wgsl");

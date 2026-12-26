@@ -4,11 +4,12 @@ use std::mem::MaybeUninit;
 
 use wgpu::BindGroup;
 
+use super::kernel::{Abi, ActiveOp, Interface, Kernel, Slots};
 use super::pipelines::{BatchCap, GemvOp};
 use super::tiers::{FastTier, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
-  Linear, Pipeline, SIMD_WEIGHTS, StackedLinear, attend_len, half,
+  Linear, Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, half, kernels,
 };
 
 mod cohere;
@@ -377,6 +378,40 @@ impl<'a> Pass<'a> {
     }
   }
 
+  /// Dispatches a typed [`Kernel`] through its shared [`Abi`] layout and lazy [`Slots`].
+  pub(super) fn run_typed<K: Kernel>(
+    &mut self,
+    _: K,
+    abi: &Abi<K::Abi>,
+    slots: &Slots<K>,
+    variant: K::Axis,
+    bind: &<K::Abi as Interface>::Bind<'_>,
+    params: &<K::Abi as Interface>::Params,
+  ) -> std::result::Result<(), RejectionReason> {
+    let pipe = slots.get(&self.gpu.device, &abi.layout, variant).map_err(Clone::clone)?;
+    let bytes = bytemuck::bytes_of(params);
+    let grid = K::grid(params);
+    K::Abi::with_buffers(bind, |buffers| {
+      self.run_with_bytes(pipe, Some(&abi.bgl), buffers, bytes, grid);
+    });
+    Ok(())
+  }
+
+  /// Dispatches the first compiled candidate in `op` that accepts `params`.
+  pub(super) fn run_op<I: Interface>(
+    &mut self,
+    op: &ActiveOp<I>,
+    bind: &I::Bind<'_>,
+    params: &I::Params,
+  ) -> bool {
+    let Some((selected, grid)) = op.pick(params) else { return false };
+    let bytes = bytemuck::bytes_of(params);
+    I::with_buffers(bind, |buffers| {
+      self.run_with_bytes(&selected.pipeline, Some(&op.abi.bgl), buffers, bytes, grid);
+    });
+    true
+  }
+
   fn run_with(
     &mut self,
     kernel: &Pipeline,
@@ -384,6 +419,23 @@ impl<'a> Pass<'a> {
     buffers: &[&Buffer],
     params: &[u32],
     size: [usize; 3],
+  ) {
+    self.run_with_bytes(
+      kernel,
+      shared,
+      buffers,
+      bytemuck::cast_slice(params),
+      size.map(|v| v as u32),
+    );
+  }
+
+  fn run_with_bytes(
+    &mut self,
+    kernel: &Pipeline,
+    shared: Option<&wgpu::BindGroupLayout>,
+    buffers: &[&Buffer],
+    params: &[u8],
+    size: [u32; 3],
   ) {
     let key = match shared {
       Some(l) => GroupKeyRef::Shared(l),
@@ -442,15 +494,15 @@ impl<'a> Pass<'a> {
     kernel: &Pipeline,
     set_pipe: bool,
     group: &BindGroup,
-    params: &[u32],
-    [x, y, z]: [usize; 3],
+    params: &[u8],
+    [x, y, z]: [u32; 3],
   ) {
     if set_pipe {
       pass.set_pipeline(kernel);
     }
     pass.set_bind_group(0, group, &[]);
-    pass.set_immediates(0, bytemuck::cast_slice(params));
-    pass.dispatch_workgroups(x as u32, y as u32, z as u32);
+    pass.set_immediates(0, params);
+    pass.dispatch_workgroups(x, y, z);
   }
 
   /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a`.
@@ -906,17 +958,26 @@ impl<'a> Pass<'a> {
   ) {
     let [n, cols] = args.cache;
     let [heads, hd, group] = args.heads;
-    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let scale_f32 = 1.0 / (hd as f32).sqrt();
+    let scale = scale_f32.to_bits();
     let k = self.gpu.decoder();
     if rows >= 16
-      && super::flash_causal_shape_ok(heads, group, hd)
+      && let Some(shape) = kernels::Shape::new(heads, group, hd)
       && let Some(fc) = &k.flash_causal
+      && self.run_op(
+        fc,
+        &kernels::FlashCausalBind { q, kv, o },
+        &kernels::FlashCausalParams {
+          rows: rows as u32,
+          pos: (n - rows) as u32,
+          cols: cols as u32,
+          stride: stride as u32,
+          shape,
+          scale: scale_f32,
+          kv_off: kv_off as u32,
+        },
+      )
     {
-      let pos = n - rows;
-      let shape = (heads as u32) | ((group as u32) << 16) | ((hd as u32) << 24);
-      let params =
-        [rows as u32, pos as u32, cols as u32, stride as u32, shape, scale, kv_off as u32];
-      self.run(fc, &[q, kv, o], &params, [rows.div_ceil(32), heads, 1]);
       return;
     }
     let per = (len / attend_len(n, heads, hd)).max(1);
@@ -1058,7 +1119,16 @@ impl<'a> Pass<'a> {
       return self.run(flash, buffers, &params[..7], [t.div_ceil(q_tile), heads, 1]);
     }
     self.run(&k.scores, &[qk, pos, s], &params, [tiles, tiles, heads]);
-    self.run(&k.softmax, &[s], &params[..1], [t, heads, 1]);
+    self
+      .run_typed(
+        kernels::SoftmaxKernel,
+        &k.softmax_abi,
+        &k.softmax,
+        (),
+        &kernels::SoftmaxBind { s },
+        &kernels::SoftmaxParams { t: t as u32, heads: heads as u32 },
+      )
+      .unwrap_or_else(|e| panic!("portable softmax failed: {e}"));
     self.run(&k.values, &[s, v, o], &params, [tiles, heads, 1]);
   }
 

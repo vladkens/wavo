@@ -232,7 +232,6 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     ("relative_16k", relative_16k_source(), f16_caps),
     ("relative_f16", relative_f16_source(), subgroup_caps),
     ("flash_sg", flash_sg_source(), subgroup_caps),
-    ("flash_causal", flash_causal_source(), subgroup_caps),
     ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
     ("ops_fast", ops_fast_source(), subgroup_caps),
     ("attention_fast", attention_fast_source(), f32_coop_caps),
@@ -273,6 +272,10 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
       let label = format!("{name}({red:?})");
       check_shader(&label, &src, caps, &[]);
     }
+  }
+
+  for def in crate::gpu::kernels::ALL {
+    check_shader(def.name, &def.wgsl(), def.needs.to_naga(), &[]);
   }
 }
 
@@ -581,6 +584,11 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     // Lazy decoder module, lazy ops_test module, and explicit GemvCache bind-group layout.
     let _ = gpu.decoder();
     let _ = gpu.kernels.ops_test(&gpu.device);
+    assert!(
+      gpu.kernels.softmax.get(&gpu.device, &gpu.kernels.softmax_abi.layout, ()).is_ok(),
+      "{}: softmax slot missing",
+      profile.name
+    );
     assert_no_failure(profile.name, &gpu);
     assert!(
       !gpu
@@ -615,8 +623,10 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
             .unwrap_or_else(|e| panic!("{}: relative_f16 failed: {e}", profile.name));
           compile_pipeline(&gpu.device, &flash_sg_source(), "flash")
             .unwrap_or_else(|e| panic!("{}: flash_sg failed: {e}", profile.name));
-          compile_pipeline(&gpu.device, &flash_causal_source(), "flash_causal")
-            .unwrap_or_else(|e| panic!("{}: flash_causal failed: {e}", profile.name));
+          let facts = crate::gpu::kernel::Facts::from_device(&gpu.device, gpu.subgroups);
+          let mut skipped = Vec::new();
+          let fc = crate::gpu::kernels::FLASH_CAUSAL.choose(&gpu.device, &facts, &mut skipped);
+          assert!(fc.is_some(), "{}: flash_causal rejected: {skipped:?}", profile.name);
         }
       }
       KernelPlan::Matrix8(gemm) => {
@@ -810,6 +820,16 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
       assert!(!src.contains(op), "{name} contains subgroup op `{op}`");
     }
   }
+  for def in crate::gpu::kernels::ALL {
+    if def.needs == crate::gpu::kernel::Caps::PORTABLE {
+      let src = def.wgsl();
+      for op in subgroup_ops {
+        assert!(!src.contains(op), "portable kernel {} contains subgroup op `{op}`", def.name);
+      }
+      assert!(!src.contains("enable f16;"), "portable kernel {} contains `enable f16;`", def.name);
+      assert!(!src.contains("tanh("), "portable kernel {} contains FXC-unsafe `tanh(`", def.name);
+    }
+  }
 }
 
 pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
@@ -864,4 +884,217 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
     assert_eq!(tiger.matches(entry).count(), 1, "tiger: expected 1 `{entry}`");
   }
   assert_eq!(tiger.matches("zero_qkv_pad(").count(), 3, "tiger: def + 2 calls");
+}
+
+pub(crate) fn kernel_frag_dedup_packed_and_interface() {
+  use crate::gpu::kernel::{Caps, Def, Frag, Interface, Kernel, msl_params};
+  use crate::gpu::kernels::{
+    FlashCausal, FlashCausalKernel, FlashCausalParams, PV_ACC, REDUCE256, Shape, SoftmaxParams,
+  };
+
+  // Diamond DAG: shared leaf `A` is referenced via both `B` and `C`, emitted once before both.
+  static A: Frag = Frag { src: "fn leaf_a() -> u32 { return 1u; }", uses: &[] };
+  static B: Frag = Frag { src: "fn mid_b() -> u32 { return leaf_a(); }", uses: &[&A] };
+  static C: Frag = Frag { src: "fn mid_c() -> u32 { return leaf_a(); }", uses: &[&A] };
+  static DIAMOND: Def = Def {
+    name: "diamond",
+    body: "@compute @workgroup_size(WG) fn main() { let _ = mid_b() + mid_c(); }",
+    uses: &[&B, &C],
+    needs: Caps::PORTABLE,
+    wg: 1,
+    params: &[],
+    binds: &[],
+    variants: 1,
+    constants: |_, _| {},
+  };
+  let wgsl = DIAMOND.wgsl();
+  assert_eq!(wgsl.matches("fn leaf_a(").count(), 1, "diamond leaf duplicated:\n{wgsl}");
+  let pos_a = wgsl.find("fn leaf_a(").unwrap();
+  let pos_b = wgsl.find("fn mid_b(").unwrap();
+  let pos_c = wgsl.find("fn mid_c(").unwrap();
+  assert!(pos_a < pos_b && pos_a < pos_c, "diamond dependency order wrong:\n{wgsl}");
+
+  // Checked bit-field packing: valid extremes round-trip, any overflow yields `None`.
+  let s = Shape::new(8, 2, 128).expect("valid shape");
+  assert_eq!((s.heads(), s.group(), s.hd()), (8, 2, 128));
+  let max = Shape::new(0xffff, 0xff, 0xff).expect("max shape");
+  assert_eq!((max.heads(), max.group(), max.hd()), (0xffff, 0xff, 0xff));
+  assert!(Shape::new(0x1_0000, 1, 64).is_none());
+  assert!(Shape::new(8, 0x100, 64).is_none());
+  assert!(Shape::new(8, 1, 0x100).is_none());
+
+  // Immediate layout sizes and MSL struct generation.
+  assert_eq!(std::mem::size_of::<FlashCausalParams>(), 28);
+  assert_eq!(std::mem::size_of::<SoftmaxParams>(), 8);
+  assert!(std::mem::size_of::<FlashCausalParams>() <= crate::gpu::kernel::MAX_IMMEDIATES);
+  assert_eq!(
+    msl_params(FlashCausal::PARAMS),
+    "struct Params {\n  uint rows;\n  uint pos;\n  uint cols;\n  uint stride;\n  uint shape;\n  float scale;\n  uint kv_off;\n};\n"
+  );
+
+  // Split fragments stay in sync with `shader::emit`.
+  let norm = |s: &str| {
+    s.lines()
+      .map(str::trim)
+      .filter(|l| !l.is_empty() && !l.starts_with("//"))
+      .collect::<Vec<_>>()
+      .join("\n")
+  };
+  let want_reduce = format!(
+    "var<workgroup> red: array<f32, 256>;\n{}",
+    emit::emit_reduce("reduce", 256, "red", emit::ReduceOp::Dynamic, Reduction::Portable)
+  );
+  assert_eq!(norm(REDUCE256.src), norm(&want_reduce), "reduce256.wgsl drifted from emit_reduce");
+
+  let want_pv = emit::emit_pv_acc("pv_acc_fk", "fk", true, None);
+  assert_eq!(norm(PV_ACC.src), norm(&want_pv), "pv_acc.wgsl drifted from emit_pv_acc");
+
+  // Strict capability gate rejects subgroup kernels when declared portable.
+  let fc_src = FlashCausalKernel::DEF.wgsl();
+  let module = naga::front::wgsl::parse_str(&fc_src).expect("flash_causal parses");
+  assert!(
+    Validator::new(ValidationFlags::all(), Caps::PORTABLE.to_naga()).validate(&module).is_err(),
+    "flash_causal unexpectedly validated without SUBGROUP"
+  );
+  Validator::new(ValidationFlags::all(), Caps::SUBGROUP.to_naga())
+    .validate(&module)
+    .expect("flash_causal validates with SUBGROUP");
+}
+
+pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
+  use wgpu::{Backend, DeviceType, Features};
+
+  use crate::gpu::kernel::{Abi, Candidate, Caps, Def, Facts, Interface, Op, Rejection, Slots};
+  use crate::gpu::kernels::{
+    FLASH_CAUSAL, FlashCausalBind, FlashCausalParams, Shape, Softmax, SoftmaxBind, SoftmaxKernel,
+    SoftmaxParams,
+  };
+  use crate::gpu::pass::Pass;
+
+  let features = Features::IMMEDIATES | Features::SUBGROUP | Features::SHADER_F16;
+  let adapter = noop_adapter(features, noop_limits(32768, 16), DeviceType::IntegratedGpu, [32, 32]);
+  let info = wgpu::AdapterInfo {
+    name: "noop subgroup".into(),
+    backend: Backend::Vulkan,
+    device_type: DeviceType::IntegratedGpu,
+    subgroup_min_size: 32,
+    subgroup_max_size: 32,
+    ..wgpu::AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan)
+  };
+  let facts = AdapterFacts::from_adapter(&adapter, &info);
+  let plan = KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: true };
+  let gpu = Gpu::from_plan(&adapter, &info, &facts, plan).expect("noop subgroup device");
+
+  #[derive(Clone, Copy)]
+  struct BrokenKernel;
+  impl crate::gpu::kernel::Kernel for BrokenKernel {
+    type Abi = Softmax;
+    type Axis = ();
+    const DEF: &'static Def = &Def {
+      name: "broken_softmax",
+      body: "@compute @workgroup_size(1) fn main() { let x: u32 = true; }",
+      uses: &[],
+      needs: Caps::PORTABLE,
+      wg: 1,
+      params: <Softmax as Interface>::PARAMS,
+      binds: <Softmax as Interface>::BINDS,
+      variants: 1,
+      constants: |_, _| {},
+    };
+
+    fn grid(p: &SoftmaxParams) -> [u32; 3] {
+      [p.t, p.heads, 1]
+    }
+  }
+
+  static SOFTMAX_TIERS: Op<Softmax> = Op(&[
+    Candidate::of::<BrokenKernel>(Some(KernelId::FlashCausal), |_| Ok(()), |_| true),
+    Candidate::of::<SoftmaxKernel>(
+      None,
+      |f| {
+        if f.caps.has(Caps::SUBGROUP) && f.min_subgroup >= 32 {
+          Ok(())
+        } else {
+          Err("subgroups under 32 lanes")
+        }
+      },
+      |p| p.t >= 32,
+    ),
+    Candidate::of::<SoftmaxKernel>(None, |_| Ok(()), |_| true),
+  ]);
+
+  let sg32 = Facts { caps: Caps::SUBGROUP, min_subgroup: 32, max_subgroup: 32, max_lds: 32768 };
+  let sg8 = Facts { caps: Caps::SUBGROUP, min_subgroup: 8, max_subgroup: 8, max_lds: 32768 };
+  let portable = Facts { caps: Caps::PORTABLE, min_subgroup: 0, max_subgroup: 0, max_lds: 16384 };
+
+  // Tier-chain compile error preserves `KernelRejection`, then falls back to the portable tier.
+  let mut skipped = Vec::new();
+  let active = SOFTMAX_TIERS.choose(&gpu.device, &sg32, &mut skipped).expect("fallback kept");
+  assert_eq!(skipped.len(), 1);
+  assert_eq!(skipped[0].0.name, "broken_softmax");
+  let kr = skipped[0].1.kernel_rejection().expect("tracked compile error yields KernelRejection");
+  assert_eq!(kr.kernel, KernelId::FlashCausal);
+  assert!(matches!(kr.reason, RejectionReason::Compile(ref msg) if !msg.is_empty()));
+  let pick64 = active.pick(&SoftmaxParams { t: 64, heads: 2 }).expect("t=64 picked");
+  assert!(std::ptr::eq(pick64.0.candidate, &SOFTMAX_TIERS.0[1]));
+  assert_eq!(pick64.1, [64, 2, 1]);
+  let pick8 = active.pick(&SoftmaxParams { t: 8, heads: 2 }).expect("t=8 picked");
+  assert!(std::ptr::eq(pick8.0.candidate, &SOFTMAX_TIERS.0[2]));
+  assert_eq!(pick8.1, [8, 2, 1]);
+
+  // `DoesNotFit` and `MissingCaps` stay distinct typed rejections without polluting
+  // `KernelRejection`.
+  let mut skipped_sg8 = Vec::new();
+  assert!(FLASH_CAUSAL.choose(&gpu.device, &sg8, &mut skipped_sg8).is_some());
+  assert!(skipped_sg8.is_empty(), "8-lane aligned subgroups fit flash_causal");
+
+  let mut skipped_sg4 = Vec::new();
+  let sg4 = Facts { caps: Caps::SUBGROUP, min_subgroup: 4, max_subgroup: 32, max_lds: 32768 };
+  assert!(FLASH_CAUSAL.choose(&gpu.device, &sg4, &mut skipped_sg4).is_none());
+  assert!(matches!(skipped_sg4.as_slice(), [(_, Rejection::DoesNotFit(_))]));
+  assert!(skipped_sg4[0].1.kernel_rejection().is_none());
+
+  let mut skipped_port = Vec::new();
+  assert!(FLASH_CAUSAL.choose(&gpu.device, &portable, &mut skipped_port).is_none());
+  assert!(matches!(skipped_port.as_slice(), [(_, Rejection::MissingCaps(Caps::SUBGROUP))]));
+  assert!(skipped_port[0].1.kernel_rejection().is_none());
+
+  // Lazy `Slots<K>` caches failures without leaking uncaptured errors.
+  let broken_abi = Abi::<Softmax>::new(&gpu.device);
+  let broken_slots = Slots::<BrokenKernel>::new();
+  let err1 = broken_slots.get(&gpu.device, &broken_abi.layout, ()).expect_err("broken fails");
+  let err2 = broken_slots.get(&gpu.device, &broken_abi.layout, ()).expect_err("cached failure");
+  assert_eq!(err1, err2);
+  assert!(matches!(err1, RejectionReason::Compile(msg) if !msg.is_empty()));
+
+  // Typed `Pass::run_op` and `Pass::run_typed` execute cleanly on noop.
+  let (q, kv, o, s) = (gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096));
+  let mut fc_skipped = Vec::new();
+  let fc = FLASH_CAUSAL.choose(&gpu.device, &sg32, &mut fc_skipped).expect("flash_causal compiles");
+  assert!(fc_skipped.is_empty());
+  let mut groups = crate::gpu::Groups::new();
+  let mut pass = Pass::new(&gpu, &mut groups, 1);
+  let shape = Shape::new(8, 1, 128).expect("valid shape");
+  assert!(pass.run_op(
+    &fc,
+    &FlashCausalBind { q: &q, kv: &kv, o: &o },
+    &FlashCausalParams { rows: 32, pos: 0, cols: 128, stride: 1024, shape, scale: 0.1, kv_off: 0 },
+  ));
+  assert!(!pass.run_op(
+    &fc,
+    &FlashCausalBind { q: &q, kv: &kv, o: &o },
+    &FlashCausalParams { rows: 8, pos: 0, cols: 128, stride: 1024, shape, scale: 0.1, kv_off: 0 },
+  ));
+  pass
+    .run_typed(
+      SoftmaxKernel,
+      &gpu.kernels.softmax_abi,
+      &gpu.kernels.softmax,
+      (),
+      &SoftmaxBind { s: &s },
+      &SoftmaxParams { t: 16, heads: 2 },
+    )
+    .expect("softmax dispatch ok");
+  drop(pass.into_encoder());
+  assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
 }

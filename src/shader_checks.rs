@@ -39,3 +39,13 @@ fn portable_sources_contain_no_subgroup_ops_or_tanh() {
 fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   shader_checks::pass3_shared_helpers_and_tiger_templates_are_wired();
 }
+
+#[test]
+fn kernel_frag_dedup_packed_and_interface() {
+  shader_checks::kernel_frag_dedup_packed_and_interface();
+}
+
+#[test]
+fn kernel_op_tiers_and_slots_on_noop() {
+  shader_checks::kernel_op_tiers_and_slots_on_noop();
+}

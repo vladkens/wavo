@@ -3,6 +3,8 @@
 use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
+use super::kernel::{Abi, ActiveOp, Slots};
+use super::kernels::{FlashCausal, Softmax, SoftmaxKernel};
 use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
 use super::pipelines::{GemvCache, LazyByWeight};
 use super::shader::{self, FastStage, Reduction, WtStaging};
@@ -10,6 +12,7 @@ use super::{
   Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES, module,
   pipeline,
 };
+use crate::{Error, Result};
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +301,8 @@ pub(super) struct Portable {
   pub(super) relative: Option<Pipeline>,
   pub(super) relative_queries: usize,
   pub(super) scores: Pipeline,
-  pub(super) softmax: Pipeline,
+  pub(super) softmax_abi: Abi<Softmax>,
+  pub(super) softmax: Slots<SoftmaxKernel>,
   pub(super) values: Pipeline,
   pub(super) depthwise: Pipeline,
   pub(super) first_depthwise: Pipeline,
@@ -464,7 +468,7 @@ impl Portable {
   pub(super) fn new(
     device: &wgpu::Device,
     gemm_mode: PortableGemmMode,
-  ) -> (Self, Vec<KernelRejection>) {
+  ) -> Result<(Self, Vec<KernelRejection>)> {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = module(device, &shader::ops_source(Reduction::Portable));
     let attention = module(device, &shader::attention_source());
@@ -502,7 +506,12 @@ impl Portable {
     } else {
       (None, 32)
     };
-    (
+    let softmax_abi = Abi::<Softmax>::new(device);
+    let softmax = Slots::<SoftmaxKernel>::new();
+    if let Err(err) = softmax.get(device, &softmax_abi.layout, ()) {
+      return Err(Error::Gpu(format!("portable softmax failed: {err}")));
+    }
+    Ok((
       Self {
         gemm,
         layer_norm: pipeline(device, &ops, "layer_norm", &[]),
@@ -512,7 +521,8 @@ impl Portable {
         relative,
         relative_queries,
         scores: pipeline(device, &attention, "scores", &[]),
-        softmax: pipeline(device, &ops, "softmax", &[]),
+        softmax_abi,
+        softmax,
         values: pipeline(device, &attention, "values", &[]),
         depthwise: pipeline(device, &spatial, "depthwise", &[]),
         first_depthwise: pipeline(device, &spatial, "first_depthwise", &[]),
@@ -540,7 +550,7 @@ impl Portable {
         tiger: OnceLock::new(),
       },
       rejected,
-    )
+    ))
   }
 
   #[cfg(test)]
@@ -879,7 +889,7 @@ pub(super) struct Decoder {
   pub(super) gemvs: GemvCache,
   pub(super) attend: Pipeline,
   pub(super) combine: Pipeline,
-  pub(super) flash_causal: Option<Pipeline>,
+  pub(super) flash_causal: Option<ActiveOp<FlashCausal>>,
   pub(super) pack: Pipeline,
 }
 

@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
 mod device;
 mod formats;
+mod kernel;
+mod kernels;
 mod pipelines;
 mod shader;
 pub(crate) use device::Vram;
@@ -1039,7 +1041,7 @@ impl Gpu {
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
     // The fast kernels compile on a second thread meanwhile.
-    let ((kernels, mut rejected), (compiled, mut fast_rejected)) = std::thread::scope(|s| {
+    let (portable, (compiled, mut fast_rejected)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
         let mut rejected = Vec::new();
         let compiled = match plan {
@@ -1095,6 +1097,7 @@ impl Gpu {
       });
       (Portable::new(&device, plan.portable_gemm_mode()), compiled.join().unwrap())
     });
+    let (kernels, mut rejected) = portable?;
     rejected.append(&mut fast_rejected);
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
@@ -2087,18 +2090,19 @@ impl Gpu {
         _ => module(device, &shader::gemm_source(WtStaging::F16, red, false)),
       };
       let decode = module(device, &shader::decode_source(red));
-      let flash_causal = (sg_sub
-        && self.subgroups[0] >= 8
-        && self.subgroups[0].is_multiple_of(8)
-        && self.subgroups[1] <= 128
-        && (self.fast.attention.is_some() || self.fast.relative.is_some()))
-      .then(|| {
-        self.keep_lazy(
-          KernelId::FlashCausal,
-          compile_pipeline(device, &shader::flash_causal_source(), "flash_causal"),
-        )
-      })
-      .flatten();
+      let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
+        .then(|| {
+          let facts = kernel::Facts::from_device(device, self.subgroups);
+          let mut skipped = Vec::new();
+          let op = kernels::FLASH_CAUSAL.choose(device, &facts, &mut skipped);
+          for (_, reason) in skipped {
+            if let Some(rejection) = reason.kernel_rejection() {
+              self.record_lazy_rejected(rejection);
+            }
+          }
+          op
+        })
+        .flatten();
       let layer_norm = self.fast.layer_norm_sg.clone().or_else(|| {
         sg.then(|| {
           self.keep_lazy(

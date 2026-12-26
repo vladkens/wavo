@@ -4,7 +4,7 @@
 
 use super::Reduction;
 
-pub(super) const STORE_FP: &str = "\
+pub(in crate::gpu) const STORE_FP: &str = "\
 fn store_fp(lx: u32, ly: u32, e0: vec4<f32>, e1: vec4<f32>) {
   fp[4u * lx * 16u + ly] = vec2(e0.x, e1.x);
   fp[(4u * lx + 1u) * 16u + ly] = vec2(e0.y, e1.y);
@@ -12,7 +12,7 @@ fn store_fp(lx: u32, ly: u32, e0: vec4<f32>, e1: vec4<f32>) {
   fp[(4u * lx + 3u) * 16u + ly] = vec2(e0.w, e1.w);
 }";
 
-pub(super) const PV_OUT_STRUCT: &str = "\
+pub(in crate::gpu) const PV_OUT_STRUCT: &str = "\
 struct PvOut {
   a0: vec4<f32>,
   b0: vec4<f32>,

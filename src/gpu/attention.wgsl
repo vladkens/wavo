@@ -2,7 +2,7 @@
 // Portable multi-head attention (ch = heads · head_dim), over a head in blocks of up to 64
 // (scores) or 128 (values) of its dims; flash and relative take heads of up to 128. The projections
 // are rows of `stride` floats with q at 0 and k at ch: [q | k], or [q + u | k | v | q + v] for
-// relative positions. scores writes scale · q·k into s [heads][t][t], softmax (in ops.wgsl)
+// relative positions. scores writes scale · q·k into s [heads][t][t], softmax (in kernels/softmax.wgsl)
 // normalizes each row in place, values computes o [t][ch] = s·v. For relative positions, scores
 // adds (q + v)_i·P[j − i + t − 1] before the scale, P being the projected positions [2t − 1][ch]
 // from row 16 on (row 16 + r is position t − 1 − r). flash and relative compute the same without

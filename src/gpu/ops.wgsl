@@ -106,31 +106,6 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   }
 }
 
-// Softmax of each row of s [heads][t][t] in place (see attention.wgsl).
-
-@group(0) @binding(0) var<storage, read_write> sm_s: array<f32>;
-
-// One workgroup per row (query wg.x, head wg.y).
-@compute @workgroup_size(256)
-fn softmax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let base = (wg.y * p.t + wg.x) * p.t;
-  var mx = -3.0e38;
-  for (var j = lid; j < p.t; j += 256u) {
-    mx = max(mx, sm_s[base + j]);
-  }
-  mx = reduce(mx, lid, true);
-  var sum = 0.0;
-  for (var j = lid; j < p.t; j += 256u) {
-    let e = exp(sm_s[base + j] - mx);
-    sm_s[base + j] = e;
-    sum += e;
-  }
-  let inv = 1.0 / reduce(sum, lid, false);
-  for (var j = lid; j < p.t; j += 256u) {
-    sm_s[base + j] *= inv;
-  }
-}
-
 // Rotary embedding in place over rows x [t][ch]: in the first p.stride heads, for 2i < p.kernel,
 // the pair (2i, 2i + 1) (GPT-J, `GGML_ROPE_TYPE_NORMAL`), or with p.layer_norm = 1 the pair
 // (i, i + p.kernel / 2) (GPT-NeoX), rotates by row r's position p.pad + r, from a table of

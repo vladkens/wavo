@@ -5,8 +5,8 @@ use super::emit::{
   PV_OUT_STRUCT, ReduceOp, STORE_FP, emit_attn_params, emit_ops_params, emit_pv_acc, emit_reduce,
 };
 use super::{
-  ACTIVATIONS, ARGMAX, FLASH_SG_TILE, HALF, HALF_PACK4, LANE_REDUCE8, OPS_COMMON, OPS_NORM_CONV,
-  ROPE, Reduction, assemble,
+  ACTIVATIONS, ARGMAX, FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, OPS_COMMON, OPS_NORM_CONV, ROPE,
+  Reduction, assemble,
 };
 
 const ATTENTION_BODY: &str = include_str!("../attention.wgsl");
@@ -14,7 +14,6 @@ const ATTENTION_FAST_BODY: &str = include_str!("../attention_fast.wgsl");
 const FLASH_COOP8_BODY: &str = include_str!("../flash.wgsl");
 const FLASH_F16_BODY: &str = include_str!("../flash_f16.wgsl");
 const FLASH_SG_BODY: &str = include_str!("../flash_sg.wgsl");
-const FLASH_CAUSAL_BODY: &str = include_str!("../flash_causal.wgsl");
 #[cfg(test)]
 const REL_ATTN_STREAM_SG_BODY: &str = include_str!("../rel_attn_stream_sg.wgsl");
 const RELATIVE_F16_BODY: &str = include_str!("../relative_f16.wgsl");
@@ -60,23 +59,6 @@ pub(in crate::gpu) fn flash_sg_source() -> String {
       LANE_REDUCE8,
       FLASH_SG_TILE,
       FLASH_SG_BODY,
-      STORE_FP,
-      PV_OUT_STRUCT,
-      &pv_fk,
-    ],
-  )
-}
-
-pub(in crate::gpu) fn flash_causal_source() -> String {
-  let pv_fk = emit_pv_acc("pv_acc_fk", "fk", true, None);
-  assemble(
-    &[],
-    &[
-      HALF,
-      HALF_PACK4,
-      LANE_REDUCE8,
-      FLASH_SG_TILE,
-      FLASH_CAUSAL_BODY,
       STORE_FP,
       PV_OUT_STRUCT,
       &pv_fk,

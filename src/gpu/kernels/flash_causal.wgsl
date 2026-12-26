@@ -4,23 +4,6 @@
 // f16-packed queries shared via subgroupShuffle, 8 KiB total LDS (tiled in 64-dim halves for
 // head_dim <= 128), exp2 softmax, and 8-lane subgroup reductions.
 
-struct Params {
-  rows: u32,
-  pos: u32,
-  cols: u32,
-  stride: u32,
-  // heads (bits 0..16) | group (bits 16..24) | hd (bits 24..32), kept <= 32 B for max_immediate_size.
-  shape: u32,
-  scale: f32,
-  kv_off: u32,
-}
-
-var<immediate> p: Params;
-
-@group(0) @binding(0) var<storage, read> fc_q: array<f32>;
-@group(0) @binding(1) var<storage, read> fc_kv: array<u32>;
-@group(0) @binding(2) var<storage, read_write> fc_o: array<f32>;
-
 fn load_q_chunk(c0: u32, r: u32, hd: u32, stride: u32, h_off: u32, lx: u32) -> vec4<u32> {
   let d = 4u * (c0 + lx);
   var x = vec4(0.0);
@@ -29,19 +12,19 @@ fn load_q_chunk(c0: u32, r: u32, hd: u32, stride: u32, h_off: u32, lx: u32) -> v
     if (r < p.rows) {
       let a = r * stride + h_off + d;
       x = vec4(
-        to_half(fc_q[a]),
-        to_half(fc_q[a + 1u]),
-        to_half(fc_q[a + 2u]),
-        to_half(fc_q[a + 3u]),
+        to_half(q[a]),
+        to_half(q[a + 1u]),
+        to_half(q[a + 2u]),
+        to_half(q[a + 3u]),
       );
     }
     if (r + 1u < p.rows) {
       let b = (r + 1u) * stride + h_off + d;
       y = vec4(
-        to_half(fc_q[b]),
-        to_half(fc_q[b + 1u]),
-        to_half(fc_q[b + 2u]),
-        to_half(fc_q[b + 3u]),
+        to_half(q[b]),
+        to_half(q[b + 1u]),
+        to_half(q[b + 2u]),
+        to_half(q[b + 3u]),
       );
     }
   }
@@ -68,10 +51,10 @@ fn load_k_half(
     var w3 = 0u;
     if (pair < pairs) {
       let at = p.kv_off + k0 + pair * p.cols + k_base;
-      if (k_base < max_key) { w0 = fc_kv[at]; }
-      if (k_base + 1u < max_key) { w1 = fc_kv[at + 1u]; }
-      if (k_base + 2u < max_key) { w2 = fc_kv[at + 2u]; }
-      if (k_base + 3u < max_key) { w3 = fc_kv[at + 3u]; }
+      if (k_base < max_key) { w0 = kv[at]; }
+      if (k_base + 1u < max_key) { w1 = kv[at + 1u]; }
+      if (k_base + 2u < max_key) { w2 = kv[at + 2u]; }
+      if (k_base + 3u < max_key) { w3 = kv[at + 3u]; }
     }
     fk[(2u * lp) * 8u + kq] = vec2((w0 & 0xffffu) | (w1 << 16u), (w2 & 0xffffu) | (w3 << 16u));
     fk[(2u * lp + 1u) * 8u + kq] =
@@ -95,7 +78,7 @@ fn load_v_half(
     var v = vec2(0u);
     if (j0 + vr < max_key && pi + 1u < pairs) {
       let at = p.kv_off + v0 + (j0 + vr) * kv_pairs + pi;
-      v = vec2(fc_kv[at], fc_kv[at + 1u]);
+      v = vec2(kv[at], kv[at + 1u]);
     }
     fk[e] = v;
   }
@@ -103,32 +86,32 @@ fn load_v_half(
 
 fn store_o4(dst: u32, col: u32, hd: u32, v: vec4<f32>) {
   if (col + 3u < hd) {
-    fc_o[dst + col] = v.x;
-    fc_o[dst + col + 1u] = v.y;
-    fc_o[dst + col + 2u] = v.z;
-    fc_o[dst + col + 3u] = v.w;
+    o[dst + col] = v.x;
+    o[dst + col + 1u] = v.y;
+    o[dst + col + 2u] = v.z;
+    o[dst + col + 3u] = v.w;
   }
 }
 
-@compute @workgroup_size(128)
-fn flash_causal(
+@compute @workgroup_size(WG)
+fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(subgroup_id) sg_id: u32,
   @builtin(subgroup_invocation_id) sg_lane: u32,
   @builtin(subgroup_size) sg_size: u32,
 ) {
   let lid = sg_id * sg_size + sg_lane;
-  let heads = p.shape & 0xffffu;
-  let group = max((p.shape >> 16u) & 0xffu, 1u);
-  let hd = (p.shape >> 24u) & 0xffu;
+  let heads = shape_heads(p.shape);
+  let group = max(shape_group(p.shape), 1u);
+  let hd = shape_hd(p.shape);
   let pairs = hd / 2u;
   let h4 = hd / 4u;
   let q0 = wg.x * 32u;
   let h = wg.y;
-  let kv = h / group;
-  let k0 = kv * pairs * p.cols;
+  let kvh = h / group;
+  let k0 = kvh * pairs * p.cols;
   let kv_pairs = (heads / group) * pairs;
-  let v0 = kv_pairs * p.cols + kv * pairs;
+  let v0 = kv_pairs * p.cols + kvh * pairs;
   let h_off = h * hd;
 
   let lx = lid & 7u;
