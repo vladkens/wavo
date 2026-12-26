@@ -28,6 +28,7 @@ var<immediate> p: Params;
 @group(0) @binding(0) var<storage, read> at_q: array<f32>;
 @group(0) @binding(1) var<storage, read> at_kv: array<u32>;
 @group(0) @binding(2) var<storage, read_write> at_part: array<f32>;
+@group(0) @binding(3) var<storage, read_write> at_o: array<f32>;
 
 // Keys per workgroup.
 const KEYS: u32 = 256u;
@@ -61,7 +62,8 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
 // keys c·KEYS.. up to n − R + 1 + r (causal: the last row reads n), those of K/V head h / group: the
 // scores' maximum m, the sum l of exp(score − m) and the sum of exp(score − m)·V, as part
 // [r][h][c][head_dim + 2]: the sums of V, then m and l. `combine` merges the parts of each head of
-// each row. The query is rounded to f16, as the reference's flash attention stores it.
+// each row; with one part per head (n ≤ KEYS) the workgroup writes o itself, as `combine` would.
+// The query is rounded to f16, as the reference's flash attention stores it.
 @compute @workgroup_size(256)
 fn attend(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -89,9 +91,21 @@ fn attend(
   }
   var x = -3.0e38;
   if (lid < n) {
+    // 8 loads in flight at a time, summed in order.
     var acc = 0.0;
-    for (var i = 0u; i < pairs; i++) {
-      let k = unpack2x16float(at_kv[k0 + i * p.cols + j0 + lid]);
+    let at = k0 + j0 + lid;
+    var i = 0u;
+    for (; i + 8u <= pairs; i += 8u) {
+      var k: array<vec2<f32>, 8>;
+      for (var u = 0u; u < 8u; u++) {
+        k[u] = unpack2x16float(at_kv[at + (i + u) * p.cols]);
+      }
+      for (var u = 0u; u < 8u; u++) {
+        acc += q[2u * (i + u)] * k[u].x + q[2u * (i + u) + 1u] * k[u].y;
+      }
+    }
+    for (; i < pairs; i++) {
+      let k = unpack2x16float(at_kv[at + i * p.cols]);
       acc += q[2u * i] * k.x + q[2u * i + 1u] * k.y;
     }
     x = acc * p.scale;
@@ -109,20 +123,38 @@ fn attend(
   let g = lid / pairs;
   var o = vec2(0.0);
   if (g < groups) {
-    for (var j = g; j < n; j += groups) {
+    // 4 loads in flight at a time, summed in order.
+    var j = g;
+    for (; j + 3u * groups < n; j += 4u * groups) {
+      var v: array<vec2<f32>, 4>;
+      for (var u = 0u; u < 4u; u++) {
+        v[u] = unpack2x16float(at_kv[v0 + (j0 + j + u * groups) * v_stride + c]);
+      }
+      for (var u = 0u; u < 4u; u++) {
+        o += s[j + u * groups] * v[u];
+      }
+    }
+    for (; j < n; j += groups) {
       o += s[j] * unpack2x16float(at_kv[v0 + (j0 + j) * v_stride + c]);
     }
   }
   rv[lid] = o;
   workgroupBarrier();
-  let part = ((r * num_workgroups.y + h) * ((p.n + KEYS - 1u) / KEYS) + wg.x) * (hd + 2u);
+  let parts = (p.n + KEYS - 1u) / KEYS;
+  let part = ((r * num_workgroups.y + h) * parts + wg.x) * (hd + 2u);
   if (lid < pairs) {
     var t = vec2(0.0);
     for (var k = 0u; k < groups; k++) {
       t += rv[k * pairs + lid];
     }
-    at_part[part + 2u * lid] = t.x;
-    at_part[part + 2u * lid + 1u] = t.y;
+    if (parts == 1u) {
+      let at = ((p.src + r) * num_workgroups.y + h) * hd + 2u * lid;
+      at_o[at] = t.x / l;
+      at_o[at + 1u] = t.y / l;
+    } else {
+      at_part[part + 2u * lid] = t.x;
+      at_part[part + 2u * lid + 1u] = t.y;
+    }
   }
   if (lid == 0u) {
     at_part[part + hd] = m;

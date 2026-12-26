@@ -38,15 +38,15 @@ transcribe.cpp runs with `--timestamps segment`: by default it also times each w
 
 | Engine | On | 5s phrase | Long audio | Energy |
 |---|---|---:|---:|---:|
+| wavo | GPU | 0.47s | 21× | 1572J |
 | transcribe.cpp 0.6.0 | GPU | 0.49s | 19× | 2137J |
-| wavo | GPU | 0.54s | 19× | 1536J |
 
 ## Qwen3-ASR 1.7B, English
 
 | Engine | On | 5s phrase | Long audio | Energy |
 |---|---|---:|---:|---:|
+| wavo | GPU | 1.02s | 9× | 3659J |
 | transcribe.cpp 0.6.0 | GPU | 0.89s | 9× | 4699J |
-| wavo | GPU | 1.20s | 8× | 3701J |
 
 Neither is told the language. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
 

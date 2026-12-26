@@ -11,6 +11,7 @@ struct Params {
   e: u32,
   f: u32,
   g: u32,
+  h: u32,
 }
 
 var<immediate> p: Params;
@@ -34,7 +35,8 @@ fn total(v: f32, lid: u32) -> f32 {
 // Head wg.x of row wg.y in place: x · w / √(mean(x²) + eps) over its hd values, then with g = 1
 // rotated as GPT-NeoX does, the pairs (i, i + hd/2) by the table's [position][cos | sin] of hd/2
 // frequencies each, at position f + wg.y. a: floats per row, b: the first head's first float,
-// c: hd, d: eps bits, e: the norm's offset in w, f: the first position, g: 1 to rotate.
+// c: hd, d: eps bits, e: the norm's offset in w, f: the first position, g: 1 to rotate, h: the
+// first head normed by the hd values after e instead (k's heads after q's).
 
 @group(0) @binding(0) var<storage, read_write> hn_x: array<f32>;
 @group(0) @binding(1) var<storage, read> hn_w: array<f32>;
@@ -45,6 +47,7 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let hd = p.c;
   let half = hd / 2u;
   let at = wg.y * p.a + p.b + wg.x * hd;
+  let e = select(p.e, p.e + hd, wg.x >= p.h);
   var s = 0.0;
   for (var i = lid; i < hd; i += 64u) {
     let v = hn_x[at + i];
@@ -53,8 +56,8 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let r = 1.0 / sqrt(total(s, lid) / f32(hd) + bitcast<f32>(p.d));
   let t = (p.f + wg.y) * hd;
   for (var i = lid; i < half; i += 64u) {
-    let x0 = hn_x[at + i] * r * hn_w[p.e + i];
-    let x1 = hn_x[at + half + i] * r * hn_w[p.e + half + i];
+    let x0 = hn_x[at + i] * r * hn_w[e + i];
+    let x1 = hn_x[at + half + i] * r * hn_w[e + half + i];
     if (p.g == 1u) {
       let cs = hn_t[t + i];
       let sn = hn_t[t + half + i];
