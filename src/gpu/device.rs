@@ -465,6 +465,7 @@ pub fn debug_tiers(adapter: &wgpu::Adapter) -> Vec<String> {
   let info = adapter.get_info();
   let limits = adapter.limits();
   let facts = super::kernel::Facts {
+    backend: info.backend,
     caps: super::kernel::Caps::from_features(adapter.features()),
     min_subgroup: info.subgroup_min_size,
     max_subgroup: info.subgroup_max_size,

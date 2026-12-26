@@ -344,7 +344,7 @@ fn failed_gemm_probe() {
     "expected GemmFast probe rejection, got {rejected:?}"
   );
 
-  let facts = kernel::Facts::from_device(&gpu.device, gpu.subgroups, gpu.probed_wave);
+  let facts = gpu.op_facts();
   let compiled = compile_fast(&gpu.device, tier, &facts, &gpu.kernels.ops, None).unwrap();
   let expected_ln = compiled.layer_norm.clone();
   let expected_att = compiled.attention.as_ref().map(|a| a.probe_target().0.clone());

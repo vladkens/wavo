@@ -489,7 +489,8 @@ mod tests {
       pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("noop adapter");
     let rows: Vec<_> = tier_rows(&adapter).collect();
-    assert!(rows.iter().any(|(k, v)| *k == "tier" && v == "flash -> flash_portable: selected"));
+    assert!(rows.iter().any(|(k, v)| *k == "tier" && v == "flash -> flash_portable: eligible"));
+    assert!(rows.iter().all(|(_, v)| !v.contains(": selected")));
     assert!(rows.iter().any(|(k, v)| *k == "tier" && v.contains("missing caps")));
     assert!(rows.iter().any(|(k, v)| *k == "tier" && v.contains("does not fit")));
   }

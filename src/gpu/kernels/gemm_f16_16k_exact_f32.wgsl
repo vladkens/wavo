@@ -1,8 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Indirect exact F32 fallback for compact F32 GEMM.
 
-@group(0) @binding(3) var<storage, read> wf32: array<vec4<f32>>;
-
 @compute @workgroup_size(WG)
 fn main(
   @builtin(workgroup_id) wg: vec3<u32>,

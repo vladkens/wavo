@@ -14,11 +14,11 @@ use super::kernels::{
   self, AttentionFast, Cohere, CompactReset, CompactResetKernel, Decode, F16Rows, FlashCausal,
   FlashCoop8, FlashF16, FlashParams, FlashVec4, Gemm, GemmF16CompactF16Kernel,
   GemmF16CompactF32Kernel, GemmF16CompactQ8Kernel, GemmF16Exact, GemmF16ExactF16Kernel,
-  GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel, GemmF16F32,
-  GemmF16F32Kernel, GemmF16Ovf, GemmF16Q8, GemmF16Q8Kernel, GemmKernels, GemmTile, GemmWideKernel,
-  Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35, RelativeF16, RelativeVec4, Scores,
-  ScoresKernel, Softmax, SoftmaxKernel, Tiger, Values, ValuesKernel, Zap, fast_gemm_constants,
-  fast_gemm_def,
+  GemmF16ExactF32, GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel,
+  GemmF16F32, GemmF16F32Kernel, GemmF16Ovf, GemmF16OvfF32, GemmF16Q8, GemmF16Q8Kernel, GemmKernels,
+  GemmTile, GemmWideKernel, Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35,
+  RelativeF16, RelativeVec4, Scores, ScoresKernel, Softmax, SoftmaxKernel, Tiger, Values,
+  ValuesKernel, Zap, fast_gemm_constants, fast_gemm_def,
 };
 #[cfg(test)]
 use super::pipeline;
@@ -93,6 +93,7 @@ pub(super) struct F16Gemm {
 /// Compact `gemm_f16_16k_*.wgsl` lazy caches and exact overflow fallback.
 pub(super) struct F16CompactGemm {
   pub(super) ovf_abi: Abi<GemmF16Ovf>,
+  pub(super) ovf_f32_abi: Abi<GemmF16OvfF32>,
   pub(super) f32: Slots<GemmF16CompactF32Kernel>,
   pub(super) f16: Slots<GemmF16CompactF16Kernel>,
   pub(super) q8: Slots<GemmF16CompactQ8Kernel>,
@@ -102,21 +103,34 @@ pub(super) struct F16CompactGemm {
 /// Separate exact F32 fallback pipelines for compact `gemm_f16_16k_*.wgsl`.
 pub(super) struct CompactExact {
   pub(super) abi: Abi<GemmF16Exact>,
-  f32: Slots<GemmF16ExactF32Kernel>,
+  pub(super) f32_abi: Abi<GemmF16ExactF32>,
+  pub(super) f32: Slots<GemmF16ExactF32Kernel>,
   f16: Slots<GemmF16ExactF16Kernel>,
   q8: Slots<GemmF16ExactQ8Kernel>,
 }
 
 impl CompactExact {
   fn new(device: &wgpu::Device) -> Self {
-    Self { abi: Abi::new(device), f32: Slots::new(), f16: Slots::new(), q8: Slots::new() }
+    Self {
+      abi: Abi::new(device),
+      f32_abi: Abi::new(device),
+      f32: Slots::new(),
+      f16: Slots::new(),
+      q8: Slots::new(),
+    }
   }
 
-  pub(super) fn get_or_init(&self, device: &wgpu::Device, w: GemmWeight) -> Option<&Pipeline> {
+  pub(super) fn get_or_init(
+    &self,
+    device: &wgpu::Device,
+    w: GemmWeight,
+  ) -> Option<(&Pipeline, &wgpu::BindGroupLayout)> {
     match w {
-      GemmWeight::F32 => self.f32.get(device, &self.abi.layout, ()).ok(),
-      GemmWeight::F16 => self.f16.get(device, &self.abi.layout, ()).ok(),
-      GemmWeight::Q8_0 => self.q8.get(device, &self.abi.layout, ()).ok(),
+      GemmWeight::F32 => {
+        Some((self.f32.get(device, &self.f32_abi.layout, ()).ok()?, &self.f32_abi.bgl))
+      }
+      GemmWeight::F16 => Some((self.f16.get(device, &self.abi.layout, ()).ok()?, &self.abi.bgl)),
+      GemmWeight::Q8_0 => Some((self.q8.get(device, &self.abi.layout, ()).ok()?, &self.abi.bgl)),
       _ => None,
     }
   }
@@ -131,7 +145,7 @@ impl CompactExact {
 pub(super) struct OverflowGuard {
   pub(super) ind: Buffer,
   pub(super) bits: Buffer,
-  pub(super) reset_abi: Abi<CompactReset>,
+  pub(super) reset_bg: wgpu::BindGroup,
   pub(super) reset: Pipeline,
 }
 
@@ -156,7 +170,14 @@ impl OverflowGuard {
       b.unmap();
       b
     };
+    let ind = make(16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT);
+    let bits = make((Self::WORDS * 4) as u64, wgpu::BufferUsages::STORAGE);
     let reset_abi = Abi::<CompactReset>::new(device);
+    let reset_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: None,
+      layout: &reset_abi.bgl,
+      entries: &[wgpu::BindGroupEntry { binding: 0, resource: ind.as_entire_binding() }],
+    });
     let reset = super::kernel::compile_def_cached(
       device,
       &reset_abi.layout,
@@ -166,12 +187,7 @@ impl OverflowGuard {
       cache,
     )
     .expect("compact_reset failed to compile");
-    Self {
-      ind: make(16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT),
-      bits: make((Self::WORDS * 4) as u64, wgpu::BufferUsages::STORAGE),
-      reset_abi,
-      reset,
-    }
+    Self { ind, bits, reset_bg, reset }
   }
 
   /// Whether `grid` fits inside the bitmask (`<= MAX_WGS` workgroups).
@@ -227,6 +243,7 @@ impl F16CompactGemm {
   fn new(device: &wgpu::Device) -> Self {
     Self {
       ovf_abi: Abi::new(device),
+      ovf_f32_abi: Abi::new(device),
       f32: Slots::new(),
       f16: Slots::new(),
       q8: Slots::new(),
@@ -234,11 +251,21 @@ impl F16CompactGemm {
     }
   }
 
-  pub(super) fn get_or_init(&self, device: &wgpu::Device, w: GemmWeight) -> Option<&Pipeline> {
+  pub(super) fn get_or_init(
+    &self,
+    device: &wgpu::Device,
+    w: GemmWeight,
+  ) -> Option<(&Pipeline, &wgpu::BindGroupLayout)> {
     match w {
-      GemmWeight::F32 => self.f32.get(device, &self.ovf_abi.layout, ()).ok(),
-      GemmWeight::F16 => self.f16.get(device, &self.ovf_abi.layout, ()).ok(),
-      GemmWeight::Q8_0 => self.q8.get(device, &self.ovf_abi.layout, ()).ok(),
+      GemmWeight::F32 => {
+        Some((self.f32.get(device, &self.ovf_f32_abi.layout, ()).ok()?, &self.ovf_f32_abi.bgl))
+      }
+      GemmWeight::F16 => {
+        Some((self.f16.get(device, &self.ovf_abi.layout, ()).ok()?, &self.ovf_abi.bgl))
+      }
+      GemmWeight::Q8_0 => {
+        Some((self.q8.get(device, &self.ovf_abi.layout, ()).ok()?, &self.ovf_abi.bgl))
+      }
       _ => None,
     }
   }
@@ -645,6 +672,15 @@ impl FastAttention {
     matches!(self, Self::Matrix16(_) | Self::Subgroup(_))
   }
 
+  #[cfg(test)]
+  pub(super) fn has_compiled(&self, kernel: &str) -> bool {
+    match self {
+      Self::Subgroup(op) => op.has_compiled(kernel),
+      Self::Matrix8(op) => op.has_compiled(kernel),
+      Self::Matrix16(op) => op.has_compiled(kernel),
+    }
+  }
+
   pub(super) fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
     match self {
       Self::Subgroup(op) => op.probe_target(),
@@ -780,6 +816,23 @@ impl FastRelative {
   #[cfg(test)]
   pub(super) fn packs_f16(&self) -> bool {
     matches!(self, Self::Matrix16 { .. } | Self::Subgroup { .. })
+  }
+
+  #[cfg(test)]
+  pub(super) fn runtime_state(&self, kernel: &str) -> Option<super::kernel::TierOutcome> {
+    let (compiled, probed) = match self {
+      Self::Subgroup { op, probed } | Self::Matrix16 { op, probed } => {
+        (op.is_compiled(kernel), probed.get().copied())
+      }
+      Self::Matrix8 { op, probed } => (op.is_compiled(kernel), probed.get().copied()),
+    };
+    if !compiled {
+      return None;
+    }
+    Some(match probed {
+      Some(true) => super::kernel::TierOutcome::Selected,
+      _ => super::kernel::TierOutcome::Compiled,
+    })
   }
 
   pub(super) fn dispatch(

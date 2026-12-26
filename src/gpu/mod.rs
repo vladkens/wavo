@@ -720,6 +720,9 @@ pub struct Gpu {
   lazy_rejected: Mutex<Vec<KernelRejection>>,
   /// The tensor GEMM's input as f16, grown to the largest so far (bind groups keep older ones).
   halves: ArenaSlot<Buffer>,
+  /// Fallback `[heads][t][t]` scratch buffer allocated only if lazy flash attention fails after
+  /// [`Self::scores_len`] returned `1`.
+  scores_fallback: ArenaSlot<Buffer>,
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
   subgroups: [u32; 2],
   /// Subgroup width proven by a probe dispatch (fixes `wgpu-hal` Metal's hardcoded min size 4).
@@ -1068,7 +1071,7 @@ impl Gpu {
     let gemm_abi = kernel::Abi::<kernels::Gemm>::new(&device);
     let (kernels, mut rejected) =
       Portable::new(&device, &gemm_abi, plan.portable_gemm_mode(), pipe_cache)?;
-    let op_facts = kernel::Facts::from_device(&device, facts.subgroups, None);
+    let op_facts = kernel::Facts::from_device(adapter_info.backend, &device, facts.subgroups, None);
 
     // The fast kernels compile on a second thread meanwhile.
     let (compiled, mut fast_rejected) = std::thread::scope(|s| {
@@ -1166,6 +1169,7 @@ impl Gpu {
       failure,
       lazy_rejected: Mutex::new(Vec::new()),
       halves: ArenaSlot::new(),
+      scores_fallback: ArenaSlot::new(),
       subgroups: facts.subgroups,
       probed_wave: None,
       #[cfg(test)]
@@ -1506,6 +1510,23 @@ impl Gpu {
     halves.clone().unwrap()
   }
 
+  fn scores_fallback(&self, len: usize) -> Buffer {
+    let bytes = (len as u64).checked_mul(4).expect("attention scores size overflow");
+    let buf = self.scores_fallback.get_or_rebuild(|b| b.size() >= bytes, || self.buffer(len));
+    buf.clone().unwrap()
+  }
+
+  #[cfg(test)]
+  fn scores_fallback_bytes(&self) -> u64 {
+    self
+      .scores_fallback
+      .0
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .map_or(0, Buffer::size)
+  }
+
   /// Keeps each fast kernel whose probe reports its subgroup layout. With all params zero a
   /// kernel sees an empty problem and writes its layout, `subgroups` of `tier.wave()` lanes, to
   /// its output. The probes run in one submission; a device error turns them all off.
@@ -1646,7 +1667,13 @@ impl Gpu {
   }
 
   fn op_facts(&self) -> kernel::Facts {
-    kernel::Facts::from_device(&self.device, self.subgroups, self.probed_wave)
+    let backend = match self.info.api {
+      Api::Metal => wgpu::Backend::Metal,
+      Api::Vulkan => wgpu::Backend::Vulkan,
+      Api::Dx12 => wgpu::Backend::Dx12,
+      Api::CoreMl | Api::Cpu => wgpu::Backend::Noop,
+    };
+    kernel::Facts::from_device(backend, &self.device, self.subgroups, self.probed_wave)
   }
 
   fn pipeline_cache_ref(&self) -> Option<&wgpu::PipelineCache> {
@@ -1850,13 +1877,49 @@ impl Gpu {
     all
   }
 
-  /// Typed tier-selection report combining declarative `Op<I>` evaluation with any live
-  /// load/lazy compilation or probe rejections recorded on this `Gpu`.
+  /// Typed tier-selection report combining declarative `Op<I>` evaluation with live runtime
+  /// compilation / probe state and any load/lazy rejections recorded on this `Gpu`.
   #[cfg(test)]
   fn tier_report(&self) -> Vec<kernel::TierEntry> {
-    let facts = kernel::Facts::from_device(&self.device, self.subgroups, self.probed_wave);
+    let facts = self.op_facts();
     let mut out = Vec::new();
     device::evaluate_all_ops(&facts, &mut out);
+    for entry in &mut out {
+      if entry.outcome != kernel::TierOutcome::Eligible {
+        continue;
+      }
+      let next = match entry.op {
+        "flash" => {
+          self.kernels.flash.is_compiled(entry.kernel).then_some(kernel::TierOutcome::Compiled)
+        }
+        "relative" => self
+          .kernels
+          .relative
+          .as_ref()
+          .is_some_and(|op| op.is_compiled(entry.kernel))
+          .then_some(kernel::TierOutcome::Compiled),
+        "flash_sg" | "flash_coop8" | "flash_f16" => self
+          .fast
+          .attention
+          .as_ref()
+          .is_some_and(|att| att.has_compiled(entry.kernel))
+          .then_some(kernel::TierOutcome::Selected),
+        "relative_f16" | "attention_fast" => {
+          self.fast.relative.as_ref().and_then(|rel| rel.runtime_state(entry.kernel))
+        }
+        "flash_causal" => self
+          .kernels
+          .decoder
+          .get()
+          .and_then(|d| d.flash_causal.as_ref())
+          .is_some_and(|op| op.has_compiled(entry.kernel))
+          .then_some(kernel::TierOutcome::Compiled),
+        _ => None,
+      };
+      if let Some(outcome) = next {
+        entry.outcome = outcome;
+      }
+    }
     for r in self.rejected() {
       let kernel = match r.kernel {
         KernelId::GemmF16 => "gemm_f16",
@@ -2367,7 +2430,7 @@ impl Gpu {
       let sg = self.use_subgroup(32);
       let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
         .then(|| {
-          let facts = kernel::Facts::from_device(device, self.subgroups, self.probed_wave);
+          let facts = self.op_facts();
           let mut skipped = Vec::new();
           let op = kernels::FLASH_CAUSAL.choose(device, &facts, &mut skipped);
           for (_, reason) in skipped {
@@ -2422,6 +2485,9 @@ impl Gpu {
 
   /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.
   fn fast_gemm(&self, l: &Linear, m: usize) -> Option<(&Pipeline, [usize; 3])> {
+    if !l.fits_f16 {
+      return None;
+    }
     let g = self.fast.gemm.as_ref()?;
     let short = 4 * usize::from(g.tier.matrix_size().dim());
     let (cols, m8, m4) = (l.n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));

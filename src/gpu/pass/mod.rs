@@ -551,69 +551,69 @@ impl<'a> Pass<'a> {
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
     let ty = l.weight.kind();
-    match &gpu.fast.metal_gemm {
-      Some(MetalGemm::Tensor(t)) => {
-        // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
-        let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
-        let cast_bind = kernels::CastBind { a, h: &h };
-        let cast_params = kernels::CastParams { n4: n4 as u32 };
-        let cast_grid = [n4.div_ceil(256).min(65535) as u32, 1, 1];
-        self.dispatch_typed_shared::<kernels::Cast>(
-          &t.cast,
-          &t.cast_abi.bgl,
-          &cast_bind,
-          &cast_params,
-          cast_grid,
-        );
-        let grid = [(l.n / 64) as u32, m.div_ceil(128) as u32, 1];
-        let bind = kernels::GemmBind { a4: &h, norm_w4: &l.bias, c, w2: weight, scales };
-        return self.dispatch_typed_shared::<kernels::Gemm>(
-          t.gemm.get(ty),
-          &gpu.gemm_abi.bgl,
-          &bind,
-          &params,
-          grid,
-        );
-      }
-      Some(MetalGemm::Simd(k)) if SIMD_WEIGHTS.contains(&ty) => {
-        let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
-        let grid = [m.div_ceil(32) as u32, (l.n / 64) as u32, 1];
-        return self.dispatch_typed_shared::<kernels::Gemm>(
-          k.get(ty),
-          &gpu.gemm_abi.bgl,
-          &bind,
-          &params,
-          grid,
-        );
-      }
-      // `gemm_simd.metal` reads only F32, F16 and Q8_0: packed weights take the path below.
-      Some(MetalGemm::Simd(_)) | None => {}
-    }
-    let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
-    if let Some((k, grid)) = gpu.fast_gemm(l, m) {
-      return self.dispatch_typed_shared::<kernels::Gemm>(
-        k,
-        &gpu.gemm_abi.bgl,
-        &bind,
-        &params,
-        grid.map(|v| v as u32),
-      );
-    }
     if l.fits_f16 {
+      match &gpu.fast.metal_gemm {
+        Some(MetalGemm::Tensor(t)) => {
+          // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
+          let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
+          let cast_bind = kernels::CastBind { a, h: &h };
+          let cast_params = kernels::CastParams { n4: n4 as u32 };
+          let cast_grid = [n4.div_ceil(256).min(65535) as u32, 1, 1];
+          self.dispatch_typed_shared::<kernels::Cast>(
+            &t.cast,
+            &t.cast_abi.bgl,
+            &cast_bind,
+            &cast_params,
+            cast_grid,
+          );
+          let grid = [(l.n / 64) as u32, m.div_ceil(128) as u32, 1];
+          let bind = kernels::GemmBind { a4: &h, norm_w4: &l.bias, c, w2: weight, scales };
+          return self.dispatch_typed_shared::<kernels::Gemm>(
+            t.gemm.get(ty),
+            &gpu.gemm_abi.bgl,
+            &bind,
+            &params,
+            grid,
+          );
+        }
+        Some(MetalGemm::Simd(k)) if SIMD_WEIGHTS.contains(&ty) => {
+          let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
+          let grid = [m.div_ceil(32) as u32, (l.n / 64) as u32, 1];
+          return self.dispatch_typed_shared::<kernels::Gemm>(
+            k.get(ty),
+            &gpu.gemm_abi.bgl,
+            &bind,
+            &params,
+            grid,
+          );
+        }
+        // `gemm_simd.metal` reads only F32, F16 and Q8_0: packed weights take the path below.
+        Some(MetalGemm::Simd(_)) | None => {}
+      }
+      let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
+      if let Some((k, grid)) = gpu.fast_gemm(l, m) {
+        return self.dispatch_typed_shared::<kernels::Gemm>(
+          k,
+          &gpu.gemm_abi.bgl,
+          &bind,
+          &params,
+          grid.map(|v| v as u32),
+        );
+      }
       match &gpu.kernels.gemm {
         super::PortableGemm::F16Compact(g) => {
           if let Some(guard) = &gpu.compact_ovf {
             let grid = [l.n.div_ceil(64), m.div_ceil(64), 1];
             if super::tiers::OverflowGuard::can_track(grid)
-              && let Some(pipe) = g.get_or_init(&gpu.device, ty)
-              && let Some(ex_pipe) = g.exact.get_or_init(&gpu.device, ty)
+              && let Some((pipe, main_bgl)) = g.get_or_init(&gpu.device, ty)
+              && let Some((ex_pipe, exact_bgl)) = g.exact.get_or_init(&gpu.device, ty)
             {
               let compact = params.compact();
               return self.run_guarded(OverflowDispatch {
                 main: pipe,
-                main_bgl: &g.ovf_abi.bgl,
+                main_bgl,
                 exact: ex_pipe,
-                exact_bgl: &g.exact.abi.bgl,
+                exact_bgl,
                 buffers: [a, &l.bias, c, weight, scales],
                 guard,
                 params: &compact,
@@ -665,6 +665,7 @@ impl<'a> Pass<'a> {
         }
       }
     }
+    let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
     let (pipe, bgl, grid) = gpu.kernels.dispatch_wide(&gpu.device, &gpu.gemm_abi, l, m);
     self.dispatch_typed_shared::<kernels::Gemm>(pipe, bgl, &bind, &params, grid.map(|v| v as u32));
   }
@@ -672,42 +673,29 @@ impl<'a> Pass<'a> {
   /// Dispatches a compact kernel followed by an indirect exact fallback and indirect-args reset.
   pub(super) fn run_guarded(&mut self, d: OverflowDispatch<'_>) {
     let b = d.buffers;
-    let main_bind = kernels::GemmF16OvfBind {
-      a4: b[0],
-      bias: b[1],
-      c: b[2],
-      w2: b[3],
-      scales_u32: b[4],
-      ovf_ind: &d.guard.ind,
-      ovf_bits: &d.guard.bits,
-    };
-    self.dispatch_typed_shared::<kernels::GemmF16Ovf>(
+    let main_bufs = [b[0], b[1], b[2], b[3], b[4], &d.guard.ind, &d.guard.bits];
+    self.run_with_bytes(
       d.main,
       d.main_bgl,
-      &main_bind,
-      d.params,
+      &main_bufs,
+      bytemuck::bytes_of(d.params),
       d.grid.map(|v| v as u32),
     );
     let exact_bufs = [b[0], b[1], b[2], b[3], b[4], &d.guard.bits];
-    if self.groups.get(d.exact_bgl, &exact_bufs).is_none() {
+    let bg = if let Some(bg) = self.groups.get(d.exact_bgl, &exact_bufs) {
+      bg
+    } else {
       let bg = Self::bind_group_with_layout(&self.gpu.device, d.exact_bgl, &exact_bufs);
-      self.groups.insert(d.exact_bgl.clone(), &exact_bufs, bg);
-    }
-    let reset_bufs = [&d.guard.ind];
-    if self.groups.get(&d.guard.reset_abi.bgl, &reset_bufs).is_none() {
-      let bg = Self::bind_group_with_layout(&self.gpu.device, &d.guard.reset_abi.bgl, &reset_bufs);
-      self.groups.insert(d.guard.reset_abi.bgl.clone(), &reset_bufs, bg);
-    }
+      self.groups.insert(d.exact_bgl.clone(), &exact_bufs, bg)
+    };
     self.last_pipeline = Some(std::ptr::from_ref(&d.guard.reset));
-    let bg = self.groups.get(d.exact_bgl, &exact_bufs).unwrap();
-    let rbg = self.groups.get(&d.guard.reset_abi.bgl, &reset_bufs).unwrap();
     let pass = self.pass.as_mut().unwrap();
     pass.set_pipeline(d.exact);
     pass.set_bind_group(0, bg, &[]);
     pass.set_immediates(0, bytemuck::bytes_of(d.params));
     pass.dispatch_workgroups_indirect(&d.guard.ind, 0);
     pass.set_pipeline(&d.guard.reset);
-    pass.set_bind_group(0, rbg, &[]);
+    pass.set_bind_group(0, &d.guard.reset_bg, &[]);
     pass.dispatch_workgroups(1, 1, 1);
   }
 
@@ -1499,6 +1487,17 @@ impl<'a> Pass<'a> {
     ) {
       return;
     }
+    let needed = heads.checked_mul(t).and_then(|x| x.checked_mul(t)).expect("scores size overflow");
+    let needed_bytes = (needed as u64).checked_mul(4).expect("scores byte size overflow");
+    let fallback;
+    let s = if s.size() >= needed_bytes {
+      s
+    } else {
+      // Lazy flash failed after `scores_len` returned `1`: grow a private quadratic scratch
+      // buffer rather than writing past the caller's 1-float buffer.
+      fallback = self.gpu.scores_fallback(needed);
+      &fallback
+    };
     self.run_portable(
       kernels::ScoresKernel,
       &k.scores_abi,

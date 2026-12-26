@@ -4,7 +4,10 @@ use super::super::{Buffer, Gpu, kernels};
 use super::{HeadNormMode, Pass};
 
 fn cohere(gpu: &Gpu) -> &kernels::Cohere {
-  gpu.kernels.cohere.get_or_init(|| kernels::Cohere::new(&gpu.device, gpu.use_subgroup(0)))
+  gpu
+    .kernels
+    .cohere
+    .get_or_init(|| kernels::Cohere::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
 }
 
 struct HeadNormArgs<'a> {

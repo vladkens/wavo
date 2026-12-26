@@ -4,7 +4,10 @@ use super::super::{Buffer, Channels, Gpu, kernels};
 use super::Pass;
 
 fn zap(gpu: &Gpu) -> &kernels::Zap {
-  gpu.kernels.zap.get_or_init(|| kernels::Zap::new(&gpu.device, gpu.use_subgroup(0)))
+  gpu
+    .kernels
+    .zap
+    .get_or_init(|| kernels::Zap::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
 }
 
 /// Parameters for [`Pass::im2col2d`].

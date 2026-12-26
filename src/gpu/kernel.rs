@@ -381,6 +381,7 @@ pub(super) fn compile_def_cached(
 /// tests.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Facts {
+  pub backend: wgpu::Backend,
   pub caps: Caps,
   pub min_subgroup: u32,
   pub max_subgroup: u32,
@@ -391,8 +392,14 @@ pub(super) struct Facts {
 }
 
 impl Facts {
-  pub fn from_device(device: &wgpu::Device, subgroups: [u32; 2], probed_wave: Option<u32>) -> Self {
+  pub fn from_device(
+    backend: wgpu::Backend,
+    device: &wgpu::Device,
+    subgroups: [u32; 2],
+    probed_wave: Option<u32>,
+  ) -> Self {
     Self {
+      backend,
       caps: Caps::from_features(device.features()),
       min_subgroup: subgroups[0],
       max_subgroup: subgroups[1],
@@ -476,11 +483,24 @@ impl<I: Interface> ActiveOp<I> {
   pub fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
     (&self.tiers[0].pipeline, &self.abi.bgl)
   }
+
+  /// Whether candidate `kernel` was compiled and kept in this active op.
+  #[cfg(test)]
+  pub fn has_compiled(&self, kernel: &str) -> bool {
+    self.tiers.iter().any(|s| s.candidate.def.name == kernel)
+  }
 }
 
-/// Outcome of evaluating one [`Op`] candidate against adapter facts (or live compilation).
+/// Outcome of evaluating one [`Op`] candidate against adapter facts (or live compilation/probing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TierOutcome {
+  /// Passed capability and `fits` checks without compiling a shader or running a probe.
+  Eligible,
+  /// Compiled cleanly at runtime (not yet known to have passed a probe).
+  #[cfg(test)]
+  Compiled,
+  /// Compiled and accepted by its runtime probe.
+  #[cfg(test)]
   Selected,
   MissingCaps(Caps),
   DoesNotFit(&'static str),
@@ -499,6 +519,10 @@ pub(super) struct TierEntry {
 impl std::fmt::Display for TierEntry {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     match &self.outcome {
+      TierOutcome::Eligible => write!(f, "{} -> {}: eligible", self.op, self.kernel),
+      #[cfg(test)]
+      TierOutcome::Compiled => write!(f, "{} -> {}: compiled", self.op, self.kernel),
+      #[cfg(test)]
       TierOutcome::Selected => write!(f, "{} -> {}: selected", self.op, self.kernel),
       TierOutcome::MissingCaps(caps) => {
         write!(f, "{} -> {}: missing caps ({})", self.op, self.kernel, caps.describe())
@@ -528,7 +552,7 @@ impl<I: Interface> Op<I> {
       } else if let Err(why) = (c.fits)(facts) {
         TierOutcome::DoesNotFit(why)
       } else {
-        TierOutcome::Selected
+        TierOutcome::Eligible
       };
       out.push(TierEntry { op: op_name, kernel: c.def.name, outcome });
     }
@@ -603,6 +627,25 @@ impl<I: Interface> LazyOp<I> {
   /// Whether any candidate fits `facts` and accepts `params`, without compiling any pipeline.
   pub fn supports(&self, facts: &Facts, params: &I::Params) -> bool {
     self.op.supports_on(facts, params)
+  }
+
+  /// Whether candidate `kernel` has compiled cleanly in this cache.
+  #[cfg(test)]
+  pub fn is_compiled(&self, kernel: &str) -> bool {
+    self
+      .op
+      .0
+      .iter()
+      .zip(&self.pipes)
+      .any(|(c, slot)| c.def.name == kernel && matches!(slot.get(), Some(Ok(_))))
+  }
+
+  /// Marks every candidate as having failed lazy compilation so tests can exercise fallbacks.
+  #[cfg(test)]
+  pub fn force_compile_failure(&self, msg: &str) {
+    for slot in &self.pipes {
+      let _ = slot.set(Err(RejectionReason::Compile(msg.to_owned())));
+    }
   }
 
   /// First candidate that fits `facts`, accepts `params`, and compiles cleanly, with its shared

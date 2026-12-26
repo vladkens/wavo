@@ -43,10 +43,10 @@ pub(super) use decode::{
 };
 pub(super) use gemm::{
   BatchCap, Cast, CastBind, CastParams, CompactReset, Embed, EmbedBind, F16Rows, FastRowM8,
-  FastRowM16, FastW64Axis, Gemm, GemmBind, GemmCompactParams, GemmF16Exact, GemmF16F16,
-  GemmF16F16Bind, GemmF16F32, GemmF16F32Bind, GemmF16Ovf, GemmF16OvfBind, GemmF16Q8, GemmF16Q8Bind,
-  GemmKernels, GemmParams, GemmTile, GemvKernels, KQuant, fast_gemm_constants, fast_gemm_def,
-  gemm_simd_source, gemm_tensor_source,
+  FastRowM16, FastW64Axis, Gemm, GemmBind, GemmCompactParams, GemmF16Exact, GemmF16ExactF32,
+  GemmF16F16, GemmF16F16Bind, GemmF16F32, GemmF16F32Bind, GemmF16Ovf, GemmF16OvfF32, GemmF16Q8,
+  GemmF16Q8Bind, GemmKernels, GemmParams, GemmTile, GemvKernels, KQuant, fast_gemm_constants,
+  fast_gemm_def, gemm_simd_source, gemm_tensor_source,
 };
 use gemm::{
   COOP8_F16_ALIASES, COOP16_F16_ALIASES, F16_GEMM_HELPERS, F16_Q8_HELPERS, FAST_STAGE_F16,
@@ -135,6 +135,10 @@ pub(super) use zap::{
   ZapRopePairs, ZapRopePairsBind, ZapRopePairsParams, ZapScale2, ZapScale2Bind, ZapScale2Params,
   ZapZero, ZapZeroBind, ZapZeroParams,
 };
+
+/// Minimum subgroup width required by `GEMM_SUM64_SG` and `MAX64_SG`, whose `red8` workgroup
+/// array holds at most `64 / 8 = 8` subgroup partials.
+pub(in crate::gpu) const RED8_MIN_SUBGROUP: u32 = 8;
 
 const STORE_FP_SRC: &str = "\
 fn store_fp(lx: u32, ly: u32, e0: vec4<f32>, e1: vec4<f32>) {
@@ -898,7 +902,7 @@ kernels! {
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
   /// Compact 16 KiB LDS F16-staged F32 GEMM (`gemm_f16_16k_f32.wgsl`).
-  GemmF16CompactF32Kernel = "gemm_f16_16k_f32": GemmF16Ovf {
+  GemmF16CompactF32Kernel = "gemm_f16_16k_f32": GemmF16OvfF32 {
     body: "gemm_f16_16k_f32.wgsl",
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE],
     needs: Caps::F16,
@@ -925,7 +929,7 @@ kernels! {
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
   /// Indirect exact F32 fallback for compact F32 GEMM (`gemm_f16_16k_exact_f32.wgsl`).
-  GemmF16ExactF32Kernel = "gemm_f16_16k_exact_f32": GemmF16Exact {
+  GemmF16ExactF32Kernel = "gemm_f16_16k_exact_f32": GemmF16ExactF32 {
     body: "gemm_f16_16k_exact_f32.wgsl",
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
     needs: Caps::PORTABLE,

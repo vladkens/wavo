@@ -556,6 +556,21 @@ interface! {
 }
 
 interface! {
+  /// 7-binding interface for compact F32 `gemm_f16_16k_f32.wgsl` with indirect overflow buffers.
+  pub(in crate::gpu) GemmF16OvfF32,
+  params: GemmF16Q8,
+  GemmF16OvfF32Bind {
+    a4: read vec4<f32>,
+    bias: read f32,
+    c: read_write f32,
+    wf32: read vec4<f32>,
+    scales_u32: read u32,
+    ovf_ind: read_write atomic<u32>,
+    ovf_bits: read_write atomic<u32>,
+  },
+}
+
+interface! {
   /// 6-binding interface for indirect exact fallback `gemm_f16_16k_exact_*.wgsl`.
   pub(in crate::gpu) GemmF16Exact,
   params: GemmF16Q8,
@@ -564,6 +579,20 @@ interface! {
     bias: read f32,
     c: read_write f32,
     w2: read vec2<u32>,
+    scales_u32: read u32,
+    ovf_bits: read_write atomic<u32>,
+  },
+}
+
+interface! {
+  /// 6-binding interface for indirect exact fallback `gemm_f16_16k_exact_f32.wgsl`.
+  pub(in crate::gpu) GemmF16ExactF32,
+  params: GemmF16Q8,
+  GemmF16ExactF32Bind {
+    a4: read vec4<f32>,
+    bias: read f32,
+    c: read_write f32,
+    wf32: read vec4<f32>,
     scales_u32: read u32,
     ovf_bits: read_write atomic<u32>,
   },

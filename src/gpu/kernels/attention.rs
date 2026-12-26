@@ -330,6 +330,9 @@ fn flash_f16_fits(f: &Facts) -> std::result::Result<(), &'static str> {
 }
 
 fn attention_fast_fits(f: &Facts) -> std::result::Result<(), &'static str> {
+  if f.backend != wgpu::Backend::Metal {
+    return Err("attention_fast is Metal-only");
+  }
   if f.max_lds < ATTENTION_FAST_LDS {
     return Err("workgroup storage under 13.1 KiB");
   }
