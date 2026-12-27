@@ -28,10 +28,10 @@ alias BM = coop_mat16x16<f16, B>;
 alias CM = coop_mat16x16<f32, C>;
 
 // Row strides of k/q (`KS`), transposed v/p (`KV`), and f32 scores (`SS`), padded against bank
-// conflicts. 68 and 36 halfs (34 and 18 dwords) avoid 16-row LDS bank conflicts while keeping
-// 8-byte alignment.
-const KS: u32 = 68u;
-const KV: u32 = 36u;
+// conflicts. 68 and 36 halfs (34 and 18 dwords) avoid 16-row LDS bank conflicts on RADV; NVIDIA
+// (Wave32) returns garbage unless a stride is a multiple of 16 bytes, as Vulkan requires.
+const KS: u32 = select(68u, 72u, WG == 128u);
+const KV: u32 = select(36u, 40u, WG == 128u);
 const SS: u32 = 36u;
 // Four subgroups per workgroup: 128 threads at Wave32 (2 lanes/row, 16 keys), 256 at Wave64 (4
 // lanes/row, 8 keys). `WG` is prepended as a `const` because function-scope `sv` sizes off `KEYS`.
