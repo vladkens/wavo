@@ -11,8 +11,10 @@
 //! i16 instead: products summed exactly in i32, then scaled. On aarch64 with `FEAT_DotProd`, Q8_0
 //! weights meet rows of `a` quantized to exact split-byte 15-bit signed integers (`hi * 256 + lo`)
 //! summed in two `sdot` passes per 32-weight block (`WAVO_KERNELS=portable` selects the f32 tile).
+//! Off Apple's CPUs, which have speed to spare, aarch64 rounds the rows to i8 instead: one pass, by
+//! `smmla` with `FEAT_I8MM`.
 //! On an N100 VNNI is 7–10% faster than f32 FMA, on a Zen 4 on two cores 24–28%; the fixtures hold.
-//! (i8 rows, twice as fast again, change a comma or a space now and then.)
+//! (i8 rows change a comma, a space or a word now and then, as often for the better: docs/perf.md.)
 
 use half::f16;
 use half::slice::HalfFloatSliceExt;
@@ -53,6 +55,10 @@ impl Linear {
     if ws.iter().any(|w| w.ty != ws[0].ty || w.len() / w.dims.last().unwrap() != k) {
       bail!("stacked weights differ in type or shape");
     }
+    if !bias.is_empty() && bias.len() != n {
+      bail!("linear layer {k}→{n}: bias has {} values", bias.len());
+    }
+    let bias = if bias.is_empty() { vec![0.0; n] } else { bias };
 
     let w = match ws[0].ty {
       Type::Q8_0 => Weights::Q8(Q8::new(&ws.iter().collect::<Vec<_>>())?),
@@ -64,15 +70,14 @@ impl Linear {
           })?;
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if k.is_multiple_of(32) && neon::i8_rows() && neon::dotprod() {
+          return Ok(Self { n, k, w: Weights::Q8(Q8::from_f16(&w, k)), bias });
+        }
         Weights::F16(w)
       }
       _ => Weights::F32(ws.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?.concat()),
     };
-    if !bias.is_empty() && bias.len() != n {
-      bail!("linear layer {k}→{n}: bias has {} values", bias.len());
-    }
-
-    let bias = if bias.is_empty() { vec![0.0; n] } else { bias };
     Ok(Self { n, k, w, bias })
   }
 
@@ -210,11 +215,13 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
   // Transformer `fc2` down-projections (`k > 2n` into `Residual(1.0)`) follow GELU with large
   // activation outliers, where per-32 i16 quantization pushes `ivrit he-long` across its
   // near-tie; leave them to the f16-rounded f32 tile while keeping Conformer `Residual(0.5)`
-  // down-projections on VNNI.
+  // down-projections on VNNI. aarch64 keeps them at 16 bits for the same reason.
+  #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+  let fc2 = k > 2 * l.n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5);
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
-    && !(k > 2 * l.n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
+    && !fc2
   {
     let (q, d) = (&mut vec![0; m * k], &mut vec![0.0; m * k / 32]);
     let rows = m.div_ceil(4 * super::threads());
@@ -251,6 +258,9 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
   if let Weights::Q8(q8) = &l.w
     && neon::dotprod()
   {
+    if neon::i8_rows() && !fc2 {
+      return gemm_i8(a, l, q8, c, m, epilogue);
+    }
     let (hi, lo, d) = (&mut vec![0i8; m * k], &mut vec![0i8; m * k], &mut vec![0.0; m * k / 32]);
     let rows = m.div_ceil(4 * super::threads()).max(1);
     let parts = a[..m * k]
@@ -308,6 +318,41 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     |b, i, p| l.pack(p, &mut b[i * kb..][..kb]),
     |b, i, row, last| {
       tile(std::array::from_fn(|r| &a[(row + r).min(last - 1) * k..][..k]), &b[i * kb..][..kb], k)
+    },
+  );
+}
+
+/// `gemm` over Q8_0 weights with the rows of `a` rounded per 32 values to i8. The CPU has
+/// `FEAT_DotProd`.
+#[cfg(target_arch = "aarch64")]
+fn gemm_i8(a: &[f32], l: &Linear, w: &Q8, c: &mut [f32], m: usize, epilogue: Epilogue) {
+  let k = l.k;
+  let (q, d) = (&mut vec![0i8; m * k], &mut vec![0.0; m * k / 32]);
+  let rows = m.div_ceil(4 * super::threads());
+  let parts =
+    a[..m * k].chunks(rows * k).zip(q.chunks_mut(rows * k)).zip(d.chunks_mut(rows * k / 32));
+  par_each(parts, || (), |_, ((a, q), d)| neon::quantize_i8(a, q, d));
+  let (aq, ad) = (&*q, &*d);
+  let (kq, kd) = (k * NR, k / 32 * NR);
+  let i8mm = neon::i8mm();
+  jobs(
+    l,
+    c,
+    m,
+    epilogue,
+    kq + 4 * kd,
+    |panels| (vec![0i8; panels * kq], vec![0.0; panels * kd]),
+    |(q, d), i, p| {
+      let (q, d) = (&mut q[i * kq..][..kq], &mut d[i * kd..][..kd]);
+      if i8mm { neon::pack_i8mm(w, l.n, p, q, d) } else { neon::pack(w, l.n, p, q, d) }
+    },
+    |(q, d), i, row, last| {
+      let at = |r: usize| (row + r).min(last - 1);
+      let a = std::array::from_fn(|r| &aq[at(r) * k..][..k]);
+      let ad = std::array::from_fn(|r| &ad[at(r) * k / 32..][..k / 32]);
+      let (q, d) = (&q[i * kq..][..kq], &d[i * kd..][..kd]);
+      // SAFETY: the caller checked for `dotprod`, and `neon::i8mm()` for `i8mm`.
+      unsafe { if i8mm { neon::tile_i8mm(a, ad, q, d, k) } else { neon::tile_i8(a, ad, q, d, k) } }
     },
   );
 }
@@ -782,6 +827,16 @@ mod neon {
     })
   }
 
+  /// Whether rows of `a` are rounded to i8: everywhere but on Apple's CPUs, which stay exact.
+  pub fn i8_rows() -> bool {
+    cfg!(not(target_vendor = "apple"))
+  }
+
+  /// Whether this ARM64 CPU supports `smmla` (`FEAT_I8MM`).
+  pub fn i8mm() -> bool {
+    std::arch::is_aarch64_feature_detected!("i8mm")
+  }
+
   /// Rows `x` per 32 values as exact 16-bit signed integers `q = hi * 256 + lo` (`hi` in
   /// `-127..=127`, `lo` in `-128..=127`) and scale `d = max|x| / 32639`.
   pub fn quantize(x: &[f32], hi: &mut [i8], lo: &mut [i8], d: &mut [f32]) {
@@ -847,8 +902,28 @@ mod neon {
     }
   }
 
-  /// Panel `p` of `w` (`n` rows) for `tile_i16`: values `[k / 4][NR][4]` (four of `k` per lane)
-  /// and scales `[k / 32][NR]`, zeros past the last row.
+  /// Rows `x` per 32 values as i8 `q` and a scale `d`: q = round(x / d), d = max|x| / 127.
+  pub fn quantize_i8(x: &[f32], q: &mut [i8], d: &mut [f32]) {
+    for ((x, q), d) in x.as_chunks::<32>().0.iter().zip(q.as_chunks_mut::<32>().0).zip(d) {
+      // SAFETY: NEON is part of aarch64; eight loads of 4 of the 32 floats, two stores of 16 i8.
+      unsafe {
+        let v: [float32x4_t; 8] = std::array::from_fn(|i| vld1q_f32(x.as_ptr().add(4 * i)));
+        let max = vmaxvq_f32(v.iter().fold(vdupq_n_f32(0.0), |m, v| vmaxq_f32(m, vabsq_f32(*v))));
+        *d = max / 127.0;
+        let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
+        let i = v.map(|v| vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v, inv))));
+        for half in 0..2 {
+          let i = &i[4 * half..];
+          let lo = vqmovn_s16(vcombine_s16(i[0], i[1]));
+          let hi = vqmovn_s16(vcombine_s16(i[2], i[3]));
+          vst1q_s8(q.as_mut_ptr().add(16 * half), vcombine_s8(lo, hi));
+        }
+      }
+    }
+  }
+
+  /// Panel `p` of `w` (`n` rows) for `tile_i16` and `tile_i8`: values `[k / 4][NR][4]` (four of `k`
+  /// per lane) and scales `[k / 32][NR]`, zeros past the last row.
   pub fn pack(w: &Q8, n: usize, p: usize, q: &mut [i8], d: &mut [f32]) {
     let k = w.k;
     let blocks = k / 32;
@@ -872,14 +947,15 @@ mod neon {
     }
   }
 
-  /// 3×`NR` split-byte `sdot` sub-tile over `blocks` 32-element blocks.
+  /// 3×`NR` `sdot` sub-tile over `blocks` 32-element blocks: split bytes, or with `LO` false only
+  /// `ahi`, as whole values.
   ///
   /// # Safety
   /// Requires aarch64 `dotprod` support. Each pointer in `ahi` and `alo` must be valid for reads of
   /// `blocks * 32` elements, each pointer in `ad` for `blocks` elements, `q` for `blocks * 512`
   /// elements, and `d` for `blocks * NR` elements.
   #[target_feature(enable = "dotprod")]
-  unsafe fn tile3_i16(
+  unsafe fn tile3<const LO: bool>(
     ahi: [*const i8; 3],
     alo: [*const i8; 3],
     ad: [*const f32; 3],
@@ -940,12 +1016,12 @@ mod neon {
         let qblk = q.add(blk * 512);
         let off = blk * 32;
         pass!(sum, ahi, qblk, off);
-        for row in &mut sum {
-          for v in row {
+        if LO {
+          for v in sum.as_flattened_mut() {
             *v = vshlq_n_s32::<8>(*v);
           }
+          pass!(sum, alo, qblk, off);
         }
-        pass!(sum, alo, qblk, off);
         let dp = d.add(blk * NR);
         let dv = [vld1q_f32(dp), vld1q_f32(dp.add(4)), vld1q_f32(dp.add(8)), vld1q_f32(dp.add(12))];
         for r in 0..3 {
@@ -989,9 +1065,166 @@ mod neon {
     let alo1 = [alo[3][..k].as_ptr(), alo[4][..k].as_ptr(), alo[5][..k].as_ptr()];
     let ad1 = [ad[3][..blocks].as_ptr(), ad[4][..blocks].as_ptr(), ad[5][..blocks].as_ptr()];
     // SAFETY: slices checked above to cover `blocks` 32-element blocks.
-    let [r0, r1, r2] = unsafe { tile3_i16(ahi0, alo0, ad0, q.as_ptr(), d.as_ptr(), blocks) };
-    let [r3, r4, r5] = unsafe { tile3_i16(ahi1, alo1, ad1, q.as_ptr(), d.as_ptr(), blocks) };
+    let [r0, r1, r2] = unsafe { tile3::<true>(ahi0, alo0, ad0, q.as_ptr(), d.as_ptr(), blocks) };
+    let [r3, r4, r5] = unsafe { tile3::<true>(ahi1, alo1, ad1, q.as_ptr(), d.as_ptr(), blocks) };
     [r0, r1, r2, r3, r4, r5]
+  }
+
+  /// `MR` rows of `quantize_i8`d `a` with their scales `ad` times a `pack`ed panel, by `sdot`.
+  ///
+  /// # Safety
+  /// Requires aarch64 `dotprod` support.
+  #[target_feature(enable = "dotprod")]
+  pub unsafe fn tile_i8(
+    a: [&[i8]; MR],
+    ad: [&[f32]; MR],
+    q: &[i8],
+    d: &[f32],
+    k: usize,
+  ) -> [[f32; NR]; MR] {
+    let blocks = k / 32;
+    let (q, d) = (&q[..k * NR], &d[..blocks * NR]);
+    let (a, ad) = (a.map(|a| a[..k].as_ptr()), ad.map(|d| d[..blocks].as_ptr()));
+    let sub = |r: usize| {
+      let (a, ad) = ([a[r], a[r + 1], a[r + 2]], [ad[r], ad[r + 1], ad[r + 2]]);
+      // SAFETY: the slices above cover `blocks` 32-element blocks, and the caller has `dotprod`.
+      unsafe { tile3::<false>(a, a, ad, q.as_ptr(), d.as_ptr(), blocks) }
+    };
+    let ([r0, r1, r2], [r3, r4, r5]) = (sub(0), sub(3));
+    [r0, r1, r2, r3, r4, r5]
+  }
+
+  /// Panel `p` of `w` (`n` rows) for `tile_i8mm`: per 32 of `k` its two halves of 8 columns, each
+  /// `[4][4][2][8]` (eight of `k` for a pair of columns per vector), and scales `[k / 32][NR]`,
+  /// zeros past the last row.
+  pub fn pack_i8mm(w: &Q8, n: usize, p: usize, q: &mut [i8], d: &mut [f32]) {
+    let k = w.k;
+    let blocks = k / 32;
+    let base = NR * p;
+    let valid = NR.min(n.saturating_sub(base));
+    if valid < NR {
+      q.fill(0);
+      d.fill(0.0);
+    }
+    for blk in 0..blocks {
+      let d_out = &mut d[blk * NR..][..NR];
+      let q_out = &mut q[blk * 32 * NR..][..32 * NR];
+      for j in 0..valid {
+        let row = base + j;
+        d_out[j] = w.d[row * blocks + blk];
+        let src = &w.q[row * k + blk * 32..][..32];
+        for (g, src8) in src.as_chunks::<8>().0.iter().enumerate() {
+          q_out[j / 8 * 256 + g * 64 + j % 8 * 8..][..8].copy_from_slice(src8);
+        }
+      }
+    }
+  }
+
+  /// `tile_i8` with `smmla` over a `pack_i8mm`ed panel, bit-identical: 6 × 8 sub-tiles, a vector
+  /// of sums per pair of rows and pair of columns.
+  ///
+  /// # Safety
+  /// Requires aarch64 `i8mm` support.
+  #[target_feature(enable = "i8mm")]
+  pub unsafe fn tile_i8mm(
+    a: [&[i8]; MR],
+    ad: [&[f32]; MR],
+    q: &[i8],
+    d: &[f32],
+    k: usize,
+  ) -> [[f32; NR]; MR] {
+    const PAIRS: usize = MR / 2;
+    let blocks = k / 32;
+    let (q, d) = (&q[..k * NR], &d[..blocks * NR]);
+    let a = a.map(|a| a[..k].as_ptr());
+    let ad = ad.map(|d| d[..blocks].as_ptr());
+    // Eight of k in one block: left apart, LLVM moves the `smmla`s into one chain per sum.
+    macro_rules! step {
+      ($sum:expr, $a:expr, $g:expr, $qp:expr) => {
+        std::arch::asm!(
+          "ldp {b0:q}, {b1:q}, [{qp}]",
+          "ldp {b2:q}, {b3:q}, [{qp}, #32]",
+          "smmla {s00:v}.4s, {a0:v}.16b, {b0:v}.16b",
+          "smmla {s10:v}.4s, {a1:v}.16b, {b0:v}.16b",
+          "smmla {s20:v}.4s, {a2:v}.16b, {b0:v}.16b",
+          "smmla {s01:v}.4s, {a0:v}.16b, {b1:v}.16b",
+          "smmla {s11:v}.4s, {a1:v}.16b, {b1:v}.16b",
+          "smmla {s21:v}.4s, {a2:v}.16b, {b1:v}.16b",
+          "smmla {s02:v}.4s, {a0:v}.16b, {b2:v}.16b",
+          "smmla {s12:v}.4s, {a1:v}.16b, {b2:v}.16b",
+          "smmla {s22:v}.4s, {a2:v}.16b, {b2:v}.16b",
+          "smmla {s03:v}.4s, {a0:v}.16b, {b3:v}.16b",
+          "smmla {s13:v}.4s, {a1:v}.16b, {b3:v}.16b",
+          "smmla {s23:v}.4s, {a2:v}.16b, {b3:v}.16b",
+          qp = in(reg) $qp,
+          a0 = in(vreg) $a[0][$g],
+          a1 = in(vreg) $a[1][$g],
+          a2 = in(vreg) $a[2][$g],
+          b0 = out(vreg) _,
+          b1 = out(vreg) _,
+          b2 = out(vreg) _,
+          b3 = out(vreg) _,
+          s00 = inout(vreg) $sum[0][0],
+          s01 = inout(vreg) $sum[0][1],
+          s02 = inout(vreg) $sum[0][2],
+          s03 = inout(vreg) $sum[0][3],
+          s10 = inout(vreg) $sum[1][0],
+          s11 = inout(vreg) $sum[1][1],
+          s12 = inout(vreg) $sum[1][2],
+          s13 = inout(vreg) $sum[1][3],
+          s20 = inout(vreg) $sum[2][0],
+          s21 = inout(vreg) $sum[2][1],
+          s22 = inout(vreg) $sum[2][2],
+          s23 = inout(vreg) $sum[2][3],
+          options(readonly, nostack, preserves_flags),
+        )
+      };
+    }
+    macro_rules! pass {
+      ($sum:expr, $ap:expr, $qp:expr, $off:expr) => {
+        for quad in 0..2 {
+          let at = $off + quad * 16;
+          let a: [[int64x2_t; 2]; PAIRS] = std::array::from_fn(|p| {
+            let r0 = vreinterpretq_s64_s8(vld1q_s8($ap[2 * p].add(at)));
+            let r1 = vreinterpretq_s64_s8(vld1q_s8($ap[2 * p + 1].add(at)));
+            [vtrn1q_s64(r0, r1), vtrn2q_s64(r0, r1)]
+          });
+          step!($sum, a, 0, $qp.add(quad * 128));
+          step!($sum, a, 1, $qp.add(quad * 128 + 64));
+        }
+      };
+    }
+
+    let mut out = [[0.0; NR]; MR];
+    // SAFETY: the slices above cover `blocks` 32-element blocks, and the caller has `i8mm`.
+    unsafe {
+      for half in 0..2 {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; MR];
+        for blk in 0..blocks {
+          let mut sum = [[vdupq_n_s32(0); 4]; PAIRS];
+          let qp = q.as_ptr().add(blk * 512 + half * 256);
+          pass!(sum, a, qp, blk * 32);
+          let dp = d.as_ptr().add(blk * NR + half * 8);
+          let dv = [vld1q_f32(dp), vld1q_f32(dp.add(4))];
+          for (p, sum) in sum.iter().enumerate() {
+            for c in 0..2 {
+              let s0 = vreinterpretq_s64_s32(sum[2 * c]);
+              let s1 = vreinterpretq_s64_s32(sum[2 * c + 1]);
+              for (r, s) in [(2 * p, vtrn1q_s64(s0, s1)), (2 * p + 1, vtrn2q_s64(s0, s1))] {
+                let da = vdupq_n_f32(*ad[r].add(blk));
+                let s = vcvtq_f32_s32(vreinterpretq_s32_s64(s));
+                acc[r][c] = vfmaq_f32(acc[r][c], s, vmulq_f32(da, dv[c]));
+              }
+            }
+          }
+        }
+        for (out, acc) in out.iter_mut().zip(acc) {
+          vst1q_f32(out.as_mut_ptr().add(half * 8), acc[0]);
+          vst1q_f32(out.as_mut_ptr().add(half * 8 + 4), acc[1]);
+        }
+      }
+    }
+    out
   }
 
   pub fn tile(a: [&[f32]; MR], b: &[f32], k: usize) -> [[f32; NR]; MR] {
@@ -1081,7 +1314,9 @@ mod tests {
   fn gemm_matches_dot() {
     // 40 rows of 64: two and a half panels; 13 rows of a: two tiles and a short one.
     let (k, n, m) = (64, 40, 13);
-    let v: Vec<f32> = (0..n * k).map(|i| (i * 7919 % 31) as f32 / 8.0 - 15.0 / 8.0).collect();
+    // Eighths with a 127/8 per 32 values, which F16 weights rounded to Q8_0 keep exactly.
+    let v = |i: usize| if i.is_multiple_of(32) { 127.0 } else { (i * 7919 % 31) as f32 - 15.0 };
+    let v: Vec<f32> = (0..n * k).map(|i| v(i) / 8.0).collect();
     let mut q8 = Vec::new();
     for b in v.as_chunks::<32>().0 {
       q8.extend(f16::from_f32(0.125).to_le_bytes());
@@ -1090,7 +1325,9 @@ mod tests {
 
     let f32s: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
     let f16s: Vec<u8> = v.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect();
-    let a: Vec<f32> = (0..m * k).map(|i| (i * 31 % 17) as f32 / 8.0 - 1.0).collect();
+    // Whole numbers with a 127 per 32 values, which rows rounded to i8 or i16 keep exactly.
+    let a = |i: usize| if i.is_multiple_of(32) { 127.0 } else { (i * 31 % 255) as f32 - 127.0 };
+    let a: Vec<f32> = (0..m * k).map(a).collect();
     let bias: Vec<f32> = (0..n).map(|i| i as f32 / 4.0).collect();
     let want = naive(&a, &v, k);
     for (ty, bytes) in [(Type::F32, f32s), (Type::F16, f16s), (Type::Q8_0, q8)] {
@@ -1149,6 +1386,50 @@ mod tests {
     let want = [4064.0, -4096.0, -16.0, 0.0, -4064.0, 4096.0, 16.0, 0.0];
     for (got, want) in c.into_iter().zip(want) {
       assert!((got - want).abs() < 0.02, "{got} != {want}");
+    }
+  }
+
+  #[cfg(target_arch = "aarch64")]
+  #[test]
+  fn i8_tiles_match_dot() {
+    use super::{MR, NR, neon};
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+      return;
+    }
+    // 21 rows: a full panel and a short one.
+    let (k, n) = (96, 21);
+    let mut q8 = Vec::new();
+    for b in 0..n * k / 32 {
+      q8.extend(f16::from_f32(0.01 * (b % 7 + 1) as f32).to_le_bytes());
+      q8.extend((0..32).map(|i| ((b * 32 + i) * 7919 % 256) as u8));
+    }
+    let g = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
+    let w = crate::cpu::Q8::new(&[&g.tensor("w", &[k, n]).unwrap()]).unwrap();
+    let a: Vec<f32> = (0..MR * k).map(|i| (i * 31 % 101) as f32 / 9.0 - 5.0).collect();
+    let (mut aq, mut ad) = (vec![0; MR * k], vec![0.0; MR * k / 32]);
+    neon::quantize_i8(&a, &mut aq, &mut ad);
+    // What the rounded rows stand for: the tiles' products of it are exact but for f32 sums.
+    let rounded: Vec<f32> = aq.iter().enumerate().map(|(i, &q)| q as f32 * ad[i / 32]).collect();
+    assert!(rounded.iter().zip(&a).all(|(r, a)| (r - a).abs() <= 0.51 * 6.3 / 127.0));
+    let aq: [&[i8]; MR] = std::array::from_fn(|r| &aq[r * k..][..k]);
+    let ad: [&[f32]; MR] = std::array::from_fn(|r| &ad[r * k / 32..][..k / 32]);
+    for p in 0..2 {
+      let (mut q, mut d) = (vec![0; k * NR], vec![0.0; k / 32 * NR]);
+      neon::pack(&w, n, p, &mut q, &mut d);
+      // SAFETY: `dotprod` was checked above.
+      let got = unsafe { neon::tile_i8(aq, ad, &q, &d, k) };
+      for (r, got) in got.iter().enumerate() {
+        for (j, got) in got.iter().enumerate() {
+          let row = p * NR + j;
+          let want = if row < n { naive(&rounded[r * k..][..k], &w.row(row), k)[0] } else { 0.0 };
+          assert!((got - want).abs() < 1e-2, "{r} {row}: {got} vs {want}");
+        }
+      }
+      if neon::i8mm() {
+        neon::pack_i8mm(&w, n, p, &mut q, &mut d);
+        // SAFETY: `i8mm` was just checked.
+        assert_eq!(unsafe { neon::tile_i8mm(aq, ad, &q, &d, k) }, got, "panel {p}");
+      }
     }
   }
 
