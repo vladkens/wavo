@@ -16,54 +16,55 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  tests:
     runs-on: macos-latest # the only GitHub runners with a GPU: the tests run models on Metal
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - make check test-doc
+          - make test-unit
+          - make samples models test-serve
+          - scripts/if-engine-changed.sh make samples models test-models
+          - scripts/if-engine-changed.sh make samples models test-portable
+          - scripts/if-engine-changed.sh make bench-compare # a slowdown only warns
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # the parent commit too, to see what changed
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release
-          save-if: ${{ github.event_name != 'pull_request' }}
+          shared-key: ${{ contains(matrix.run, 'make check') && 'check' || 'release' }}
+          save-if: ${{ github.event_name != 'pull_request' && (contains(matrix.run, 'make check') || contains(matrix.run, 'test-unit')) }}
       # The smoke models' Hugging Face cache, keyed by their names. Only main saves it: a PR's cache
       # would serve that PR alone and count against the repo's quota.
       - id: models
         run: echo "key=hf-$(sed -n 's/^MODELS := //p' Makefile | tr ' ' '+')" >> "$GITHUB_OUTPUT"
       - id: hf
+        if: contains(matrix.run, ' models ')
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/huggingface/hub
           key: ${{ steps.models.outputs.key }}
-      - run: rustup toolchain install nightly --profile minimal --component rustfmt
-      - run: make build
-      - run: make models > "$RUNNER_TEMP/models.log" 2>&1 & # downloads in the background
-      - run: make check
-      - run: make samples
-      - run: make models # waits for those downloads, or retries a failed one
-      - if: github.ref == 'refs/heads/main' && steps.hf.outputs.cache-hit != 'true'
+      - if: contains(matrix.run, 'make check')
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: ${{ matrix.run }}
+        env:
+          GH_TOKEN: ${{ github.token }} # for bench-compare
+      - if: contains(matrix.run, 'test-serve') && github.ref == 'refs/heads/main' && steps.hf.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/huggingface/hub
           key: ${{ steps.models.outputs.key }}
-      - run: make test
-      - run: make test-portable
 
-  # A slowdown only warns; a broken build or a failing model fails the job.
-  bench:
-    if: github.event_name == 'pull_request'
-    runs-on: macos-latest # a GPU, as for `test`
-    timeout-minutes: 30
+  # The one check main's ruleset requires.
+  test:
+    needs: [tests]
+    if: always()
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2 # the parent commit too, to see whether src/ changed
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          save-if: false
-      - run: make bench-compare
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: test "${{ needs.tests.result }}" = success
 
   # The shared release steps: `build` builds the archives read-only (beside `test`); on main `publish`
   # puts the archives up as the `dev` pre-release, and a `release: vX.Y.Z (#N)` commit publishes

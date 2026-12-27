@@ -22,7 +22,8 @@ copies are submitted every 16 MB while the rest loads; weights stay Q8_0/F16 on 
 scales as f16. Apart from those copies, load runs nothing on the GPU but the fast-kernel probes,
 in one submission. Metal caches compiled pipelines across runs by shader source, so new shaders
 cost 0.2–0.4 s once. Per call: CPU log-mel
-(own FFT, one frame at a time), then the encoder over an arena sized for the longest input so far,
+(autovectorized 8-frame real mixed-radix FFT, compact sparse mel dot + Estrin `ln`, 4 threads on
+longer clips), then the encoder over an arena sized for the longest input so far,
 bind groups cached per dispatch: one submission with the fast kernels, one per layer on the
 portable path (`Pass::layers`). The fast kernels (cooperative-matrix GEMM on f16 operands with
 Q8_0/F16 dequantized while staging and W rounded to f16 as the reference does, barrier-free flash
@@ -49,8 +50,9 @@ GEMM; BatchNorm is folded into a per-channel affine at load. The TDT loop and tw
 on the CPU over Q8_0 weights (`cpu::Q8`: int8 values and an f32 scale per 32) dequantized in NEON
 registers; `q·d` is exact in f32 and the lanes are `dot`'s, so results equal the F32 path bit for
 bit. A step's LSTM (6.6 MB) and V3 joint (5.2 MB) fit in the performance cores' 16 MB L2. Each
-product goes out in blocks of 64 rows to four scoped threads that take the next block when free
-(`matvecs`); a layer's `Wx·x` and `Wh·h` share one queue.
+product goes out in blocks of 64 rows to the caller and up to three persistent workers (running
+inline on the caller if all pools are busy) that take the next block when free (`matvecs`); a layer's `Wx·x` and `Wh·h`
+share one queue.
 
 **Whisper.** CPU log-mel; per 30 s window one submission: the conv stem (im2col and GEMM with GELU,
 conv2 added onto the positions), pre-LN blocks with one `[q | k | v]` GEMM and flash attention, the
@@ -517,6 +519,29 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+- 2026-11-21, all models, Apple M1 (4P + 4E, `aarch64-apple-darwin`, `FEAT_DotProd`):
+  - Split-byte exact 16-bit `sdot` Q8_0 GEMM (`q = hi * 256 + lo`, `hi` in `-127..=127`, `lo` in
+    `-128..=127`, scale `max / 32639`, two `sdot` passes per 32-weight block with `sum_hi << 8`,
+    3×16 sub-tiles with zero register spills, `WAVO_KERNELS=portable` falls back to f32 NEON),
+    plus 4× `kk`-unrolled `vfmaq_laneq_f32` f32 NEON tile, 4×4 transposed `Linear::pack` and
+    `panels`, per-worker persistent thread pool (`p_cores()` for bandwidth-bound `gemv`/`matvecs`
+    and frontends, `threads()` for `gemm`), 128-bit NEON `dot`, full-block `Q8::rows`, Estrin
+    `ops::exp`/`gelu`, 16-lane pairwise `moments`/`softmax`/`attend`, and vectorized `rope`/
+    `group_norm`/`im2col`.
+  - Quiet M1 back-to-back A/B against `085e861` (`wavo bench --backend cpu`, warm median ms):
+    `whisper-large-v3-turbo` `jfk` 9240 → 4832 (1.91×), `gigaam-v3` `ru-short` 576 → 259 (2.23×),
+    `parakeet-v2` `jfk` 811 → 392 (2.07×), `parakeet-v3` `jfk` 793 → 454 (1.75×; min 391),
+    `whisper-tiny` `jfk` 268 → 167 (1.60×), `moonshine-tiny` `jfk` 110 → 71 (1.55×); ANE
+    `gigaam-v3` `ru-short` 49.4 → 49.2 (first 66.4 → 55.6); Metal `whisper-turbo` `jfk` 1916 → 1921
+    (min 1907 → 1902). Ryzen 5 8600G (AVX2+FMA, AVX512-VNNI, 12t) CPU warm median: `gigaam-v3`
+    `ru-short` 271 → 173 (1.57×), `ru-long` 748 → 585 (1.28×), `parakeet-v2` 408 → 320 (1.28×),
+    `parakeet-v3` 455 → 338 (1.35×), `whisper-tiny` 180 → 145 (1.24×), `moonshine-tiny` 91 → 62
+    (1.47×), `whisper-turbo` 3531 → 3190 (1.11×). Ryzen 9 5950X (AVX2+FMA, 32t) CPU warm median:
+    `gigaam-v3` `ru-short` 1710 → 355 (4.82×), `ru-long` 3615 → 867 (4.17×), `parakeet-v2` 1747 →
+    817 (2.14×), `parakeet-v3` 2002 → 739 (2.71×), `whisper-tiny` 535 → 317 (1.69×),
+    `moonshine-tiny` 287 → 132 (2.17×), `whisper-turbo` 7304 → 4394 (1.66×). All 63 `make test-all`
+    fixtures exact on `sdot` and portable CPU fixtures exact on `WAVO_KERNELS=portable`. Kept.
+
 N100 (4 Gracemont cores, AVX2 + AVX-VNNI, one 2 MB L2 for all four; 3.0 GHz on one core, 2.4 on
 two, 2.2 on four), `ru-30s.wav` (30 s of Russian), gigaam-v3-e2e-rnnt, `wavo bench --backend cpu`
 warm medians under `taskset`. onnx-asr 0.12 int8 (onnxruntime) on the same cores: warm 6.07 / 5.42 s,
@@ -638,6 +663,22 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   FMA, `mul_add` is a libm call per element, and the Whisper and Moonshine decoders' attention
   scores run through `dot`. Bit-identical (both fused). N100 whisper-small `ru-30s.wav` warm on
   two cores 20.0 → 17.6 s. Kept.
+- 2026-12-20, Ryzen 5 8600G, CPU hardening + zero-drift optimizations (cached panel-group packing
+  in `gemm::jobs`, L1-blocked 32-weight `x86::pack`, dynamic `gemv` chunk floor, lock-free
+  `AtomicUsize` `matvecs_into`, runtime `avx2` dispatch for `Rfft8` and `ops::{mel_filter8, ln_*,
+  log10_*}`, `u == 0` twiddle skip in `stage_r4`/`stage_r5`, 16-lane `sum_sq_slice`, Whisper
+  silent-tail skip and `par_min_frames = 256`): A/B/A warm medians vs `04ca95e` (`-n 15`):
+  `moonshine-tiny` `jfk` 46.3 / 43.2 / 46.3 ms (−6.7%), `parakeet-v3` `jfk` 239.7 / 228.1 /
+  235.1 ms (−3.9%), `gigaam-v3` `ru-short` 142.6 / 141.9 / 143.1, `ru-long` 508.5 / 499.6 / 499.8,
+  `whisper-tiny` `jfk` (`-n 25`) 116.0 / 117.9 / 117.6 (min 108.3 / 108.0 / 109.0); vs `main`
+  (`7305df3`, `-n 15`/`-n 10`): `gigaam-v3` `ru-short` 236.6 / 141.6 / 238.5 (1.68×), `ru-long`
+  675.2 / 490.8 / 683.7 (1.38×), `parakeet-v3` `jfk` 351.0 / 229.5 / 354.2 (1.54×),
+  `whisper-tiny` `jfk` 154.3 / 119.6 / 154.2 (1.29×), `moonshine-tiny` `jfk` 79.3 / 44.0 / 78.6
+  (1.79×), RX 5700 XT `parakeet-ultra` `dots` 273.0 / 243.8 / 273.7 (1.12×). Kept.
+- 2026-12-20, Ryzen 5 8600G, x86 Q8 rows in 32-weight blocks: A/B/A warm medians with 10 calls,
+  parent PR / candidate / parent PR. GigaAM `ru-short`: 154.6 / 164.5 / 158.6 ms; Parakeet V3
+  `jfk`: 250.7 / 259.1 / 249.1 ms. The candidate was 5.0% and 3.7% slower than the mean of its
+  two reference runs. Rejected and reverted.
 
 ### Whisper decoder
 
@@ -699,6 +740,20 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   (392 pieces, `batch`, process wall) A/B ×3: Parakeet V3 52.18 / 50.75, 51.37 / 50.92, 51.40 /
   50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass: Whisper decoder).
   Kept.
+
+- 2026-11-21, all models (Apple M1, synthetic 16 kHz audio, warm medians of 25): pure safe
+  autovectorized 8-frame batched real-to-complex mixed-radix `{2, 4, 5}` FFT (`Rfft8<f32>` / `Rfft8<f64>`,
+  local non-aliasing `[T; 8]` stages so every stage emits zero scalar float ops on ARM64 NEON),
+  compact sparse mel filterbank with 4×8 block transposes (`ops::mel_filter8<T>`),
+  16-wide Estrin `ops::ln` (`ln_clamp_inplace`, `ln_add_inplace`, `log10_floor_inplace`),
+  L1-resident 32-frame pre-emphasis tiles and row-major NEON normalization in Parakeet, active-prefix
+  4-thread split in Whisper and thresholded 4-thread splits in GigaAM/Parakeet. GigaAM-64 4.5 / 11 /
+  33.8 s: 0.562 / 1.375 / 4.236 → 0.128 / 0.142 / 0.325 ms (4.4–13×); GigaAM-128 33.8 s: 5.461 →
+  0.372 ms (14.7×); Parakeet 5.3 / 11 / 35.3 s compute: 1.573 / 3.279 / 10.559 → 0.225 / 0.383 /
+  1.058 ms (7–10×; `log_mel` 35.3 s 9.136 → 0.798 ms, max 1 ULP); Whisper-80 11 / 30 s: 3.085 /
+  3.260 → 0.311 / 0.542 ms (6–10×); Whisper-128 30 / 33.8 s: 3.584 / 4.011 → 0.617 / 0.680 ms
+  (5.8–5.9×). Raw FFT per 1000 frames: 320 f32 0.636 → 0.200 ms, 400 f32 3.234 → 0.304 ms (10.6×,
+  eliminating O(25²) leaf), 512 f64 1.812 → 0.564 ms. Kept on `feat/log-mel-simd`.
 - 2026-10-10, all models, the own FFT with two radix-2 stages per pass (same butterflies, half
   the memory passes): 7945HX Parakeet jfk mel 4.24 / 4.22 / 4.28 / 4.16 ms, FFT 320 0.41 → 0.54
   µs. Rejected: no gain.

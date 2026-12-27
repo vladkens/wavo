@@ -117,8 +117,9 @@ const SERVE_HELP: &str = "\
 Usage: wavo serve [MODEL...] [OPTIONS]
 
 Serves the models (parakeet-ultra by default) over OpenAI's transcription API;
-the first answers model names wavo doesn't know. MODEL is a name from wavo help
-models, or a custom model or its link (wavo help pull).
+the first is the default for names wavo doesn't know (or language routes them).
+MODEL is a name from wavo help models, or a custom model or its link (wavo help
+pull).
 
 Options:
   --host ADDR                  the address to listen on (127.0.0.1)
@@ -143,12 +144,14 @@ Options:
 POST /v1/audio/transcriptions takes OpenAI's fields file, model, language and
 response_format (json, text, srt, vtt, verbose_json, diarized_json), {field}:
 terms separated by commas or line breaks, which replace --hotwords (empty for
-none), and clean, true or false, which replaces --clean. GET /v1/models lists
-the downloaded models, GET /health the GPU and the loaded models. A downloaded
-model not listed loads on first use, one at a time; so does nemotron-diarization
-for diarized_json, unless listed (then it is downloaded as the others are). POST
+none), and clean, true or false, which replaces --clean. With language and no
+model (or model=auto), wavo picks a downloaded model that transcribes it. GET
+/v1/models lists the downloaded models in OpenAI's format, GET /models their
+capabilities, GET /health the GPU and the loaded models. A downloaded model not
+listed loads on first use, one at a time; so does nemotron-diarization for
+diarized_json, unless listed (then it is downloaded as the others are). POST
 /asr, POST /detect-language and GET /status answer as whisper-asr-webservice
-does, for Bazarr's subtitles, with the first model, --hotwords and --clean.";
+does, for Bazarr's subtitles, with --hotwords and --clean.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...
@@ -509,6 +512,8 @@ fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
                        [--vad] [--backend B] [--device D] [-y]";
+
+  wavo::cli_user_initiated_qos();
 
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let (mut diarize, mut vad) = (false, false);
@@ -913,6 +918,7 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
   }
 
   let on = target(on, gpu)?;
+  wavo::cli_user_initiated_qos();
   let (pcm, path) = (audio::read(audio)?, model_path(model, Download::Never, on)?);
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
   let t = Instant::now();

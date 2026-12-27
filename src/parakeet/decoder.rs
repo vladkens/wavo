@@ -6,7 +6,7 @@
 //! cores' L2; F32 and F16 ones (some converted models) are kept as f32. Hotwords rank the token
 //! logits again when the model picks a token (`hotwords`).
 
-use crate::cpu::{Matrix, matvecs};
+use crate::cpu::{Matrix, matvecs_into};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::hotwords::Boost;
@@ -93,54 +93,87 @@ impl Decoder {
   /// state are zeros.
   pub fn decode(&self, enc: &[f32], width: usize, boost: Option<&Boost>) -> Vec<(u32, u32)> {
     let j = self.joint;
-    let mut state = vec![0.0; 2 * self.lstm.len() * self.hidden];
-    let (mut next, mut pred) = self.predict(None, &state);
+    let state_len = 2 * self.lstm.len() * self.hidden;
+    let mut sc = DecoderScratch {
+      state: vec![0.0; state_len],
+      next: vec![0.0; state_len],
+      x: vec![0.0; self.hidden],
+      gx: vec![0.0; 4 * self.hidden],
+      gh: vec![0.0; 4 * self.hidden],
+      pred: vec![0.0; j],
+      z: vec![0.0; j],
+      logits: vec![0.0; self.out_w.len()],
+    };
+    self.predict(None, &mut sc);
     let mut at = boost.map_or(0, Boost::start);
     let budget = (self.max_symbols, self.global);
     greedy(enc.len() / width, self.blank, &self.durations, budget, |t, emitted| {
       if let Some(token) = emitted {
-        state = std::mem::take(&mut next);
-        (next, pred) = self.predict(Some(token), &state);
+        std::mem::swap(&mut sc.state, &mut sc.next);
+        self.predict(Some(token), &mut sc);
         at = boost.map_or(0, |b| b.next(at, token));
       }
-
-      self.joint(&enc[t * width..][..j], &pred, boost.map(|b| (b, at)))
+      self.joint(&enc[t * width..][..j], &mut sc, boost.map(|b| (b, at)))
     })
   }
 
-  /// One step of the LSTM layers from `state` (per layer h, then c) on the embedding of `token`,
-  /// or zeros. Returns the next state and the joint's predictor projection of the top h.
-  fn predict(&self, token: Option<usize>, state: &[f32]) -> (Vec<f32>, Vec<f32>) {
+  /// One step of the LSTM layers from `sc.state` (per layer h, then c) on the embedding of `token`,
+  /// or zeros. Writes the next state to `sc.next` and the joint's predictor projection to
+  /// `sc.pred`.
+  fn predict(&self, token: Option<usize>, sc: &mut DecoderScratch) {
     let n = self.hidden;
-    let mut x = token.map_or(vec![0.0; n], |t| self.embed.row(t));
-    let mut next = vec![0.0; state.len()];
-    let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+    match token {
+      None => sc.x.fill(0.0),
+      Some(t) => self.embed.row_into(t, &mut sc.x),
+    }
     for ((l, s), out) in
-      self.lstm.iter().zip(state.chunks_exact(2 * n)).zip(next.chunks_exact_mut(2 * n))
+      self.lstm.iter().zip(sc.state.chunks_exact(2 * n)).zip(sc.next.chunks_exact_mut(2 * n))
     {
       let (h, c) = s.split_at(n);
-      let [gx, gh] = matvecs([(&l.wx, &x), (&l.wh, h)]);
-      let gate = |i: usize| gx[i] + gh[i] + l.bias[i];
+      matvecs_into([(&l.wx, &sc.x, &mut sc.gx), (&l.wh, h, &mut sc.gh)]);
+      let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+      let gate = |i: usize| sc.gx[i] + sc.gh[i] + l.bias[i];
       let (nh, nc) = out.split_at_mut(n);
       for k in 0..n {
         let (i, f, g, o) = (gate(k), gate(n + k), gate(2 * n + k), gate(3 * n + k));
         nc[k] = sigmoid(f) * c[k] + sigmoid(i) * g.tanh();
         nh[k] = sigmoid(o) * nc[k].tanh();
       }
-      x = nh.to_vec();
+      sc.x.copy_from_slice(nh);
     }
-    let [pred] = matvecs([(&self.pred_w, &x)]);
-    let pred = pred.iter().zip(&self.pred_b).map(|(d, b)| d + b).collect();
-    (next, pred)
+    matvecs_into([(&self.pred_w, &sc.x, &mut sc.pred)]);
+    for (d, b) in sc.pred.iter_mut().zip(&self.pred_b) {
+      *d += b;
+    }
   }
 
   /// The joint's token and duration index for one frame, with `boost` in its state.
-  fn joint(&self, enc: &[f32], pred: &[f32], boost: Option<(&Boost, usize)>) -> (usize, usize) {
-    let z: Vec<f32> = enc.iter().zip(pred).map(|(e, p)| (e + p).max(0.0)).collect();
-    let [d] = matvecs([(&self.out_w, &z)]);
-    let mut logits: Vec<f32> = d.iter().zip(&self.out_b).map(|(d, b)| d + b).collect();
-    choose(&mut logits, self.classes, self.blank, boost)
+  fn joint(
+    &self,
+    enc: &[f32],
+    sc: &mut DecoderScratch,
+    boost: Option<(&Boost, usize)>,
+  ) -> (usize, usize) {
+    for ((z, &e), &p) in sc.z.iter_mut().zip(enc).zip(&sc.pred) {
+      *z = (e + p).max(0.0);
+    }
+    matvecs_into([(&self.out_w, &sc.z, &mut sc.logits)]);
+    for (d, b) in sc.logits.iter_mut().zip(&self.out_b) {
+      *d += b;
+    }
+    choose(&mut sc.logits, self.classes, self.blank, boost)
   }
+}
+
+struct DecoderScratch {
+  state: Vec<f32>,
+  next: Vec<f32>,
+  x: Vec<f32>,
+  gx: Vec<f32>,
+  gh: Vec<f32>,
+  pred: Vec<f32>,
+  z: Vec<f32>,
+  logits: Vec<f32>,
 }
 
 /// The token and duration index of the joint's `logits` (`classes` tokens, then durations), each

@@ -1,12 +1,12 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Portable multi-head attention (ch = heads · head_dim), over a head in blocks of up to 128 of its
-// dims; flash and relative take heads of up to 128. The projections
+// Portable multi-head attention (ch = heads · head_dim), over a head in blocks of up to 64
+// (scores) or 128 (values) of its dims; flash and relative take heads of up to 128. The projections
 // are rows of `stride` floats with q at 0 and k at ch: [q | k], or [q + u | k | v | q + v] for
 // relative positions. scores writes scale · q·k into s [heads][t][t], softmax (in ops.wgsl)
 // normalizes each row in place, values computes o [t][ch] = s·v. For relative positions, scores
 // adds (q + v)_i·P[j − i + t − 1] before the scale, P being the projected positions [2t − 1][ch]
 // from row 16 on (row 16 + r is position t − 1 − r). flash and relative compute the same without
-// the scores in memory, for the head sizes `Gpu::portable_flash` names.
+// the scores in memory, for the head sizes `Portable::portable_flash` names.
 
 struct Params {
   t: u32,
@@ -26,9 +26,10 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> sc_pos: array<f32>;
 @group(0) @binding(2) var<storage, read_write> sc_s: array<f32>;
 
-// [16][w + 1] tiles of query rows and key rows, w ≤ 128 dims of a block.
-var<workgroup> qs: array<f32, 2064>;
-var<workgroup> ks: array<f32, 2064>;
+// [16][w + 1] tiles of query rows and key rows, w ≤ 64 dims of a block: 8 KiB together, within
+// the 16 KiB some GPUs offer.
+var<workgroup> qs: array<f32, 1040>;
+var<workgroup> ks: array<f32, 1040>;
 
 // One workgroup per 16×16 scores of one head.
 @compute @workgroup_size(16, 16)
@@ -38,8 +39,8 @@ fn scores(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l:
   let i0 = wg.y * 16u;
   let j0 = wg.x * 16u;
   var acc = 0.0;
-  for (var c0 = 0u; c0 < hd; c0 += 128u) {
-    let w = min(hd - c0, 128u);
+  for (var c0 = 0u; c0 < hd; c0 += 64u) {
+    let w = min(hd - c0, 64u);
     // The same trip count for all threads: FXC (DX12) rejects a barrier after a loop whose length
     // varies.
     for (var e0 = 0u; e0 < 16u * w; e0 += 256u) {

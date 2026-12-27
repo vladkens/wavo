@@ -10,7 +10,7 @@
 use super::encoder_frames;
 use super::frontend::{HOP, MELS};
 use crate::ane::{self, Graph, Program, Var};
-use crate::error::Result;
+use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::half;
 
@@ -70,7 +70,7 @@ pub fn run(model: &ane::Model, mel: &[f32], valid: usize) -> Result<(Vec<f32>, u
   padded.resize(MEL_FRAMES * MELS, 0.0);
   let (m1, m2, m3) = (ane::mask(T1, n1), ane::mask(T2, n2), ane::mask(T, n3));
   let (e2, keys) = (ane::mask(T2, half(half(frames))), ane::key_mask(T, n3));
-  let out = model.predict(
+  let mut out = model.predict(
     &[
       ("mel", &[1, 1, MEL_FRAMES, MELS], &padded),
       ("m1", &[1, 1, T1, 1], &m1),
@@ -81,6 +81,16 @@ pub fn run(model: &ane::Model, mel: &[f32], valid: usize) -> Result<(Vec<f32>, u
     ],
     "enc",
   )?;
+  if !out.len().is_multiple_of(T) {
+    bail!("Parakeet ANE returned {} values for {T} time steps", out.len());
+  }
   let width = out.len() / T;
-  Ok((out[..n3 * width].to_vec(), width))
+  let Some(valid_len) = n3.checked_mul(width) else {
+    bail!("Parakeet ANE output dimensions overflow")
+  };
+  if valid_len > out.len() {
+    bail!("Parakeet ANE returned too few values: need {valid_len}, got {}", out.len());
+  }
+  out.truncate(valid_len);
+  Ok((out, width))
 }
