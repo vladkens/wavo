@@ -55,6 +55,10 @@ impl Linear {
     if ws.iter().any(|w| w.ty != ws[0].ty || w.len() / w.dims.last().unwrap() != k) {
       bail!("stacked weights differ in type or shape");
     }
+    if !bias.is_empty() && bias.len() != n {
+      bail!("linear layer {k}→{n}: bias has {} values", bias.len());
+    }
+    let bias = if bias.is_empty() { vec![0.0; n] } else { bias };
 
     let w = match ws[0].ty {
       Type::Q8_0 => Weights::Q8(Q8::new(&ws.iter().collect::<Vec<_>>())?),
@@ -66,15 +70,14 @@ impl Linear {
           })?;
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if k.is_multiple_of(32) && neon::i8_rows() && neon::dotprod() {
+          return Ok(Self { n, k, w: Weights::Q8(Q8::from_f16(&w, k)), bias });
+        }
         Weights::F16(w)
       }
       _ => Weights::F32(ws.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?.concat()),
     };
-    if !bias.is_empty() && bias.len() != n {
-      bail!("linear layer {k}→{n}: bias has {} values", bias.len());
-    }
-
-    let bias = if bias.is_empty() { vec![0.0; n] } else { bias };
     Ok(Self { n, k, w, bias })
   }
 
@@ -1311,7 +1314,9 @@ mod tests {
   fn gemm_matches_dot() {
     // 40 rows of 64: two and a half panels; 13 rows of a: two tiles and a short one.
     let (k, n, m) = (64, 40, 13);
-    let v: Vec<f32> = (0..n * k).map(|i| (i * 7919 % 31) as f32 / 8.0 - 15.0 / 8.0).collect();
+    // Eighths with a 127/8 per 32 values, which F16 weights rounded to Q8_0 keep exactly.
+    let v = |i: usize| if i.is_multiple_of(32) { 127.0 } else { (i * 7919 % 31) as f32 - 15.0 };
+    let v: Vec<f32> = (0..n * k).map(|i| v(i) / 8.0).collect();
     let mut q8 = Vec::new();
     for b in v.as_chunks::<32>().0 {
       q8.extend(f16::from_f32(0.125).to_le_bytes());

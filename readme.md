@@ -249,6 +249,27 @@ println!("{}", transcript.text);
 
 The [API docs](https://docs.rs/wavo) have the rest: downloading models, long recordings, progress and cancel.
 
+<details>
+<summary>Android</summary>
+
+Load the model with `Model::load_with` and `Backend::Cpu`: on the phone we measured, the CPU is almost 3× faster than the GPU. A Nothing Phone 2a Plus transcribes 11s of Russian with `gigaam-v3` in 1.0s.
+
+To time wavo on your own phone, turn on USB debugging and run the command-line tool there with `adb`. The build takes [cargo-solo](https://github.com/vladkens/cargo-solo) instead of the NDK:
+
+```sh
+cargo solo build --release --target aarch64-unknown-linux-musl
+adb push target/aarch64-unknown-linux-musl/release/wavo model.gguf talk.wav /data/local/tmp/
+adb shell "cd /data/local/tmp && ./wavo bench ./model.gguf talk.wav --backend cpu"  # load time and speed
+adb shell "cd /data/local/tmp && ./wavo run ./model.gguf talk.wav --backend cpu"    # the text
+adb shell /data/local/tmp/wavo debug                                                # for an issue
+```
+
+- This build runs on the CPU only; the GPU needs one for `aarch64-linux-android`, made with the NDK.
+- `cpu features` in `wavo debug` should list `dotprod` and `i8mm`: wavo's fastest kernels need them.
+- Text differs from the desktop's? Put `WAVO_KERNELS=portable` before `./wavo`: slower, exact arithmetic.
+
+</details>
+
 ## 🔍 See also
 
 - [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) – The

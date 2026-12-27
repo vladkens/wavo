@@ -590,12 +590,21 @@ build under `adb shell`, GigaAM v3 e2e-rnnt, `ru-short`, warm medians on the two
 (`taskset c0`). MNN 3.6.2 with 8-bit weights, its encoder alone: 0.42–0.52 s on two threads.
 
 - 2026-12-27, Q8_0 GEMMs on aarch64 but Apple's: `a` rounded to i8 per 32 values, one pass by
-  `smmla` (`sdot` without `FEAT_I8MM`) instead of two of `sdot` over split bytes: 1.67–1.72 → 1.14–1.22 s, on
-  all eight cores 1.66–1.68 → 1.33–1.36. FLEURS, word error rate exact / i8, and clips worse / better:
-  GigaAM v3 ru 4.52 / 4.53 (3 / 1 of 775), Parakeet V3 en, ru, de, uk 5.56 / 5.54 (33 / 48 of
-  3034), WHISPER_ROW. Whisper's `fc2`
-  stays at 16 bits: with it in i8 whisper-base en was 10.12 / 10.20 (15 / 6). Kept there; Apple's
-  CPUs stay exact, as their fixtures are (i8 moves one start on Parakeet's jfk by 160 ms).
+  `smmla` (`sdot` without `FEAT_I8MM`) instead of two of `sdot` over split bytes: 1.67–1.72 →
+  1.14–1.22 s, on all eight cores 1.66–1.68 → 1.33–1.36. Whisper's `fc2` stays at 16 bits: with
+  it in i8 whisper-base en went 10.12 → 10.20 (15 clips worse, 6 better), without 10.18 (14 / 7).
+  Kept there; Apple's CPUs stay exact, as their fixtures are (i8 moves one start on Parakeet's
+  jfk by 160 ms).
+- 2026-12-27, F16 weights rounded to Q8_0 at load on the same CPUs (every family's; GigaAM's
+  pointwise layers, 30% of the cycles in the f32 tile before, 10% after): 1.17–1.26 → 0.97–0.98 s,
+  load the same. FLEURS, word error rate exact / both changes, and clips worse / better: GigaAM v3
+  ru 4.52 / 4.50 (3 / 4 of 775), Parakeet V3 en, ru, de, uk 5.56 / 5.56 (42 / 45 of 3034),
+  whisper-base en, ru, de, es 15.66 / 15.78 (77 / 91 of 3192; the 0.11 is one Spanish clip that
+  loops in both, longer in i8), Cohere nano en, de 4.00 / 4.00 (2 / 1 of 1509), Qwen3 0.6B en 4.19 /
+  4.21 (10 / 5 of 647), moonshine-base en 11.39 / 11.72 (16 / 11 of 647, 20 clips empty in i8, 19 in
+  exact), all within the bounds. GigaAM loses a comma on `ru-short`. Kept.
+- 2026-12-27, only the fast cores: two at 3 GHz 0.94–1.12 s, all eight 1.00–1.14, the last three
+  0.98–1.18: within noise, though two load the model in 0.27 s and eight in 0.7. Not taken.
 - 2026-12-27, the split bytes summed by `smmla`, bit-identical: phone 1.8 → 1.55 s, M5 slower
   (540 → 577 ms on `ru-long`): it takes fewer `smmla` than `sdot` per cycle. Rejected for i8.
 - 2026-12-27, workers and the caller spinning 50 µs to 5 ms before they sleep: within noise on two

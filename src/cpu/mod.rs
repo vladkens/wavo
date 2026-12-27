@@ -710,6 +710,20 @@ impl Q8 {
     Ok(Self { k: ts[0].dims[0], q, d })
   }
 
+  /// F16 weights `[rows][k]` rounded to int8 per 32: d = max|w| / 127, as GGUF's Q8_0.
+  #[cfg(target_arch = "aarch64")]
+  pub fn from_f16(w: &[f16], k: usize) -> Self {
+    let (mut q, mut d) = (Vec::with_capacity(w.len()), Vec::with_capacity(w.len() / 32));
+    for b in w.as_chunks::<32>().0 {
+      let b = b.map(f16::to_f32);
+      let max = b.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+      d.push(max / 127.0);
+      let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
+      q.extend(b.map(|v| (v * inv).round_ties_even() as i8));
+    }
+    Self { k, q, d }
+  }
+
   fn row(&self, r: usize) -> Vec<f32> {
     let mut out = vec![0.0; self.k];
     self.row_into(r, &mut out);
