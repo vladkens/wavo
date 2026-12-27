@@ -513,6 +513,8 @@ fn run(args: &[&str]) -> Result<()> {
                        [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
                        [--vad] [--backend B] [--device D] [-y]";
 
+  wavo::cli_user_initiated_qos();
+
   let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
   let (mut diarize, mut vad) = (false, false);
   let mut options = wavo::Options::default();
@@ -916,6 +918,7 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
   }
 
   let on = target(on, gpu)?;
+  wavo::cli_user_initiated_qos();
   let (pcm, path) = (audio::read(audio)?, model_path(model, Download::Never, on)?);
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
   let t = Instant::now();

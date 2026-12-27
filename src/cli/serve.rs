@@ -159,6 +159,7 @@ struct Reply {
 }
 
 pub fn serve(args: &[&str]) -> Result<()> {
+  wavo::cli_user_initiated_qos();
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
   let (mut on, mut gpu, mut unload) = (Backend::Auto, None, None);
   let (mut given, mut hotwords, mut vad, mut clean) = (Vec::new(), Vec::new(), false, false);
