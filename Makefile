@@ -17,9 +17,7 @@ check:
 	RUSTDOCFLAGS="-D warnings" cargo doc $(CARGO_FLAGS) --no-deps --no-default-features --features hub
 
 # The smoke run: unit tests, the smoke models below and `wavo serve` end to end.
-test: test-unit
-	cargo test $(CARGO_FLAGS) --test models -- --exact $(SMOKE_TESTS)
-	cargo test $(CARGO_FLAGS) --test serve
+test: test-unit test-doc test-models test-serve
 
 test-all:
 	cargo test $(CARGO_FLAGS)
@@ -40,7 +38,7 @@ clean:
 	cargo clean
 
 # wavo
-.PHONY: test-unit test-portable models models-all samples samples-he reference fixtures compare bench-compare
+.PHONY: test-unit test-doc test-models test-serve test-portable models models-all samples samples-he reference fixtures compare bench-compare
 
 # Every model's full name, from hub::MODELS.
 ALL_MODELS := $(shell sed -n 's/.*full_name: "\([^"]*\)".*/\1/p' src/hub/mod.rs)
@@ -55,11 +53,19 @@ REFERENCE_REV := fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 # Whisper has segment timestamps only: TIMESTAMPS=segment; Moonshine none: TIMESTAMPS=none.
 TIMESTAMPS := token
 
-# Unit tests and doc examples only: no models or 3rd/ needed.
+# No models or 3rd/ needed for these two.
 test-unit:
 	cargo test $(CARGO_FLAGS) --lib --bins
+
+test-doc:
 	cargo test $(CARGO_FLAGS) --doc --no-default-features
 	cargo test $(CARGO_FLAGS) --doc --no-default-features --features hub
+
+test-models:
+	cargo test $(CARGO_FLAGS) --test models -- --exact $(SMOKE_TESTS)
+
+test-serve:
+	cargo test $(CARGO_FLAGS) --test serve
 
 # The smoke models on the portable kernels, for CI.
 test-portable:

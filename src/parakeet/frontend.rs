@@ -8,9 +8,9 @@
 use std::f64::consts::PI;
 use std::ops::Range;
 
-use crate::cpu::par_each;
+use crate::cpu::ops;
 use crate::error::Result;
-use crate::fft::Fft;
+use crate::fft::Rfft8;
 use crate::gguf::Gguf;
 
 pub const MELS: usize = 128;
@@ -21,9 +21,6 @@ pub const PRE_EMPHASIS: f32 = 0.97;
 pub const F_MAX: f32 = 8000.0;
 const BINS: usize = N_FFT / 2 + 1;
 const LOG_EPS: f32 = 1.0 / (1 << 24) as f32;
-/// Frames a thread takes at a time.
-const BLOCK: usize = 32;
-
 /// Checks that the GGUF's `stt.frontend.*` keys describe this frontend.
 pub fn check(g: &Gguf) -> Result<()> {
   for (key, want) in [("type", "mel"), ("window", "hann"), ("normalize", "per_feature")] {
@@ -43,14 +40,15 @@ pub fn check(g: &Gguf) -> Result<()> {
   }
   Ok(())
 }
+/// Frames per L1-resident pre-emphasis tile (~44 KiB in `f64`, plus ~40 KiB FFT scratch).
+const TILE_FRAMES: usize = 32;
+/// Minimum frames before splitting across 4 threads beats thread-spawn overhead.
+const PAR_MIN_FRAMES: usize = 256;
 
 pub struct Frontend {
   window: Vec<f64>,
-  /// `[MELS][BINS]`
-  filters: Vec<f32>,
-  /// Per filter, its nonzero bins.
-  spans: Vec<Range<usize>>,
-  fft: Fft<f64>,
+  filters: ops::MelFilterbank<f32>,
+  fft: Rfft8<f64>,
 }
 
 impl Frontend {
@@ -62,14 +60,8 @@ impl Frontend {
         _ => 0.0,
       })
       .collect();
-    let filters = slaney_filterbank();
-    let spans = (filters.as_chunks::<BINS>().0.iter())
-      .map(|f| {
-        let lo = f.iter().position(|&w| w != 0.0).unwrap_or(0);
-        lo..f.iter().rposition(|&w| w != 0.0).map_or(lo, |i| i + 1)
-      })
-      .collect();
-    Self { window, filters, spans, fft: Fft::new(N_FFT) }
+    let filters = ops::MelFilterbank::new(&slaney_filterbank(), BINS);
+    Self { window, filters, fft: Rfft8::new(N_FFT) }
   }
 
   /// Features of 16 kHz PCM, time-major `[pcm.len() / 160 + 1][MELS]`; empty below 3 frames, too
@@ -80,18 +72,37 @@ impl Frontend {
       return Vec::new();
     }
 
-    let mut mel = self.log_mel(pcm, 0..frames);
-    // Unbiased statistics over all frames but the last.
+    // Compute frames 0..n (leaving the final trailing frame zero) and normalize in place.
     let n = frames - 1;
-    for m in 0..MELS {
-      let column = || (0..n).map(|t| mel[t * MELS + m] as f64);
-      let mean = column().sum::<f64>() / n as f64;
-      let var = column().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64;
-      let inv = 1.0 / (var.sqrt() + 1e-5f32 as f64);
-      for t in 0..n {
-        mel[t * MELS + m] = ((mel[t * MELS + m] as f64 - mean) * inv) as f32;
+    let mut mel = vec![0f32; frames * MELS];
+    let body = &mut mel[..n * MELS];
+    self.par_log_mel(pcm, 0, body);
+    let mut mean = [0.0f64; MELS];
+    for row in body.as_chunks::<MELS>().0 {
+      for (m, &x) in mean.iter_mut().zip(row) {
+        *m += x as f64;
       }
-      mel[n * MELS + m] = 0.0;
+    }
+    let inv_n = 1.0 / n as f64;
+    for m in &mut mean {
+      *m *= inv_n;
+    }
+    let mut var = [0.0f64; MELS];
+    for row in body.as_chunks::<MELS>().0 {
+      for ((v, &m), &x) in var.iter_mut().zip(&mean).zip(row) {
+        let d = x as f64 - m;
+        *v += d * d;
+      }
+    }
+    let inv_nm1 = 1.0 / (n - 1) as f64;
+    let eps = 1e-5f32 as f64;
+    for v in &mut var {
+      *v = 1.0 / ((*v * inv_nm1).sqrt() + eps);
+    }
+    for row in body.as_chunks_mut::<MELS>().0 {
+      for ((x, &m), &iv) in row.iter_mut().zip(&mean).zip(&var) {
+        *x = ((*x as f64 - m) * iv) as f32;
+      }
     }
     mel
   }
@@ -99,42 +110,69 @@ impl Frontend {
   /// The log-mel of `frames`, time-major `[frames.len()][MELS]`: frames of the whole `pcm`, up to
   /// `pcm.len() / 160 + 1` of them, computed from only the samples they cover.
   pub fn log_mel(&self, pcm: &[f32], frames: Range<usize>) -> Vec<f32> {
-    // Samples `pad - N_FFT / 2..` of the pre-emphasized audio with N_FFT / 2 zeros on each side.
-    let pad = frames.start * HOP;
-    let len = frames.len().saturating_sub(1) * HOP + N_FFT;
-    let padded: Vec<f64> = (pad..pad + len)
-      .map(|j| match j.checked_sub(N_FFT / 2) {
-        Some(0) => pcm[0] as f64,
-        Some(i) if i < pcm.len() => pcm[i] as f64 - PRE_EMPHASIS as f64 * pcm[i - 1] as f64,
-        _ => 0.0,
-      })
-      .collect();
-    let mut mel = vec![0f32; frames.len() * MELS];
-    let scratch = || ([0f64; N_FFT], [0f64; 4 * N_FFT], [0f32; BINS]);
-    let blocks = mel.chunks_mut(BLOCK * MELS).enumerate();
-    par_each(blocks, scratch, |(frame, buf, power), (b, out)| {
-      for (i, row) in out.as_chunks_mut::<MELS>().0.iter_mut().enumerate() {
-        let t = b * BLOCK + i;
-        for ((x, s), w) in frame.iter_mut().zip(&padded[t * HOP..]).zip(&self.window) {
-          *x = s * w;
-        }
-        let (re, im) = self.fft.forward(frame, buf);
-        for ((p, re), im) in power.iter_mut().zip(re).zip(im) {
-          *p = (re * re + im * im) as f32;
-        }
-        // Each filter as a chain of f32 fused multiply-adds in bin order: bitwise equal to the
-        // reference's sgemm on Apple Silicon. The zero weights outside a span would add exact
-        // zeros.
-        let filters = self.filters.as_chunks::<BINS>().0.iter().zip(&self.spans);
-        for (m, (filter, span)) in row.iter_mut().zip(filters) {
-          let e = (filter[span.clone()].iter().zip(&power[span.clone()]))
-            .fold(0f32, |s, (w, p)| w.mul_add(*p, s));
-          *m = (e + LOG_EPS).ln();
+    let n_frames = frames.len();
+    if n_frames == 0 {
+      return Vec::new();
+    }
+    let mut mel = vec![0f32; n_frames * MELS];
+    self.par_log_mel(pcm, frames.start, &mut mel);
+    mel
+  }
+
+  fn par_log_mel(&self, pcm: &[f32], start: usize, out: &mut [f32]) {
+    ops::par_frame_chunks(out, MELS, start, PAR_MIN_FRAMES, |f0, slice| {
+      self.log_mel_range(pcm, f0, slice);
+    });
+  }
+
+  fn log_mel_range(&self, pcm: &[f32], frame0: usize, out: &mut [f32]) {
+    let total_frames = out.len() / MELS;
+    let tile_cap = (TILE_FRAMES.min(total_frames) - 1) * HOP + N_FFT;
+    let mut padded = vec![0.0f64; tile_cap];
+    let (mut re, mut im) = ([[0f64; 8]; N_FFT / 2], [[0f64; 8]; N_FFT / 2]);
+    let mut power = [[0f32; 8]; BINS];
+    let half = N_FFT / 2;
+    let pe = PRE_EMPHASIS as f64;
+
+    for (tile_idx, tile_out) in out.chunks_mut(TILE_FRAMES * MELS).enumerate() {
+      let tile_start = frame0 + tile_idx * TILE_FRAMES;
+      let tile_frames = tile_out.len() / MELS;
+      let pad = tile_start * HOP;
+      let len = (tile_frames - 1) * HOP + N_FFT;
+      let buf = &mut padded[..len];
+
+      let mut fill_lo = 0usize;
+      let mut fill_hi = 0usize;
+      if !pcm.is_empty() {
+        let i_lo = pad.saturating_sub(half).max(1);
+        let i_hi = (pad + len).saturating_sub(half).min(pcm.len());
+        if i_lo < i_hi {
+          fill_lo = i_lo + half - pad;
+          fill_hi = i_hi + half - pad;
+          let dst = &mut buf[fill_lo..fill_hi];
+          for ((d, &cur), &prev) in
+            dst.iter_mut().zip(&pcm[i_lo..i_hi]).zip(&pcm[i_lo - 1..i_hi - 1])
+          {
+            *d = cur as f64 - pe * prev as f64;
+          }
         }
       }
-    });
+      buf[..fill_lo].fill(0.0);
+      buf[fill_hi..].fill(0.0);
+      if !pcm.is_empty() && pad <= half && half < pad + len {
+        buf[half - pad] = pcm[0] as f64;
+      }
 
-    mel
+      for (batch, chunk) in tile_out.chunks_mut(8 * MELS).enumerate() {
+        let base = batch * 8;
+        let count = chunk.len() / MELS;
+        let last = count - 1;
+        let fs = std::array::from_fn(|l| &buf[(base + l.min(last)) * HOP..][..N_FFT]);
+        self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
+        self.filters.apply8(&power, chunk, count);
+        ops::ln_add_inplace(chunk, LOG_EPS);
+      }
+    }
   }
 }
 
