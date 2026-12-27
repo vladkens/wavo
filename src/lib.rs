@@ -391,6 +391,14 @@ pub fn cpu_path() -> &'static str {
   cpu::path()
 }
 
+/// The kernel tier `wavo debug` prints for `adapter`, and why it is not a faster tier; not part of
+/// the API.
+#[doc(hidden)]
+#[must_use]
+pub fn debug_kernels(adapter: &wgpu::Adapter) -> String {
+  gpu::debug_kernels(adapter)
+}
+
 /// Mark CLI transcription work as user initiated for macOS scheduling.
 ///
 /// On Apple Silicon, QoS influences performance-core placement, but macOS controls core placement
