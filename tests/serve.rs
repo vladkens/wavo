@@ -11,10 +11,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WAVO: &str = env!("CARGO_BIN_EXE_wavo");
+/// whisper-tiny's SHA-256, as `hub::MODELS` pins it: a cache may name its blobs otherwise.
+const TINY_SHA: &str = "325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834";
 
 /// The server process, killed on drop, also when the test fails.
 struct Server(Child);
@@ -42,8 +45,9 @@ fn sample(name: &str) -> PathBuf {
 
 /// The samples of `wav` without its header, as Bazarr sends them, in a temporary file.
 fn headerless(wav: &Path) -> PathBuf {
-  let name = wav.file_stem().unwrap().to_str().unwrap();
-  let pcm = std::env::temp_dir().join(format!("wavo-serve-{name}-{}.pcm", std::process::id()));
+  static FILES: AtomicU32 = AtomicU32::new(0); // tests share a clip and delete their files
+  let n = FILES.fetch_add(1, Ordering::Relaxed);
+  let pcm = std::env::temp_dir().join(format!("wavo-serve-{}-{n}.pcm", std::process::id()));
   let wav = std::fs::read(wav).unwrap();
   let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
   std::fs::write(&pcm, &wav[data..]).unwrap();
@@ -137,10 +141,7 @@ fn answer(mut stream: TcpStream, log: &Mutex<Vec<String>>, base: &str, file: &[u
 #[test]
 fn serves_a_link_at_its_revision() {
   let path = wavo::hub::Hub::new().find("whisper-tiny").expect("whisper-tiny: run make models");
-  let blob = std::fs::canonicalize(&path).unwrap();
-  let sha = blob.file_name().unwrap().to_str().unwrap().to_string();
-  assert_eq!(sha.len(), 64, "{blob:?} is no blob of the Hugging Face cache");
-  let (hub, log) = mock_hub(std::fs::read(&path).unwrap(), sha);
+  let (hub, log) = mock_hub(std::fs::read(&path).unwrap(), TINY_SHA.into());
   let home = std::env::temp_dir().join(format!("wavo-serve-hub-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&home);
 
@@ -165,9 +166,7 @@ fn serves_a_link_at_its_revision() {
 fn pulls_and_serves_a_cached_tag() {
   let cache = wavo::hub::Hub::new();
   let path = cache.find("whisper-tiny").expect("whisper-tiny: run make models");
-  let blob = std::fs::canonicalize(&path).unwrap();
-  let sha = blob.file_name().unwrap().to_str().unwrap().to_string();
-  let (hub, _) = mock_hub(std::fs::read(&path).unwrap(), sha);
+  let (hub, _) = mock_hub(std::fs::read(&path).unwrap(), TINY_SHA.into());
   let home = std::env::temp_dir().join(format!("wavo-serve-copies-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&home);
   let snapshots = home.join("hub/models--o--r/snapshots");
