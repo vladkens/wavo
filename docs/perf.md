@@ -585,6 +585,22 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+Nothing Phone 2a Plus (MediaTek MT6886: 2 cores at 3 GHz, 6 at 2 GHz, `FEAT_I8MM`), a static musl
+build under `adb shell`, GigaAM v3 e2e-rnnt, `ru-short`, warm medians on the two fast cores
+(`taskset c0`). MNN 3.6.2 with 8-bit weights, its encoder alone: 0.42–0.52 s on two threads.
+
+- 2026-12-27, Q8_0 GEMMs on aarch64 but Apple's: `a` rounded to i8 per 32 values, one pass by
+  `smmla` (`sdot` without `FEAT_I8MM`) instead of two of `sdot` over split bytes: 1.67–1.72 → 1.14–1.22 s, on
+  all eight cores 1.66–1.68 → 1.33–1.36. FLEURS, word error rate exact / i8, and clips worse / better:
+  GigaAM v3 ru 4.52 / 4.53 (3 / 1 of 775), Parakeet V3 en, ru, de, uk 5.56 / 5.54 (33 / 48 of
+  3034), WHISPER_ROW. Whisper's `fc2`
+  stays at 16 bits: with it in i8 whisper-base en was 10.12 / 10.20 (15 / 6). Kept there; Apple's
+  CPUs stay exact, as their fixtures are (i8 moves one start on Parakeet's jfk by 160 ms).
+- 2026-12-27, the split bytes summed by `smmla`, bit-identical: phone 1.8 → 1.55 s, M5 slower
+  (540 → 577 ms on `ru-long`): it takes fewer `smmla` than `sdot` per cycle. Rejected for i8.
+- 2026-12-27, workers and the caller spinning 50 µs to 5 ms before they sleep: within noise on two
+  cores, up to twice slower on eight. Rejected.
+
 - 2026-11-21, all models, Apple M1 (4P + 4E, `aarch64-apple-darwin`, `FEAT_DotProd`):
   - Split-byte exact 16-bit `sdot` Q8_0 GEMM (`q = hi * 256 + lo`, `hi` in `-127..=127`, `lo` in
     `-128..=127`, scale `max / 32639`, two `sdot` passes per 32-weight block with `sum_hi << 8`,
@@ -629,7 +645,7 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
   turns it off.
 - 2026-11-14, `a` rounded to i8 per 32 values (ggml's Q8_0 × Q8_0, which `vpdpbusd` / `sdot` would
   run twice as fast as i16), simulated on the f32 tile: ru-short loses a comma, multilingual jfk
-  a space. Rejected.
+  a space. Rejected; on aarch64 taken later, by error rates on whole sets (2026-12-27).
 - 2026-11-14, Parakeet V3 (24 layers of d 1024, 8× subsampling): relative attention per head
   through the same tile, `(q + v)·pos` over the position rows a block of queries reads, added to
   the scores before the softmax; the subsampling in chunks of 64 frames, conv0 recomputed per
