@@ -22,7 +22,9 @@ override KS: u32 = 8u * F * F / ROWS;
 // skipped. Checking at F = 8 too cost GigaAM on 34 s 8% on an M2. Stores past n (c's row width,
 // which may be a multiple of 32 only) are skipped at any F.
 const WIDE: bool = F > 8u;
-const TF: u32 = select(F, F + 4u, WIDE);
+// Row stride of the fragments. Wave64 (RADV) pads it against bank conflicts; NVIDIA returns garbage
+// unless a stride is a multiple of 16 bytes, as Vulkan requires.
+override TF: u32 = select(F, F + 4u, WG > 128u);
 // Halves of the a tile, where the Wᵀ tile starts.
 override AT: u32 = (KS / F) * ROWS * TF;
 
