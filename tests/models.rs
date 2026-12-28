@@ -671,6 +671,14 @@ fn gigaam_v4_e2e_rnnt() {
 }
 
 #[test]
+fn gigaam_v4_dev() {
+  check("GigaAM-Dev", GIGAAM_V4);
+  too_long("GigaAM-Dev", "ru-long");
+  long("GigaAM-Dev", "ru", false);
+  silence("GigaAM-Dev");
+}
+
+#[test]
 fn gigaam_multilingual_v2_e2e_rnnt() {
   check("gigaam-multilingual-v2-e2e-rnnt", GIGAAM_ML2);
   too_long("gigaam-multilingual-v2-e2e-rnnt", "ru-long");
@@ -701,6 +709,11 @@ fn gigaam_v3_ctc_cpu() {
 #[test]
 fn gigaam_v4_e2e_rnnt_cpu() {
   check_on("gigaam-v4-e2e-rnnt", wavo::Backend::Cpu, GIGAAM_V4);
+}
+
+#[test]
+fn gigaam_v4_dev_cpu() {
+  check_on("GigaAM-Dev", wavo::Backend::Cpu, GIGAAM_V4);
 }
 
 #[test]
@@ -748,6 +761,12 @@ fn gigaam_multilingual_large_ctc_ane() {
 #[test]
 fn gigaam_v4_e2e_rnnt_ane() {
   check_ane("gigaam-v4-e2e-rnnt", 40, GIGAAM_V4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gigaam_v4_dev_ane() {
+  check_ane("GigaAM-Dev", 40, GIGAAM_V4);
 }
 
 #[cfg(target_os = "macos")]

@@ -69,6 +69,7 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `gigaam-v3-rnnt` | 0.27GB | Russian | lowercase, no punctuation | 13.5× |
 | `gigaam-v3-ctc` | 0.27GB | Russian | lowercase, no punctuation | 16.2× |
 | `gigaam-v4` | 0.26GB | Russian and English | cased, punctuated | 13.9× |
+| `gigaam-v4-dev` | 0.26GB | Russian and English, for developers' speech | cased, punctuated | – |
 | `gigaam-multilingual` | 0.71GB | Russian, English, Kazakh, Kyrgyz and Uzbek | lowercase, no punctuation | 8.1× |
 | `gigaam-multilingual-v2` | 0.83GB | 21 languages | cased, punctuated | 7.7× |
 | `whisper-turbo` | 0.89GB | 100 languages | cased, punctuated | 1× |
@@ -103,13 +104,13 @@ Speed is how many times faster than `whisper-turbo`, on the same clips of the sa
 A GGUF on Hugging Face of a family wavo runs, such as a fine-tune, works like the models above. `wavo pull` takes a link to it: a repository (`https://huggingface.co/OWNER/REPO`, with `/tree/REV` or not), a file in it (`/blob/REV/FILE.gguf` or `/resolve/REV/FILE.gguf`), the same on `hf.co`, or just `OWNER/REPO` and `OWNER/REPO/FILE.gguf`.
 
 ```sh
-wavo pull https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF/blob/main/GigaAM-Dev-Q8_0.gguf
-wavo run alesha-pro/GigaAM-Dev-GGUF clip.wav
+wavo pull https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF/blob/main/GigaAM-Dev-10K-Q8_0.gguf
+wavo run alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-10K-Q8_0.gguf clip.wav
 ```
 
 Before downloading, wavo asks the Hub for the files at the link's commit, with their sizes and SHA-256, and reads only the header of each GGUF: it says which family and model the file is like, its languages, and whether it writes punctuation, times words, takes hotwords and runs on the Neural Engine, or why wavo can't run it, and then downloads nothing. A repository with several models needs the FILE. The download is checked against the pinned SHA-256 and lands in the Hugging Face cache, like the models above.
 
-The cache is the list of custom models: `wavo list` shows them under their own heading, and a custom model is named `OWNER/REPO/FILE` in `run`, `serve` and `rm`, or `OWNER/REPO` while the cache holds no other model of that repository; a link works as a name too, but one of a branch other than `main`, a tag or a short commit asks the Hub which commit it is, so `run` and `serve` take it only on a terminal or with `-y`. Other GGUFs in the cache, such as language models, stay out of the list. `wavo run` with a model that isn't downloaded asks first, and `-y` downloads it without asking. `HF_TOKEN` opens private and gated repositories.
+The cache is the list of custom models: `wavo list` shows them under their own heading, and a custom model is named `OWNER/REPO/FILE` in `run`, `serve` and `rm`, or `OWNER/REPO` while the cache holds no other model of that repository and no built-in one is from there; a link works as a name too, but one of a branch other than `main`, a tag or a short commit asks the Hub which commit it is, so `run` and `serve` take it only on a terminal or with `-y`. Other GGUFs in the cache, such as language models, stay out of the list. `wavo run` with a model that isn't downloaded asks first, and `-y` downloads it without asking. `HF_TOKEN` opens private and gated repositories.
 
 ## Credits
 
@@ -121,13 +122,14 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [GigaAM](https://huggingface.co/ai-sage/GigaAM-v4) (MIT): wavo's Zapformer encoder follows its `modeling_gigaam.py`, and the cuts of `--vad` follow `segment_audio_file` in [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM)'s `gigaam/vad_utils.py`.
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT), [Hugging Face transformers](https://github.com/huggingface/transformers) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) (Apache-2.0): algorithms that reached wavo through transcribe.cpp's ports.
 
-**Models.** wavo ships no weights: `wavo pull` downloads the GGUF conversions that [handy-computer](https://huggingface.co/handy-computer) publishes on Hugging Face, and [vladkens](https://huggingface.co/vladkens) for the Hebrew models, the Ukrainian Parakeet, and GigaAM Multilingual, v4 and Multilingual-v2, under the original licenses:
+**Models.** wavo ships no weights: `wavo pull` downloads the GGUF conversions that [handy-computer](https://huggingface.co/handy-computer) publishes on Hugging Face, and [vladkens](https://huggingface.co/vladkens) for the Hebrew models, the Ukrainian Parakeet, and GigaAM Multilingual, v4 and Multilingual-v2, and the GGUF [alesha-pro](https://huggingface.co/alesha-pro) publishes of GigaAM-Dev, under the original licenses:
 
 - Parakeet TDT ([v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), [v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)) © NVIDIA, CC-BY-4.0
 - [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) © Moondream, CC-BY-4.0
 - [GigaAM v3](https://huggingface.co/ai-sage/GigaAM-v3) © Sber, MIT
 - [GigaAM Multilingual](https://huggingface.co/ai-sage/GigaAM-Multilingual) © Sber, MIT
 - [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) and [GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) © Sber, MIT
+- [GigaAM-Dev](https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF), a fine-tune of GigaAM v4 for developers' Russian with English terms © alesha-pro, MIT
 - Whisper © OpenAI, MIT for [large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) and Apache-2.0 for the other sizes (such as [large-v3](https://huggingface.co/openai/whisper-large-v3)), as their model cards state
 - Moonshine ([tiny](https://huggingface.co/UsefulSensors/moonshine-tiny), [base](https://huggingface.co/UsefulSensors/moonshine-base)) © Useful Sensors, MIT
 - [Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25) © MediaTek Research, Apache-2.0

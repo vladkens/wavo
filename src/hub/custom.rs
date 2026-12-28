@@ -766,16 +766,18 @@ pub(super) mod tests {
     let _ = fs::remove_dir_all(hub.root());
   }
 
-  /// The motivating repository, read over the network: two fine-tunes of GigaAM v4, inspected
-  /// without downloading them.
+  /// The motivating repository, read over the network: its other fine-tune of GigaAM v4, beside
+  /// the built-in one, inspected without downloading it.
   #[test]
   #[ignore = "uses the network"]
-  fn gigaam_dev_on_the_hub() {
-    let root = std::env::temp_dir().join(format!("wavo-gigaam-dev-{}", std::process::id()));
+  fn gigaam_v4_dev_on_the_hub() {
+    let root = std::env::temp_dir().join(format!("wavo-gigaam-v4-dev-{}", std::process::id()));
     let hub = Hub::at(&root);
-    let found = hub.inspect("https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF").unwrap();
-    let files: Vec<&str> = found.iter().map(|f| f.file.as_str()).collect();
-    assert_eq!(files, ["GigaAM-Dev-10K-Q8_0.gguf", "GigaAM-Dev-Q8_0.gguf"]);
+    let repo = "https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF";
+    let built_in = hub.inspect(&format!("{repo}/blob/main/GigaAM-Dev-Q8_0.gguf")).unwrap();
+    assert_eq!(built_in[0].model.as_ref().unwrap().name, "gigaam-v4-dev");
+    let found = hub.inspect(&format!("{repo}/blob/main/GigaAM-Dev-10K-Q8_0.gguf")).unwrap();
+    assert_eq!(found.len(), 1);
     for f in &found {
       let m = f.model.as_ref().unwrap();
       assert_eq!((m.family, m.base().map(|b| b.name)), ("GigaAM", Some("gigaam-v4")));
