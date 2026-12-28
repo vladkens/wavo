@@ -52,6 +52,7 @@
 //! | `gigaam-v3-rnnt` | `gigaam-v3-rnnt` | 0.27 GB | Russian | lowercase, no punctuation |
 //! | `gigaam-v3-ctc` | `gigaam-v3-ctc` | 0.27 GB | Russian | lowercase, no punctuation |
 //! | `gigaam-v4` | `gigaam-v4-e2e-rnnt` | 0.26 GB | Russian and English | cased, punctuated |
+//! | `gigaam-v4-dev` | `GigaAM-Dev` | 0.26 GB | Russian and English | cased, punctuated |
 //! | `gigaam-multilingual` | `gigaam-multilingual-large-ctc` | 0.71 GB | Russian, English, Kazakh, Kyrgyz and Uzbek | lowercase, no punctuation |
 //! | `gigaam-multilingual-v2` | `gigaam-multilingual-v2-e2e-rnnt` | 0.83 GB | 21 languages | cased, punctuated |
 //! | `whisper-turbo` | `whisper-large-v3-turbo` | 0.89 GB | 100 languages | cased, punctuated |

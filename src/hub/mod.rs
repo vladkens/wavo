@@ -23,13 +23,13 @@
 //! same cache as the built-in models.
 //!
 //! A custom model's name is `<owner>/<repo>/<file>`, the file's path on the Hub, such as
-//! `alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-Q8_0.gguf`; `<owner>/<repo>` stands for it while the
-//! cache has no other model of that repository, and its links work as names too. The cache is
-//! the record, without a list of wavo's own: [`Hub::downloaded`] finds the custom models in it
-//! after a restart, and [`Hub::lookup`], [`Hub::find`], [`Hub::pull`] and [`Hub::remove`] take
-//! their names, as they take the built-in ones'. A GGUF in the cache that isn't a model wavo runs,
-//! such as an LLM another program downloaded, is none: each file's header is checked as
-//! `inspect` checks it, once per process.
+//! `alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-10K-Q8_0.gguf`; `<owner>/<repo>` stands for it while the
+//! cache has no other model of that repository and no built-in one is from there, and its links
+//! work as names too. The cache is the record, without a list of wavo's own: [`Hub::downloaded`]
+//! finds the custom models in it after a restart, and [`Hub::lookup`], [`Hub::find`], [`Hub::pull`]
+//! and [`Hub::remove`] take their names, as they take the built-in ones'. A GGUF in the cache that
+//! isn't a model wavo runs, such as an LLM another program downloaded, is none: each file's header
+//! is checked as `inspect` checks it, once per process.
 //!
 //! # Network
 //!
@@ -93,7 +93,7 @@ pub struct ModelInfo {
   /// Short name, such as `parakeet-v3`.
   pub name: &'static str,
   /// The Hugging Face account that publishes its GGUF: `handy-computer` (transcribe.cpp) for most
-  /// models, `vladkens` for conversions transcribe.cpp doesn't publish.
+  /// models, `vladkens` for conversions transcribe.cpp doesn't publish, or the model's author.
   pub owner: &'static str,
   /// The name it is published under, such as `parakeet-tdt-0.6b-v3`; the same as `name` for most
   /// models. Every function that takes a name accepts this one too.
@@ -158,14 +158,14 @@ pub struct ModelInfo {
 impl ModelInfo {
   /// The Hugging Face repository `<owner>/<full name>-gguf`, such as
   /// `handy-computer/parakeet-tdt-0.6b-v3-gguf`; `-GGUF` for `mudler` (parakeet.cpp's author),
-  /// `mudler/Nemotron-3-Diarization-GGUF`. Downloads need the name's exact case.
+  /// `mudler/Nemotron-3-Diarization-GGUF`, and `alesha-pro`. Downloads need the name's exact case.
   ///
   /// A custom model's repository is the one its link named.
   pub fn repo(&self) -> String {
     if let Some(c) = self.custom {
       return c.repo.into();
     }
-    let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
+    let suffix = if [MU, AP].contains(&self.owner) { "GGUF" } else { "gguf" };
     format!("{}/{}-{suffix}", self.owner, self.full_name)
   }
 
@@ -173,7 +173,7 @@ impl ModelInfo {
   /// for `mudler`, `nemotron-3-diarization-q8_0.gguf`; F16 for the [voice activity
   /// detector](Self::vad), `gigaam-vad-F16.gguf`.
   ///
-  /// A custom model's file is its path in its repository, such as `GigaAM-Dev-Q8_0.gguf`.
+  /// A custom model's file is its path in its repository, such as `GigaAM-Dev-10K-Q8_0.gguf`.
   pub fn file(&self) -> String {
     if let Some(c) = self.custom {
       return c.file.into();
@@ -256,7 +256,7 @@ impl ModelInfo {
     }
     match self.family {
       "Parakeet" | "Qwen3-ASR" => true,
-      "GigaAM" => self.full_name.ends_with("rnnt"),
+      "GigaAM" => !self.vad() && !self.full_name.ends_with("ctc"),
       _ => false,
     }
   }
@@ -341,6 +341,8 @@ const HC: &str = "handy-computer";
 const VK: &str = "vladkens";
 /// parakeet.cpp's author's account, for the diarization model.
 const MU: &str = "mudler";
+/// GigaAM-Dev's author's account.
+const AP: &str = "alesha-pro";
 
 static EN: &[&str] = &["en"];
 static HE: &[&str] = &["he"];
@@ -402,6 +404,7 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "gigaam-v3-rnnt", owner: HC, full_name: "gigaam-v3-rnnt", size: 273_022_880, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "93cba3cdf21d66ca7a746718c849419c2946d6bb", sha256: "130d54450be2922144b265d90d453b781fc2b5adaee52a16954b00f3686201f7", custom: None },
   ModelInfo { name: "gigaam-v3-ctc", owner: HC, full_name: "gigaam-v3-ctc", size: 271_803_328, languages: "Russian", langs: RU, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v3", commit: "53ac479633748119e11b049cf28bc801f0440f10", sha256: "71e5c82890e9e243a6bd7575f129f5d1bd2c3ca3ae79aab75cfb1a6934c6a62b", custom: None },
   ModelInfo { name: "gigaam-v4", owner: VK, full_name: "gigaam-v4-e2e-rnnt", size: 255_076_352, languages: "Russian and English", langs: RU_EN, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-v4", commit: "d139db8fea0461923be7d06b832dcbdcd8288b06", sha256: "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29", custom: None },
+  ModelInfo { name: "gigaam-v4-dev", owner: AP, full_name: "GigaAM-Dev", size: 255_076_352, languages: "Russian and English", langs: RU_EN, punctuated: true, family: "GigaAM", maker: "alesha-pro", card: "https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF", commit: "102584fc3d286fb9bbfdffdec223141fe8000a2f", sha256: "058bf20a7e3ad2184b25178aa4ec00fcaf6f7622d4563641521d0e98f6b7448b", custom: None },
   ModelInfo { name: "gigaam-multilingual", owner: VK, full_name: "gigaam-multilingual-large-ctc", size: 711_746_112, languages: "Russian, English, Kazakh, Kyrgyz and Uzbek", langs: GIGAAM_ML, punctuated: false, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual", commit: "39b8d193ff3109455867211425fc8db89914fb84", sha256: "db9dc408b9afaafbecc062d2b00a33038db86e212098ce1b3732c6e453e2d4c9", custom: None },
   ModelInfo { name: "gigaam-multilingual-v2", owner: VK, full_name: "gigaam-multilingual-v2-e2e-rnnt", size: 827_536_736, languages: "21 languages", langs: GIGAAM_ML2, punctuated: true, family: "GigaAM", maker: "Sber", card: "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2", commit: "8d82d3f6c4126a3d07ee32da5f3ce5db24aa84c0", sha256: "86505d49f98d8e556be4280e1562cd8a39252e713543dbae85ccbe1a97abee07", custom: None },
   ModelInfo { name: "whisper-turbo", owner: HC, full_name: "whisper-large-v3-turbo", size: 886_381_728, languages: "100 languages", langs: WHISPER_V3, punctuated: true, family: "Whisper", maker: "OpenAI", card: "https://huggingface.co/openai/whisper-large-v3-turbo", commit: "18ada752005f5fddef499256f9a458d0b37a203a", sha256: "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220", custom: None },
@@ -627,7 +630,7 @@ impl Hub {
   ///
   /// let hub = Hub::at("/no/such/cache");
   /// assert_eq!(hub.lookup("gigaam-v4-e2e-rnnt")?.name, "gigaam-v4");
-  /// let custom = hub.lookup("alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-Q8_0.gguf").unwrap_err();
+  /// let custom = hub.lookup("alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-10K-Q8_0.gguf").unwrap_err();
   /// assert!(matches!(custom, Error::Io(e) if e.kind() == ErrorKind::NotFound));
   /// # Ok::<(), wavo::Error>(())
   /// ```
@@ -682,7 +685,8 @@ impl Hub {
   /// use std::ops::ControlFlow;
   ///
   /// let hub = wavo::hub::Hub::new();
-  /// for found in hub.inspect("https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF")? {
+  /// let link = "alesha-pro/GigaAM-Dev-GGUF/GigaAM-Dev-10K-Q8_0.gguf";
+  /// for found in hub.inspect(link)? {
   ///   match found.model {
   ///     Ok(m) => {
   ///       println!("{}: {} {}, {}", found.file, m.family, m.variant(), m.languages);
@@ -979,7 +983,7 @@ pub struct Found {
   pub repo: String,
   /// The commit the link's revision is at: the file's revision that a pull downloads.
   pub commit: String,
-  /// The file's path in the repository, such as `GigaAM-Dev-Q8_0.gguf`.
+  /// The file's path in the repository, such as `GigaAM-Dev-10K-Q8_0.gguf`.
   pub file: String,
   /// The file's size in bytes.
   pub size: u64,
@@ -1047,7 +1051,12 @@ mod tests {
     let m = lookup("nemotron-diarization").unwrap();
     assert_eq!(m.repo(), "mudler/Nemotron-3-Diarization-GGUF");
     assert_eq!(m.file(), "nemotron-3-diarization-q8_0.gguf");
+    let m = lookup("gigaam-v4-dev").unwrap();
+    assert_eq!(m.repo(), "alesha-pro/GigaAM-Dev-GGUF");
+    assert_eq!(m.file(), "GigaAM-Dev-Q8_0.gguf");
+    assert!(m.hotwords() && m.neural_engine());
     let m = lookup("gigaam-vad").unwrap();
+    assert!(!m.hotwords());
     assert_eq!(m.repo(), "vladkens/gigaam-vad-gguf");
     assert_eq!(m.file(), "gigaam-vad-F16.gguf");
   }
