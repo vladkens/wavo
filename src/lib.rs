@@ -618,7 +618,10 @@ pub enum Backend {
   NeuralEngine,
   /// The CPU, with wavo's own kernels (AVX2 and FMA on x86_64, NEON on ARM) on as many threads
   /// as the process may use, for every family: for servers and machines without a GPU driver, where
-  /// it is many times faster than a software GPU such as llvmpipe. The same text as on the GPU.
+  /// it is many times faster than a software GPU such as llvmpipe. On a Mac the same
+  /// text as on the GPU; on ARM elsewhere, and for Parakeet, GigaAM and Cohere Transcribe on x86_64
+  /// with VNNI, it computes in 8 bits, and now and then a word, a comma or a start differs
+  /// (`WAVO_KERNELS=portable` in the environment gives the GPU's text, slower).
   Cpu,
 }
 

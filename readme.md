@@ -21,7 +21,7 @@
 - 🎧 Any common format: wav, mp3, m4a, flac, ogg (Vorbis), resampled for you
 - ⚡ Runs on the GPU: Metal on a Mac, Vulkan on Linux and Windows
 - 🧠 Runs on a Mac's Neural Engine too, for Parakeet, GigaAM and Cohere Transcribe 2 nano
-- 💻 No GPU? Every model runs on the CPU, with the same text
+- 💻 No GPU? Every model runs on the CPU, as accurately
 - 🦀 Pure Rust library: no CMake, C++ toolchain, Python or ONNX Runtime to install
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
 - 📝 Plain text, JSON with a start time for every token, or SRT subtitles
@@ -142,7 +142,7 @@ wavo debug                            # your system, GPUs and models, to paste i
 - `wavo pull` reads a linked GGUF's header before the download and says whether wavo runs it, as for the fine-tune `https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF/blob/main/GigaAM-Dev-10K-Q8_0.gguf`: see [custom models](docs/models.md#custom-models).
 - With `HF_TOKEN` set, downloads get an account's higher rate limit on the Hub.
 
-Without a GPU, 30s of Russian take 5.4s with `gigaam-v3` (0.34GB of memory), 7.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.
+Without a GPU, 30s of Russian take 3.4s with `gigaam-v3` (0.34GB of memory), 4.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.
 
 <details>
 <summary>Server</summary>

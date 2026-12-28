@@ -13,8 +13,10 @@
 //! summed in two `sdot` passes per 32-weight block (`WAVO_KERNELS=portable` selects the f32 tile).
 //! Off Apple's CPUs, which have speed to spare, aarch64 rounds the rows to i8 instead: one pass, by
 //! `smmla` with `FEAT_I8MM`; a Conformer's rows and weights get one scale per row there.
-//! On an N100 VNNI is 7–10% faster than f32 FMA, on a Zen 4 on two cores 24–28%; the fixtures hold.
-//! (i8 rows change a comma, a space or a word now and then, as often for the better: docs/perf.md.)
+//! A Conformer's rows go through VNNI as 8 bits too, by one scale per row, nearly twice as fast.
+//! For the rest, on an N100 VNNI is 7–10% faster than f32 FMA, on a Zen 4 on two cores 24–28%; the
+//! fixtures hold. (i8 rows change a comma, a space or a word now and then, as often for the better:
+//! docs/perf.md.)
 
 use half::f16;
 use half::slice::HalfFloatSliceExt;
@@ -45,7 +47,7 @@ pub struct Linear {
   /// `n` values, zeros without a bias.
   bias: Vec<f32>,
   /// Whether `gemm` rounds with one scale per row rather than per 32 values: `Linear::by_rows`.
-  #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+  #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
   by_rows: bool,
 }
 
@@ -56,13 +58,15 @@ impl Linear {
     Self::load(ws, bias, false)
   }
 
-  /// `new` for the layers of a Conformer: where `gemm` rounds to i8 (ARM but Apple's), the rows of
-  /// W and of its input get one scale each, so a tile sums a whole row before it scales. Whisper
-  /// loses words to that.
+  /// `new` for the layers of a Conformer: where `gemm` rounds to i8 (ARM but Apple's, x86 with
+  /// VNNI), the rows of W and of its input get one scale each, so a tile sums a whole row before it
+  /// scales. Whisper loses words to that.
   pub fn by_rows(ws: &[Tensor], bias: Vec<f32>) -> Result<Self> {
     #[cfg(target_arch = "aarch64")]
     let by_rows = neon::i8_rows() && neon::dotprod();
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let by_rows = super::x86::vnni().is_some();
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let by_rows = false;
     Self::load(ws, bias, by_rows)
   }
@@ -80,9 +84,9 @@ impl Linear {
 
     let w = match ws[0].ty {
       Type::Q8_0 => {
-        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(unused_mut))]
         let mut w = Q8::new(&ws.iter().collect::<Vec<_>>())?;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if by_rows {
           w.scale_by_rows();
         }
@@ -100,6 +104,10 @@ impl Linear {
         if k.is_multiple_of(32) && neon::i8_rows() && neon::dotprod() {
           let w = Weights::Q8(Q8::from_f16(&w, k, if by_rows { k } else { 32 }));
           return Ok(Self { n, k, w, bias, by_rows });
+        }
+        #[cfg(target_arch = "x86_64")]
+        if k.is_multiple_of(32) && by_rows {
+          return Ok(Self { n, k, w: Weights::Q8(Q8::from_f16(&w, k, k)), bias, by_rows });
         }
         Weights::F16(w)
       }
@@ -250,6 +258,46 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     && let Some(vnni) = super::x86::vnni()
     && !fc2
   {
+    // A Conformer's: rows of `a` as u8, a scale per row.
+    if l.by_rows {
+      let (q, d) = (&mut vec![0u8; m * k], &mut vec![0.0; m]);
+      let rows = m.div_ceil(4 * super::threads());
+      let parts = a[..m * k].chunks(rows * k).zip(q.chunks_mut(rows * k)).zip(d.chunks_mut(rows));
+      par_each(
+        parts,
+        || (),
+        |_, ((a, q), d)| {
+          for ((a, q), d) in a.chunks(k).zip(q.chunks_mut(k)).zip(d) {
+            // SAFETY: the CPU has AVX2 and FMA.
+            *d = unsafe { x86::quantize_u8(a, q) };
+          }
+        },
+      );
+      let (aq, ad) = (&*q, &*d);
+      let kq = k * NR;
+      return jobs(
+        l,
+        c,
+        m,
+        epilogue,
+        kq + 8 * NR,
+        |panels| (vec![0i8; panels * kq], vec![([0i32; NR], [0.0f32; NR]); panels]),
+        |(q, d), i, p| d[i] = x86::pack_i8(q8, l.n, p, &mut q[i * kq..][..kq]),
+        |(q, d), i, row, last| {
+          let at = |r: usize| (row + r).min(last - 1);
+          let a = std::array::from_fn(|r| &aq[at(r) * k..][..k]);
+          let ad = std::array::from_fn(|r| ad[at(r)]);
+          let q = &q[i * kq..][..kq];
+          // SAFETY: the CPU has this VNNI.
+          unsafe {
+            match vnni {
+              super::x86::Vnni::Avx => x86::tile_i8(a, ad, q, &d[i], k),
+              super::x86::Vnni::Avx512 => x86::tile_i8_evex(a, ad, q, &d[i], k),
+            }
+          }
+        },
+      );
+    }
     let (q, d) = (&mut vec![0; m * k], &mut vec![0.0; m * k / 32]);
     let rows = m.div_ceil(4 * super::threads());
     let parts =
@@ -689,7 +737,7 @@ fn tile(a: [&[f32]; MR], b: &[f32], k: usize) -> [[f32; NR]; MR] {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod x86 {
+pub mod x86 {
   use std::arch::x86_64::*;
 
   use super::{MR, NR, Q8};
@@ -745,6 +793,113 @@ mod x86 {
       }
     }
   }
+
+  /// `x` as i8 `q` with one scale `per` so many values (a multiple of 32), repeated in `d` for each
+  /// 32 of them, as `neon::quantize_i8`. The CPU has a VNNI.
+  pub fn quantize_i8(x: &[f32], q: &mut [i8], d: &mut [f32], per: usize) {
+    let mut u = vec![0; per];
+    for ((x, q), d) in x.chunks(per).zip(q.chunks_mut(per)).zip(d.chunks_mut(per / 32)) {
+      // SAFETY: a CPU with a VNNI has AVX2 and FMA.
+      d.fill(unsafe { quantize_u8(x, &mut u) });
+      q.iter_mut().zip(&u).for_each(|(q, u)| *q = (u ^ 0x80) as i8);
+    }
+  }
+
+  /// A row as u8 `q = round(x / d) + 128` and its scale d = max|x| / 127.
+  #[target_feature(enable = "avx2,fma")]
+  pub fn quantize_u8(x: &[f32], q: &mut [u8]) -> f32 {
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+    let mut m = _mm256_setzero_ps();
+    for x in x.as_chunks::<8>().0 {
+      // SAFETY: 8 floats.
+      m = _mm256_max_ps(m, _mm256_and_ps(unsafe { _mm256_loadu_ps(x.as_ptr()) }, abs));
+    }
+    let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    let max = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+    let id = _mm256_set1_ps(if max > 0.0 { 127.0 / max } else { 0.0 });
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (x, q) in x.as_chunks::<32>().0.iter().zip(q.as_chunks_mut::<32>().0) {
+      // SAFETY: four loads of 8 of the 32 floats, a store of 32 bytes.
+      unsafe {
+        let v: [__m256i; 4] = std::array::from_fn(|i| {
+          _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(8 * i)), id))
+        });
+        let b = _mm256_packs_epi16(_mm256_packs_epi32(v[0], v[1]), _mm256_packs_epi32(v[2], v[3]));
+        let b = _mm256_xor_si256(_mm256_permutevar8x32_epi32(b, order), _mm256_set1_epi8(-128));
+        _mm256_storeu_si256(q.as_mut_ptr().cast(), b);
+      }
+    }
+    max / 127.0
+  }
+
+  /// Panel `p` for `tile_i8`: `[k / 4][NR][4]`, the -128 · sum of each column, and its scales.
+  pub fn pack_i8(w: &Q8, n: usize, p: usize, q: &mut [i8]) -> ([i32; NR], [f32; NR]) {
+    let k = w.k;
+    let row0 = NR * p;
+    let valid = NR.min(n.saturating_sub(row0));
+    if valid < NR {
+      q.fill(0);
+    }
+    let (mut comp, mut d) = ([0; NR], [0.0; NR]);
+    for j in 0..valid {
+      d[j] = w.d[(row0 + j) * k / 32];
+    }
+    for (blk, qb) in q.as_chunks_mut::<{ 32 * NR }>().0.iter_mut().enumerate() {
+      for j in 0..valid {
+        let src = &w.q[(row0 + j) * k + blk * 32..][..32];
+        comp[j] -= 128 * src.iter().map(|&v| v as i32).sum::<i32>();
+        for (g, s) in src.as_chunks::<4>().0.iter().enumerate() {
+          qb[g * 64 + j * 4..][..4].copy_from_slice(s);
+        }
+      }
+    }
+    (comp, d)
+  }
+
+  /// `MR` rows of `quantize_u8`d `a` with their scales `ad` times a `pack_i8`ed panel: `vpdpbusd`
+  /// takes u8 by i8, so each sum starts at what the 128 added to `a` adds to it, negated.
+  macro_rules! tile_i8 {
+    ($name:ident, $features:literal, $dpbusd:ident) => {
+      #[target_feature(enable = $features)]
+      pub fn $name(
+        a: [&[u8]; MR],
+        ad: [f32; MR],
+        q: &[i8],
+        (comp, d): &([i32; NR], [f32; NR]),
+        k: usize,
+      ) -> [[f32; NR]; MR] {
+        let q = &q[..k * NR];
+        let a = a.map(|a| a[..k].as_ptr());
+        let mut out = [[0.0; NR]; MR];
+        // SAFETY: 64 bytes of the panel and 4 of each row of `a` per step below k / 4.
+        unsafe {
+          let c = [comp.as_ptr(), comp.as_ptr().add(8)].map(|c| _mm256_loadu_si256(c.cast()));
+          let mut sum = [c; MR];
+          for g in 0..k / 4 {
+            let b0 = _mm256_loadu_si256(q.as_ptr().add(g * 64).cast());
+            let b1 = _mm256_loadu_si256(q.as_ptr().add(g * 64 + 32).cast());
+            for (s, a) in sum.iter_mut().zip(a) {
+              let v = _mm256_set1_epi32(a.add(4 * g).cast::<i32>().read_unaligned());
+              s[0] = $dpbusd(s[0], v, b0);
+              s[1] = $dpbusd(s[1], v, b1);
+            }
+          }
+          for ((out, s), ad) in out.iter_mut().zip(sum).zip(ad) {
+            let da = _mm256_set1_ps(ad);
+            for i in 0..2 {
+              let d = _mm256_mul_ps(da, _mm256_loadu_ps(d.as_ptr().add(8 * i)));
+              let v = _mm256_mul_ps(_mm256_cvtepi32_ps(s[i]), d);
+              _mm256_storeu_ps(out.as_mut_ptr().add(8 * i), v);
+            }
+          }
+        }
+        out
+      }
+    };
+  }
+  tile_i8!(tile_i8, "avx2,fma,avxvnni", _mm256_dpbusd_avx_epi32);
+  tile_i8!(tile_i8_evex, "avx2,fma,avx512vnni,avx512vl", _mm256_dpbusd_epi32);
 
   /// `tile_i16` and `tile_i16_evex`, the same but for the instruction.
   macro_rules! tile_i16 {
@@ -1357,6 +1512,11 @@ pub mod neon {
   }
 }
 
+#[cfg(target_arch = "aarch64")]
+pub use neon as simd;
+#[cfg(target_arch = "x86_64")]
+pub use x86 as simd;
+
 #[cfg(test)]
 mod tests {
   use half::f16;
@@ -1446,6 +1606,47 @@ mod tests {
     let want = [4064.0, -4096.0, -16.0, 0.0, -4064.0, 4096.0, 16.0, 0.0];
     for (got, want) in c.into_iter().zip(want) {
       assert!((got - want).abs() < 0.02, "{got} != {want}");
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn vnni_i8_tiles_match_dot() {
+    use super::{MR, NR, x86};
+    use crate::cpu::x86::{Vnni, vnni};
+    let Some(vnni) = vnni() else { return };
+    // 21 rows: a full panel and a short one.
+    let (k, n) = (96, 21);
+    let v = |i: usize| f16::from_f32((i * 7919 % 255) as f32 / 9.0 - 14.0);
+    let w: Vec<f16> = (0..n * k).map(v).collect();
+    let w = crate::cpu::Q8::from_f16(&w, k, k);
+    let a: Vec<f32> = (0..MR * k).map(|i| (i * 31 % 101) as f32 / 9.0 - 5.0).collect();
+    let (mut aq, mut ad) = (vec![0; MR * k], [0.0; MR]);
+    for ((a, q), d) in a.chunks(k).zip(aq.chunks_mut(k)).zip(&mut ad) {
+      // SAFETY: a CPU with a VNNI has AVX2 and FMA.
+      *d = unsafe { x86::quantize_u8(a, q) };
+    }
+    let rounded = |(i, &q): (usize, &u8)| (q as f32 - 128.0) * ad[i / k];
+    let rounded: Vec<f32> = aq.iter().enumerate().map(rounded).collect();
+    assert!(rounded.iter().zip(&a).all(|(r, a)| (r - a).abs() <= 0.51 * 6.3 / 127.0));
+    let aq: [&[u8]; MR] = std::array::from_fn(|r| &aq[r * k..][..k]);
+    for p in 0..2 {
+      let mut q = vec![0; k * NR];
+      let d = x86::pack_i8(&w, n, p, &mut q);
+      // SAFETY: the CPU has this VNNI.
+      let got = unsafe {
+        match vnni {
+          Vnni::Avx => x86::tile_i8(aq, ad, &q, &d, k),
+          Vnni::Avx512 => x86::tile_i8_evex(aq, ad, &q, &d, k),
+        }
+      };
+      for (r, got) in got.iter().enumerate() {
+        for (j, got) in got.iter().enumerate() {
+          let row = p * NR + j;
+          let want = if row < n { naive(&rounded[r * k..][..k], &w.row(row), k)[0] } else { 0.0 };
+          assert!((got - want).abs() <= 1e-4 * want.abs().max(100.0), "{r} {row}: {got} vs {want}");
+        }
+      }
     }
   }
 
