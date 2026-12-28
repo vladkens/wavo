@@ -745,25 +745,25 @@ impl Q8 {
   }
 
   /// The weights rounded again with one scale per row, repeated in `d`.
-  #[cfg(target_arch = "aarch64")]
+  #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
   pub fn scale_by_rows(&mut self) {
     let k = self.k;
     let mut wide = vec![0.0; k];
     for r in 0..self.q.len() / k {
       self.row_into(r, &mut wide);
       let (q, d) = (&mut self.q[r * k..][..k], &mut self.d[r * k / 32..][..k / 32]);
-      gemm::neon::quantize_i8(&wide, q, d, k);
+      gemm::simd::quantize_i8(&wide, q, d, k);
     }
   }
 
   /// F16 weights `[rows][k]` rounded to int8 `per` 32 values, as GGUF's Q8_0, or `k`.
-  #[cfg(target_arch = "aarch64")]
+  #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
   pub fn from_f16(w: &[f16], k: usize, per: usize) -> Self {
     let (mut q, mut d) = (vec![0; w.len()], vec![0.0; w.len() / 32]);
     let mut wide = vec![0.0; k];
     for ((w, q), d) in w.chunks(k).zip(q.chunks_mut(k)).zip(d.chunks_mut(k / 32)) {
       half::slice::HalfFloatSliceExt::convert_to_f32_slice(w, &mut wide);
-      gemm::neon::quantize_i8(&wide, q, d, per);
+      gemm::simd::quantize_i8(&wide, q, d, per);
     }
     Self { k, q, d }
   }

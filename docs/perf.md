@@ -603,6 +603,13 @@ build under `adb shell`, GigaAM v3 e2e-rnnt, `ru-short`, warm medians on the two
   loops in both, longer in i8), Cohere nano en, de 4.00 / 4.00 (2 / 1 of 1509), Qwen3 0.6B en 4.19 /
   4.21 (10 / 5 of 647), moonshine-base en 11.39 / 11.72 (16 / 11 of 647, 20 clips empty in i8, 19 in
   exact), all within the bounds. GigaAM loses a comma on `ru-short`. Kept.
+- 2026-12-28, the same on x86 with VNNI: rows of `a` as u8 by `vpdpbusd` over 8-bit weights with one
+  scale per row, F16 weights too, in place of i16 rows per 32 values. N100 (AVX-VNNI), warm medians:
+  GigaAM v3 `ru-short` 2165–2175 → 1080–1084 ms on two cores, 1254–1546 → 781–797 on four; Parakeet
+  V3 `jfk` 2356–2360 → 1187–1188 on four; load 0.15–0.20 → 0.30–0.32 and 0.32–0.36 → 0.73–0.74 s.
+  FLEURS, word error rate exact / 8-bit: GigaAM v3 ru 4.52 / 4.55, Parakeet V3 en, ru 5.14 / 5.17,
+  within the bounds. Four of ten Conformer CPU fixtures differ there (a token's time on `jfk`, a word
+  in `uk-long` and `zh-short`). Kept; the AVX512-VNNI tile not timed, Cohere's rate not measured on x86.
 - 2026-12-28, Conformer layers with one scale per row of W and of `a` instead of per 32 values, on
   the same CPUs, W rounded again at load: a tile sums a whole row in i32 and scales it once.
   0.93–1.10 → 0.67–0.77 s. FLEURS, word error rate exact / by rows, and clips worse / better:
