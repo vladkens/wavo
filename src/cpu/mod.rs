@@ -255,10 +255,44 @@ pub fn cli_user_initiated_qos() {
 }
 
 /// Threads for the encoders' kernels: the CPUs this process may run on (`taskset` and cgroup
-/// limits count).
+/// limits count), on ARM Linux and Android no more than there are fast cores.
 pub fn threads() -> usize {
   static THREADS: OnceLock<usize> = OnceLock::new();
-  *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+  *THREADS.get_or_init(|| {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    let n = {
+      let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+      let capacity = |i: usize| {
+        let file = format!("/sys/devices/system/cpu/cpu{i}/cpu_capacity");
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+      };
+      n.min(fast_cores(&allowed_cpus(&status).filter_map(capacity).collect::<Vec<_>>()))
+    };
+    n
+  })
+}
+
+/// The CPUs a process may run on, from its `/proc/self/status`: `Cpus_allowed_list:\t0-3,6`.
+#[cfg(any(test, all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+fn allowed_cpus(status: &str) -> impl Iterator<Item = usize> {
+  let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap_or("");
+  list
+    .trim()
+    .split(',')
+    .filter_map(|r| {
+      let (from, to) = r.split_once('-').unwrap_or((r, r));
+      Some(from.parse().ok()?..=to.parse().ok()?)
+    })
+    .flatten()
+}
+
+/// How many cores have at least half the `capacity` of the fastest, by the kernel's measure: a
+/// phone's slow cores hold up the fast ones. At least two; no limit when it isn't known.
+#[cfg(any(test, all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+fn fast_cores(capacity: &[u32]) -> usize {
+  let Some(max) = capacity.iter().max() else { return usize::MAX };
+  capacity.iter().filter(|&c| 2 * c >= *max).count().max(2)
 }
 
 #[derive(Clone, Copy)]
@@ -710,16 +744,26 @@ impl Q8 {
     Ok(Self { k: ts[0].dims[0], q, d })
   }
 
-  /// F16 weights `[rows][k]` rounded to int8 per 32: d = max|w| / 127, as GGUF's Q8_0.
+  /// The weights rounded again with one scale per row, repeated in `d`.
   #[cfg(target_arch = "aarch64")]
-  pub fn from_f16(w: &[f16], k: usize) -> Self {
-    let (mut q, mut d) = (Vec::with_capacity(w.len()), Vec::with_capacity(w.len() / 32));
-    for b in w.as_chunks::<32>().0 {
-      let b = b.map(f16::to_f32);
-      let max = b.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-      d.push(max / 127.0);
-      let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
-      q.extend(b.map(|v| (v * inv).round_ties_even() as i8));
+  pub fn scale_by_rows(&mut self) {
+    let k = self.k;
+    let mut wide = vec![0.0; k];
+    for r in 0..self.q.len() / k {
+      self.row_into(r, &mut wide);
+      let (q, d) = (&mut self.q[r * k..][..k], &mut self.d[r * k / 32..][..k / 32]);
+      gemm::neon::quantize_i8(&wide, q, d, k);
+    }
+  }
+
+  /// F16 weights `[rows][k]` rounded to int8 `per` 32 values, as GGUF's Q8_0, or `k`.
+  #[cfg(target_arch = "aarch64")]
+  pub fn from_f16(w: &[f16], k: usize, per: usize) -> Self {
+    let (mut q, mut d) = (vec![0; w.len()], vec![0.0; w.len() / 32]);
+    let mut wide = vec![0.0; k];
+    for ((w, q), d) in w.chunks(k).zip(q.chunks_mut(k)).zip(d.chunks_mut(k / 32)) {
+      half::slice::HalfFloatSliceExt::convert_to_f32_slice(w, &mut wide);
+      gemm::neon::quantize_i8(&wide, q, d, per);
     }
     Self { k, q, d }
   }
@@ -1017,6 +1061,26 @@ mod tests {
   #[should_panic(expected = "dot product slices must have equal lengths")]
   fn dot_rejects_mismatched_slices() {
     super::dot(&[1.0], &[]);
+  }
+
+  #[test]
+  fn allowed_cpus_come_from_the_status() {
+    let cpus = |s: &str| super::allowed_cpus(s).collect::<Vec<_>>();
+    assert_eq!(
+      cpus("Cpus_allowed:\t4f\nCpus_allowed_list:\t0-3,6\nMems_allowed:\t1"),
+      [0, 1, 2, 3, 6]
+    );
+    assert_eq!(cpus("Cpus_allowed_list:\t7\n"), [7]);
+    assert!(cpus("Name:\twavo\n").is_empty());
+  }
+
+  #[test]
+  fn fast_cores_leave_out_the_slow() {
+    assert_eq!(super::fast_cores(&[229, 229, 229, 229, 229, 229, 1024, 1024]), 2);
+    assert_eq!(super::fast_cores(&[325, 325, 325, 325, 800, 800, 800, 1024]), 4);
+    assert_eq!(super::fast_cores(&[1024; 4]), 4);
+    assert_eq!(super::fast_cores(&[300, 300, 300, 1024]), 2);
+    assert_eq!(super::fast_cores(&[]), usize::MAX);
   }
 
   #[test]

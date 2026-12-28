@@ -12,7 +12,7 @@
 //! weights meet rows of `a` quantized to exact split-byte 15-bit signed integers (`hi * 256 + lo`)
 //! summed in two `sdot` passes per 32-weight block (`WAVO_KERNELS=portable` selects the f32 tile).
 //! Off Apple's CPUs, which have speed to spare, aarch64 rounds the rows to i8 instead: one pass, by
-//! `smmla` with `FEAT_I8MM`.
+//! `smmla` with `FEAT_I8MM`; a Conformer's rows and weights get one scale per row there.
 //! On an N100 VNNI is 7–10% faster than f32 FMA, on a Zen 4 on two cores 24–28%; the fixtures hold.
 //! (i8 rows change a comma, a space or a word now and then, as often for the better: docs/perf.md.)
 
@@ -44,12 +44,30 @@ pub struct Linear {
   w: Weights,
   /// `n` values, zeros without a bias.
   bias: Vec<f32>,
+  /// Whether `gemm` rounds with one scale per row rather than per 32 values: `Linear::by_rows`.
+  #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+  by_rows: bool,
 }
 
 impl Linear {
   /// The weights `ws` (ggml dims `[k, …, rows]`) stacked along the output, and their biases (empty
   /// for none).
   pub fn new(ws: &[Tensor], bias: Vec<f32>) -> Result<Self> {
+    Self::load(ws, bias, false)
+  }
+
+  /// `new` for the layers of a Conformer: where `gemm` rounds to i8 (ARM but Apple's), the rows of
+  /// W and of its input get one scale each, so a tile sums a whole row before it scales. Whisper
+  /// loses words to that.
+  pub fn by_rows(ws: &[Tensor], bias: Vec<f32>) -> Result<Self> {
+    #[cfg(target_arch = "aarch64")]
+    let by_rows = neon::i8_rows() && neon::dotprod();
+    #[cfg(not(target_arch = "aarch64"))]
+    let by_rows = false;
+    Self::load(ws, bias, by_rows)
+  }
+
+  fn load(ws: &[Tensor], bias: Vec<f32>, by_rows: bool) -> Result<Self> {
     let k = ws[0].len() / ws[0].dims.last().unwrap();
     let n = ws.iter().map(|w| w.dims.last().unwrap()).sum::<usize>();
     if ws.iter().any(|w| w.ty != ws[0].ty || w.len() / w.dims.last().unwrap() != k) {
@@ -61,7 +79,15 @@ impl Linear {
     let bias = if bias.is_empty() { vec![0.0; n] } else { bias };
 
     let w = match ws[0].ty {
-      Type::Q8_0 => Weights::Q8(Q8::new(&ws.iter().collect::<Vec<_>>())?),
+      Type::Q8_0 => {
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut w = Q8::new(&ws.iter().collect::<Vec<_>>())?;
+        #[cfg(target_arch = "aarch64")]
+        if by_rows {
+          w.scale_by_rows();
+        }
+        Weights::Q8(w)
+      }
       Type::F16 => {
         let mut w = Vec::with_capacity(n * k);
         for t in ws {
@@ -72,13 +98,14 @@ impl Linear {
 
         #[cfg(target_arch = "aarch64")]
         if k.is_multiple_of(32) && neon::i8_rows() && neon::dotprod() {
-          return Ok(Self { n, k, w: Weights::Q8(Q8::from_f16(&w, k)), bias });
+          let w = Weights::Q8(Q8::from_f16(&w, k, if by_rows { k } else { 32 }));
+          return Ok(Self { n, k, w, bias, by_rows });
         }
         Weights::F16(w)
       }
       _ => Weights::F32(ws.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?.concat()),
     };
-    Ok(Self { n, k, w, bias })
+    Ok(Self { n, k, w, bias, by_rows })
   }
 
   /// Row `r` of W in f32.
@@ -322,8 +349,8 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
   );
 }
 
-/// `gemm` over Q8_0 weights with the rows of `a` rounded per 32 values to i8. The CPU has
-/// `FEAT_DotProd`.
+/// `gemm` over Q8_0 weights with the rows of `a` rounded to i8, per 32 values or by rows. The CPU
+/// has `FEAT_DotProd`.
 #[cfg(target_arch = "aarch64")]
 fn gemm_i8(a: &[f32], l: &Linear, w: &Q8, c: &mut [f32], m: usize, epilogue: Epilogue) {
   let k = l.k;
@@ -331,7 +358,8 @@ fn gemm_i8(a: &[f32], l: &Linear, w: &Q8, c: &mut [f32], m: usize, epilogue: Epi
   let rows = m.div_ceil(4 * super::threads());
   let parts =
     a[..m * k].chunks(rows * k).zip(q.chunks_mut(rows * k)).zip(d.chunks_mut(rows * k / 32));
-  par_each(parts, || (), |_, ((a, q), d)| neon::quantize_i8(a, q, d));
+  let per = if l.by_rows { k } else { 32 };
+  par_each(parts, || (), |_, ((a, q), d)| neon::quantize_i8(a, q, d, per));
   let (aq, ad) = (&*q, &*d);
   let (kq, kd) = (k * NR, k / 32 * NR);
   let i8mm = neon::i8mm();
@@ -352,7 +380,14 @@ fn gemm_i8(a: &[f32], l: &Linear, w: &Q8, c: &mut [f32], m: usize, epilogue: Epi
       let ad = std::array::from_fn(|r| &ad[at(r) * k / 32..][..k / 32]);
       let (q, d) = (&q[i * kq..][..kq], &d[i * kd..][..kd]);
       // SAFETY: the caller checked for `dotprod`, and `neon::i8mm()` for `i8mm`.
-      unsafe { if i8mm { neon::tile_i8mm(a, ad, q, d, k) } else { neon::tile_i8(a, ad, q, d, k) } }
+      unsafe {
+        match (i8mm, l.by_rows) {
+          (true, true) => neon::tile_i8mm::<true>(a, ad, q, d, k),
+          (true, false) => neon::tile_i8mm::<false>(a, ad, q, d, k),
+          (false, true) => neon::tile_i8::<true>(a, ad, q, d, k),
+          (false, false) => neon::tile_i8::<false>(a, ad, q, d, k),
+        }
+      }
     },
   );
 }
@@ -811,7 +846,7 @@ mod x86 {
 }
 
 #[cfg(target_arch = "aarch64")]
-mod neon {
+pub mod neon {
   use std::arch::aarch64::*;
   use std::sync::OnceLock;
 
@@ -902,21 +937,29 @@ mod neon {
     }
   }
 
-  /// Rows `x` per 32 values as i8 `q` and a scale `d`: q = round(x / d), d = max|x| / 127.
-  pub fn quantize_i8(x: &[f32], q: &mut [i8], d: &mut [f32]) {
-    for ((x, q), d) in x.as_chunks::<32>().0.iter().zip(q.as_chunks_mut::<32>().0).zip(d) {
-      // SAFETY: NEON is part of aarch64; eight loads of 4 of the 32 floats, two stores of 16 i8.
+  /// `x` as i8 `q` with one scale `per` so many values (a multiple of 32), repeated in `d` for each
+  /// 32 of them: q = round(x / d), d = max|x| / 127.
+  pub fn quantize_i8(x: &[f32], q: &mut [i8], d: &mut [f32], per: usize) {
+    for ((x, q), d) in x.chunks(per).zip(q.chunks_mut(per)).zip(d.chunks_mut(per / 32)) {
+      let (x, q) = (x.as_chunks::<16>().0, q.as_chunks_mut::<16>().0);
+      // SAFETY: NEON is part of aarch64; four loads of 4 of the 16 floats, a store of 16 i8.
       unsafe {
-        let v: [float32x4_t; 8] = std::array::from_fn(|i| vld1q_f32(x.as_ptr().add(4 * i)));
-        let max = vmaxvq_f32(v.iter().fold(vdupq_n_f32(0.0), |m, v| vmaxq_f32(m, vabsq_f32(*v))));
-        *d = max / 127.0;
+        let load = |x: &[f32; 16]| -> [float32x4_t; 4] {
+          std::array::from_fn(|i| vld1q_f32(x.as_ptr().add(4 * i)))
+        };
+        let mut max = [vdupq_n_f32(0.0); 4];
+        for x in x {
+          let v = load(x);
+          max = std::array::from_fn(|i| vmaxq_f32(max[i], vabsq_f32(v[i])));
+        }
+        let max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(max[0], max[1]), vmaxq_f32(max[2], max[3])));
+        d.fill(max / 127.0);
         let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
-        let i = v.map(|v| vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v, inv))));
-        for half in 0..2 {
-          let i = &i[4 * half..];
+        for (x, q) in x.iter().zip(q) {
+          let i = load(x).map(|v| vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v, inv))));
           let lo = vqmovn_s16(vcombine_s16(i[0], i[1]));
           let hi = vqmovn_s16(vcombine_s16(i[2], i[3]));
-          vst1q_s8(q.as_mut_ptr().add(16 * half), vcombine_s8(lo, hi));
+          vst1q_s8(q.as_mut_ptr(), vcombine_s8(lo, hi));
         }
       }
     }
@@ -955,7 +998,7 @@ mod neon {
   /// `blocks * 32` elements, each pointer in `ad` for `blocks` elements, `q` for `blocks * 512`
   /// elements, and `d` for `blocks * NR` elements.
   #[target_feature(enable = "dotprod")]
-  unsafe fn tile3<const LO: bool>(
+  unsafe fn tile3<const LO: bool, const ROWS: bool>(
     ahi: [*const i8; 3],
     alo: [*const i8; 3],
     ad: [*const f32; 3],
@@ -1011,8 +1054,11 @@ mod neon {
     // `dotprod` is enabled.
     unsafe {
       let mut acc = [[vdupq_n_f32(0.0); 4]; 3];
+      let mut sum = [[vdupq_n_s32(0); 4]; 3];
       for blk in 0..blocks {
-        let mut sum = [[vdupq_n_s32(0); 4]; 3];
+        if !ROWS {
+          sum = [[vdupq_n_s32(0); 4]; 3];
+        }
         let qblk = q.add(blk * 512);
         let off = blk * 32;
         pass!(sum, ahi, qblk, off);
@@ -1021,6 +1067,9 @@ mod neon {
             *v = vshlq_n_s32::<8>(*v);
           }
           pass!(sum, alo, qblk, off);
+        }
+        if ROWS && blk + 1 < blocks {
+          continue;
         }
         let dp = d.add(blk * NR);
         let dv = [vld1q_f32(dp), vld1q_f32(dp.add(4)), vld1q_f32(dp.add(8)), vld1q_f32(dp.add(12))];
@@ -1065,17 +1114,20 @@ mod neon {
     let alo1 = [alo[3][..k].as_ptr(), alo[4][..k].as_ptr(), alo[5][..k].as_ptr()];
     let ad1 = [ad[3][..blocks].as_ptr(), ad[4][..blocks].as_ptr(), ad[5][..blocks].as_ptr()];
     // SAFETY: slices checked above to cover `blocks` 32-element blocks.
-    let [r0, r1, r2] = unsafe { tile3::<true>(ahi0, alo0, ad0, q.as_ptr(), d.as_ptr(), blocks) };
-    let [r3, r4, r5] = unsafe { tile3::<true>(ahi1, alo1, ad1, q.as_ptr(), d.as_ptr(), blocks) };
+    let [r0, r1, r2] =
+      unsafe { tile3::<true, false>(ahi0, alo0, ad0, q.as_ptr(), d.as_ptr(), blocks) };
+    let [r3, r4, r5] =
+      unsafe { tile3::<true, false>(ahi1, alo1, ad1, q.as_ptr(), d.as_ptr(), blocks) };
     [r0, r1, r2, r3, r4, r5]
   }
 
   /// `MR` rows of `quantize_i8`d `a` with their scales `ad` times a `pack`ed panel, by `sdot`.
+  /// `ROWS`: the scales of a row are all the same, and its products are summed in i32 to the end.
   ///
   /// # Safety
   /// Requires aarch64 `dotprod` support.
   #[target_feature(enable = "dotprod")]
-  pub unsafe fn tile_i8(
+  pub unsafe fn tile_i8<const ROWS: bool>(
     a: [&[i8]; MR],
     ad: [&[f32]; MR],
     q: &[i8],
@@ -1088,7 +1140,7 @@ mod neon {
     let sub = |r: usize| {
       let (a, ad) = ([a[r], a[r + 1], a[r + 2]], [ad[r], ad[r + 1], ad[r + 2]]);
       // SAFETY: the slices above cover `blocks` 32-element blocks, and the caller has `dotprod`.
-      unsafe { tile3::<false>(a, a, ad, q.as_ptr(), d.as_ptr(), blocks) }
+      unsafe { tile3::<false, ROWS>(a, a, ad, q.as_ptr(), d.as_ptr(), blocks) }
     };
     let ([r0, r1, r2], [r3, r4, r5]) = (sub(0), sub(3));
     [r0, r1, r2, r3, r4, r5]
@@ -1126,7 +1178,7 @@ mod neon {
   /// # Safety
   /// Requires aarch64 `i8mm` support.
   #[target_feature(enable = "i8mm")]
-  pub unsafe fn tile_i8mm(
+  pub unsafe fn tile_i8mm<const ROWS: bool>(
     a: [&[i8]; MR],
     ad: [&[f32]; MR],
     q: &[i8],
@@ -1200,10 +1252,16 @@ mod neon {
     unsafe {
       for half in 0..2 {
         let mut acc = [[vdupq_n_f32(0.0); 2]; MR];
+        let mut sum = [[vdupq_n_s32(0); 4]; PAIRS];
         for blk in 0..blocks {
-          let mut sum = [[vdupq_n_s32(0); 4]; PAIRS];
+          if !ROWS {
+            sum = [[vdupq_n_s32(0); 4]; PAIRS];
+          }
           let qp = q.as_ptr().add(blk * 512 + half * 256);
           pass!(sum, a, qp, blk * 32);
+          if ROWS && blk + 1 < blocks {
+            continue;
+          }
           let dp = d.as_ptr().add(blk * NR + half * 8);
           let dv = [vld1q_f32(dp), vld1q_f32(dp.add(4))];
           for (p, sum) in sum.iter().enumerate() {
@@ -1332,12 +1390,14 @@ mod tests {
     let want = naive(&a, &v, k);
     for (ty, bytes) in [(Type::F32, f32s), (Type::F16, f16s), (Type::Q8_0, q8)] {
       let g = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
-      let l = super::Linear::new(&[g.tensor("w", &[k, n]).unwrap()], bias.clone()).unwrap();
-      let mut c = vec![1.0; m * n];
-      super::gemm(&a, &l, &mut c, m, Epilogue::Residual(0.5));
-      for (i, (c, w)) in c.iter().zip(&want).enumerate() {
-        let want = 1.0 + 0.5 * (w + bias[i % n]);
-        assert!((c - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?} {i}: {c} vs {want}");
+      for load in [super::Linear::new, super::Linear::by_rows] {
+        let l = load(&[g.tensor("w", &[k, n]).unwrap()], bias.clone()).unwrap();
+        let mut c = vec![1.0; m * n];
+        super::gemm(&a, &l, &mut c, m, Epilogue::Residual(0.5));
+        for (i, (c, w)) in c.iter().zip(&want).enumerate() {
+          let want = 1.0 + 0.5 * (w + bias[i % n]);
+          assert!((c - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?} {i}: {c} vs {want}");
+        }
       }
     }
   }
@@ -1404,31 +1464,45 @@ mod tests {
       q8.extend((0..32).map(|i| ((b * 32 + i) * 7919 % 256) as u8));
     }
     let g = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
-    let w = crate::cpu::Q8::new(&[&g.tensor("w", &[k, n]).unwrap()]).unwrap();
+    let mut w = crate::cpu::Q8::new(&[&g.tensor("w", &[k, n]).unwrap()]).unwrap();
     let a: Vec<f32> = (0..MR * k).map(|i| (i * 31 % 101) as f32 / 9.0 - 5.0).collect();
-    let (mut aq, mut ad) = (vec![0; MR * k], vec![0.0; MR * k / 32]);
-    neon::quantize_i8(&a, &mut aq, &mut ad);
-    // What the rounded rows stand for: the tiles' products of it are exact but for f32 sums.
-    let rounded: Vec<f32> = aq.iter().enumerate().map(|(i, &q)| q as f32 * ad[i / 32]).collect();
-    assert!(rounded.iter().zip(&a).all(|(r, a)| (r - a).abs() <= 0.51 * 6.3 / 127.0));
-    let aq: [&[i8]; MR] = std::array::from_fn(|r| &aq[r * k..][..k]);
-    let ad: [&[f32]; MR] = std::array::from_fn(|r| &ad[r * k / 32..][..k / 32]);
-    for p in 0..2 {
-      let (mut q, mut d) = (vec![0; k * NR], vec![0.0; k / 32 * NR]);
-      neon::pack(&w, n, p, &mut q, &mut d);
-      // SAFETY: `dotprod` was checked above.
-      let got = unsafe { neon::tile_i8(aq, ad, &q, &d, k) };
-      for (r, got) in got.iter().enumerate() {
-        for (j, got) in got.iter().enumerate() {
-          let row = p * NR + j;
-          let want = if row < n { naive(&rounded[r * k..][..k], &w.row(row), k)[0] } else { 0.0 };
-          assert!((got - want).abs() < 1e-2, "{r} {row}: {got} vs {want}");
-        }
+    for rows in [false, true] {
+      if rows {
+        let was: Vec<_> = (0..n).map(|r| w.row(r)).collect();
+        w.scale_by_rows();
+        // A weight moves by at most half a step of its row's scale, max|w| / 127.
+        let near = |(r, was): (usize, &Vec<f32>)| {
+          let step = was.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+          w.row(r).iter().zip(was).all(|(w, was)| (w - was).abs() <= 0.51 * step)
+        };
+        assert!(was.iter().enumerate().all(near));
       }
-      if neon::i8mm() {
-        neon::pack_i8mm(&w, n, p, &mut q, &mut d);
-        // SAFETY: `i8mm` was just checked.
-        assert_eq!(unsafe { neon::tile_i8mm(aq, ad, &q, &d, k) }, got, "panel {p}");
+      let (mut aq, mut ad) = (vec![0; MR * k], vec![0.0; MR * k / 32]);
+      neon::quantize_i8(&a, &mut aq, &mut ad, if rows { k } else { 32 });
+      // What the rounded rows stand for: the tiles' products of it are exact but for f32 sums.
+      let rounded: Vec<f32> = aq.iter().enumerate().map(|(i, &q)| q as f32 * ad[i / 32]).collect();
+      assert!(rounded.iter().zip(&a).all(|(r, a)| (r - a).abs() <= 0.51 * 6.3 / 127.0));
+      let aq: [&[i8]; MR] = std::array::from_fn(|r| &aq[r * k..][..k]);
+      let ad: [&[f32]; MR] = std::array::from_fn(|r| &ad[r * k / 32..][..k / 32]);
+      for p in 0..2 {
+        let (mut q, mut d) = (vec![0; k * NR], vec![0.0; k / 32 * NR]);
+        neon::pack(&w, n, p, &mut q, &mut d);
+        let tile = if rows { neon::tile_i8::<true> } else { neon::tile_i8::<false> };
+        // SAFETY: `dotprod` was checked above.
+        let got = unsafe { tile(aq, ad, &q, &d, k) };
+        for (r, got) in got.iter().enumerate() {
+          for (j, got) in got.iter().enumerate() {
+            let row = p * NR + j;
+            let want = if row < n { naive(&rounded[r * k..][..k], &w.row(row), k)[0] } else { 0.0 };
+            assert!((got - want).abs() < 1e-2, "{r} {row}: {got} vs {want}");
+          }
+        }
+        if neon::i8mm() {
+          neon::pack_i8mm(&w, n, p, &mut q, &mut d);
+          let tile = if rows { neon::tile_i8mm::<true> } else { neon::tile_i8mm::<false> };
+          // SAFETY: `i8mm` was just checked.
+          assert_eq!(unsafe { tile(aq, ad, &q, &d, k) }, got, "panel {p}, by rows: {rows}");
+        }
       }
     }
   }

@@ -252,7 +252,7 @@ The [API docs](https://docs.rs/wavo) have the rest: downloading models, long rec
 <details>
 <summary>Android</summary>
 
-Load the model with `Model::load_with` and `Backend::Cpu`: on the phone we measured, the CPU is almost 3× faster than the GPU. A Nothing Phone 2a Plus transcribes 11s of Russian with `gigaam-v3` in 1.0s.
+Load the model with `Model::load_with` and `Backend::Cpu`: on the phone we measured, the CPU is almost 3× faster than the GPU. A Nothing Phone 2a Plus transcribes 11s of Russian with `gigaam-v3` in about 0.7s.
 
 To time wavo on your own phone, turn on USB debugging and run the command-line tool there with `adb`. The build takes [cargo-solo](https://github.com/vladkens/cargo-solo) instead of the NDK:
 
