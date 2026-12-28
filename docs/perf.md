@@ -603,8 +603,18 @@ build under `adb shell`, GigaAM v3 e2e-rnnt, `ru-short`, warm medians on the two
   loops in both, longer in i8), Cohere nano en, de 4.00 / 4.00 (2 / 1 of 1509), Qwen3 0.6B en 4.19 /
   4.21 (10 / 5 of 647), moonshine-base en 11.39 / 11.72 (16 / 11 of 647, 20 clips empty in i8, 19 in
   exact), all within the bounds. GigaAM loses a comma on `ru-short`. Kept.
+- 2026-12-28, Conformer layers with one scale per row of W and of `a` instead of per 32 values, on
+  the same CPUs, W rounded again at load: a tile sums a whole row in i32 and scales it once.
+  0.93–1.10 → 0.67–0.77 s. FLEURS, word error rate exact / by rows, and clips worse / better:
+  GigaAM v3 ru 4.52 / 4.59 (21 / 11 of 775), Parakeet V3 en, ru, de, uk 5.56 / 5.55 (161 / 154 of
+  3034), Cohere nano en, de 4.00 / 4.04 (15 / 6 of 1509), within the bounds. Not for the Transformers:
+  by rows whisper-base en, ru, de, es went 15.66 → 15.78 (328 / 270 of 3192, p 0.010; written
+  p 0.002), out of them. Kept for Conformers.
+- 2026-12-28, by rows, threads only for cores with half the fastest one's `cpu_capacity`, not
+  pinned, six rounds in turn: 2 threads 0.65–0.77 s, 3 0.73–0.83, 4 0.78–0.87, 8 0.82–0.93;
+  `ru-long` the same (2.47–2.50 on 2, 2.40 on 8). Kept; measured on this phone only.
 - 2026-12-27, only the fast cores: two at 3 GHz 0.94–1.12 s, all eight 1.00–1.14, the last three
-  0.98–1.18: within noise, though two load the model in 0.27 s and eight in 0.7. Not taken.
+  0.98–1.18: within noise, though two load the model in 0.27 s and eight in 0.7. Not taken then; by rows it is (above).
 - 2026-12-27, the split bytes summed by `smmla`, bit-identical: phone 1.8 → 1.55 s, M5 slower
   (540 → 577 ms on `ru-long`): it takes fewer `smmla` than `sdot` per cycle. Rejected for i8.
 - 2026-12-27, workers and the caller spinning 50 µs to 5 ms before they sleep: within noise on two

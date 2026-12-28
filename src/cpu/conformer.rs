@@ -115,7 +115,7 @@ impl Block {
         b.extend(f32s(&format!("{n}.bias"), &dims[dims.len() - 1..])?);
       }
 
-      Linear::new(&w.collect::<Result<Vec<_>>>()?, b)
+      Linear::by_rows(&w.collect::<Result<Vec<_>>>()?, b)
     };
     // An RMS norm's bias is unused: zeros.
     let norm = |n: &str| {
@@ -154,7 +154,7 @@ impl Block {
         let uv = |n: &str| f32s(&format!("attn.pos_bias_{n}"), &[c.head_dim(), c.heads]);
         Mhsa::Relative {
           qkv: linear(&["attn.linear_q", "attn.linear_k", "attn.linear_v"], &[d, d])?,
-          pos: Linear::new(&[g.tensor(&p("attn.linear_pos.weight"), &[d, d])?], Vec::new())?,
+          pos: Linear::by_rows(&[g.tensor(&p("attn.linear_pos.weight"), &[d, d])?], Vec::new())?,
           uv: (uv("u")?, uv("v")?),
         }
       }
@@ -163,7 +163,7 @@ impl Block {
         let w = names.map(|n| g.tensor(&p(&format!("{n}.weight")), &[d, d]));
         let norm = |n: &str| f32s(&format!("attn.{n}_norm.weight"), &[c.head_dim()]);
         Mhsa::Normed {
-          qkv: Linear::new(&w.into_iter().collect::<Result<Vec<_>>>()?, Vec::new())?,
+          qkv: Linear::by_rows(&w.into_iter().collect::<Result<Vec<_>>>()?, Vec::new())?,
           norms: (norm("q")?, norm("k")?),
         }
       }
@@ -290,7 +290,7 @@ impl Subsampling {
     };
     let linear = |name: &str, dims: &[usize]| {
       let bias = f32s(format!("{name}.bias"), &dims[dims.len() - 1..])?;
-      Linear::new(&[g.tensor(&format!("{name}.weight"), dims)?], bias)
+      Linear::by_rows(&[g.tensor(&format!("{name}.weight"), dims)?], bias)
     };
     Ok(Self {
       ch,
