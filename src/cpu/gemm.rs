@@ -45,6 +45,7 @@ pub struct Linear {
   /// `n` values, zeros without a bias.
   bias: Vec<f32>,
   /// Whether `gemm` rounds with one scale per row rather than per 32 values: `Linear::by_rows`.
+  #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
   by_rows: bool,
 }
 

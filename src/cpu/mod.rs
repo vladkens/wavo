@@ -262,12 +262,29 @@ pub fn threads() -> usize {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
     let n = {
-      let capacity = |i| format!("/sys/devices/system/cpu/cpu{i}/cpu_capacity");
-      let read = |i| std::fs::read_to_string(capacity(i)).ok()?.trim().parse().ok();
-      n.min(fast_cores(&(0..).map_while(read).collect::<Vec<_>>()))
+      let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+      let capacity = |i: usize| {
+        let file = format!("/sys/devices/system/cpu/cpu{i}/cpu_capacity");
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+      };
+      n.min(fast_cores(&allowed_cpus(&status).filter_map(capacity).collect::<Vec<_>>()))
     };
     n
   })
+}
+
+/// The CPUs a process may run on, from its `/proc/self/status`: `Cpus_allowed_list:\t0-3,6`.
+#[cfg(any(test, all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+fn allowed_cpus(status: &str) -> impl Iterator<Item = usize> {
+  let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap_or("");
+  list
+    .trim()
+    .split(',')
+    .filter_map(|r| {
+      let (from, to) = r.split_once('-').unwrap_or((r, r));
+      Some(from.parse().ok()?..=to.parse().ok()?)
+    })
+    .flatten()
 }
 
 /// How many cores have at least half the `capacity` of the fastest, by the kernel's measure: a
@@ -1044,6 +1061,17 @@ mod tests {
   #[should_panic(expected = "dot product slices must have equal lengths")]
   fn dot_rejects_mismatched_slices() {
     super::dot(&[1.0], &[]);
+  }
+
+  #[test]
+  fn allowed_cpus_come_from_the_status() {
+    let cpus = |s: &str| super::allowed_cpus(s).collect::<Vec<_>>();
+    assert_eq!(
+      cpus("Cpus_allowed:\t4f\nCpus_allowed_list:\t0-3,6\nMems_allowed:\t1"),
+      [0, 1, 2, 3, 6]
+    );
+    assert_eq!(cpus("Cpus_allowed_list:\t7\n"), [7]);
+    assert!(cpus("Name:\twavo\n").is_empty());
   }
 
   #[test]
