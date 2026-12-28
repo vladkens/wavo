@@ -21,7 +21,7 @@
 - 🎧 Any common format: wav, mp3, m4a, flac, ogg (Vorbis), resampled for you
 - ⚡ Runs on the GPU: Metal on a Mac, Vulkan on Linux and Windows
 - 🧠 Runs on a Mac's Neural Engine too, for Parakeet, GigaAM and Cohere Transcribe 2 nano
-- 💻 No GPU? Every model runs on the CPU, with the same text
+- 💻 No GPU? Every model runs on the CPU, as accurately
 - 🦀 Pure Rust library: no CMake, C++ toolchain, Python or ONNX Runtime to install
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
 - 📝 Plain text, JSON with a start time for every token, or SRT subtitles
