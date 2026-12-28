@@ -1,3 +1,28 @@
+## v0.11.0 – 2026-12-28
+
+### Features
+
+- Added `gigaam-v4-dev` (0.26GB): a GigaAM v4 fine-tune for developers' Russian with English terms (#167)
+- Added `GET /models` to `wavo serve`: what each downloaded model can do, such as its languages, word times and hotwords (#152, by @mjc)
+- Added language routing to `wavo serve`: a request with `language` and no model of wavo's, or with `model=auto`, gets a downloaded model that transcribes that language (#152, by @mjc)
+
+### Fixes
+
+- Fixed `wavo serve` rejecting a `language` sent to a model that detects it itself, such as `parakeet-v3`: a language the model knows is now accepted (#152, by @mjc)
+- Fixed wavo failing to start on GPUs with little workgroup memory, such as the PowerVR ones in some Android phones (#159, by @mjc)
+- Fixed a wrong word in Hebrew Whisper on recent Intel and AMD CPUs (#153, by @mjc)
+
+### Improvements
+
+- Improved speed on ARM phones and other ARM CPUs: on a Nothing Phone 2a Plus, `gigaam-v3` transcribes 11s of Russian in 0.7s instead of 3.8s; a word or a comma may differ from the text on other machines (#154, by @mjc, #165, #166)
+- Improved speed on the CPU: `gigaam-v3` is 2.2× faster on an M1 and 1.6× on a Ryzen 5 8600G (#154, by @mjc)
+- Improved speed on AMD GPUs under Linux: 1.8–2.3× on a Radeon 760M (#155, by @mjc)
+- Improved speed on NVIDIA GPUs: `gigaam-v3` 1.2× and `parakeet-v3` 1.4× on an RTX 4060 (#155, by @mjc, #163)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.10.0...v0.11.0
+
+---
+
 ## v0.10.0 – 2026-12-18
 
 ### Features
