@@ -1,3 +1,13 @@
+## v0.11.1 – 2026-12-28
+
+### Improvements
+
+- Improved speed on Intel and AMD CPUs with VNNI: on two cores of an Intel N100, 30s of Russian take 3.4s with `gigaam-v3` instead of 6s and 4.7s with `parakeet-v3` instead of 9s; loading takes a little longer, and a word or a comma may differ from the GPU's text (#169)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.11.0...v0.11.1
+
+---
+
 ## v0.11.0 – 2026-12-28
 
 ### Features
